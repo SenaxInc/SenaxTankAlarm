@@ -88,8 +88,8 @@ The level must not change between the sensor's reading and your measurement. Pic
 
 1. **Measure the level** with a gauge line or a tape, twice. Take the average if the two agree within half an inch. Otherwise measure again.
 2. **Get a fresh reading.** On the dashboard press **Update** on the sensor's card, and wait until the card shows a new time: about 10 minutes for a Client on grid power, up to 2 hours for one on solar.
-3. **Then open the Calibration page** (**Client Console → Open Calibration**). The page pairs your level with the last milliamps that the Server had **when the page was opened**, and it does not say how old they are. If the page was open already, reload it.
-4. **Select Sensor**, and enter the **Verified Level** in feet and inches. For a sensor that is not a tank there is one box, in the sensor's unit. 0 is a valid level.
+3. **Then open the Calibration page** (**Client Console → Open Calibration**) and choose the sensor under **Select Sensor**. The line below it shows the current that your level will be paired with, and how old it is. The Server pairs your level with the last milliamps that it has when you submit. (Up to v2.3.1 the page does not show the current, and pairs the one it had when it was opened: reload it before step 4.)
+4. Enter the **Verified Level** in feet and inches. For a sensor that is not a tank there is one box, in the sensor's unit. 0 is a valid level.
 5. **Notes**: who measured, and how. Up to 99 characters.
 6. Press **Submit Calibration Reading**.
 
@@ -109,6 +109,7 @@ The table **Calibration Status** has a line per sensor:
 | Data Points | Readings in use. Hover for the range in mA |
 | R² Fit | How well the points lie on one line. With two points always 100%, so it says something from the third point on |
 | Learned Slope | Inches per mA (or the sensor's unit per mA) |
+| Drift from Original | How far the learned slope is from the one that the sensor's range and fluid give. **Drift Analysis**, at the end of the page, says it in full, with the specific gravity that the learned line fits |
 | Last Calibration | When the line was last calculated |
 
 A ⚠️ beside the sensor's name means that the line is weak. Hover over it: **Only 2 data points**, **Low R² fit (<95%)** or **Narrow sensor range (<4mA)**.
@@ -119,9 +120,9 @@ A ⚠️ beside the sensor's name means that the line is weak. Hover over it: **
 slope = range in PSI × 27.7 ÷ specific gravity ÷ 16
 ```
 
-For 0-5 PSI that is 8.65 inches per mA in water, 10.2 in diesel, 7.2 in brine. If yours is off by more than 10%, a measurement, the range or the fluid is wrong.
+For 0-5 PSI that is 8.65 inches per mA in water, 10.2 in diesel, 7.2 in brine. If yours is off by more than 10%, a measurement, the range or the fluid is wrong. (Up to v2.3.1 **Drift from Original** always shows `--`: work it out by hand.)
 
-Two things on the page do not work in v2.3.1: **Drift from Original** always shows `--`, and temperature compensation never starts, because the Server cannot fetch the weather it needs.
+Temperature compensation never starts, because the Server cannot fetch the weather it needs.
 
 ### When it takes effect
 
@@ -137,7 +138,7 @@ A single reading cannot be deleted. **Reset** in the table deletes **all** readi
 
 > ℹ️ In firmware up to v2.3.1 the Client is not told of a reset: it goes on using the old line for its alarms. After a **Reset**, open the Client's configuration and press **Save Configuration to Device**. That takes the old line out of the Client.
 
-A reading taken outside 4 to 20mA is listed, marked **(out of range)**, and not used.
+A reading taken outside 3.6 to 21mA (up to v2.3.1: outside 4 to 20mA) is listed, marked **(out of range)**, and not used.
 
 ---
 

@@ -1099,13 +1099,22 @@ static void testSketch(const char *path) {
   CHECK(handler.find("if (!isValidClientUid(clientUid)) {") < saved);
   CHECK(squashed(functionBody(sketch, "isValidClientUid"))
             .find("const size_t MAX_CLIENT_UID_LEN = 47;") != std::string::npos);
-  // The reading it passes is 0 or 4 to 20 mA, and the level is finite and 0 or more.
-  CHECK(handler.find("if (!(sensorReading >= 4.0f && sensorReading <= 20.0f)) { "
-                     "// Fall back to the raw sensorMa from the sensor's latest telemetry "
-                     "(sent directly from the client) sensorReading = 0.0f;") <
-        saved);
+  // The reading it passes is 0 or 3.6 to 21 mA, and the level is finite and 0 or more.
+  CHECK(handler.find("if (!loopCurrentIsReading(sensorReading)) { ") < saved);
+  CHECK(handler.find(" sensorReading = 0.0f; if (loopCurrentIsReading(gSensorRecords[recIdx].sensorMa)) { "
+                     "sensorReading = gSensorRecords[recIdx].sensorMa;") < saved);
+  CHECK(squashed(functionBody(sketch, "loopCurrentIsReading"))
+            .find("return mA >= CURRENT_LOOP_FAULT_MA && mA <= CURRENT_LOOP_OVER_RANGE_MA;") != std::string::npos);
   CHECK(handler.find("if (!isfinite(verifiedLevelInches) || verifiedLevelInches < 0.0f) {") <
         saved);
+
+  // The page is given the newest entries, which are the last in the log: it reads the log to its end
+  // and drops the oldest entry that it holds for each one past its number.
+  const std::string reader = squashed(functionBody(sketch, "handleCalibrationGet"));
+  CHECK(reader.find("while (fgets(lineBuffer, sizeof(lineBuffer), file) != nullptr && !ferror(file)) {") !=
+        std::string::npos);
+  CHECK(reader.find("if (logsArr.size() >= CALIBRATION_LOG_SHOWN) { logsArr.remove(0); } "
+                    "JsonObject logObj = logsArr.add<JsonObject>();") != std::string::npos);
 
   // The calibration page's notes box takes no more than the log keeps.
   const size_t box = sketch.find("<textarea id=\"notes\"");

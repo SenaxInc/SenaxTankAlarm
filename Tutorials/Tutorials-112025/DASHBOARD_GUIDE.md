@@ -110,9 +110,9 @@ Every field is explained in the [Client Installation Guide, section 4](CLIENT_IN
 
 A measured level and the sensor's current at the same moment make one point. From two points on, the server works out the sensor's real scale and sends it to the client. How to take good points is in the [Sensor Calibration Guide](SENSOR_CALIBRATION_GUIDE.md).
 
-- **Add Calibration Reading** pairs the level you enter with the current that the client reported **last**. The time you enter is only noted. So first press **Update** on the sensor's card, wait for the fresh reading, open this page again, and then enter the level you measured.
-- **Calibration Status** shows each calibrated sensor: number of points, fit (R², best near 100 %), slope, and warnings behind the ⚠️ sign, such as too few points or a narrow range.
-- **Calibration Log** lists the points. A point outside 4-20 mA is kept but not used.
+- **Add Calibration Reading** pairs the level you enter with the current that the client reported **last**. The time you enter is only noted. So first press **Update** on the sensor's card, wait for the fresh reading, and then enter the level you measured. The line below **Select Sensor** shows that current and its age. (Up to v2.3.1 it is not shown, and the page keeps the current it had when it was opened: open the page again first.)
+- **Calibration Status** shows each calibrated sensor: number of points, fit (R², best near 100 %), slope, how far that is from the one of the sensor's range, and warnings behind the ⚠️ sign, such as too few points or a narrow range. **Drift Analysis** at the end of the page explains the difference.
+- **Calibration Log** lists the newest 50 points. A point taken without a valid current is kept but not used.
 - **Reset** deletes all points of a sensor. Single points cannot be deleted.
 
 ---

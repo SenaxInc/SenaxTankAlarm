@@ -490,6 +490,9 @@ static_assert(FTP_REMOTE_PATH_MAX <= 186, "the FTPS library sends no longer path
 #ifndef MAX_CALIBRATION_ENTRIES
 #define MAX_CALIBRATION_ENTRIES 100  // Max calibration entries per sensor
 #endif
+#ifndef CALIBRATION_LOG_SHOWN
+#define CALIBRATION_LOG_SHOWN 50  // Newest entries of the calibration log on the Calibration page
+#endif
 
 #ifndef MAX_CALIBRATION_SENSORS
 #define MAX_CALIBRATION_SENSORS 20  // Max sensors to track calibration for
@@ -832,22 +835,11 @@ struct SensorCalibration {
   uint8_t tempEntryCount;     // Number of entries with valid temperature data
   float rSquared;             // Goodness of fit (0-1, higher is better)
   double lastCalibrationEpoch; // When calibration was last updated
-  // Original sensor configuration for reference
-  float originalMaxValue;     // Original maxValue from config
-  char sensorType[16];        // "pressure" or "ultrasonic"
-  float sensorMountHeight;    // Sensor mount height in inches
   // Quality metrics for calibration warnings
   float minSensorMa;          // Minimum sensor reading in calibration data
   float maxSensorMa;          // Maximum sensor reading in calibration data
   float minLevelInches;       // Minimum level in calibration data
   float maxLevelInches;       // Maximum level in calibration data
-  // Implied fluid specific gravity, derived from learnedSlope vs the theoretical
-  // slope-for-water computed from the sensor's configured pressure range. Useful as
-  // a sanity check ("operator says diesel, math says 0.86 \u2014 looks right") and as a
-  // contamination/product-change indicator over time. 0.0f = not yet computed.
-  float impliedSpecificGravity;
-  // |impliedSG - presetSG|; flagged in the dashboard when > 0.05.
-  float specificGravityDriftFromPreset;
 };
 
 // Reference temperature for temperature compensation (°F)
@@ -3258,7 +3250,7 @@ async funct)HTML" R"HTML(ion requestClientLogs(clientUid,panelState){if(!clientU
 async funct)HTML" R"HTML(ion loadClients(){try{const res = await fetch('/api/clients?summary=1');if(!res.ok)throw new Error('Failed to fetch clients');const data = await res.json();const rawClients = data.cs || [];const unique = new Map();rawClients.forEach(c =>{if(c.c){unique.set(c.c,{uid:c.c,site:c.s || 'Unassigned',label:c.n || c.c});}});setClients(Array.from(unique.values()));renderSiteOptions();renderClientOptions();clientPanels.forEach((_,uid)=> updatePanelHeader(uid));}catch(err){console.error('Failed to load clients:',err);}}if(els.refreshServerBtn)els.refreshServerBtn.addEventListener('click',refreshServerLogs);if(els.clearServerBtn)els.clearServerBtn.addEventListener('click',()=>{els.serverLogs.innerHTML = '<div class="empty-state">Logs cleared</div>';});if(els.siteSelect)els.siteSelect.addEventListener('change',()=>{state.siteFilter = els.siteSelect.value;renderClientOptions();updateSiteButtons();});if(els.clientSelect)els.clientSelect.addEventListener('change',()=>{els.pinClientBtn.disabled = !els.clientSelect.value;});if(els.pinClientBtn)els.pinClientBtn.addEventListener('click',()=> pinClient(els.clientSelect.value));if(els.pinSiteBtn)els.pinSiteBtn.addEventListener('click',pinSiteClients);if(els.clearClientBtn)els.clearClientBtn.addEventListener('click',clearClientPanels);serverRefreshTimer = setInterval(refreshServerLogs,5000);await refreshServerLogs();ensureClientPanelPlaceholder();await loadClients();})();})();
 </script></body></html>)HTML";
 
-static const char CALIBRATION_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Calibration - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill secondary" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Add Calibration Reading</h2><p style="color: var(--muted); margin-bottom: 16px;"> Enter a manually verified sensor reading. For best results, take readings at different levels (e.g., 25%, 50%, 75%, full). Works with sensor levels, gas pressure gauges, or other 4-20mA sensors. </p><form id="calibrationForm"><div class="form-grid"><label class="field"><span>Select Sensor</span><select id="sensorSelect" required><option value="">-- Select a sensor --</option></select></label><label class="field"><span>Verified Level</span><div id="levelInputContainer"><div id="levelInputTank" class="level-input-group"><input type="number" id="levelFeet" min="0" max="100" placeholder="Feet"><span>'</span><input type="number" id="levelInches" min="0" max="11.9" step="0.1" placeholder="Inches"><span>"</span></div><div id="levelInputGeneric" style="display:none;"><div style="display:flex;gap:8px;align-items:center;"><input type="number" id="levelValue" step="0.01" placeholder="Value"><span id="levelUnitLabel">PSI</span></div></div></div></label><labe)HTML" R"HTML(l class="field"><span>Reading Timestamp</span><input type="datetime-local" id="readingTimestamp"></label></div><label class="field" style="margin-top: 12px;"><span>Notes (optional)</span><textarea id="notes" rows="2" maxlength="99" placeholder="e.g., Measured with stick gauge at front of tank"></textarea></label><div style="margin-top: 16px;"><button type="submit">Submit Calibration Reading</button><button type="button" class="secondary" onclick="document.getElementById('calibrationForm').reset();">Clear Form</button></div></form><div class="info-box"><strong>How it works:</strong> Each calibration reading pairs a verified measurement (from a stick gauge, reference gauge, or other method) with the raw 4-20mA sensor reading from telemetry. With at least 2 data points at different levels, the system calculates a linear regression to determine the actual relationship between sensor output and measured value. This learned calibration replaces the theoretical range-based calculation. <br><br><strong>Temperature Compensation:</strong> When 5+ calibration readings with temperature data are collected across a 10°F+ temperature range, the system automatically learns a temperature coefficient. This allows predictions to account for thermal expansion/contraction effects on readings. The status will show "Calibrated+Temp" when temperature compensation is active. </div></div><div class="card"><h2>Calibration Status</h2><div id="calibrationStats" class="stats-row"><div class="stat-item"><span>Total Sensors</span><strong id="statTotalTanks">0</strong></div><div class="stat-item"><span>Calibrated</span><strong id="statCalibrated">0</strong></div><div class="stat-item"><span>Learning (1 point)</span><strong id="statLearning">0</strong></div><div class="stat-item"><span>Uncalibrated</span><strong id="statUncalibrated">0</strong></div></div><table><thead><tr><th>Sensor</th><th>Site</th><th>Status</th><th>Data Points</th><th>R2 Fit</th><th>Learned Slope</th><th>Temp Coef</th><th>Drift from Original</th><th>Last Calibration</th><th>Actions</th></tr></thead><tbody id="calibrationTableBody"></tbody></table></div><div class="card"><h2>Calibration Log</h2><div class="form-grid" style="margin-bottom: 12px;"><label class="field"><span>Filter by Sensor</span><select id="logSensorFilter"><option value="">All Sensors</option></select></label></div><table><thead><tr><th>Timestamp</th><th>Sensor</th><th>Sensor (mA)</th><th)HTML" R"HTML(>Verified Value</th><th>Temp °F</th><th>Notes</th></tr></thead><tbody id="logTableBody"></tbody></table></div><div class="card"><h2>Drift Analysis</h2><p style="color: var(--muted); margin-bottom: 16px;"> Shows how sensor accuracy has changed over time. High drift may indicate sensor degradation, tank modifications, or environmental factors. </p><div id="driftAnalysis"><p style="color: var(--muted);">Select a sensor with calibration data to view drift analysis.</p></div></div></main><div id="toast"></div><script>(async () => {const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);/* PAUSE LOGIC */const pause_els={btn:document.getElementById('pauseBtn'),toast:document.getElementById('toast')};
+static const char CALIBRATION_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Calibration - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill secondary" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Add Calibration Reading</h2><p style="color: var(--muted); margin-bottom: 16px;"> Enter a manually verified sensor reading. For best results, take readings at different levels (e.g., 25%, 50%, 75%, full). Works with sensor levels, gas pressure gauges, or other 4-20mA sensors. </p><form id="calibrationForm"><div class="form-grid"><label class="field"><span>Select Sensor</span><select id="sensorSelect" required><option value="">-- Select a sensor --</option></select><small id="sensorReadingNote" style="color:var(--muted);"></small></label><label class="field"><span>Verified Level</span><div id="levelInputContainer"><div id="levelInputTank" class="level-input-group"><input type="number" id="levelFeet" min="0" max="100" placeholder="Feet"><span>'</span><input type="number" id="levelInches" min="0" max="11.9" step="0.1" placeholder="Inches"><span>"</span></div><div id="levelInputGeneric" style="display:none;"><div style="display:flex;gap:8px;align-items:center;"><input type="number" id="levelValue" step="0.01" placeholder="Value"><span id="levelUnitLabel">PSI</span></div></div></div></label><labe)HTML" R"HTML(l class="field"><span>Reading Timestamp</span><input type="datetime-local" id="readingTimestamp"></label></div><label class="field" style="margin-top: 12px;"><span>Notes (optional)</span><textarea id="notes" rows="2" maxlength="99" placeholder="e.g., Measured with stick gauge at front of tank"></textarea></label><div style="margin-top: 16px;"><button type="submit">Submit Calibration Reading</button><button type="button" class="secondary" onclick="document.getElementById('calibrationForm').reset();">Clear Form</button></div></form><div class="info-box"><strong>How it works:</strong> Each calibration reading pairs a verified measurement (from a stick gauge, reference gauge, or other method) with the raw 4-20mA sensor reading from telemetry. With at least 2 data points at different levels, the system calculates a linear regression to determine the actual relationship between sensor output and measured value. This learned calibration replaces the theoretical range-based calculation. <br><br><strong>Temperature Compensation:</strong> When 5+ calibration readings with temperature data are collected across a 10°F+ temperature range, the system automatically learns a temperature coefficient. This allows predictions to account for thermal expansion/contraction effects on readings. The status will show "Calibrated+Temp" when temperature compensation is active. </div></div><div class="card"><h2>Calibration Status</h2><div id="calibrationStats" class="stats-row"><div class="stat-item"><span>Total Sensors</span><strong id="statTotalTanks">0</strong></div><div class="stat-item"><span>Calibrated</span><strong id="statCalibrated">0</strong></div><div class="stat-item"><span>Learning (1 point)</span><strong id="statLearning">0</strong></div><div class="stat-item"><span>Uncalibrated</span><strong id="statUncalibrated">0</strong></div></div><table><thead><tr><th>Sensor</th><th>Site</th><th>Status</th><th>Data Points</th><th>R2 Fit</th><th>Learned Slope</th><th>Temp Coef</th><th>Drift from Original</th><th>Last Calibration</th><th>Actions</th></tr></thead><tbody id="calibrationTableBody"></tbody></table></div><div class="card"><h2>Calibration Log</h2><div class="form-grid" style="margin-bottom: 12px;"><label class="field"><span>Filter by Sensor</span><select id="logSensorFilter"><option value="">All Sensors</option></select></label></div><table><thead><tr><th>Timestamp</th><th>Sensor</th><th>Sensor (mA)</th><th)HTML" R"HTML(>Verified Value</th><th>Temp °F</th><th>Notes</th></tr></thead><tbody id="logTableBody"></tbody></table></div><div class="card"><h2>Drift Analysis</h2><p style="color: var(--muted); margin-bottom: 16px;"> How far each learned line is from the one that the sensor's range and fluid give. A large difference means a wrong range or fluid, a poor measurement, or a sensor that has changed. </p><div id="driftAnalysis"></div></div></main><div id="toast"></div><script>(async () => {const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);/* PAUSE LOGIC */const pause_els={btn:document.getElementById('pauseBtn'),toast:document.getElementById('toast')};
 const pause_state={paused:false};if(pause_els.btn)pause_els.btn.addEventListener('click',togglePauseFlow);if(pause_els.btn)pause_els.btn.addEventListener('mouseenter',()=>{if(pause_state.paused)pause_els.btn.textContent='Resume';});if(pause_els.btn)pause_els.btn.addEventListener('mouseleave',()=>{renderPauseBtn();});await fetch('/api/clients?summary=1').then(r=>r.json()).then(d=>{if(d&&d.srv){pause_state.paused=!!d.srv.ps;renderPauseBtn();}}).catch(e=>console.error('Failed to load pause state',e));
 funct)HTML" R"HTML(ion showPauseToast(message,isError){if(!pause_els.toast)return;const t=pause_els.toast;t.textContent=message;t.style.background=isError?'#dc2626':'#0284c7';t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2500);}
 funct)HTML" R"HTML(ion renderPauseBtn(){const btn=pause_els.btn;if(!btn)return;if(pause_state.paused){btn.classList.add('paused');btn.style.display='';btn.textContent='Unpause';btn.title='Resume data flow';}else{btn.classList.remove('paused');btn.style.display='none';}}
@@ -3274,8 +3266,13 @@ document.getElementById('sensorSelect').addEventListener('change',()=>{updateLev
 async funct)HTML" R"HTML(ion loadCalibrationData(){try{const response = await fetch('/api/calibration');if(!response.ok)throw new Error('Failed to load calibration data');const data = await response.json();calibrations = data.calibrations || [];calibrationLogs = data.logs || [];updateCalibrationStats();updateCalibrationTable();updateDriftAnalysis();updateCalibrationLog();}catch(err){console.error('Error loading calibration data:',err);}}
 funct)HTML" R"HTML(ion updateCalibrationStats(){const total = sensors.length > 0 ? new Set(sensors.map(t => `${t.client}:${t.sensorIndex}`)).size:0;const calibrated = calibrations.filter(c => c.hasLearnedCalibration).length;const learning = calibrations.filter(c => !c.hasLearnedCalibration && c.entryCount > 0).length;const uncalibrated = total - calibrated - learning;document.getElementById('statTotalTanks').textContent = total;document.getElementById('statCalibrated').textContent = calibrated;document.getElementById('statLearning').textContent = learning;document.getElementById('statUncalibrated').textContent = Math.max(0,uncalibrated);}
 document.getElementById('calibrationTableBody').addEventListener('click',e=>{const a=e.target.closest('a.sensor-link');if(a){e.preventDefault();viewTankPoints(a.dataset.key);return;}const b=e.target.closest('button.btn-reset');if(b)resetCalibration(b.dataset.uid,parseInt(b.dataset.idx,10));});
-function updateCalibrationTable(){const tbody = document.getElementById('calibrationTableBody');tbody.innerHTML = '';if(calibrations.length === 0){tbody.innerHTML = '<tr><td colspan="10" style="text-align:center;color:var(--muted);">No calibration data yet. Add readings to start learning.</td></tr>';return;}calibrations.forEach(cal =>{const tr = document.createElement('tr');const sensorInfo = sensors.find(t => t.client === cal.clientUid && t.sensorIndex === cal.sensorIndex);const sensorName = sensorInfo ? `${sensorInfo.label || 'Sensor ' + cal.sensorIndex}${sensorInfo.userNumber?' #'+sensorInfo.userNumber:''}`:`Sensor ${cal.sensorIndex}`;const site = sensorInfo ? sensorInfo.site:'--';let statusClass = 'uncalibrated';let statusText = 'Uncalibrated';let warnings = [];if(cal.hasLearnedCalibration){statusClass = 'calibrated';statusText = cal.hasTempCompensation ? 'Calibrated+Temp' : 'Calibrated';if(cal.rSquared < 0.95){warnings.push('Low R&sup2; fit (<95%)');}if(cal.entryCount === 2){warnings.push('Only 2 data points');}}else if(cal.entryCount > 0){statusClass = 'learning';statusText = 'Learning';if(cal.entryCount === 1){warnings.push('Need 1 more point');}}const sensorRange = cal.maxSensorMa - cal.minSensorMa;const levelRange = cal.maxLevelInches - cal.minLevelInches;if(cal.hasLearnedCalibration && sensorRange < 4){warnings.push('Narrow sensor range (<4mA)');}let driftText = '--';let driftClass = 'low';if(cal.hasLearnedCalibration && cal.originalMaxValue > 0){const originalSlope = cal.originalMaxValue / 16.0;const drift = Math.abs((cal.learnedSlope - originalSlope)/ originalSlope * 100);driftText = drift.toFixed(1)+ '%';if(drift > 10)driftClass = 'high';else if(drift > 5)driftClass = 'medium';}let tempCoefText = '--';if(cal.hasTempCompensation && cal.learnedTempCoef !== undefined){tempCoefText = cal.learnedTempCoef.toFixed(4) + ' '+getSensorUnit(cal.clientUid,cal.sensorIndex)+'/°F';}else if(cal.tempEntryCount > 0){tempCoefText = `(${cal.tempEntryCount} pts)`;}let rangeText = '--';if(cal.entryCount >= 1){rangeText = `${cal.minSensorMa.toFixed(1)}-${cal.maxSensorMa.toFixed(1)} mA`;}let warningHtml = '';if(warnings.length > 0){warningHtml = `<span class="quality-warning" title="${warnings.join(', ')}">&#x26A0;&#xFE0F;</span>`;}const sensorKey = `${cal.clientUid}:${cal.sensorIndex}`;tr.innerHTML = ` <td><a href="#" class="sensor-link" data-key="${escapeHtml(sensorKey)}" title="Click to view data points">${escapeHtml(sensorName)}</a>${warningHtml}</td><td>${escapeHtml(site)}</td><td><span class="calibration-status ${statusClass}">${statusText}</span></td><td title="Sensor range: ${rangeText}">${cal.entryCount}</td><td>${cal.hasLearnedCalibration ?(cal.rSquared * 100).toFixed(1)+ '%':'--'}</td><td>${cal.hasLearnedCalibration ? cal.learnedSlope.toFixed(3)+ ' '+getSensorUnit(cal.clientUid,cal.sensorIndex)+'/mA':'--'}</td><td title="Temperature coefficient (${getSensorUnit(cal.clientUid,cal.sensorIndex)} per °F deviation from 70°F)">${tempCoefText}</td><td><span class="drift-indicator ${driftClass}">${driftText}</span></td><td>${formatEpoch(cal.lastCalibrationEpoch)}</td><td><button class="btn-reset" data-uid="${escapeHtml(cal.clientUid)}" data-idx="${cal.sensorIndex}" title="Reset calibration for this sensor">Reset</button></td> `;tbody.appendChild(tr);});}
-funct)HTML" R"HTML(ion updateCalibrationLog(){const tbody = document.getElementById('logTableBody');const filter = document.getElementById('logSensorFilter').value;tbody.innerHTML = '';let filtered = calibrationLogs;if(filter){const sk=parseSensorKey(filter);filtered = sk?calibrationLogs.filter(log => log.clientUid === sk.clientUid && log.sensorIndex === sk.sensorIndex):[];}if(filtered.length === 0){tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted);">No calibration entries found.</td></tr>';return;}filtered.sort((a,b)=> b.timestamp - a.timestamp);filtered.forEach(log =>{const tr = document.createElement('tr');const sensorInfo = sensors.find(t => t.client === log.clientUid && t.sensorIndex === log.sensorIndex);const sensorName = sensorInfo ? `${sensorInfo.site} - ${sensorInfo.label || 'Sensor ' + log.sensorIndex}${sensorInfo.userNumber?' #'+sensorInfo.userNumber:''}`:`Sensor ${log.sensorIndex}`;const isValidReading = log.sensorReading >= 4 && log.sensorReading <= 20;const sensorDisplay = isValidReading ? log.sensorReading.toFixed(2)+ ' mA':(log.sensorReading ? `${log.sensorReading.toFixed(2)} mA (out of range)`:'-- (out of range)');const tempDisplay = log.temperatureF !== undefined && log.temperatureF !== null ? log.temperatureF.toFixed(1)+ '°F':'--';tr.innerHTML = ` <td>${formatEpoch(log.timestamp)}</td><td>${escapeHtml(sensorName)}</td><td title="${isValidReading ? '':'Not used for calibration(outside 4-20mA range)'}">${sensorDisplay}</td><td>${formatLevel(log.verifiedLevelInches,getSensorUnit(log.clientUid,log.sensorIndex))}</td><td>${tempDisplay}</td><td>${escapeHtml(log.notes || '--')}</td> `;if(!isValidReading){tr.style.opacity = '0.6';}tbody.appendChild(tr);});}document.getElementById('calibrationForm').addEventListener('submit',async(e)=>{e.preventDefault();const sensorKey = document.getElementById('sensorSelect').value;if(!sensorKey){showToast('Please select a sensor',true);return;}const sk=parseSensorKey(sensorKey);if(!sk){showToast('Invalid sensor selection',true);return;}const clientUid=sk.clientUid;const sensorIndex=sk.sensorIndex;const tank = sensors.find(t => t.client===clientUid && t.sensorIndex===sensorIndex);const isTankMode=document.getElementById('levelInputTank').style.display!=='none';const numField=id=>{const s=document.getElementById(id).value.trim();if(s==='')return null;const v=Number(s);return Number.isFinite(v)?v:NaN;};let totalValue;if(isTankMode){const ft=numField('levelFeet'),inch=numField('levelInches');if(ft===null&&inch===null){showToast('Enter the verified level in feet and/or inches (0 is a valid level)',true);return;}if(Number.isNaN(ft)||Number.isNaN(inch)){showToast('The verified level must be a number',true);return;}totalValue=(ft||0)*12+(inch||0);}else{const v=numField('levelValue');if(v===null||Number.isNaN(v)){showToast('Enter the verified value (0 is a valid value)',true);return;}totalValue=v;}const timestampInput = document.getElementById('readingTimestamp').value;const note)HTML" R"HTML(s = document.getElementById('notes').value.trim();if(totalValue < 0){showToast('Invalid level value',true);return;}if(new TextEncoder().encode(notes).length > 99){showToast('The notes are too long: at most 99 characters, fewer with accented letters or symbols such as °',true);return;}const payload ={clientUid:clientUid,sensorIndex:sensorIndex,verifiedLevelInches:totalValue,notes:notes};if(tank && tank.sensorMa && tank.sensorMa >= 4 && tank.sensorMa <= 20){payload.sensorReading = tank.sensorMa;}if(timestampInput){payload.timestamp = Math.floor(new Date(timestampInput).getTime()/ 1000);}try{const response = await fetch('/api/calibration',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});if(!response.ok){const text = await response.text();throw new Error(text || 'Failed to submit calibration');}showToast('Calibration reading submitted successfully');document.getElementById('calibrationForm').reset();loadCalibrationData();}catch(err){console.error('Error submitting calibration:',err);showToast(err.message || 'Failed to submit calibration',true);}});document.getElementById('logSensorFilter').addEventListener('change',updateCalibrationLog);const now = new Date();now.setMinutes(now.getMinutes()- now.getTimezoneOffset());document.getElementById('readingTimestamp').value = now.toISOString().slice(0,16);await loadSensors();await loadCalibrationData();setInterval(loadCalibrationData,30000);funct)HTML" R"HTML(ion viewTankPoints(sensorKey){document.getElementById('logSensorFilter').value = sensorKey;updateCalibrationLog();document.getElementById('logTableBody').closest('.card').scrollIntoView({behavior:'smooth',block:'start'});showToast('Showing data points for selected tank');}async funct)HTML" R"HTML(ion resetCalibration(clientUid,sensorIndex){if(!confirm(`Reset calibration for sensor ${sensorIndex}? This will delete all calibration data for this sensor.`)){return;}try{const response = await fetch('/api/calibration',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({clientUid:clientUid,sensorIndex:sensorIndex})});if(!response.ok){const text = await response.text();throw new Error(text || 'Failed to reset calibration');}showToast('Calibration reset successfully');loadCalibrationData();}catch(err){console.error('Error resetting calibration:',err);showToast(err.message || 'Failed to reset calibration',true);}}})();})();
+// How far the learned slope is from the one that the sensor's range and fluid give, in percent; null
+// when there is no learned one, or the server does not have the sensor's configuration.
+function slopeDifference(cal){const own=cal.configuredSlope;return(cal.hasLearnedCalibration&&typeof own==='number'&&own!==0)?(cal.learnedSlope-own)/own*100:null;}
+function driftLevel(percent){const p=Math.abs(percent);return p>10?'high':p>5?'medium':'low';}
+function updateDriftAnalysis(){const box=document.getElementById('driftAnalysis');box.innerHTML='';calibrations.forEach(cal=>{const off=slopeDifference(cal);if(off===null)return;const t=sensors.find(x=>x.client===cal.clientUid&&x.sensorIndex===cal.sensorIndex);const unit=getSensorUnit(cal.clientUid,cal.sensorIndex);const sg=cal.configuredSpecificGravity;const fits=sg>0?sg*cal.configuredSlope/cal.learnedSlope:0;const p=document.createElement('p');p.innerHTML='<strong>'+escapeHtml(t?t.site+' - '+(t.label||'Sensor '+cal.sensorIndex)+(t.userNumber?' #'+t.userNumber:''):'Sensor '+cal.sensorIndex)+'</strong>: <span class="drift-indicator '+driftLevel(off)+'">'+(off>=0?'+':'')+off.toFixed(1)+'%</span> &nbsp;'+cal.learnedSlope.toFixed(3)+' '+escapeHtml(unit)+' per mA learned, '+cal.configuredSlope.toFixed(3)+' by its range'+(fits>0?' and fluid. The learned line fits a specific gravity of '+fits.toFixed(2)+'; the fluid is set to '+sg.toFixed(2):'')+'.'+(Math.abs(off)>10?' Check the measurements, the range'+(sg>0?' and the fluid.':'.'):'');box.appendChild(p);});if(!box.children.length)box.innerHTML='<p style="color: var(--muted);">No calibrated sensor to compare yet.</p>';}
+function updateCalibrationTable(){const tbody = document.getElementById('calibrationTableBody');tbody.innerHTML = '';if(calibrations.length === 0){tbody.innerHTML = '<tr><td colspan="10" style="text-align:center;color:var(--muted);">No calibration data yet. Add readings to start learning.</td></tr>';return;}calibrations.forEach(cal =>{const tr = document.createElement('tr');const sensorInfo = sensors.find(t => t.client === cal.clientUid && t.sensorIndex === cal.sensorIndex);const sensorName = sensorInfo ? `${sensorInfo.label || 'Sensor ' + cal.sensorIndex}${sensorInfo.userNumber?' #'+sensorInfo.userNumber:''}`:`Sensor ${cal.sensorIndex}`;const site = sensorInfo ? sensorInfo.site:'--';let statusClass = 'uncalibrated';let statusText = 'Uncalibrated';let warnings = [];if(cal.hasLearnedCalibration){statusClass = 'calibrated';statusText = cal.hasTempCompensation ? 'Calibrated+Temp' : 'Calibrated';if(cal.rSquared < 0.95){warnings.push('Low R&sup2; fit (<95%)');}if(cal.entryCount === 2){warnings.push('Only 2 data points');}}else if(cal.entryCount > 0){statusClass = 'learning';statusText = 'Learning';if(cal.entryCount === 1){warnings.push('Need 1 more point');}}const sensorRange = cal.maxSensorMa - cal.minSensorMa;const levelRange = cal.maxLevelInches - cal.minLevelInches;if(cal.hasLearnedCalibration && sensorRange < 4){warnings.push('Narrow sensor range (<4mA)');}let driftText = '--';let driftClass = 'low';const drift=slopeDifference(cal);if(drift!==null){driftText=(drift>=0?'+':'')+drift.toFixed(1)+'%';driftClass=driftLevel(drift);}let tempCoefText = '--';if(cal.hasTempCompensation && cal.learnedTempCoef !== undefined){tempCoefText = cal.learnedTempCoef.toFixed(4) + ' '+getSensorUnit(cal.clientUid,cal.sensorIndex)+'/°F';}else if(cal.tempEntryCount > 0){tempCoefText = `(${cal.tempEntryCount} pts)`;}let rangeText = '--';if(cal.entryCount >= 1){rangeText = `${cal.minSensorMa.toFixed(1)}-${cal.maxSensorMa.toFixed(1)} mA`;}let warningHtml = '';if(warnings.length > 0){warningHtml = `<span class="quality-warning" title="${warnings.join(', ')}">&#x26A0;&#xFE0F;</span>`;}const sensorKey = `${cal.clientUid}:${cal.sensorIndex}`;tr.innerHTML = ` <td><a href="#" class="sensor-link" data-key="${escapeHtml(sensorKey)}" title="Click to view data points">${escapeHtml(sensorName)}</a>${warningHtml}</td><td>${escapeHtml(site)}</td><td><span class="calibration-status ${statusClass}">${statusText}</span></td><td title="Sensor range: ${rangeText}">${cal.entryCount}</td><td>${cal.hasLearnedCalibration ?(cal.rSquared * 100).toFixed(1)+ '%':'--'}</td><td>${cal.hasLearnedCalibration ? cal.learnedSlope.toFixed(3)+ ' '+getSensorUnit(cal.clientUid,cal.sensorIndex)+'/mA':'--'}</td><td title="Temperature coefficient (${getSensorUnit(cal.clientUid,cal.sensorIndex)} per °F deviation from 70°F)">${tempCoefText}</td><td title="The learned slope against the one that the sensor's range and fluid give"><span class="drift-indicator ${driftClass}">${driftText}</span></td><td>${formatEpoch(cal.lastCalibrationEpoch)}</td><td><button class="btn-reset" data-uid="${escapeHtml(cal.clientUid)}" data-idx="${cal.sensorIndex}" title="Reset calibration for this sensor">Reset</button></td> `;tbody.appendChild(tr);});}
+funct)HTML" R"HTML(ion updateCalibrationLog(){const tbody = document.getElementById('logTableBody');const filter = document.getElementById('logSensorFilter').value;tbody.innerHTML = '';let filtered = calibrationLogs;if(filter){const sk=parseSensorKey(filter);filtered = sk?calibrationLogs.filter(log => log.clientUid === sk.clientUid && log.sensorIndex === sk.sensorIndex):[];}if(filtered.length === 0){tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted);">No calibration entries found.</td></tr>';return;}filtered.sort((a,b)=> b.timestamp - a.timestamp);filtered.forEach(log =>{const tr = document.createElement('tr');const sensorInfo = sensors.find(t => t.client === log.clientUid && t.sensorIndex === log.sensorIndex);const sensorName = sensorInfo ? `${sensorInfo.site} - ${sensorInfo.label || 'Sensor ' + log.sensorIndex}${sensorInfo.userNumber?' #'+sensorInfo.userNumber:''}`:`Sensor ${log.sensorIndex}`;const isValidReading = log.sensorReading >= 3.6 && log.sensorReading <= 21;const sensorDisplay = isValidReading ? log.sensorReading.toFixed(2)+ ' mA':(log.sensorReading ? `${log.sensorReading.toFixed(2)} mA (out of range)`:'-- (out of range)');const tempDisplay = log.temperatureF !== undefined && log.temperatureF !== null ? log.temperatureF.toFixed(1)+ '°F':'--';tr.innerHTML = ` <td>${formatEpoch(log.timestamp)}</td><td>${escapeHtml(sensorName)}</td><td title="${isValidReading ? '':'Not used for calibration(outside 4-20mA range)'}">${sensorDisplay}</td><td>${formatLevel(log.verifiedLevelInches,getSensorUnit(log.clientUid,log.sensorIndex))}</td><td>${tempDisplay}</td><td>${escapeHtml(log.notes || '--')}</td> `;if(!isValidReading){tr.style.opacity = '0.6';}tbody.appendChild(tr);});}document.getElementById('calibrationForm').addEventListener('submit',async(e)=>{e.preventDefault();const sensorKey = document.getElementById('sensorSelect').value;if(!sensorKey){showToast('Please select a sensor',true);return;}const sk=parseSensorKey(sensorKey);if(!sk){showToast('Invalid sensor selection',true);return;}const clientUid=sk.clientUid;const sensorIndex=sk.sensorIndex;const isTankMode=document.getElementById('levelInputTank').style.display!=='none';const numField=id=>{const s=document.getElementById(id).value.trim();if(s==='')return null;const v=Number(s);return Number.isFinite(v)?v:NaN;};let totalValue;if(isTankMode){const ft=numField('levelFeet'),inch=numField('levelInches');if(ft===null&&inch===null){showToast('Enter the verified level in feet and/or inches (0 is a valid level)',true);return;}if(Number.isNaN(ft)||Number.isNaN(inch)){showToast('The verified level must be a number',true);return;}totalValue=(ft||0)*12+(inch||0);}else{const v=numField('levelValue');if(v===null||Number.isNaN(v)){showToast('Enter the verified value (0 is a valid value)',true);return;}totalValue=v;}const timestampInput = document.getElementById('readingTimestamp').value;const note)HTML" R"HTML(s = document.getElementById('notes').value.trim();if(totalValue < 0){showToast('Invalid level value',true);return;}if(new TextEncoder().encode(notes).length > 99){showToast('The notes are too long: at most 99 characters, fewer with accented letters or symbols such as °',true);return;}const payload ={clientUid:clientUid,sensorIndex:sensorIndex,verifiedLevelInches:totalValue,notes:notes};if(timestampInput){payload.timestamp = Math.floor(new Date(timestampInput).getTime()/ 1000);}try{const response = await fetch('/api/calibration',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});if(!response.ok){const text = await response.text();throw new Error(text || 'Failed to submit calibration');}showToast(await response.text() || 'Calibration reading submitted successfully');document.getElementById('calibrationForm').reset();loadCalibrationData();}catch(err){console.error('Error submitting calibration:',err);showToast(err.message || 'Failed to submit calibration',true);}});document.getElementById('logSensorFilter').addEventListener('change',updateCalibrationLog);const now = new Date();now.setMinutes(now.getMinutes()- now.getTimezoneOffset());document.getElementById('readingTimestamp').value = now.toISOString().slice(0,16);await loadSensors();await loadCalibrationData();setInterval(async()=>{await loadSensors(true);await loadCalibrationData();},30000);funct)HTML" R"HTML(ion viewTankPoints(sensorKey){document.getElementById('logSensorFilter').value = sensorKey;updateCalibrationLog();document.getElementById('logTableBody').closest('.card').scrollIntoView({behavior:'smooth',block:'start'});showToast('Showing the data points of the selected sensor');}async funct)HTML" R"HTML(ion resetCalibration(clientUid,sensorIndex){if(!confirm(`Reset calibration for sensor ${sensorIndex}? This will delete all calibration data for this sensor.`)){return;}try{const response = await fetch('/api/calibration',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({clientUid:clientUid,sensorIndex:sensorIndex})});if(!response.ok){const text = await response.text();throw new Error(text || 'Failed to reset calibration');}showToast('Calibration reset successfully');loadCalibrationData();}catch(err){console.error('Error resetting calibration:',err);showToast(err.message || 'Failed to reset calibration',true);}}})();})();
 </script></body></html>)HTML";
 
 static const char HISTORICAL_DATA_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>History - TankAlarm</title><script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script><script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns@3.0.0/dist/chartjs-adapter-date-fns.bundle.min.js"></script><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill secondary" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Fleet Summary</h2><div class="stats-grid"><div class="stat-box"><div class="stat-value" id="statTotalTanks">0</div><div class="stat-label">Total Sensors</div></div><div class="stat-box"><div class="stat-value" id="statAlarmsToday">0</div><div class="stat-label">Alarms Today</div></div><div class="stat-box"><div class="stat-value" id="statAlarmsWeek">0</div><div class="stat-label">Alarms This Week</div></div></div><div id="dataSourceBanner" style="display:none;margin-top:12px;padding:8px 14px;border-radius:6px;font-size:0.85rem;background:#dbeafe;color:#1e40af;"></div></div><div class="card"><h2>Level Trends</h2><div class="controls"><select id="siteFilter"><option value="all")HTML" R"HTML(>All Sites</option></select><select id="sensorFilter"><option value="all">All Sensors</option></select><select id="rangeSelect"><option value="24h">Last 24 Hours</option><option value="7d">Last 7 Days</option><option value="30d" selected>Last 30 Days</option><option value="90d">Last 90 Days</option><option value="6mo">Last 6 Months</option><option value="1yr">Last Year</option><option value="2yr">Last 2 Years</option><option value="custom">Custom Range</option></select><input type="date" id="startDate" style="display:none;"><input type="date" id="endDate" style="display:none;"><button onclick="refreshData()">Refresh</button><button class="secondary" onclick="exportData()">Export CSV</button></div><div class="chart-container"><canvas id="levelChart"></canvas></div></div><div class="card"><h2>Alarm Frequency</h2><div class="chart-container"><canvas id="alarmChart"></canvas></div></div><div class="card"><h2>Sites &amp; Sensors</h2><p style="color:var(--muted);margin-bottom:16px;">Click on a site to expand and view individual tank details with mini sparklines.</p><div id="sitesContainer"></div></div><div class="card"><h2>VIN Voltage History</h2><p style="color:var(--muted);margin-bottom:16px;">Track power supply voltage trends to detect battery degradation or power issues early.</p><div class="chart-container"><canvas id="voltageChart"></canvas></div></div><div class="card" id="archivedCard" style="display:none"><h2>Archived Clients</h2><p style="color:var(--muted);margin-bottom:16px;">Previously removed clients archived to FTP. Click to load and view historical data.</p><div id="archivedList"></div><div class="chart-container" id="archivedChartWrap" style="display:none"><canvas id="archivedChart"></canvas></div></div></main><div id="toast"></div><script>(async () => {const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);/* PAUSE LOGIC */const pause_els={btn:document.getElementById('pauseBtn'),toast:document.getElementById('toast')};
@@ -14781,6 +14778,12 @@ static void injectCalibrationIntoConfig(const char *clientUid, JsonDocument &doc
       t["calTempCoef"] = (cal->hasTempCompensation && tempValid) ? cal->learnedTempCoef : 0.0f;
       t["calTempF"] = tempValid ? tempF : TEMP_REFERENCE_F;
       t["calVersion"] = (uint32_t)cal->lastCalibrationEpoch;
+    } else {
+      // No learned line, or none any more: what an earlier one left in the stored config goes out
+      // of it, or the client would keep a calibration that was reset here.
+      for (const char *key : {"calHasCal", "calSlope", "calOffset", "calTempCoef", "calTempF", "calVersion"}) {
+        t.remove(key);
+      }
     }
   }
 }
@@ -20578,60 +20581,38 @@ static float getPresetSpecificGravityServer(const char *fluidName) {
   return 1.0f;
 }
 
-// After learnedSlope is computed, back out an implied fluid SG from the difference
-// between the learned mA->inches slope and the theoretical water slope predicted by
-// the sensor's configured pressure range. Stores 0.0f if not derivable (e.g., sensor
-// is ultrasonic, gas, missing config, or non-pressure unit).
-//
-//   theoretical_water_slope = (rangeMax - rangeMin) * pressureFactor / 16   [inches per mA, water]
-//   impliedSG               = theoretical_water_slope / learnedSlope
-//
-// A diesel tank should yield impliedSG ~ 0.85; brine ~ 1.20; etc. Drift from the
-// admin's selected fluid preset by > 0.05 likely indicates wrong fluid label, sensor
-// drift, or contamination.
-static void computeImpliedSpecificGravity(SensorCalibration *cal) {
-  if (!cal) return;
-  cal->impliedSpecificGravity = 0.0f;
-  cal->specificGravityDriftFromPreset = 0.0f;
-
-  if (cal->learnedSlope <= 0.0f) return;
-  if (strcmp(cal->sensorType, "pressure") != 0) return;
-
-  ClientConfigSnapshot *snap = findClientConfigSnapshot(cal->clientUid);
-  if (!snap || strlen(snap->payload) == 0) return;
+// What the sensor's configuration alone gives for 1 mA more, in the unit of its reading: the slope
+// that a learned line is held against on the Calibration page. 0 when the server does not have
+// the configuration. `specificGravity` gets the one that the fluid is set to, or 0 where it has no
+// part (a gas or an ultrasonic sensor).
+static float configuredSlope(const char *clientUid, uint8_t sensorIndex, float &specificGravity) {
+  specificGravity = 0.0f;
+  ClientConfigSnapshot *snap = findClientConfigSnapshot(clientUid);
+  if (!snap || strlen(snap->payload) == 0) return 0.0f;
 
   JsonDocument doc;
-  if (deserializeJson(doc, snap->payload)) return;
-  JsonArray sensors = doc["sensors"];
-  if (!sensors) return;
+  if (deserializeJson(doc, snap->payload)) return 0.0f;
 
-  for (JsonVariant t : sensors) {
-    uint8_t tn = t["number"] | 0;
-    if (tn != cal->sensorIndex) continue;
+  for (JsonObjectConst t : doc["sensors"].as<JsonArrayConst>()) {
+    if ((t["number"] | 0) != sensorIndex) continue;
 
-    const char *monitorType = t["monitorType"] | "tank";
-    if (strcmp(monitorType, "gas") == 0) return;  // SG is meaningless for gas
-
-    float rangeMin = t["sensorRangeMin"] | 0.0f;
-    float rangeMax = t["sensorRangeMax"] | 0.0f;
-    if (rangeMax <= rangeMin) return;
-
-    const float pressureFactor = getPressureConversionFactorByName(t["sensorRangeUnit"] | "PSI");
-
-    float theoreticalWaterSlope = (rangeMax - rangeMin) * pressureFactor / 16.0f;  // inches/mA assuming water
-    float impliedSg = theoreticalWaterSlope / cal->learnedSlope;
-    if (impliedSg < 0.3f || impliedSg > 2.0f) return;  // implausible -- bad cal data
-    cal->impliedSpecificGravity = impliedSg;
-
-    // Compare to the admin-selected fluid preset (or override) for drift warning.
-    float presetSg = t["fluidSpecificGravity"] | 0.0f;
-    if (presetSg < 0.3f || presetSg > 2.0f) {
-      const char *fluidTypeName = t["fluidType"] | "water";
-      presetSg = getPresetSpecificGravityServer(fluidTypeName);
+    // As convertMaToLevelWithTemp() takes them
+    const float slope = ((t["sensorRangeMax"] | 5.0f) - (t["sensorRangeMin"] | 0.0f)) / 16.0f;
+    const char *rangeUnit = t["sensorRangeUnit"] | "PSI";
+    if (strcmp(t["currentLoopType"] | "pressure", "ultrasonic") == 0) {
+      return -slope * getDistanceConversionFactorByName(rangeUnit);
     }
-    cal->specificGravityDriftFromPreset = fabs(impliedSg - presetSg);
-    return;
+    if (strcmp(t["monitorType"] | "tank", "gas") == 0) {
+      return slope;
+    }
+    float fluidSg = t["fluidSpecificGravity"] | 0.0f;
+    if (fluidSg < 0.3f || fluidSg > 2.0f) {
+      fluidSg = getPresetSpecificGravityServer(t["fluidType"] | "water");
+    }
+    specificGravity = fluidSg;
+    return slope * getPressureConversionFactorByName(rangeUnit) / fluidSg;
   }
+  return 0.0f;
 }
 
 // Whether a loop current is a reading, by the client's limits: it sends 3.6 to 21 mA as a good one,
@@ -24529,8 +24510,8 @@ static void recalculateCalibration(SensorCalibration *cal) {
         }
       }
       
-      // Only include valid sensor readings (4-20mA range)
-      if (sensorReading >= 4.0f && sensorReading <= 20.0f && verifiedLevel >= 0.0f) {
+      // Only include valid sensor readings
+      if (loopCurrentIsReading(sensorReading) && verifiedLevel >= 0.0f) {
         points[totalCount].sensorReading = sensorReading;
         points[totalCount].verifiedLevel = verifiedLevel;
         points[totalCount].temperature = temperature;
@@ -24611,7 +24592,7 @@ static void recalculateCalibration(SensorCalibration *cal) {
         }
       }
       
-      if (sensorReading >= 4.0f && sensorReading <= 20.0f && verifiedLevel >= 0.0f) {
+      if (loopCurrentIsReading(sensorReading) && verifiedLevel >= 0.0f) {
         points[totalCount].sensorReading = sensorReading;
         points[totalCount].verifiedLevel = verifiedLevel;
         points[totalCount].temperature = temperature;
@@ -24757,7 +24738,6 @@ static void recalculateCalibration(SensorCalibration *cal) {
       cal->hasTempCompensation = true;
       cal->hasLearnedCalibration = true;
       cal->lastCalibrationEpoch = currentEpoch();
-      computeImpliedSpecificGravity(cal);
       
       Serial.print(F("Calibration updated (with temp) for "));
       Serial.print(cal->clientUid);
@@ -24820,7 +24800,6 @@ static void recalculateCalibration(SensorCalibration *cal) {
   cal->hasTempCompensation = false;
   cal->hasLearnedCalibration = true;
   cal->lastCalibrationEpoch = currentEpoch();
-  computeImpliedSpecificGravity(cal);
   
   Serial.print(F("Calibration updated for "));
   Serial.print(cal->clientUid);
@@ -24840,9 +24819,9 @@ static void recalculateCalibration(SensorCalibration *cal) {
 }
 
 // Re-push the client's cached configuration so freshly learned calibration coefficients reach
-// the device (v1.6.15 calibration sync, P1-5). dispatchClientConfig re-injects the current
-// calibration and bumps the calibration version, so once the client ACKs it will echo the new
-// "cv" and the server stops overriding its level.
+// the device (v1.6.15 calibration sync, P1-5), or so that a calibration that was reset leaves it.
+// dispatchClientConfig re-injects the current calibration and bumps the calibration version, so
+// once the client ACKs it will echo the new "cv" and the server stops overriding its level.
 static void redispatchConfigWithCalibration(const char *clientUid) {
   ClientConfigSnapshot *snap = findClientConfigSnapshot(clientUid);
   if (!snap || snap->payload[0] == '\0') return;
@@ -24902,6 +24881,7 @@ static bool saveCalibrationEntry(const char *clientUid, uint8_t sensorIndex, dou
   // Update calibration for this sensor
   SensorCalibration *cal = findOrCreateSensorCalibration(clientUid, sensorIndex);
   if (cal) {
+    const bool clientHasOne = cal->hasLearnedCalibration;
     // recalculateCalibration will read the file and update entryCount
     recalculateCalibration(cal);
     if (!saveCalibrationData()) {
@@ -24911,8 +24891,9 @@ static bool saveCalibrationEntry(const char *clientUid, uint8_t sensorIndex, dou
       Serial.println(F("Calibration figures could not be saved; the entry itself is in the log"));
     }
     // Push the freshly fitted coefficients to the client so its locally-computed level matches
-    // the server (P1-5). Only worth a config round-trip once we actually have a calibration.
-    if (cal->hasLearnedCalibration) {
+    // the server (P1-5). Only worth a config round-trip once we actually have a calibration, or
+    // when the new entry left none where the client was given one.
+    if (cal->hasLearnedCalibration || clientHasOne) {
       redispatchConfigWithCalibration(clientUid);
     }
   }
@@ -25204,21 +25185,24 @@ static void handleCalibrationGet(EthernetClient &client) {
     obj["entryCount"] = cal.entryCount;
     obj["tempEntryCount"] = cal.tempEntryCount;
     obj["rSquared"] = cal.rSquared;
-    obj["lastCalibrationEpoch"] = cal.lastCalibrationEpoch;
-    obj["originalMaxValue"] = cal.originalMaxValue;
-    obj["sensorType"] = cal.sensorType;
+    addEpochSeconds(obj, "lastCalibrationEpoch", cal.lastCalibrationEpoch);
     // Quality metrics for warnings
     obj["minSensorMa"] = cal.minSensorMa;
     obj["maxSensorMa"] = cal.maxSensorMa;
     obj["minLevelInches"] = cal.minLevelInches;
     obj["maxLevelInches"] = cal.maxLevelInches;
-    // Implied SG (back-derived from learnedSlope) and drift from admin's fluid preset.
-    // 0.0 means "not derivable" (e.g., gas monitor, ultrasonic, or missing config).
-    obj["impliedSpecificGravity"] = cal.impliedSpecificGravity;
-    obj["sgDriftFromPreset"] = cal.specificGravityDriftFromPreset;
+    // What the sensor's range and fluid give, to hold the learned slope against
+    float configuredSg = 0.0f;
+    const float configured = configuredSlope(cal.clientUid, cal.sensorIndex, configuredSg);
+    if (configured != 0.0f) {
+      obj["configuredSlope"] = configured;
+    }
+    if (configuredSg > 0.0f) {
+      obj["configuredSpecificGravity"] = configuredSg;
+    }
   }
   
-  // Add recent calibration log entries
+  // Add recent calibration log entries: the newest, which are the last ones in the log
   // Format: clientUid\tsensorIndex\ttimestamp\tsensorReading\tverifiedLevel\ttemperatureF\tnotes
   JsonArray logsArr = doc["logs"].to<JsonArray>();
   
@@ -25237,10 +25221,9 @@ static void handleCalibrationGet(EthernetClient &client) {
     FILE *file = tankalarm_posix_fopen_saved("/fs/calibration_log.txt", "r");
     if (file) {
       char lineBuffer[256];
-      int count = 0;
       // A read that failed ends the loop: what it handed on is a part of a line, and a file
       // whose read failed is not read again (tankalarm_posix_file_size()).
-      while (fgets(lineBuffer, sizeof(lineBuffer), file) != nullptr && !ferror(file) && count < 50) {
+      while (fgets(lineBuffer, sizeof(lineBuffer), file) != nullptr && !ferror(file)) {
         String line = String(lineBuffer);
         line.trim();
         if (line.length() == 0) continue;
@@ -25294,6 +25277,9 @@ static void handleCalibrationGet(EthernetClient &client) {
         }
         
         if (!isValidClientUid(uid.c_str())) continue;  // entries logged before UID validation existed
+        if (logsArr.size() >= CALIBRATION_LOG_SHOWN) {
+          logsArr.remove(0);
+        }
         JsonObject logObj = logsArr.add<JsonObject>();
         logObj["clientUid"] = uid;
         logObj["sensorIndex"] = sensorIdx;
@@ -25304,7 +25290,6 @@ static void handleCalibrationGet(EthernetClient &client) {
           logObj["temperatureF"] = temperatureF;
         }
         logObj["notes"] = notes;
-        count++;
       }
       fclose(file);
     }
@@ -25312,8 +25297,7 @@ static void handleCalibrationGet(EthernetClient &client) {
     if (LittleFS.exists(CALIBRATION_LOG_PATH)) {
       File file = LittleFS.open(CALIBRATION_LOG_PATH, "r");
       if (file) {
-        int count = 0;
-        while (file.available() && count < 50) {
+        while (file.available()) {
           String line = file.readStringUntil('\n');
           line.trim();
           if (line.length() == 0) continue;
@@ -25362,6 +25346,9 @@ static void handleCalibrationGet(EthernetClient &client) {
           }
           
           if (!isValidClientUid(uid.c_str())) continue;  // entries logged before UID validation existed
+          if (logsArr.size() >= CALIBRATION_LOG_SHOWN) {
+            logsArr.remove(0);
+          }
           JsonObject logObj = logsArr.add<JsonObject>();
           logObj["clientUid"] = uid;
           logObj["sensorIndex"] = sensorIdx;
@@ -25372,7 +25359,6 @@ static void handleCalibrationGet(EthernetClient &client) {
             logObj["temperatureF"] = temperatureF;
           }
           logObj["notes"] = notes;
-          count++;
         }
         file.close();
       }
@@ -25454,10 +25440,11 @@ static void handleCalibrationPost(EthernetClient &client, const String &body) {
 
   // Optional fields
   float sensorReading = doc["sensorReading"].is<float>() ? doc["sensorReading"].as<float>() : 0.0f;
-  if (!(sensorReading >= 4.0f && sensorReading <= 20.0f)) {
-    // Fall back to the raw sensorMa from the sensor's latest telemetry (sent directly from the client)
+  if (!loopCurrentIsReading(sensorReading)) {
+    // The raw sensorMa from the sensor's latest telemetry (sent directly from the client). The page
+    // sends none of its own: what it has can be older than what the server has by now.
     sensorReading = 0.0f;
-    if (gSensorRecords[recIdx].sensorMa >= 4.0f && gSensorRecords[recIdx].sensorMa <= 20.0f) {
+    if (loopCurrentIsReading(gSensorRecords[recIdx].sensorMa)) {
       sensorReading = gSensorRecords[recIdx].sensorMa;
       Serial.print(F("Using raw sensorMa from telemetry: "));
       Serial.print(sensorReading, 2);
@@ -25482,7 +25469,7 @@ static void handleCalibrationPost(EthernetClient &client, const String &body) {
   const char *notes = doc["notes"].as<const char *>();
   
   // Validate sensor reading - warn if not in valid range
-  bool sensorReadingValid = (sensorReading >= 4.0f && sensorReading <= 20.0f);
+  bool sensorReadingValid = loopCurrentIsReading(sensorReading);
   
   // Fetch NWS weather data for temperature compensation
   // This will look up the client's GPS location and get a 6-hour average temperature
@@ -25539,8 +25526,8 @@ static void handleCalibrationPost(EthernetClient &client, const String &body) {
   }
   
   if (!sensorReadingValid) {
-    Serial.println(F("Warning: Sensor reading not in valid 4-20mA range, entry logged but won't be used for regression"));
-    respondStatus(client, 200, F("Calibration entry saved (note: sensor reading outside 4-20mA range won't be used for calibration)"));
+    Serial.println(F("Warning: No sensor reading in the 4-20mA range, entry logged but won't be used for regression"));
+    respondStatus(client, 200, F("Calibration entry saved, but it won't be used: the server has no 4-20mA reading of this sensor"));
   } else {
     respondStatus(client, 200, responseMsg);
   }
@@ -25787,8 +25774,10 @@ static void handleCalibrationDelete(EthernetClient &client, const String &body) 
   // The log no longer holds the sensor's entries (or never did): reset the calibration fields
   // but keep identity. (The build that is not for Mbed does not tell a log that it could not
   // open or read from one that holds no such entries.)
+  bool clientHasOne = false;
   if (foundCalibration) {
     SensorCalibration &cal = gSensorCalibrations[calIdx];
+    clientHasOne = cal.hasLearnedCalibration;
     cal.learnedSlope = 0.0f;
     cal.learnedOffset = 0.0f;
     cal.learnedTempCoef = 0.0f;
@@ -25811,6 +25800,12 @@ static void handleCalibrationDelete(EthernetClient &client, const String &body) 
   if (foundCalibration && !saveCalibrationData()) {
     respondStatus(client, 500, "Calibration reset, but saving it failed; it may come back after a restart");
     return;
+  }
+
+  // The client works out its own level, and its alarms, with the line that it was given: its
+  // configuration goes to it once more, without it.
+  if (clientHasOne) {
+    redispatchConfigWithCalibration(clientUid);
   }
   
   String responseMsg = F("Calibration reset for sensor ");

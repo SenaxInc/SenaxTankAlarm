@@ -219,6 +219,60 @@ static void aLearnedCalibrationIsUsedByBoth() {
   }
 }
 
+// The Calibration page holds a learned slope against the one that the configuration gives: that one
+// is the step from one mA to the next of the level itself (taken where no end cuts it off).
+static void theConfiguredSlopeIsTheLevels() {
+  char keys[400];
+  for (const char *monitorType : {"tank", "gas"}) {
+    for (const char *loopType : {"pressure", "ultrasonic"}) {
+      for (const char *unit : {"PSI", "bar", "m", "ft", "in", "cm"}) {
+        for (const char *fluid : {"water", "diesel", "brine"}) {
+          snprintf(keys, sizeof(keys),
+                   "\"monitorType\":\"%s\",\"currentLoopType\":\"%s\",\"sensorRangeUnit\":\"%s\",\"fluidType\":\"%s\","
+                   "\"sensorMountHeight\":4000,\"sensorRangeMin\":0.5,\"sensorRangeMax\":10", monitorType, loopType, unit, fluid);
+          JsonDocument config;
+          configure(config, keys);
+          float specificGravity = -1.0f;
+          const float slope = server::configuredSlope(kUid, 1, specificGravity);
+          CHECK(agree(keys, 12.0f, slope, (shown(20.0f) - shown(4.0f)) / 16.0f, NAN));
+          const bool fluidCounts = strcmp(monitorType, "tank") == 0 && strcmp(loopType, "pressure") == 0;
+          CHECK(specificGravity == (fluidCounts ? server::getPresetSpecificGravityServer(fluid) : 0.0f));
+          CHECK(server::configuredSlope(kUid, 2, specificGravity) == 0.0f && specificGravity == 0.0f);
+        }
+      }
+    }
+  }
+  server::gSnapshotThere = false;
+  float specificGravity = -1.0f;
+  CHECK(server::configuredSlope(kUid, 1, specificGravity) == 0.0f && specificGravity == 0.0f);
+}
+
+// The learned line goes to the client in its configuration, and leaves it with a reset: the client
+// is sent the configuration that the server has, which still holds the line of before.
+static void aResetReachesTheClient() {
+  JsonDocument config;
+  configure(config, "\"monitorType\":\"tank\",\"sensorRangeMax\":5,\"sensorRangeUnit\":\"PSI\"");
+  const std::string before = config.as<std::string>();
+  server::gCalibration = {9.0f, -36.0f, 0.5f, true, true, 1796515200.0};
+  server::gCalibrationThere = true;
+  server::injectCalibrationIntoConfig(kUid, config);
+  JsonObjectConst sensor = config["sensors"][0].as<JsonObjectConst>();
+  CHECK(sensor["calHasCal"].as<bool>() && sensor["calVersion"].as<uint32_t>() == 1796515200u);
+  CHECK(sensor["calTempCoef"].as<float>() == 0.0f);  // no temperature is known: no term for it
+  CHECK(fabsf(client::reading(sensor, 12.0f) - 72.0f) < 0.001f);
+
+  server::gCalibration = {0.0f, 0.0f, 0.0f, false, false, 0.0};
+  server::injectCalibrationIntoConfig(kUid, config);
+  CHECK(config.as<std::string>() == before);
+  CHECK(fabsf(client::reading(config["sensors"][0].as<JsonObjectConst>(), 12.0f) - 69.2f) < 0.001f);
+  // The same for a sensor that the server has no record of any more.
+  server::gCalibration = {9.0f, -36.0f, 0.0f, true, false, 1796515200.0};
+  server::injectCalibrationIntoConfig(kUid, config);
+  server::gCalibrationThere = false;
+  server::injectCalibrationIntoConfig(kUid, config);
+  CHECK(config.as<std::string>() == before);
+}
+
 // A current that is no reading gives no level, and a sensor without its configuration the share
 // of its range.
 static void currentsThatAreNoReading() {
@@ -251,6 +305,8 @@ int main() {
   clientAndServerAgree();
   theFiguresAreRight();
   aLearnedCalibrationIsUsedByBoth();
+  theConfiguredSlopeIsTheLevels();
+  aResetReachesTheClient();
   currentsThatAreNoReading();
   aTanksLevelIsInInches();
 

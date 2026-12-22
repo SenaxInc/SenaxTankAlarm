@@ -35,7 +35,7 @@ SANITIZE := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-o
 OPTIMIZE := -O2 -Werror
 
 SERVER_FUNCTIONS := getPresetSpecificGravityServer loopCurrentIsReading convertMaToLevelWithTemp resolveLevel \
-                    isValidMeasurementUnit readingUnit
+                    isValidMeasurementUnit readingUnit injectCalibrationIntoConfig configuredSlope
 
 CLIENT_LIFTED := $(BUILD_DIR)/client_level_lifted.inc
 SERVER_LIFTED := $(BUILD_DIR)/server_level_lifted.inc

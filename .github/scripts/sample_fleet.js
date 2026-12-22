@@ -150,7 +150,7 @@ function answersAt(now) {
     return {
       calibrations: [{ clientUid: NORTH, sensorIndex: 1, learnedSlope: 15.14, learnedOffset: -55.7, learnedTempCoef: 0,
                        hasLearnedCalibration: true, hasTempCompensation: false, entryCount: 4, tempEntryCount: 4,
-                       rSquared: 0.9996, lastCalibrationEpoch: at[3], originalMaxValue: 0, sensorType: '',
+                       rSquared: 0.9996, lastCalibrationEpoch: at[3], configuredSlope: 15.63, configuredSpecificGravity: 0.83,
                        minSensorMa: mA[0], maxSensorMa: mA[3], minLevelInches: level[0], maxLevelInches: level[3] }],
       logs: at.map((t, i) => ({ clientUid: NORTH, sensorIndex: 1, timestamp: t, sensorReading: mA[i],
                                 verifiedLevelInches: level[i], temperatureF: temp[i], notes: i ? '' : 'Stick gauge' })),
@@ -202,7 +202,7 @@ function answersAt(now) {
     const loop = (id, name, contents, number, channel, mount, high, low) => ({
       id, name, contents, number, userNumber: number, monitorType: 'tank', sensor: 'current', primaryPin: 0,
       secondaryPin: -1, loopChannel: channel, currentLoopType: 'pressure', sensorMountHeight: mount,
-      sensorRangeMin: 0, sensorRangeMax: 5, sensorRangeUnit: 'PSI', measurementUnit: 'inches', alarmsEnabled: true,
+      sensorRangeMin: 0, sensorRangeMax: 7.5, sensorRangeUnit: 'PSI', measurementUnit: 'inches', alarmsEnabled: true,
       highAlarm: high, lowAlarm: low, hysteresis: 2, daily: true, upload: true, alarmSms: true, stuckDetection: true,
     });
     return {
