@@ -23,10 +23,12 @@ else. This suite tests what the server makes of them:
   client that the server knows count, as its own Notecard and a viewer's write such notes too. The time
   that a note stands for, the logs, the list of contacts that the email goes to, its id (the same for
   the same text, so that the email bridge skips a second try of one that did go out), the wait after an
-  email that was not taken, nobody ticked, a full table of clients, and the longest texts.
+  email that was not taken, nobody ticked, a full table of clients, and the longest texts. A client
+  that is removed takes the email that still waits with it (`forgetClientPower()`).
 - **The daily report** (`noteClientSignal()`, `logClientLinkGap()`): a weak signal is kept and logged,
-  a report without one ends it, and an older client's good signal or 0 bars are not kept. The longest
-  time that the client's Notecard was out of contact with Notehub goes into the logs.
+  a report without one ends it, and an older client's good signal or 0 bars are not kept. Of the
+  reports of three days, in every order, the newest counts. The longest time that the client's
+  Notecard was out of contact with Notehub goes into the logs.
 - **The pages** (`power_pages_test.js`): on Server Settings, the list of contacts with an email address
   and a tick for each, which is saved at once and alone, and is as it was when the server refuses it.
   Until the server has answered, no other tick can be set. On the dashboard and the client console,
@@ -36,9 +38,9 @@ else. This suite tests what the server makes of them:
 The rules are in a header, which the test includes as it is. The functions are the server sketch's own
 text: `../tools/lift_from_sketch.py` copies what the `Makefile` names out of the `.ino` file into the
 build folder. A name that is no longer found stops the build. `sketch_pins.py` checks what the test
-cannot see: that the server reads `power.qi`, that `loop()` sends the emails in every pass, and that the
-list of "Admin Email Recipients" is kept where the contacts are saved without it, from the Contacts page
-and by a viewer. What the lifted code calls is faked in the test: the email, which can be refused, the
+cannot see: that the server reads `power.qi`, that `loop()` sends the emails in every pass, that the
+removal of a client takes its power along, and that the list of "Admin Email Recipients" is kept where
+the contacts are saved without it, from the Contacts page and by a viewer. What the lifted code calls is faked in the test: the email, which can be refused, the
 clocks, the logs, and the clients that the server knows. The pages' test reads the pages out of the
 sketch and runs their scripts in a node `vm` context with a small stand-in for the browser, as
 `monitorless_client` does.

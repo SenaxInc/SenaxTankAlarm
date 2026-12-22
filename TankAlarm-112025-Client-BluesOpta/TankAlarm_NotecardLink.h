@@ -46,12 +46,43 @@ enum Step : uint8_t {
   STEP_RESTART = 2,  // restart the Notecard (card.restart)
 };
 
+// The codes in a status text of the Notecard, "{network}{extended-network-failure}" of "modem:
+// can't connect (111 min remaining) {network}{extended-network-failure}": they stay the same
+// across its firmware, the words around them do not. Each once, in their order, and only whole
+// ones: those that `size` has no room for are left out.
+inline void statusCodes(const char *status, char *out, size_t size) {
+  if (out == nullptr || size == 0) {
+    return;
+  }
+  out[0] = '\0';
+  size_t used = 0;
+  const char *at = status;
+  while (at != nullptr && (at = strchr(at, '{')) != nullptr) {
+    const char *end = strchr(at, '}');
+    if (end == nullptr) {
+      return;
+    }
+    const size_t length = (size_t)(end - at) + 1;
+    if (used + length < size) {
+      memcpy(out + used, at, length);
+      out[used + length] = '\0';
+      const char *first = strstr(out, out + used);
+      if (first == out + used) {
+        used += length;
+      } else {
+        out[used] = '\0';  // it is there already
+      }
+    }
+    at = end + 1;
+  }
+}
+
 class Watch {
  public:
   // The silence counts from millis() 0, the client's start, until the first session is seen.
   Watch()
       : silentMs_(0), lastLook_(0), longestCheckIn_(0), received_(0), asked_(false), askedAt_(0),
-        restarts_(0), restartAt_(0), gapMinutes_(0), gapRestarts_(0) {}
+        restarts_(0), restartAt_(0), why_(), gapMinutes_(0), gapRestarts_(0), gapWhy_() {}
 
   // One look at `now` (millis()): `connected` as hub.status gives it, and `received`, the count of
   // card.usage.get, 0 when it gave none. `checkInMinutes` is the Notecard's longest wait between
@@ -92,28 +123,35 @@ class Watch {
   }
   bool late() const { return silentMinutes() >= lateMinutes(); }
 
-  // The longest silence that was late and has ended, and the restarts it took, for the next daily
-  // report; 0 when there was none since the last. While the Notecard is late nothing is told: a
-  // report made then would reach the server after the silence only, and the one after it tells all.
+  // Why there is no session, as the Notecard's own status has it when it is asked (hub.sync.status):
+  // the codes in it are kept for as long as this silence lasts.
+  void heardWhy(const char *status) { statusCodes(status, why_, sizeof(why_)); }
+  const char *why() const { return why_; }
+
+  // The longest silence that was late and has ended, with the restarts that it took and the last
+  // that was heard of why, for the next daily report; 0 minutes when there was none since the last.
+  // While the Notecard is late nothing is told of that: a report made then would reach the server
+  // after the silence only, and the one after it tells all.
   uint32_t gapMinutes() const { return gapMinutes_; }
   uint8_t gapRestarts() const { return gapRestarts_; }
+  const char *gapWhy() const { return gapWhy_; }
   void gapTold() {
     gapMinutes_ = 0;
     gapRestarts_ = 0;
+    gapWhy_[0] = '\0';
   }
 
  private:
   void endSilence() {
-    if (late()) {
-      if (silentMinutes() > gapMinutes_) {
-        gapMinutes_ = silentMinutes();
-      }
-      const uint16_t restarts = (uint16_t)gapRestarts_ + restarts_;
-      gapRestarts_ = (uint8_t)(restarts > 255 ? 255 : restarts);
+    if (late() && silentMinutes() > gapMinutes_) {
+      gapMinutes_ = silentMinutes();
+      gapRestarts_ = restarts_;
+      memcpy(gapWhy_, why_, sizeof(gapWhy_));
     }
     silentMs_ = 0;
     asked_ = false;
     restarts_ = 0;
+    why_[0] = '\0';
   }
 
   Step nextStep() {
@@ -147,40 +185,11 @@ class Watch {
   uint32_t askedAt_;         // minutes of silence
   uint8_t restarts_;         // in this silence, the last at restartAt_
   uint32_t restartAt_;       // minutes of silence
-  uint32_t gapMinutes_;
-  uint8_t gapRestarts_;
+  char why_[96];             // of this silence
+  uint32_t gapMinutes_;      // the longest silence that is over and not told of yet, and its own
+  uint8_t gapRestarts_;      // restarts and reason
+  char gapWhy_[96];
 };
-
-// The codes in a status text of the Notecard, "{network}{extended-network-failure}" of "modem:
-// can't connect (111 min remaining) {network}{extended-network-failure}": they stay the same
-// across its firmware, the words around them do not. Each once, in their order, and only whole
-// ones: those that `size` has no room for are left out.
-inline void statusCodes(const char *status, char *out, size_t size) {
-  if (out == nullptr || size == 0) {
-    return;
-  }
-  out[0] = '\0';
-  size_t used = 0;
-  const char *at = status;
-  while (at != nullptr && (at = strchr(at, '{')) != nullptr) {
-    const char *end = strchr(at, '}');
-    if (end == nullptr) {
-      return;
-    }
-    const size_t length = (size_t)(end - at) + 1;
-    if (used + length < size) {
-      memcpy(out + used, at, length);
-      out[used + length] = '\0';
-      const char *first = strstr(out, out + used);
-      if (first == out + used) {
-        used += length;
-      } else {
-        out[used] = '\0';  // it is there already
-      }
-    }
-    at = end + 1;
-  }
-}
 
 }  // namespace notecardlink
 

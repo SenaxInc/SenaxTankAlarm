@@ -385,14 +385,14 @@ static void testLateNotes() {
   CHECK(u.take(SAID_STARTED, TEN_02 + 60, 6000));    // no note of its loss
   CHECK(u.take(SAID_STARTED, TEN_02 + 7200, 7000));  // nor of this one's
   const char *const WANT_ONE = "Ridge (dev:1) has power again since 12:02 PM on Dec 22. When it was lost is not known. "
-                               "It lost power 2 times since the last email about it.";
+                               "It lost power 2 times in all.";
   CHECK_TEXT(told(u), WANT_ONE);
   CHECK(!u.take(SAID_LOST, TEN_02 + 30, 8000));  // of the first outage: not of this one
   CHECK_TEXT(told(u), WANT_ONE);
   CHECK(!u.take(SAID_LOST, TEN_02 + 7000, 9000));  // this one's
-  const char *const WANT_TWO = "Ridge (dev:1) has power again since 12:02 PM on Dec 22. It was out for 3 min, from "
-                               "11:58 AM on Dec 22. It lost power 2 times since the last email about it.";
-  CHECK_TEXT(told(u), WANT_TWO);
+  const std::string LAST_OF_TWO = "Ridge (dev:1) has power again since 12:02 PM on Dec 22. It was out for 3 min, from "
+                                  "11:58 AM on Dec 22. It lost power 2 times";
+  CHECK_TEXT(told(u), LAST_OF_TWO + " in all.");  // there was no email before
 
   gCase = "two outages, the return of each before its loss";
   Supply v;
@@ -402,7 +402,7 @@ static void testLateNotes() {
   CHECK(v.take(SAID_LOST, TEN_02 + 3000, 6000 + HOUR_MS));
   CHECK(!v.take(SAID_BACK, TEN_02 + 7200, 7000 + HOUR_MS));
   CHECK(v.take(SAID_LOST, TEN_02 + 7000, 8000 + HOUR_MS));
-  CHECK_TEXT(told(v), WANT_TWO);
+  CHECK_TEXT(told(v), LAST_OF_TWO + " since the last email about it.");
 
   // Each loss belongs to the return that was written after it, not to the one that came last.
   for (int turned = 0; turned <= 1; ++turned) {
@@ -416,7 +416,7 @@ static void testLateNotes() {
     CHECK(w.take(SAID_LOST, TEN_02 + (turned ? 7000 : 3000), 7000 + HOUR_MS));
     CHECK(w.take(SAID_LOST, TEN_02 + (turned ? 3000 : 7000), 8000 + HOUR_MS));
     CHECK(!w.lost() && w.owed());
-    CHECK_TEXT(told(w), WANT_TWO);
+    CHECK_TEXT(told(w), LAST_OF_TWO + " since the last email about it.");
   }
 }
 
@@ -434,7 +434,7 @@ static void testMoreNotesThanAreHeld() {
     CHECK(s.take(SAID_BACK, backAt(i), 5000));
   }
   CHECK_TEXT(told(s), "Ridge (dev:1) has power again since 4:32 PM on Dec 22. It was out for 10 min, from 4:22 PM on "
-                      "Dec 22. It lost power 20 times since the last email about it.");
+                      "Dec 22. It lost power 20 times in all.");
   s.told(5000 + SETTLE_MS);
   CHECK(!s.owed());
   // ... and none of them counts once more as the later ones push it out.
@@ -459,7 +459,7 @@ static void testMoreNotesThanAreHeld() {
   CHECK_NUM(news, NOTES_HELD / 2);
   CHECK_NUM(t.newestAt(), backAt(outages - 1));
   CHECK_TEXT(told(t), "Ridge (dev:1) has power again since 4:32 PM on Dec 22. It was out for 10 min, from 4:22 PM on "
-                      "Dec 22. It lost power 8 times since the last email about it.");
+                      "Dec 22. It lost power 8 times in all.");
 
   // A loss that is no longer held itself, as the returns after it take every place: it ends at the
   // first of them all the same. Another one that comes late is read in its place.
@@ -472,14 +472,14 @@ static void testMoreNotesThanAreHeld() {
                       "Dec 22.");
   CHECK(u.take(SAID_LOST, TEN_02 + 90, 5000));  // among them
   CHECK_TEXT(told(u), "Ridge (dev:1) has power again since 10:04 AM on Dec 22. It was out for less than a minute, from "
-                      "10:03 AM on Dec 22. It lost power 2 times since the last email about it.");
+                      "10:03 AM on Dec 22. It lost power 2 times in all.");
   // ... or in the second of the oldest one.
   Supply v;
   v.take(SAID_LOST, TEN_02, 5000);
   for (uint32_t i = 1; i <= NOTES_HELD; ++i) v.take(SAID_BACK, TEN_02 + i * 60, 5000);
   CHECK(v.take(SAID_LOST, TEN_02 + 60, 5000));
   CHECK_TEXT(told(v), "Ridge (dev:1) has power again since 10:04 AM on Dec 22. It was out for 1 min, from 10:03 AM on "
-                      "Dec 22. It lost power 2 times since the last email about it.");
+                      "Dec 22. It lost power 2 times in all.");
 }
 
 // What the notes say does not hang on the order in which they come. Random histories, as a Notecard
@@ -572,7 +572,7 @@ static void testSameSecond() {
   CHECK(u.take(SAID_LOST, TEN_02, 8000));
   CHECK(!u.lost());
   CHECK_TEXT(told(u), "Ridge (dev:1) has power again since 10:07 AM on Dec 22. It was out for 5 min, from 10:02 AM on "
-                      "Dec 22. It lost power 2 times since the last email about it.");
+                      "Dec 22. It lost power 2 times in all.");
 }
 
 // A supply that keeps coming and going: two emails, and then none before three hours after the
@@ -1012,6 +1012,68 @@ static void testEmailsNotSent() {
   }
 }
 
+// A client is removed (removeClientData() calls forgetClientPower()): what its Notecard said goes with
+// it, and no email goes out about it, be it one that waits for the notes that belong together or one
+// that is held back after two others. The other clients' stay, wherever they stand in the table, and a
+// note of the removed client that comes late is none of a client that the server knows.
+static void testRemovedClient() {
+  const char *const uids[] = {"dev:1", "dev:2", "dev:3"};
+  const char *const sites[] = {"Ridge", "North Pad", "South Pad"};
+  for (int gone = 0; gone < 3; ++gone) {
+    reset("a client removed while its email waits");
+    for (int i = 0; i < 3; ++i) {
+      know(uids[i], sites[i]);
+      note(noteOf(uids[i], LOST_TEXT, TEN_02 + 60 * i));
+    }
+    passes(SETTLE_MS - 1000);
+    CHECK(gEmails.empty());
+    forgetClientPower("dev:9");  // not in the table, as most clients
+    CHECK_NUM(gClientPowerCount, 3);
+    for (int twice = 0; twice < 2; ++twice) {
+      forgetClientPower(uids[gone]);
+      CHECK_NUM(gClientPowerCount, 2);
+    }
+    gConfigs.erase(uids[gone]);
+    note(noteOf(uids[gone], LOST_TEXT, TEN_02 + 60 * gone));
+    CHECK_NUM(gClientPowerCount, 2);
+    passes(HOUR_MS);
+    CHECK_NUM(gEmails.size(), 2);
+    for (int i = 0; i < 3; ++i) {
+      if (i != gone) note(noteOf(uids[i], BACK_TEXT, TEN_02 + 3600), TEN_02 + 3605.0);
+    }
+    passes(HOUR_MS);
+    CHECK_NUM(gEmails.size(), 4);
+    for (int i = 0; i < 3; ++i) {
+      std::string subjects, last;
+      for (const Email &email : gEmails) {
+        if (email.message.find(uids[i]) == std::string::npos) continue;
+        subjects += email.subject + ". ";
+        last = email.message;
+      }
+      CHECK_TEXT(subjects, i == gone ? "" : "TankAlarm Client Power Lost. TankAlarm Client Power Back. ");
+      const std::string began = "from 10:0" + std::to_string(2 + i) + " AM on Dec 22.";  // its own loss
+      CHECK(i == gone || last.find(began) != std::string::npos);
+    }
+  }
+
+  reset("a client removed while its third email is held back");
+  know("dev:1", "Ridge");
+  note(noteOf("dev:1", LOST_TEXT, TEN_02));
+  passes(SETTLE_MS);
+  note(noteOf("dev:1", BACK_TEXT, TEN_02 + 300));
+  passes(SETTLE_MS);
+  CHECK_NUM(gEmails.size(), 2);
+  note(noteOf("dev:1", LOST_TEXT, TEN_02 + 600));
+  passes(HOUR_MS);
+  CHECK_NUM(gEmails.size(), 2);
+  forgetClientPower("dev:1");
+  CHECK_NUM(gClientPowerCount, 0);
+  passes(TWO_EMAILS_MS);
+  CHECK_NUM(gEmails.size(), 2);
+  forgetClientPower("dev:1");  // an empty table
+  CHECK_NUM(gClientPowerCount, 0);
+}
+
 // The table of clients is full: the one whose last note is the oldest gives way, and one that still
 // owes an email only when all of them do.
 static void testFullTable() {
@@ -1067,30 +1129,32 @@ static void testLongestTexts() {
   const uint32_t at = 1797978120u;
   Supply &supply = clientPowerOf(uid.c_str());
   supply.take(SAID_LOST, at, gNow);
+  passes(SETTLE_MS);  // a first email, so that the next one speaks of it
+  CHECK_NUM(gEmails.size(), 1);
   for (uint32_t i = 1; i <= 70000; ++i) {
     supply.take(SAID_BACK, at + 2 * i - 1, gNow);
     supply.take(SAID_LOST, at + 2 * i, gNow);
   }
   gClock = at + 140000.0;
   passes(SETTLE_MS);
-  CHECK_NUM(gEmails.size(), 1);
+  CHECK_NUM(gEmails.size(), 2);
   const std::string who = site + " (" + uid + ")";
-  if (gEmails.size() == 1) {
-    CHECK_TEXT(gEmails[0].message,
+  if (gEmails.size() == 2) {
+    CHECK_TEXT(gEmails[1].message,
                who + " lost power at 1:15 PM UTC on Dec 24. Its modem sent this on its backup capacitor. No readings or "
                      "alarms come from this client until its power is back. It lost power 65535 times since the last "
                      "email about it.");
-    CHECK_TEXT(gEmails[0].id, idOf(uid.c_str(), gEmails[0].message));
+    CHECK_TEXT(gEmails[1].id, idOf(uid.c_str(), gEmails[1].message));
   }
   strlcpy(gServerUid, "dev:server", sizeof(gServerUid));
 }
 
 // ---- The signal and the link, from a daily report ----
 
-static void signalOf(const char *clientUid, const char *json, double epoch = TEN_02) {
+static void signalOf(const char *clientUid, const std::string &json, uint32_t at = TEN_02) {
   JsonDocument doc;
   if (deserializeJson(doc, json) != DeserializationError::Ok) std::exit(2);
-  noteClientSignal(clientUid, doc["sig"], epoch);
+  noteClientSignal(clientUid, doc["sig"], at);
 }
 
 static void testSignal() {
@@ -1111,9 +1175,8 @@ static void testSignal() {
   CHECK_TEXT(gLog.back(), "warn signal: Weak cellular signal at Ridge: 1/4 bars, RSRP -112 dBm");
   CHECK_TEXT(Serial.printed, "Weak cellular signal at Ridge: 1/4 bars, RSRP -112 dBm\n");
 
-  gCase = "the next one has fewer figures, and no time of its own";
-  gClock = TEN_02 + 86400.0;
-  signalOf("dev:1", "{\"sig\":{\"bars\":1,\"rat\":\"a longer name\"}}", 0.0);
+  gCase = "the next one has fewer figures";
+  signalOf("dev:1", "{\"sig\":{\"bars\":1,\"rat\":\"a longer name\"}}", TEN_02 + 86400);
   CHECK(meta->signalRssi == 0 && meta->signalRsrp == 0 && meta->signalRsrq == 0);
   CHECK_TEXT(meta->signalRat, "a longe");
   CHECK(meta->signalEpoch == TEN_02 + 86400.0);
@@ -1124,7 +1187,7 @@ static void testSignal() {
     gCase = "stored by an older server: " + std::to_string(stored);
     meta->signalBars = (int8_t)stored;
     gClientMetadataDirty = false;
-    signalOf("dev:1", "{}");
+    signalOf("dev:1", "{}", TEN_02 + 2 * 86400);
     CHECK_NUM(meta->signalBars, -1);
     CHECK(gClientMetadataDirty);
   }
@@ -1134,30 +1197,65 @@ static void testSignal() {
   const char *const notWeak[] = {"{}", "{\"sig\":null}", "{\"sig\":{}}", "{\"sig\":{\"bars\":0,\"rsrp\":-140}}",
                                  "{\"sig\":{\"bars\":2,\"rsrp\":-95}}", "{\"sig\":{\"bars\":4,\"rsrp\":-70}}",
                                  "{\"sig\":{\"bars\":-1}}", "{\"sig\":{\"bars\":\"1\"}}", "{\"sig\":7}"};
+  uint32_t day = 3;
   for (const char *json : notWeak) {
     gCase = std::string("not weak: ") + json;
-    signalOf("dev:1", "{\"sig\":{\"bars\":1,\"rssi\":-89,\"rsrp\":-112,\"rsrq\":-14,\"rat\":\"emtc\"}}");
+    signalOf("dev:1", "{\"sig\":{\"bars\":1,\"rssi\":-89,\"rsrp\":-112,\"rsrq\":-14,\"rat\":\"emtc\"}}",
+             TEN_02 + 86400 * day++);
     CHECK_NUM(meta->signalBars, 1);
     gClientMetadataDirty = false;
     gLog.clear();
-    signalOf("dev:1", json);
-    CHECK_NUM(meta->signalBars, -1);
-    CHECK(meta->signalRssi == 0 && meta->signalRsrp == 0 && meta->signalRsrq == 0 && meta->signalRat[0] == '\0' &&
-          meta->signalEpoch == 0.0);
-    CHECK(gClientMetadataDirty && gLog.empty());
-    gClientMetadataDirty = false;
-    signalOf("dev:1", json);
-    CHECK(!gClientMetadataDirty);
-    // A client without metadata gets none for it.
-    signalOf("dev:9", json);
-    CHECK(findClientMetadata("dev:9") == nullptr && !gClientMetadataDirty);
+    for (int twice = 0; twice < 2; ++twice) {
+      signalOf("dev:1", json, TEN_02 + 86400 * day);
+      CHECK_NUM(meta->signalBars, -1);
+      CHECK(meta->signalRssi == 0 && meta->signalRsrp == 0 && meta->signalRsrq == 0 && meta->signalRat[0] == '\0');
+      CHECK(meta->signalEpoch == TEN_02 + 86400.0 * day);
+      CHECK(gClientMetadataDirty == (twice == 0) && gLog.empty());
+      gClientMetadataDirty = false;
+      ++day;
+    }
   }
 
-  reset("no room for the client's metadata");
+  // A client that has no name yet, and one that no metadata can be kept of.
+  reset("a client without a site name");
+  signalOf("dev:3", "{\"sig\":{\"bars\":1,\"rsrp\":-112}}");
+  CHECK_TEXT(gLog.empty() ? "" : gLog.back(), "warn signal: Weak cellular signal at dev:3: 1/4 bars, RSRP -112 dBm");
+  reset("no metadata to be kept");
   gMetadataFull = true;
   signalOf("dev:3", "{\"sig\":{\"bars\":1,\"rsrp\":-112}}");
-  CHECK(!gClientMetadataDirty);
-  CHECK_TEXT(gLog.back(), "warn signal: Weak cellular signal at dev:3: 1/4 bars, RSRP -112 dBm");
+  CHECK(!gClientMetadataDirty && gLog.empty());
+}
+
+// After a time without contact the reports of several days reach the server at once, and in any
+// order: the newest one counts. An older one neither ends a weak signal that the newest tells of,
+// nor brings back one that it ended, and is not logged.
+static void testSignalOfLateReports() {
+  int order[] = {0, 1, 2};
+  do {
+    for (int weakDays = 0; weakDays < 8; ++weakDays) {
+      const auto isWeak = [weakDays](int day) { return ((weakDays >> day) & 1) != 0; };
+      reset("late reports");
+      know("dev:1", "Ridge");
+      int newest = -1;
+      for (const int day : order) {
+        const bool counts = day > newest;
+        const bool wasWeak = newest >= 0 && isWeak(newest);
+        if (counts) newest = day;
+        gLog.clear();
+        gClientMetadataDirty = false;
+        signalOf("dev:1", isWeak(day) ? "{\"sig\":{\"bars\":1,\"rsrp\":" + std::to_string(-110 - day) + "}}" : "{}",
+                 TEN_02 + 86400u * (uint32_t)day);
+        const ClientMetadata *meta = findClientMetadata("dev:1");
+        CHECK(meta != nullptr);
+        if (meta == nullptr) return;
+        CHECK_NUM(meta->signalBars, isWeak(newest) ? 1 : -1);
+        CHECK_NUM(meta->signalRsrp, isWeak(newest) ? -110 - newest : 0);
+        CHECK(meta->signalEpoch == TEN_02 + 86400.0 * newest);
+        CHECK_NUM(gLog.size(), counts && isWeak(day) ? 1 : 0);
+        CHECK(gClientMetadataDirty == (counts && (isWeak(day) || wasWeak)));
+      }
+    }
+  } while (std::next_permutation(std::begin(order), std::end(order)));
 }
 
 static void gapOf(const char *clientUid, const std::string &json) {
@@ -1211,9 +1309,11 @@ int main() {
   testNotesLeftAlone();
   testTheNotesTime();
   testEmailsNotSent();
+  testRemovedClient();
   testFullTable();
   testLongestTexts();
   testSignal();
+  testSignalOfLateReports();
   testLinkGap();
   std::printf("client_power: %lu checks, %lu failed\n", gChecks, gFailures);
   return gFailures == 0 ? 0 : 1;

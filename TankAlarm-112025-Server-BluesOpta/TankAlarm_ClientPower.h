@@ -262,7 +262,8 @@ inline void Supply::describe(const char *who, int offsetMinutes, char *out, size
   clockText(state_.lostAt, offsetMinutes, began, sizeof(began));
   clockText(state_.backAt, offsetMinutes, ended, sizeof(ended));
   if (state_.outages > 1) {
-    snprintf(often, sizeof(often), " It lost power %u times since the last email about it.", (unsigned)state_.outages);
+    snprintf(often, sizeof(often), " It lost power %u times %s.", (unsigned)state_.outages,
+             emails_ > 0 ? "since the last email about it" : "in all");
   }
   if (state_.lost) {
     snprintf(out, size,

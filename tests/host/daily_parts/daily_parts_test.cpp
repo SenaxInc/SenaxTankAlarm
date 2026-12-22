@@ -424,7 +424,7 @@ static void testServerSketchText(const char *path) {
   CHECK(countOf(text, "  const bool vinAccepted = isFirstPart && vinVoltage > 0.0f && (vTrusted || vinVoltage >= 6.0f);\n") == 1);
   // What part 0 says of the signal and of the Notecard's link goes by the part's number alone.
   CHECK(countOf(text, "  if (part == 0) {\n"
-                      "    noteClientSignal(clientUid, doc[\"sig\"], epoch);\n"
+                      "    noteClientSignal(clientUid, doc[\"sig\"], noteWrittenAt(doc, epoch));\n"
                       "    logClientLinkGap(clientUid, doc[\"link\"]);\n"
                       "  }\n") == 1);
   CHECK(countOf(text, "  noteClientSignal(") == 1 && countOf(text, "  logClientLinkGap(") == 1);
@@ -450,7 +450,7 @@ static void testServerSketchText(const char *path) {
   const char *fn = strstr(text, "\nstatic void handleDaily(JsonDocument &doc, double epoch) {\n");
   const char *first = fn ? strstr(fn, "  bool isFirstPart = dailyIsFirstPart(") : nullptr;
   const char *vin = first ? strstr(first, "  const bool vinAccepted = isFirstPart") : nullptr;
-  const char *sig = vin ? strstr(vin, "    noteClientSignal(clientUid, doc[\"sig\"], epoch);\n") : nullptr;
+  const char *sig = vin ? strstr(vin, "    noteClientSignal(clientUid, doc[\"sig\"], ") : nullptr;
   const char *rec = sig ? strstr(sig, "  bool runAlarmReconcile = isFirstPart") : nullptr;
   const char *end = rec ? strstr(rec, "\n}\n") : nullptr;
   CHECK(fn != nullptr && first != nullptr && vin != nullptr && sig != nullptr && rec != nullptr &&

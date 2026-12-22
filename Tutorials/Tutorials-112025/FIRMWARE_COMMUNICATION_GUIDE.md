@@ -159,7 +159,7 @@ For the Client as a whole there is no `k`:
 | `battery` | Voltage now, and the lowest and highest since the last report |
 | `power` | Only outside the state `NORMAL`: `state`, `v`, `sleepMs`, `stateDurSec` |
 | `sig` | After v2.3.1, and only while the cellular signal is very weak (1 of 4 bars): `bars`, `rssi`, `rsrp`, `rsrq` and `rat` from the Notecard's `card.wireless`. A report without it means that the signal is better, or not known. |
-| `link` | After v2.3.1, and only when the Notecard was out of contact with Notehub for hours since the last report: `gap` (minutes, at least), `rst` (how often the Client restarted it), `why` (its own codes for the reason, such as `{network}`) |
+| `link` | After v2.3.1, and only when the Notecard was out of contact with Notehub for hours since the last report: `gap` (the longest such time, in minutes, at least), `rst` (how often the Client restarted it in that time), `why` (its own codes for the reason, such as `{network}`) |
 | `alarms` | The sensors with an alarm: `k`, `hi`, `lo`. An empty list means none; the Server ends what it still shows. |
 | `sensors` | The readings, as above |
 

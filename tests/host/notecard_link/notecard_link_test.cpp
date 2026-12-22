@@ -45,7 +45,6 @@ static bool gNotecardAvailable = true;
 static uint8_t gNotecardFailureCount = 0;
 static bool gDfuInProgress = false;
 static Watch gNotecardLink;
-static char gNotecardLinkWhy[96] = {0};
 struct SignalReading {
   int bars;
   int rssi;
@@ -310,42 +309,62 @@ static void testFromTheStart() {
 }
 
 // A silence that was late is told once it is over: how long it was at the last look without a
-// session, and the restarts it took. One that was not late leaves nothing, nor does one that goes
-// on. Two of them between two reports: the longer one, and the restarts of both. Told, both are
-// gone, and a silence that goes on meanwhile is told whole when it ends.
+// session, the restarts it took, and the last that was heard of why. One that was not late leaves
+// nothing, nor does one that goes on. Of two between two reports the longer one is told, with its
+// own restarts and reason. Told, it is gone, and a silence that goes on meanwhile is told whole when
+// it ends.
 static void testGap() {
   gCase = "gap";
   Watched client(60);
+  const auto checkGap = [&client](uint32_t hours, uint8_t restarts, const char *why) {
+    CHECK_EQ(client.watch.gapMinutes(), hours * 60);
+    CHECK_EQ(client.watch.gapRestarts(), restarts);
+    CHECK_TEXT(client.watch.gapWhy(), why);
+  };
   client.hour(true);
   client.hour(true);
   client.silence(2);
+  client.watch.heardWhy("{short}");
   CHECK_EQ(client.hour(true), STEP_NONE);
-  CHECK_EQ(client.watch.gapMinutes(), 0);
-  client.silence(26);
+  checkGap(0, 0, "");
+  CHECK_TEXT(client.watch.why(), "");
+  client.silence(4);
+  client.watch.heardWhy("nothing {first}");
+  CHECK_TEXT(client.watch.why(), "{first}");
+  client.silence(22);
+  client.watch.heardWhy("modem {network}{no-coverage}");
   CHECK(client.watch.late());
-  CHECK_EQ(client.watch.gapMinutes(), 0);
-  CHECK_EQ(client.watch.gapRestarts(), 0);
+  checkGap(0, 0, "");
   CHECK_EQ(client.hour(true), STEP_NONE);
   CHECK(!client.watch.late());
-  CHECK_EQ(client.watch.gapMinutes(), 26 * 60);
-  CHECK_EQ(client.watch.gapRestarts(), 1);
-  client.silence(3);
-  client.hour(true);
-  CHECK_EQ(client.watch.gapMinutes(), 26 * 60);
-  CHECK_EQ(client.watch.gapRestarts(), 1);
+  checkGap(26, 1, "{network}{no-coverage}");
+  CHECK_TEXT(client.watch.why(), "");
+  // A shorter one, and one that is as long.
+  for (const int hours : {3, 26}) {
+    client.silence(hours);
+    client.watch.heardWhy("{later}");
+    checkGap(26, 1, "{network}{no-coverage}");
+    CHECK_TEXT(client.watch.why(), "{later}");
+    client.hour(true);
+    checkGap(26, 1, "{network}{no-coverage}");
+  }
+  // A longer one, of which nothing was heard: it does not take the other's reason.
   client.silence(49);
   client.hour(true);
-  CHECK_EQ(client.watch.gapMinutes(), 49 * 60);
-  CHECK_EQ(client.watch.gapRestarts(), 3);
+  checkGap(49, 2, "");
+  client.silence(50);
+  client.watch.heardWhy("{longest}");
+  client.hour(true);
+  checkGap(50, 2, "{longest}");
   client.watch.gapTold();
-  CHECK_EQ(client.watch.gapMinutes(), 0);
-  CHECK_EQ(client.watch.gapRestarts(), 0);
+  checkGap(0, 0, "");
   client.silence(10);
+  client.watch.heardWhy("{lasting}");
   client.watch.gapTold();
+  checkGap(0, 0, "");
   client.silence(10);
   client.hour(true);
-  CHECK_EQ(client.watch.gapMinutes(), 20 * 60);
-  CHECK_EQ(client.watch.gapRestarts(), 0);
+  checkGap(20, 0, "{lasting}");
 }
 
 // Each silence starts the steps anew.
@@ -460,14 +479,12 @@ static void testClockWraps() {
   CHECK_EQ(client.watch.silentMinutes(), 100 * 24 * 60);
   client.hour(true);
   CHECK_EQ(client.watch.gapMinutes(), 100 * 24 * 60);
-  CHECK_EQ(client.watch.gapRestarts(), 101);
-  // The restarts of a year and more stay at the most that the count holds.
+  CHECK_EQ(client.watch.gapRestarts(), 100);
+  // The restarts of most of a year stay at the most that the count holds.
   client.watch.gapTold();
   client.silence(300 * 24);
   client.hour(true);
-  CHECK_EQ(client.watch.gapRestarts(), 255);
-  client.silence(30);
-  client.hour(true);
+  CHECK_EQ(client.watch.gapMinutes(), 300 * 24 * 60);
   CHECK_EQ(client.watch.gapRestarts(), 255);
 }
 
@@ -529,7 +546,6 @@ static void reset(const char *name) {
   gDfuInProgress = false;
   gNotecardLink = Watch();
   gNotecardLinkMillis = 0;
-  gNotecardLinkWhy[0] = '\0';
   gNotecardInboundMinutes = 60;
   gNow = 0;
   gAnswers["card.usage.get"].numbers["bytes_received"] = 1000;
@@ -602,7 +618,7 @@ static void testSilence() {
   CHECK_EQ(gSerialLogs.size(), 1);
   CHECK_TEXT(gSerialLogs.back(),
              "Notehub not reached for 3 h: asking for a sync {network}{extended-network-failure}");
-  CHECK_TEXT(gNotecardLinkWhy, "{network}{extended-network-failure}");
+  CHECK_TEXT(gNotecardLink.why(), "{network}{extended-network-failure}");
   CHECK_TEXT(Serial.printed, gSerialLogs.back() + "\n");
   for (int i = 0; i < 5; ++i) {
     minutes(60);
@@ -640,8 +656,37 @@ static void testSilence() {
   CHECK_TEXT(Serial.printed, "Notehub reached again after 25 h or more\n");
   CHECK_EQ(gNotecardLink.gapMinutes(), 25 * 60);
   CHECK_EQ(gNotecardLink.gapRestarts(), 1);
-  CHECK_TEXT(gNotecardLinkWhy, "{no-coverage}");
+  CHECK_TEXT(gNotecardLink.gapWhy(), "{no-coverage}");
+  CHECK_TEXT(gNotecardLink.why(), "");
   CHECK_EQ(gOpenAnswers, 0);
+}
+
+// Two silences before the daily report is made, with a reason each. The report tells the longer one
+// with the reason that the Notecard gave in it, whichever of them came first, and one that is made
+// while the second lasts tells the first with its own.
+static void testReasonsOfTwoSilences() {
+  for (int longerFirst = 0; longerFirst <= 1; ++longerFirst) {
+    reset(longerFirst != 0 ? "two silences, the longer one first" : "two silences, the shorter one first");
+    minutes(60);
+    session();
+    minutes(60);
+    const int hours[2] = {longerFirst != 0 ? 14 : 4, longerFirst != 0 ? 4 : 14};
+    const char *const codes[2] = {longerFirst != 0 ? "{no-coverage}" : "{network}",
+                                  longerFirst != 0 ? "{network}" : "{no-coverage}"};
+    for (int i = 0; i < 2; ++i) {
+      gAnswers["hub.sync.status"].texts["status"] = codes[i];
+      minutes(hours[i] * 60);
+      CHECK_TEXT(gNotecardLink.why(), codes[i]);
+      CHECK_EQ(gNotecardLink.gapMinutes(), i == 0 ? 0 : hours[0] * 60);
+      CHECK_TEXT(gNotecardLink.gapWhy(), i == 0 ? "" : codes[0]);
+      session();
+      minutes(60);
+    }
+    CHECK_EQ(gNotecardLink.gapMinutes(), 14 * 60);
+    CHECK_EQ(gNotecardLink.gapRestarts(), 0);
+    CHECK_TEXT(gNotecardLink.gapWhy(), "{no-coverage}");
+    CHECK_TEXT(gNotecardLink.why(), "");
+  }
 }
 
 // The Notecard does not answer what it is asked to do, or says that it cannot: the serial monitor
@@ -658,7 +703,7 @@ static void testStepNotTaken() {
   CHECK_TEXT(Serial.printed,
              "Notehub not reached for 9 h: asking for a sync {no-coverage}\n"
              "WARNING: the Notecard did not take it: no answer\n");
-  CHECK_TEXT(gNotecardLinkWhy, "{no-coverage}");
+  CHECK_TEXT(gNotecardLink.why(), "{no-coverage}");
   minutes(14 * 60);
   Serial.printed.clear();
   gAnswers["card.restart"].texts["err"] = "cannot do that {io}";
@@ -908,6 +953,7 @@ int main() {
   testStatusCodes();
   testLookEveryHour();
   testSilence();
+  testReasonsOfTwoSilences();
   testStepNotTaken();
   testConnectedClient();
   testCheckInsOfThePowerState();

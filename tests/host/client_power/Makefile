@@ -52,7 +52,8 @@ OPTIMIZE := -O2 -Werror
 # lifting stops the build and names it: these lists then follow the sketch.
 LIFT_DEFINES    := MAX_CLIENT_METADATA
 LIFT_VARIABLES  := gClientPower gClientPowerCount
-LIFT_FUNCTIONS  := fnv1a32 clientPowerOf handlePowerNote sendOwedPowerEmails noteClientSignal logClientLinkGap
+LIFT_FUNCTIONS  := fnv1a32 clientPowerOf forgetClientPower noteWrittenAt handlePowerNote sendOwedPowerEmails \
+                   noteClientSignal logClientLinkGap
 UTILS_FUNCTIONS := tankalarm_signalIsWeak
 
 LIFT         := $(SUITE_DIR)/../tools/lift_from_sketch.py

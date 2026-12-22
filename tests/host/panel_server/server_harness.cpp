@@ -3941,6 +3941,45 @@ static void testEmailAlertList() {
   freshServer();
 }
 
+// The reports of two days reach the server in the wrong order, both within a second, as they may after
+// a time without contact: the client's signal is the newer report's, by the reports' own times. Of
+// reports without one, from a client whose clock is not set, it is that of the note which reached
+// Notehub last.
+static void testSignalOfALateReport() {
+  const std::string weak = "\"sig\":{\"bars\":1,\"rsrp\":-112},";
+  const auto report = [](uint32_t t, const std::string &sig) {
+    return "{\"c\":\"dev:1\",\"s\":\"North\",\"t\":" + std::to_string(t) + ",\"p\":0," + sig +
+           "\"sensors\":[],\"m\":false}";
+  };
+  const uint32_t today = kDay0 + kDaySec;
+  const double came = today + 30.0;
+  const auto bars = []() {
+    const ClientMetadata *meta = findClientMetadata("dev:1");
+    return meta != nullptr ? (int)meta->signalBars : -99;
+  };
+  for (int todayWeak = 0; todayWeak <= 1; ++todayWeak) {
+    freshServer();
+    gNow = came + 10.0;
+    dailyNote(report(today, todayWeak != 0 ? weak : "").c_str(), came);
+    CHECK(bars() == (todayWeak != 0 ? 1 : -1));
+    dailyNote(report(kDay0, todayWeak != 0 ? "" : weak).c_str(), came);
+    CHECK(bars() == (todayWeak != 0 ? 1 : -1));
+    // The next day's counts again.
+    gNow += kDaySec;
+    dailyNote(report(today + kDaySec, todayWeak != 0 ? "" : weak).c_str(), came + kDaySec);
+    CHECK(bars() == (todayWeak != 0 ? -1 : 1));
+
+    freshServer();
+    gNow = came + 10.0;
+    dailyNote(report(0, todayWeak != 0 ? weak : "").c_str(), came);
+    dailyNote(report(0, todayWeak != 0 ? "" : weak).c_str(), came - 5.0);
+    CHECK(bars() == (todayWeak != 0 ? 1 : -1));
+    dailyNote(report(0, todayWeak != 0 ? "" : weak).c_str(), came + 5.0);
+    CHECK(bars() == (todayWeak != 0 ? -1 : 1));
+  }
+  freshServer();
+}
+
 // The alert email's list of recipients when the memory for it runs short (the review's sixth
 // round). The list is an Arduino String, here the Opta core's own. Before, an address there was
 // no memory for was left out without a word (String's += does not say), the email went to the
@@ -12871,6 +12910,7 @@ int main() {
   testContactsRead();
   testEmailAlertResult();
   testEmailAlertList();
+  testSignalOfALateReport();
   testEmailAlertId();
   testEmailRecipients();
   testEmailLines();

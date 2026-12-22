@@ -686,7 +686,7 @@ struct ClientMetadata {
   int16_t signalRsrp;        // RSRP in dBm (LTE reference signal power)
   int16_t signalRsrq;        // RSRQ in dB  (LTE reference signal quality)
   char signalRat[8];         // Radio access technology (e.g., "lte", "catm")
-  double signalEpoch;        // When signal data was last updated
+  double signalEpoch;        // The newest daily report's time, whether its signal was weak or not (noteClientSignal())
   // Daily report part tracking (runtime only — not persisted)
   double dailyReportEpoch;    // Epoch of most recent daily report batch
   uint8_t dailyPartsReceived; // Bitmask of parts received (bits 0-7)
@@ -3599,7 +3599,9 @@ static void handleRelayForward(JsonDocument &doc, double epoch);
 static void handleLocationResponse(JsonDocument &doc, double epoch);
 static void handlePowerNote(JsonDocument &doc, double epoch);
 static void sendOwedPowerEmails();
-static void noteClientSignal(const char *clientUid, JsonObjectConst sig, double epoch);
+static void forgetClientPower(const char *clientUid);
+static uint32_t noteWrittenAt(const JsonDocument &doc, double epoch);
+static void noteClientSignal(const char *clientUid, JsonObjectConst sig, uint32_t at);
 static void logClientLinkGap(const char *clientUid, JsonObjectConst link);
 static bool sendLocationRequest(const char *clientUid);
 static void addServerSerialLog(const char *message, const char *level = "info", const char *source = "server");
@@ -16139,7 +16141,7 @@ static void handleDaily(JsonDocument &doc, double epoch) {
   // What the client says of its Notecard's link, in part 0 alone: the cellular signal, which is not
   // there while it is not weak, and the longest time out of contact since the last report.
   if (part == 0) {
-    noteClientSignal(clientUid, doc["sig"], epoch);
+    noteClientSignal(clientUid, doc["sig"], noteWrittenAt(doc, epoch));
     logClientLinkGap(clientUid, doc["link"]);
   }
 
@@ -17287,6 +17289,24 @@ static clientpower::Supply &clientPowerOf(const char *clientUid) {
   return entry->supply;
 }
 
+// For removeClientData(): what the Notecard of a removed client said of its power goes, and with it
+// an email that this still owes.
+static void forgetClientPower(const char *clientUid) {
+  for (uint8_t i = 0; i < gClientPowerCount; ++i) {
+    if (strcmp(gClientPower[i].clientUid, clientUid) == 0) {
+      gClientPower[i] = gClientPower[--gClientPowerCount];  // the order says nothing
+      return;
+    }
+  }
+}
+
+// When a client wrote a note, UTC seconds: its own time, else that at which it reached Notehub
+// (panelday::noteTime()), else the server's clock (0 while that is not set).
+static uint32_t noteWrittenAt(const JsonDocument &doc, double epoch) {
+  const uint32_t at = panelday::noteTime(doc["t"] | 0.0, epoch, currentEpoch());
+  return at != 0 ? at : (uint32_t)currentEpoch();
+}
+
 // A note that a client's Notecard wrote by itself: its _health.qo says when the 12 V supply of the
 // Notecard's expansion goes, and when it is back (TankAlarm_ClientPower.h). Notehub's route
 // PowerToServerRelay brings it here and makes its body:
@@ -17310,12 +17330,8 @@ static void handlePowerNote(JsonDocument &doc, double epoch) {
     addServerSerialLog(line, "info", "power");
     return;
   }
-  uint32_t at = panelday::noteTime(doc["t"] | 0.0, epoch, currentEpoch());
-  if (at == 0) {
-    at = (uint32_t)currentEpoch();
-  }
   const bool lost = (said == clientpower::SAID_LOST);
-  const bool news = clientPowerOf(clientUid).take(said, at, millis());
+  const bool news = clientPowerOf(clientUid).take(said, noteWrittenAt(doc, epoch), millis());
   const char *site = panelSiteName(clientUid);
   snprintf(line, sizeof(line), "Power %s at %s%s: %s (%.1f V)", lost ? "lost" : "back",
            site[0] != '\0' ? site : clientUid, news ? "" : ", no news", text, (double)(doc["v"] | 0.0f));
@@ -17368,21 +17384,26 @@ static void sendOwedPowerEmails() {
   }
 }
 
-// The cellular signal of a client as its daily report gives it: `sig` is the report's "sig", null when
-// it has none. The client sends it only while it is especially weak, so none ends what an earlier
-// report said. An older client sends it whatever it is, a good one, or a 0 that is no reading:
-// neither is kept.
-static void noteClientSignal(const char *clientUid, JsonObjectConst sig, double epoch) {
+// The cellular signal of a client as its daily report of the time `at` gives it: `sig` is the report's
+// "sig", null when it has none. The client sends it only while it is especially weak, so none ends
+// what an earlier report said. An older client sends it whatever it is, a good one, or a 0 that is no
+// reading: neither is kept. A report that is older than the newest one so far says nothing of the
+// signal now: after a time without contact, or a note that the client had to keep, one may come
+// after the next day's.
+static void noteClientSignal(const char *clientUid, JsonObjectConst sig, uint32_t at) {
+  ClientMetadata *meta = findOrCreateClientMetadata(clientUid);
+  if (meta == nullptr || (double)at < meta->signalEpoch) {
+    return;
+  }
+  meta->signalEpoch = at;
   const int bars = sig["bars"] | -1;
   const bool weak = tankalarm_signalIsWeak(bars);
-  ClientMetadata *meta = weak ? findOrCreateClientMetadata(clientUid) : findClientMetadata(clientUid);
-  if (meta && (weak || meta->signalBars >= 0)) {
+  if (weak || meta->signalBars >= 0) {
     meta->signalBars = weak ? (int8_t)bars : (int8_t)-1;
     meta->signalRssi = weak ? (int16_t)(sig["rssi"] | 0) : (int16_t)0;
     meta->signalRsrp = weak ? (int16_t)(sig["rsrp"] | 0) : (int16_t)0;
     meta->signalRsrq = weak ? (int16_t)(sig["rsrq"] | 0) : (int16_t)0;
     strlcpy(meta->signalRat, weak ? (sig["rat"] | "") : "", sizeof(meta->signalRat));
-    meta->signalEpoch = !weak ? 0.0 : (epoch > 0.0) ? epoch : currentEpoch();
     gClientMetadataDirty = true;
   }
   if (weak) {
@@ -22011,6 +22032,9 @@ static bool removeClientData(const char *clientUid) {
       break;
     }
   }
+
+  // What its Notecard said of its power, and the email to the admin that this may still owe
+  forgetClientPower(clientUid);
 
   // Remove client serial buffer
   for (uint8_t i = 0; i < gClientSerialBufferCount; ++i) {

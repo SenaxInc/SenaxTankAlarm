@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Checks where the server sketch reads the power notes of its clients and sends the emails that they
-owe, which the suite's test cannot see: it calls handlePowerNote() and sendOwedPowerEmails() itself.
+"""Checks where the server sketch reads the power notes of its clients, sends the emails that they owe
+and forgets a removed client's, which the suite's test cannot see: it calls handlePowerNote(),
+sendOwedPowerEmails() and forgetClientPower() itself.
 
     sketch_pins.py <server sketch .ino> <TankAlarm_Common.h> <stamp file>
 
 - pollNotecard() hands the notes of POWER_INBOX_FILE to handlePowerNote(), once, and that is the file
   that the address of Notehub's route names (Step 8 of NOTEHUB_ROUTES_SETUP.md).
 - loop() calls sendOwedPowerEmails() once, as a statement of its own block, so in every pass.
+- removeClientData() calls forgetClientPower() for the client that it removes, once, as a statement of
+  its own block and with no return before it: whoever removes a client, no email goes out about it.
 - notefileParseFailureCounter() has room for every file that pollNotecard() reads: a note of a file
   without a place there is never given up when it cannot be read.
 - Where the contacts are saved (handleContactsPost(), handleViewerContacts()) every table of the
@@ -42,6 +45,18 @@ def body(code, head):
     if end < 0:
         fail("%s: no closing brace found" % head)
     return opening, end + 1
+
+
+def called_in_own_block(text, where, call):
+    """Checks that the function `where`, whose braces and what is between them are `text`, has the
+    statement `call` once, and under no condition. Returns what stands before it."""
+    calls = [m.start() for m in re.finditer(r"\b" + re.escape(call + ";"), text)]
+    if len(calls) != 1:
+        fail("%s calls %s %d times, expected once" % (where, call, len(calls)))
+    before = text[:calls[0]]
+    if before.count("{") - before.count("}") != 1 or not re.search(r"[;{}]\s*$", before):
+        fail("%s calls %s under a condition" % (where, call))
+    return before
 
 
 def tables_of_lists(src, code, head, expected):
@@ -86,21 +101,18 @@ def main():
     if files > int(room[0]):
         fail("pollNotecard() reads %d files, and notefileParseFailureCounter() has room for %s" % (files, room[0]))
 
-    loop = code[slice(*body(code, "void loop()"))]
-    calls = [m.start() for m in re.finditer(r"\bsendOwedPowerEmails\s*\(", loop)]
-    if len(calls) != 1:
-        fail("loop() calls sendOwedPowerEmails() %d times, expected once" % len(calls))
-    before = loop[:calls[0]]
-    if before.count("{") - before.count("}") != 1 or not re.search(r"[;{}]\s*$", before):
-        fail("loop() calls sendOwedPowerEmails() under a condition")
+    called_in_own_block(code[slice(*body(code, "void loop()"))], "loop()", "sendOwedPowerEmails()")
+    removal = code[slice(*body(code, "static bool removeClientData(const char *clientUid)"))]
+    if re.search(r"\breturn\b", called_in_own_block(removal, "removeClientData()", "forgetClientPower(clientUid)")):
+        fail("removeClientData() can return before it calls forgetClientPower()")
 
     for head, tables in (("static void handleContactsPost(EthernetClient &client, const String &body)", 2),
                          ("static void handleViewerContacts(JsonDocument &doc, double epoch)", 1)):
         tables_of_lists(src, code, head, tables)
 
     with open(stamp, "w", encoding="utf-8") as f:
-        f.write("pollNotecard() reads the power notes, loop() sends the emails that they owe, and the "
-                "admin's list is kept with the contacts\n")
+        f.write("pollNotecard() reads the power notes, loop() sends the emails that they owe, "
+                "removeClientData() forgets them, and the admin's list is kept with the contacts\n")
 
 
 if __name__ == "__main__":

@@ -85,7 +85,6 @@ for g in ['static SolarManager gSolarManager;', 'static BatteryData gBatteryData
           'static double gSolarOnlyLastReportEpoch = ', 'static PowerState gPowerState = ',
           'static float gEffectiveBatteryVoltage = ', 'static const char *gEffectiveVoltageSource = ',
           'static unsigned long gPowerStateChangeMillis = ', 'static notecardlink::Watch gNotecardLink;',
-          'static char gNotecardLinkWhy[96] = ',
           'uint32_t gCurrentLoopI2cErrors = ', 'uint32_t gI2cBusRecoveryCount = ', 'uint32_t gCurrentLoopReadsOk = ',
           'uint32_t gCurrentLoopOverRange = ', 'static const size_t DAILY_NOTE_PAYLOAD_LIMIT = ',
           'static double gNextDailyReportEpoch = ', 'static bool gSolarOnlyStartupComplete = ',

@@ -448,7 +448,6 @@ static void start(uint8_t monitors, bool dailyOn) {
   gSignalWeak = true;
   gSignalReads = 0;
   gNotecardLink = notecardlink::Watch();
-  gNotecardLinkWhy[0] = '\0';
   gCurrentLoopI2cErrors = 0;
   gI2cBusRecoveryCount = 0;
   gCurrentLoopReadsOk = 0;
@@ -930,13 +929,17 @@ static void testLinkInTheReport() {
     start(8, true);
     gSignalWeak = weak == 1;
     // Notehub is reached at 1 h, and then not again before 16 h: 14 h without contact at the looks
-    // between, over the 3 h after which the Notecard is late.
+    // between, over the 3 h after which the Notecard is late. From 16 h on it is out of contact
+    // again, for another reason, which is not that of the time that the report tells of.
     CHECK_NUM(gNotecardLink.look(0, false, 1000, 60), notecardlink::STEP_NONE);
     for (unsigned long i = 1; i <= 16; ++i) {
+      if (i == 15) gNotecardLink.heardWhy("{network}{no-coverage}");
       gNotecardLink.look(i * h, false, i < 16 ? 1100 : 1200, 60);
     }
     CHECK_NUM(gNotecardLink.gapMinutes(), 14 * 60);
-    strcpy(gNotecardLinkWhy, "{network}{no-coverage}");
+    for (unsigned long i = 17; i <= 20; ++i) gNotecardLink.look(i * h, false, 1200, 60);
+    gNotecardLink.heardWhy("{extended-network-failure}");
+    CHECK(gNotecardLink.late());
     reportPass(true);
     printNotes(weak == 1 ? "weak signal" : "good signal");
     CHECK(gNotes.size() >= 2);
@@ -951,7 +954,8 @@ static void testLinkInTheReport() {
     }
     // It is told: the next report has nothing of it.
     CHECK_NUM(gNotecardLink.gapMinutes(), 0);
-    CHECK_TEXT(gNotecardLinkWhy, "");
+    CHECK_TEXT(gNotecardLink.gapWhy(), "");
+    CHECK_TEXT(gNotecardLink.why(), "{extended-network-failure}");
     gNotes.clear();
     gRequests.clear();
     reportPass(true);
@@ -980,7 +984,7 @@ static void testLinkInTheReport() {
   gNotecardLink.look(0, true, 1000, 60);
   for (unsigned long i = 1; i <= 30; ++i) {
     if (gNotecardLink.look(i * h, false, 1000, 60) == notecardlink::STEP_SYNC) {
-      strcpy(gNotecardLinkWhy, "{network}");
+      gNotecardLink.heardWhy("{network}");
     }
     if (i == 25) {
       CHECK(gNotecardLink.late());
@@ -988,7 +992,7 @@ static void testLinkInTheReport() {
       gRequests.clear();
       reportPass(true);
       CHECK(!gNotes.empty() && gNotes[0].json.find("\"link\"") == std::string::npos);
-      CHECK_TEXT(gNotecardLinkWhy, "{network}");
+      CHECK_TEXT(gNotecardLink.why(), "{network}");
     }
   }
   gNotecardLink.look(31 * h, true, 2000, 60);
@@ -1000,14 +1004,14 @@ static void testLinkInTheReport() {
   heapLeft(-1);
   CHECK(gNotes.empty() && gDailyReportGivenUp);
   CHECK_NUM(gNotecardLink.gapMinutes(), 30 * 60);
-  CHECK_TEXT(gNotecardLinkWhy, "{network}");
+  CHECK_TEXT(gNotecardLink.gapWhy(), "{network}");
   gMillis += DAILY_REPORT_RETRY_MS;
   reportPass(true);
   CHECK(!gNotes.empty() &&
         gNotes[0].json.find("\"link\":{\"gap\":1800,\"rst\":1,\"why\":\"{network}\"},") != std::string::npos);
   CHECK_NUM(gNotecardLink.gapMinutes(), 0);
   CHECK_NUM(gNotecardLink.gapRestarts(), 0);
-  CHECK_TEXT(gNotecardLinkWhy, "");
+  CHECK_TEXT(gNotecardLink.gapWhy(), "");
   gRequests.clear();
 }
 
@@ -2839,8 +2843,8 @@ static void testLargestFirstPartFits() {
         gSignal.rat[sizeof(gSignal.rat) - 1] = '\0';
         gNotecardLink.gapMinutes_ = 0xFFFFFFFFUL;
         gNotecardLink.gapRestarts_ = 255;
-        memset(gNotecardLinkWhy, '"', sizeof(gNotecardLinkWhy) - 1);
-        gNotecardLinkWhy[sizeof(gNotecardLinkWhy) - 1] = '\0';
+        memset(gNotecardLink.gapWhy_, '"', sizeof(gNotecardLink.gapWhy_) - 1);
+        gNotecardLink.gapWhy_[sizeof(gNotecardLink.gapWhy_) - 1] = '\0';
         // The charger: every count at the most it holds, and every reading at `value`. With a
         // link that answers and a battery's voltage of 0.1 V or less, the divider's is the one
         // the report gives.

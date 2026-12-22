@@ -1223,7 +1223,6 @@ static bool gNotecardAvailable = true;
 #define NOTECARD_LINK_CHECK_MS (60UL * 60UL * 1000UL)
 static notecardlink::Watch gNotecardLink;
 static unsigned long gNotecardLinkMillis = 0;  // the last look
-static char gNotecardLinkWhy[96] = {0};        // the Notecard's own codes for why not, when it was last asked
 
 // The cellular signal as the Notecard last measured it (readWeakSignal())
 struct SignalReading {
@@ -4908,10 +4907,10 @@ static void checkNotecardLink(unsigned long now) {
   if (step == notecardlink::STEP_SYNC) {
     J *status = askNotecard("hub.sync.status");
     if (status != nullptr) {
-      notecardlink::statusCodes(JGetString(status, "status"), gNotecardLinkWhy, sizeof(gNotecardLinkWhy));
+      gNotecardLink.heardWhy(JGetString(status, "status"));
       notecard.deleteResponse(status);
     }
-    snprintf(msg, sizeof(msg), "Notehub not reached for %u h: asking for a sync %s", hours, gNotecardLinkWhy);
+    snprintf(msg, sizeof(msg), "Notehub not reached for %u h: asking for a sync %s", hours, gNotecardLink.why());
     rsp = askNotecard("hub.sync", "allow");
   } else {
     snprintf(msg, sizeof(msg), "Notehub not reached for %u h: restarting the Notecard", hours);
@@ -10044,12 +10043,12 @@ static void sendDailyReport() {
       }
       // The longest time since the last report in which the Notecard did not get through to Notehub
       // although it was due, once that is over (checkNotecardLink()): minutes, the restarts of the
-      // Notecard it took, and the Notecard's own codes for why. Not there when there was none.
+      // Notecard that it took, and the Notecard's own codes for why. Not there when there was none.
       if (gNotecardLink.gapMinutes() > 0) {
         JsonObject linkObj = doc["link"].to<JsonObject>();
         linkObj["gap"] = gNotecardLink.gapMinutes();
         if (gNotecardLink.gapRestarts() > 0) linkObj["rst"] = gNotecardLink.gapRestarts();
-        if (gNotecardLinkWhy[0] != '\0') linkObj["why"] = (const char *)gNotecardLinkWhy;
+        if (gNotecardLink.gapWhy()[0] != '\0') linkObj["why"] = gNotecardLink.gapWhy();
       }
       // Include active alarm summary as backup notification path.
       // If the original alarm note was lost due to weak signal, the server
@@ -10217,12 +10216,7 @@ static void sendDailyReport() {
   // after the report, as those before it can be of an older reading (startBatteryDay()).
   gSolarManager.resetDailyStats();
   startBatteryDay();
-  // The time without contact with Notehub is told ("link" in the first part). The codes for why stay
-  // while it still lasts: the report after its end tells them.
-  gNotecardLink.gapTold();
-  if (!gNotecardLink.late()) {
-    gNotecardLinkWhy[0] = '\0';
-  }
+  gNotecardLink.gapTold();  // "link" in the first part
 }
 
 static bool appendDailyMonitor(JsonDocument &doc, JsonArray &array, uint8_t monitorIndex, size_t payloadLimit) {

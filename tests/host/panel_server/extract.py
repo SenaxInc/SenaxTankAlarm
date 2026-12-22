@@ -154,7 +154,7 @@ for name in ['isValidClientUid', 'findClientMetadata', 'findOrCreateClientMetada
              'addClientMetadataFields', 'configuredMonitorCount', 'addConfigOnlyClientFields',
              'noteClientHeard',
              # What a daily report says of the client's signal and of its Notecard's link.
-             'noteClientSignal', 'logClientLinkGap',
+             'noteWrittenAt', 'noteClientSignal', 'logClientLinkGap',
              # The panel estimates (PR 348), whole.
              'unlinkPanelClient', 'foldPanelEstimates', 'notePanelEstimateInputs', 'notePanelEstimateInputsDue',
              'notePanelEstimateConfig', 'addPanelEstimateStatus', 'savePanelEstimates', 'savePanelEstimatesIfDue',
