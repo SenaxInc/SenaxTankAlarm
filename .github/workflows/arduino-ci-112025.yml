@@ -135,9 +135,11 @@ jobs:
 
             const sketchName = failedSketches.length === 1 ? failedSketches[0] : 
                                failedSketches.length > 1 ? 'Multiple Sketches (112025)' : 'Unknown';
-            const searchPattern = 'Arduino Compilation Error - 112025';
+            // Every title begins with this; the sketch and the date differ from
+            // failure to failure.
+            const titleStart = 'Arduino Compilation Error in';
 
-            const issueTitle = `Arduino Compilation Error in ${sketchName} (${date})`;
+            const issueTitle = `${titleStart} ${sketchName} (${date})`;
             const workflowUrl = '${{ github.server_url }}/' +
               '${{ github.repository }}/actions/runs/${{ github.run_id }}';
 
@@ -185,7 +187,7 @@ jobs:
             });
 
             const duplicateIssue = existingIssues.data.find(issue =>
-              issue.title.includes(searchPattern)
+              issue.title.startsWith(titleStart)
             );
 
             if (duplicateIssue) {
@@ -488,6 +490,13 @@ jobs:
             --libraries "$LIB_ROOT" \
             --output-dir firmware/112025/server \
             TankAlarm-112025-Server-BluesOpta/TankAlarm-112025-Server-BluesOpta.ino
+
+      - name: Build viewer firmware (.bin)
+        run: |
+          arduino-cli compile --fqbn arduino:mbed_opta:opta \
+            --library TankAlarm-112025-Common \
+            --output-dir firmware/112025/viewer \
+            TankAlarm-112025-Viewer-BluesOpta/TankAlarm-112025-Viewer-BluesOpta.ino
 
       - name: Build FTPS test firmware (.bin)
         run: |
