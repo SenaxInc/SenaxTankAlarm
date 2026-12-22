@@ -39,7 +39,7 @@ The Client adds one note to `unload.qo`. The Notehub route **ClientToServerRelay
 
 | Field | Meaning |
 |-------|---------|
-| `c`, `s`, `k` | Client UID, site, number of the sensor (its position in the configuration, from 1) |
+| `c`, `s`, `k` | Client UID, site, the sensor's internal number: `number` in its configuration, which the configuration page counts from 1. It is not the Display Number (`userNumber`) |
 | `pk`, `em` | Peak and level left, in the sensor's unit |
 | `pt`, `t` | Time of the peak and of the unload: seconds since 1970 (UTC), cut to whole minutes |
 | `pma`, `ema` | The sensor's current at both times. Only from 4 mA up, so only with 4-20mA sensors |

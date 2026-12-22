@@ -99,14 +99,14 @@ More on this method: [settings without a field](ADVANCED_CONFIGURATION_GUIDE.md#
 North Farm #1 unloaded: 68.5 in delivered (peak 74.0, now 5.5)
 ```
 
-"Delivered" is the amount taken out of the tank. `#1` is the position of the sensor in the configuration, not its Display Number. The email comes at once, with the subject "TankAlarm Unload Report". Unloads are not part of the daily email.
+"Delivered" is the amount taken out of the tank. `#1` is the sensor's internal number, not its Display Number: the configuration page numbers the sensors from 1 in their order. The email comes at once, with the subject "TankAlarm Unload Report". Unloads are not part of the daily email.
 
 **The list:** open `http://<server>/api/unloads` in the browser in which you are logged in. It has the last 50 unloads, newest first. They are held in memory: a restart of the Server clears the list.
 
 | Field | Meaning |
 |-------|---------|
 | `t`, `pt` | Time of the unload and of the peak, in seconds since 1970 (UTC) |
-| `s`, `c`, `k` | Site, Client UID, position of the sensor in the configuration |
+| `s`, `c`, `k` | Site, Client UID, the sensor's internal number (the one after `#`) |
 | `pk`, `em`, `dl` | Peak, level left, difference |
 | `pma`, `ema` | The sensor's current in mA at the peak and at the end |
 | `mu` | Unit |

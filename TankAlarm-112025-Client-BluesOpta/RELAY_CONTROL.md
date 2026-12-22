@@ -80,6 +80,8 @@ Both need a session, which a program gets with `POST /api/login`. The Server kee
 
 A relay switched on this way stays on until an OFF command comes. There is no page that shows it.
 
+**One exception:** a sensor of the *same* Client has this relay in its own relay settings (`relayMask`, whatever the target is). The Client then counts the relay as that sensor's, and switches it off after the sensor's time in the `momentary` mode (30 minutes when none is set), and in every mode after `relayMaxOnSeconds`, if that is set. The first such sensor counts. The same holds for a relay that another Client's alarm switched on.
+
 ---
 
 ## Limits

@@ -141,9 +141,10 @@ async function takeAll(outRoot, cdnDir) {
     [SERVER_DIR]: await serve(SERVER_PAGES, () => answers.server, 0, unknown),
     [VIEWER_DIR]: await serve(VIEWER_PAGES, () => answers.viewer, 0, unknown),
   };
-  const browser = await chromium.launch();
   const problems = [];
+  let browser;
   try {
+    browser = await chromium.launch();
     const context = await browser.newContext({
       viewport: { width: 1280, height: 900 }, locale: 'en-US', timezoneId: 'America/Chicago', colorScheme: 'light',
     });
@@ -175,7 +176,8 @@ async function takeAll(outRoot, cdnDir) {
     };
     for (let i = 0; i < SHOTS.length; i += 4) await Promise.all(SHOTS.slice(i, i + 4).map(take));
   } finally {
-    await browser.close();
+    // Also when Chromium did not start: a server that still listens would keep the process alive.
+    if (browser) await browser.close();
     Object.values(servers).forEach((s) => s.close());
   }
   unknown.forEach((p) => problems.push('no sample answer for ' + p));

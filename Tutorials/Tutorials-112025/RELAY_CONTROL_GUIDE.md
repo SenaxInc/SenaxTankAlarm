@@ -78,7 +78,9 @@ Press **Save Configuration to Device**. The settings belong to the Client with t
 | **Stay On Until Alarm Clears** | When the alarm starts | When the reading is back inside its limits |
 | **Stay On Until Manual Server Reset** | When the alarm starts | When someone presses **Clear Relay** on the dashboard card, or after the safety time |
 
-In every mode the Client with the *sensor* keeps the time and sends the OFF command. The Client with the relays has no timer of its own. If the sensor's Client is without power or without signal when the relay should go off, the relay stays on.
+In every mode the Client with the *sensor* keeps the time and sends the OFF command. If it is without power or without signal when the relay should go off, the relay stays on.
+
+Use a relay for one sensor only. If a sensor of the Client with the relays uses the same relay, that sensor's time ends the other Client's command too: see [Relay Commands](../../TankAlarm-112025-Client-BluesOpta/RELAY_CONTROL.md#switching-a-relay-from-a-program).
 
 When the safety time switches a relay off, the Client reports it (`relay_timeout`). The dashboard card then shows that word in place of the alarm. A text goes out only if the Server sends texts for cleared alarms, which it does not as delivered.
 
