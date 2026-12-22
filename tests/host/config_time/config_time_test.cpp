@@ -27,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <string>
@@ -557,7 +558,8 @@ static void injectCalibrationIntoConfig(const char *, JsonDocument &doc) {
 }
 static SensorRecord *findSensorByHash(const char *, uint8_t) { return nullptr; }
 static void clearAlarmEvent(const char *, uint8_t) {}
-static ClientMetadata *findClientMetadata(const char *) { return nullptr; }
+static ClientMetadata *metadata = nullptr;  // of every client: none, but where a test gives one
+static ClientMetadata *findClientMetadata(const char *) { return metadata; }
 
 // What open PRs bring into the lifted functions, so that this suite builds whichever merges
 // first: #344's stored files (dispatchClientConfig() takes a config only while the stored
@@ -643,6 +645,7 @@ struct HostNotecard {
 };
 static HostNotecard notecard;
 
+#include <utils_time_lifted.inc>  // tankalarm_signalIsWeak(); made as the next
 #define strlcpy hostStrlcpy
 #include <server_time_lifted.inc>  // made by lift_from_sketch.py, in the build folder
 #undef strlcpy
@@ -685,6 +688,24 @@ static ConfigDispatchStatus dispatch(const char *uid, const char *config) {
   JsonDocument doc;
   deserializeJson(doc, config);
   return dispatchClientConfig(uid, doc.as<JsonVariantConst>());
+}
+
+// The log and the serial output say that a config goes to a client whose signal is especially weak,
+// and only then: one bar. 0 bars is no reading, and -1 none kept.
+static void testWeakSignalIsLogged() {
+  for (int bars = -1; bars <= 4; ++bars) {
+    start();
+    ClientMetadata meta;
+    meta.signalBars = (int8_t)bars;
+    metadata = &meta;
+    CHECK(dispatch("dev:c1", "{\"site\":\"A\"}") == ConfigDispatchStatus::Ok);
+    metadata = nullptr;
+    CHECK(sent.size() == 1);  // it goes all the same
+    const bool said = Serial.printed.find("weak signal (") != std::string::npos;
+    CHECK(said == (bars == 1));
+    CHECK(std::count(serverLog.begin(), serverLog.end(), "warn config: Config pushed to weak-signal client") ==
+          (bars == 1 ? 1 : 0));
+  }
 }
 
 static bool whole(double x) { return x == floor(x); }
@@ -1295,6 +1316,7 @@ int main() {
   server::testAckForTheCurrentConfig();
   server::testAnswered();
   server::testAckOthers();
+  server::testWeakSignalIsLogged();
   testRestartToClient();
   testRestartAfterARetryToClient();
   testResendWhileUnsaved();

@@ -131,6 +131,21 @@ static inline float tankalarm_roundTo(float val, int decimals) {
 }
 
 // ============================================================================
+// Cellular Signal
+// ============================================================================
+
+/**
+ * Whether a signal is especially weak. The client sends its signal only then, and the server shows
+ * it only then.
+ * @param bars The bars that the Notecard gives the signal (card.wireless "net"), or -1 for none
+ * @return true for one bar, the fewest a signal gets: on LTE that is an RSRP below -100 dBm, a
+ *         SINR of 0 dB or less, or an RSRQ below -20 dB. 0 bars is no reading, in Blues' words.
+ */
+static inline bool tankalarm_signalIsWeak(int bars) {
+  return bars == 1;
+}
+
+// ============================================================================
 // Time/Scheduling Utilities
 // ============================================================================
 

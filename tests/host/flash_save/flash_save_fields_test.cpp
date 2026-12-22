@@ -251,7 +251,6 @@ static const SavedWith kMetadataSavedWith[] = {
   {"signalRsrp", {"signalBars"}},
   {"signalRsrq", {"signalBars"}},
   {"signalRat", {"signalBars"}},
-  {"signalEpoch", {"signalBars"}},
   {"lastSystemAlarmEpoch", {"lastSystemAlarmType"}},  // the last system alarm's time
 };
 
@@ -291,8 +290,9 @@ static const SetTest kMetadataSetTests[] = {
   {"otaState", "[0]!='\\0'", "an empty text"},
   {"otaDetail", "[0]!='\\0'", "an empty text"},
   {"otaAttempts", ">0", "0: no try failed"},
-  {"signalBars", ">=0", "-1: no signal report yet. 0 bars is a report"},
+  {"signalBars", ">=0", "-1: no report of a weak signal. An older server also kept 0 to 4 bars"},
   {"signalRat", "[0]!='\\0'", "an empty text"},
+  {"signalEpoch", ">0.0", "0: no daily report has said anything of the signal"},
   {"lastSystemAlarmType", "[0]!='\\0'", "an empty text"},
   {"staleDeletionPending", "", "false"},
 };

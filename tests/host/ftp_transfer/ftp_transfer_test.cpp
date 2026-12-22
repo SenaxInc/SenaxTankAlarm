@@ -1412,6 +1412,8 @@ static bool prepareLocalBackupFilesForFtp(FtpResult &) { return true; }
 static void writeFtpBackupMarker(const char *) { ++markerWrites; }
 static void ftpsTraceCallback(const char *) {}
 
+#include <ftp_transfer_utils.inc>  // tankalarm_signalIsWeak() of the Common library, made the same way
+
 // The memory that the sketch itself asks for
 static bool sketchHasMemory = true;
 static void *sketchMalloc(size_t size) { return sketchHasMemory ? hostMalloc(size) : nullptr; }
@@ -3692,7 +3694,8 @@ static std::map<std::string, std::string> recordsBackup() {
       "[{\"c\":\"dev:111\",\"v\":12.5,\"ve\":1765400000,\"lat\":41.5,\"lon\":-88.25,\"le\":1765000000,\"go\":\"LOT\",\"gx\":10,"
       "\"gy\":20,\"fv\":\"2.3.0\",\"sb\":3,\"sr\":-80,\"sp\":-100,\"sq\":-9,\"sn\":\"lte\",\"se\":1765400000},"
       "{\"c\":\"dev:222\",\"v\":11.5,\"ve\":1765400002,\"lat\":40.5,\"lon\":-89.75,\"le\":1765000002,\"go\":\"ILX\",\"gx\":30,"
-      "\"gy\":40,\"fv\":\"2.2.9\",\"sb\":1,\"se\":1765400002,\"sa\":\"solar\",\"sae\":1765300000}]";
+      "\"gy\":40,\"fv\":\"2.2.9\",\"sb\":1,\"sr\":-91,\"sp\":-114,\"sq\":-16,\"sn\":\"emtc\",\"se\":1765400002,"
+      "\"sa\":\"solar\",\"sae\":1765300000}]";
   files["contacts_config.json"] =
       "{\"contacts\":[{\"id\":\"c1\",\"name\":\"A\"}],\"smsOptOut\":[\"+15550100001\"],\"smsAlertRecipients\":[\"c1\"]}";
   files["history_settings.json"] =
@@ -4024,6 +4027,101 @@ static void testTakenUp() {
       CHECK(gContactsCacheValid == (tooLarge != 0));
     }
     CHECK(!hostDog.bitten);
+  }
+  gScenario.clear();
+}
+
+// A client's daily reports say whether its signal is weak. Of one that is not, the server keeps the
+// report's time alone: an older word of a weak signal is then no news, neither in a report that
+// comes late nor in a backup, and also when the server has restarted since.
+struct Signal {
+  int bars, rssi, rsrp, rsrq;
+  const char *rat;
+};
+static const Signal kNotWeak = {-1, 0, 0, 0, ""};
+static const Signal kWeakOnes[] = {{1, -91, -114, -16, "emtc"},  // the backup's, of dev:222
+                                   {1, -89, -112, -15, "gsm"},   // a report's own
+                                   {1, -95, -118, -19, "lte"}};  // a late report's
+
+// The report, as handleDaily() hands it on, and the save that loop() makes once something changed.
+static void reportSignal(const Signal &signal, double at) {
+  JsonDocument doc;
+  if (signal.bars > 0) {
+    JsonObject sig = doc["sig"].to<JsonObject>();
+    sig["bars"] = signal.bars;
+    sig["rssi"] = signal.rssi;
+    sig["rsrp"] = signal.rsrp;
+    sig["rsrq"] = signal.rsrq;
+    sig["rat"] = signal.rat;
+  }
+  noteClientSignal("dev:222", doc["sig"], (uint32_t)at);
+  if (gClientMetadataDirty) {
+    saveClientMetadataCache();
+    gClientMetadataDirty = false;
+  }
+}
+
+static void checkSignal(const Signal &signal, double at) {
+  const ClientMetadata *meta = findClientMetadata("dev:222");
+  CHECK(meta && meta->signalBars == signal.bars && meta->signalEpoch == at);
+  CHECK(meta && meta->signalRssi == signal.rssi && meta->signalRsrp == signal.rsrp && meta->signalRsrq == signal.rsrq);
+  CHECK(meta && strcmp(meta->signalRat, signal.rat) == 0);
+}
+
+static void testSignalBesideTheBackup() {
+  const std::map<std::string, std::string> backup = recordsBackup();
+  const double THEN = 1765400002.0;  // the time of the backup's word on the signal
+  const double DAY = 86400.0;
+  struct Report {
+    double after;  // seconds after the backup's word
+    bool weak;
+  };
+  const std::vector<Report> cases[] = {
+    {},
+    {{-1.0, false}},
+    {{0.0, false}},
+    {{DAY, false}},
+    {{DAY, true}},
+    {{-DAY, false}, {DAY, false}},
+    {{-DAY, true}, {DAY, false}},
+    {{DAY, false}, {-DAY, true}},  // the second one came late
+  };
+  for (const std::vector<Report> &reports : cases) {
+    for (int restarted = 0; restarted < 2; ++restarted) {
+      gScenario = "a client's signal beside the backup's, " + std::string(restarted ? "after a restart, " : "") +
+                  "with reports of";
+      resetWorld();
+      putBackupOnServer(backup);
+      findOrCreateClientMetadata("dev:222");  // a client that the server knows, and has saved
+      saveClientMetadataCache();
+      gClientMetadataDirty = false;
+      Signal known = kNotWeak;
+      double at = 0.0;
+      for (const Report &report : reports) {
+        gScenario += " " + std::to_string((long)report.after) + (report.weak ? " s (weak)" : " s");
+        reportSignal(report.weak ? kWeakOnes[1] : kNotWeak, THEN + report.after);
+        if (THEN + report.after > at) {
+          at = THEN + report.after;
+          known = report.weak ? kWeakOnes[1] : kNotWeak;
+        }
+      }
+      if (restarted) restartServer();
+      checkSignal(known, at);
+      if (!reports.empty()) {
+        reportSignal(kWeakOnes[2], at - 60.0);  // late, and of the time before
+        checkSignal(known, at);
+      }
+      CHECK(performFtpRestoreDetailed().success);
+      if (THEN > at) {
+        at = THEN;
+        known = kWeakOnes[0];
+      }
+      checkSignal(known, at);
+      restartServer();
+      checkSignal(known, at);
+      reportSignal(kWeakOnes[2], at - 60.0);
+      checkSignal(known, at);
+    }
   }
   gScenario.clear();
 }
@@ -5232,6 +5330,7 @@ int main() {
   testRestore();
   testClientConfigRestore();
   testTakenUp();
+  testSignalBesideTheBackup();
   testTakenUpShortOfMemory(false);
   testTakenUpShortOfMemory(true);
   testTakenUpUnwritten();

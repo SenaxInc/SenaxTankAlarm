@@ -27,7 +27,8 @@ The unit at the site: an Arduino Opta with a Blues Notecard. It reads up to eigh
 | **Sends** | Each alarm at once, a daily report, a reading when somebody asks for one or when the level moved by a set amount. It does not send every sample. |
 | **On solar** | Reads a SunSaver MPPT charger over RS-485, watches the panel, and saves power when the battery runs low |
 | **Updates** | Over the air through Notehub, with a return to the old firmware if the new one does not start |
-| **Keeps going** | A watchdog restarts it after 30 seconds without a sign of life. The Notecard library kicks it before and after each request, so a late answer of the Notecard does not restart the Client. Notes that the Notecard does not take are kept in flash. |
+| **Keeps going** | A watchdog restarts it after 30 seconds without a sign of life. The Notecard library kicks it before and after each request, so a late answer of the Notecard does not restart the Client. Notes that the Notecard does not take are kept in flash. After v2.3.1 it also notices when the Notecard answers but no longer reaches Notehub: it asks for a sync after 3 hours (longer on a low battery) and restarts the Notecard after 24. |
+| **Power loss** | After v2.3.1 the Notecard tells of it itself, on the capacitor of the Blues expansion: see [Route #6](../Tutorials/Tutorials-112025/NOTEHUB_ROUTES_SETUP.md#step-8-create-route-6--powertoserverrelay-optional) |
 
 Every message with its fields is in the [Firmware Communication Guide](../Tutorials/Tutorials-112025/FIRMWARE_COMMUNICATION_GUIDE.md).
 
@@ -139,7 +140,7 @@ The Client keeps its files in the Opta's flash, in two places:
 - **Build flag:** the Client has to be built with `--build-property "build.extra_flags=-DTANKALARM_DFU_MCUBOOT"`. Without it the build stops with an explanation. `-DTANKALARM_ALLOW_NON_MCUBOOT_BUILD` makes a version for tests on the bench that cannot be updated over the air. Details: [Firmware Update Guide](../Tutorials/Tutorials-112025/FIRMWARE_UPDATE_GUIDE.md#part-3-build-it-yourself).
 - Libraries and board: [Quick Start Guide](../Tutorials/Tutorials-112025/QUICK_START_GUIDE.md#step-2-install-the-tools).
 - `ClientConfig.h` holds the Product UID: [Config Files Guide](../Tutorials/Tutorials-112025/CONFIG_FILES_GUIDE.md).
-- `TankAlarm_AlarmDebounce.h` and `TankAlarm_SolarState.h` hold functions without Arduino parts, so that a PC can test them. All tests: [tests/host](../tests/host/README.md).
+- `TankAlarm_AlarmDebounce.h`, `TankAlarm_NotecardLink.h` and `TankAlarm_SolarState.h` hold functions without Arduino parts, so that a PC can test them. All tests: [tests/host](../tests/host/README.md).
 - The Client runs one loop without threads. A function that can take longer than a few seconds has to kick the watchdog.
 - Diagnostics over I2C: [I2C Utility Guide](../Tutorials/Tutorials-112025/I2C_UTILITY_GUIDE.md).
 
