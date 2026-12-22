@@ -71,6 +71,7 @@ Most C++ suites test headers with no Arduino or mbed dependencies: the code unde
 | `notecard_kick` | The watchdog while the Notecard is slow to answer |
 | `notecard_sync` | How often a solar client's Notecard checks in, by power state |
 | `optaview` | The bench tool OptaView, against a simulated solar charger. `make browser-test` uses its page in Chromium |
+| `ota_staging` | A client's update over the air: the image goes from the Notecard into the flash and is read back before the restart; what the client reports afterwards, and which version it refuses from then on (`TankAlarm_DFU.h`) |
 | `panel_badge`, `panel_client`, `panel_day`, `panel_label`, `panel_server` | The watch on the solar panel: the badge on the site page, the client's part, the shared rules (`TankAlarm_PanelDay.h`), the panel's label on the configuration page, the server's part |
 | `server_pages` | The server's web pages as a person uses them: what they show, send and save when a button is pressed, a request fails or time passes; and what the server answers the Contacts, Server Settings and Serial Monitor pages |
 | `solar_state` | The client's saved solar state and the sunset report |

@@ -113,7 +113,7 @@ A sketch that uses these functions defines the two counters `gCurrentLoopI2cErro
 ### TankAlarm_DFU.h
 Firmware updates that arrive through the Notecard:
 - `tankalarm_enableIapDfu()`, `tankalarm_checkDfuStatus()` - Let the Notecard download a firmware from Notehub, and ask whether one is ready
-- `tankalarm_performMcubootUpdate()` - Copies it from the Notecard into the update slot, for the MCUboot bootloader to install at the next start
+- `tankalarm_performMcubootUpdate()` - Copies it from the Notecard into the update slot, reads the copy back, and restarts, for the MCUboot bootloader to install it
 - `tankalarm_markFirmwareHealthy()` - Confirms the new firmware. Without it the bootloader goes back to the old one at the next start
 - `tankalarm_resolvePendingOta()`, `tankalarm_isVersionBlacklisted()`, `tankalarm_peekOtaReport()` - Remember what became of an update
 

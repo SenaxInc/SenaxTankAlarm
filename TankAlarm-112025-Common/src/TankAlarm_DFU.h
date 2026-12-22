@@ -1,16 +1,21 @@
 /**
  * TankAlarm_DFU.h
  *
- * IAP (In-Application Programming) firmware update via Blues Notecard.
+ * Firmware updates for the host (the Opta) by way of the Blues Notecard.
  *
  * The Blues Wireless for Opta carrier does NOT route the AUX pins needed for
- * Outboard DFU (ODFU). This module implements IAP DFU instead:
+ * Outboard DFU (ODFU), so the host fetches its firmware itself ("IAP DFU"):
  *   1. Notecard downloads firmware from Notehub (automatic, background)
  *   2. Host polls dfu.status to detect when firmware is "ready"
+ * Every sketch does these two. The rest is for the Client, built with
+ * TANKALARM_DFU_MCUBOOT; Server and Viewer are updated over USB:
  *   3. Host enters DFU mode (hub.set mode=dfu)
- *   4. Host reads firmware chunks via dfu.get
- *   5. Host writes chunks to internal flash via Mbed FlashIAP
- *   6. Host verifies, clears DFU state, restores hub mode, and reboots
+ *   4. Host reads firmware chunks via dfu.get and writes them to
+ *      /fs/update.bin on the QSPI flash, the bootloader's second slot
+ *   5. Host reads the file back, clears DFU state and restores hub mode
+ *   6. The bootloader (MCUboot) checks the image and swaps the two slots at
+ *      the restart. A firmware that does not confirm itself goes back at the
+ *      next one
  *
  * Reference: https://dev.blues.io/notehub/host-firmware-updates/iap-firmware-update/
  *            https://dev.blues.io/notehub/host-firmware-updates/notecard-api-requests-for-dfu/
@@ -228,12 +233,15 @@ static inline bool tankalarm_checkDfuStatus(Notecard &notecard, TankAlarmDfuStat
 }
 
 // ============================================================================
-// IAP DFU Apply — reads firmware from Notecard and writes to flash
+// Installing an update — the Client, through the MCUboot bootloader
 // ============================================================================
 
-// Only available on Opta/Mbed platforms with FlashIAP
-#if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-#include <FlashIAP.h>
+#if (defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)) && defined(TANKALARM_DFU_MCUBOOT)
+#include <MCUboot.h>
+#include "bootutil/bootutil_public.h"  // boot_set_pending() - call directly to observe the trailer-write return code
+#include "MBRBlockDevice.h"
+#include "FATFileSystem.h"
+#include "TankAlarm_MCUbootConfig.h"
 
 /**
  * Simple base64 decode (RFC 4648).
@@ -296,433 +304,6 @@ static uint32_t tankalarm_crc32(const uint8_t *data, size_t len, uint32_t crc = 
   }
   return crc;
 }
-
-/**
- * Perform IAP firmware update: read chunks from Notecard, write to flash, reboot.
- *
- * This is a BLOCKING operation that takes several minutes for large firmware.
- * The watchdog must be kicked via the callback. The Notecard is put into DFU
- * mode (no sync) for the duration.
- *
- * CRC-32 integrity verification: a running CRC is accumulated during download,
- * then compared against a read-back CRC of the written flash region. On mismatch,
- * the update is aborted and the device continues normal operation.
- *
- * @param notecard       Reference to Notecard instance
- * @param firmwareLength Total firmware size in bytes (from dfu.status body)
- * @param hubMode        Hub mode to restore if update fails ("continuous" or "periodic")
- * @param kickWatchdog   Optional watchdog kick callback (called between chunks)
- * @return true if update succeeded (device will reboot), false on failure
- */
-static bool tankalarm_performIapUpdate(
-    Notecard &notecard,
-    uint32_t firmwareLength,
-    const char *hubMode,
-    void (*kickWatchdog)() = nullptr
-) {
-  if (firmwareLength == 0 || firmwareLength > 1536 * 1024) {
-    Serial.print(F("IAP DFU: Invalid firmware length: "));
-    Serial.println(firmwareLength);
-    return false;
-  }
-
-  Serial.println(F("========================================"));
-  Serial.println(F("IAP DFU: Starting firmware update"));
-  Serial.print(F("Firmware size: "));
-  Serial.print(firmwareLength);
-  Serial.println(F(" bytes"));
-  Serial.println(F("========================================"));
-
-  // --- Step 1: Put Notecard into DFU mode ---
-  Serial.println(F("IAP DFU: Entering Notecard DFU mode..."));
-  {
-    J *req = notecard.newRequest("hub.set");
-    if (!req) {
-      Serial.println(F("IAP DFU: FAILED to create hub.set request"));
-      return false;
-    }
-    JAddStringToObject(req, "mode", "dfu");
-    if (kickWatchdog) kickWatchdog();
-    J *rsp = notecard.requestAndResponse(req);
-    if (kickWatchdog) kickWatchdog();
-    if (rsp) {
-      const char *err = JGetString(rsp, "err");
-      if (err && err[0] != '\0') {
-        Serial.print(F("IAP DFU: hub.set dfu error: "));
-        Serial.println(err);
-        notecard.deleteResponse(rsp);
-        return false;
-      }
-      notecard.deleteResponse(rsp);
-    } else {
-      Serial.println(F("IAP DFU: hub.set dfu no response"));
-      return false;
-    }
-  }
-
-  // --- Step 2: Wait for Notecard DFU mode to be active ---
-  Serial.println(F("IAP DFU: Waiting for DFU mode to activate..."));
-  {
-    unsigned long start = millis();
-    bool dfuReady = false;
-    while ((millis() - start) < DFU_IAP_MODE_TIMEOUT_MS) {
-      if (kickWatchdog) kickWatchdog();
-      delay(2000);
-
-      J *req = notecard.newRequest("dfu.get");
-      if (!req) continue;
-      JAddNumberToObject(req, "length", 0);
-      if (kickWatchdog) kickWatchdog();
-      J *rsp = notecard.requestAndResponse(req);
-      if (kickWatchdog) kickWatchdog();
-      if (rsp) {
-        const char *err = JGetString(rsp, "err");
-        if (!err || err[0] == '\0') {
-          dfuReady = true;
-          notecard.deleteResponse(rsp);
-          break;
-        }
-        notecard.deleteResponse(rsp);
-      }
-    }
-    if (!dfuReady) {
-      Serial.println(F("IAP DFU: Timeout waiting for DFU mode"));
-      goto iap_restore_hub;
-    }
-  }
-  Serial.println(F("IAP DFU: DFU mode active"));
-
-  // --- Step 3: Initialize flash and erase application area ---
-  {
-    mbed::FlashIAP flash;
-    int flashResult = flash.init();
-    if (flashResult != 0) {
-      Serial.print(F("IAP DFU: FlashIAP init failed: "));
-      Serial.println(flashResult);
-      goto iap_restore_hub;
-    }
-
-    uint32_t flashStart = flash.get_flash_start();
-    uint32_t flashSize = flash.get_flash_size();
-    uint32_t pageSize = flash.get_page_size();
-    uint32_t sectorSize = flash.get_sector_size(flashStart);
-
-    Serial.print(F("Flash: start=0x"));
-    Serial.print(flashStart, HEX);
-    Serial.print(F(" size="));
-    Serial.print(flashSize / 1024);
-    Serial.print(F("KB page="));
-    Serial.print(pageSize);
-    Serial.print(F(" sector="));
-    Serial.println(sectorSize);
-
-    // Application start address — after the Arduino bootloader.
-    // On STM32H747 (Opta), the bootloader occupies the first 256KB (0x40000).
-    // The application binary from Arduino IDE targets 0x08040000.
-    uint32_t appStart = flashStart + 0x40000;
-
-    // Sanity check: firmware must fit in remaining flash
-    if (firmwareLength > (flashStart + flashSize - appStart)) {
-      Serial.println(F("IAP DFU: Firmware too large for flash"));
-      flash.deinit();
-      goto iap_restore_hub;
-    }
-
-    // Erase the sectors covering the firmware area
-    // Round up to sector boundary
-    uint32_t eraseAddr = appStart;
-    uint32_t eraseSizeNeeded = firmwareLength;
-    // Align erase size to sector boundaries
-    uint32_t firstSectorSize = flash.get_sector_size(eraseAddr);
-    uint32_t eraseSize = 0;
-    uint32_t addr = eraseAddr;
-    while (eraseSize < eraseSizeNeeded) {
-      uint32_t ss = flash.get_sector_size(addr);
-      eraseSize += ss;
-      addr += ss;
-    }
-
-    Serial.print(F("IAP DFU: Erasing "));
-    Serial.print(eraseSize / 1024);
-    Serial.print(F("KB at 0x"));
-    Serial.println(eraseAddr, HEX);
-
-    // Erase sector-by-sector, kicking the watchdog between each sector.
-    // A single flash.erase() of the whole application region is one long
-    // blocking call; on a brown-out-prone supply it can approach or exceed
-    // the ~30s watchdog window and reset the MCU with the app region already
-    // wiped (an unrecoverable brick for IAP). Per-sector erase keeps each
-    // blocking interval short and lets the watchdog be serviced in between.
-    flashResult = 0;
-    {
-      uint32_t eraseCursor = eraseAddr;
-      uint32_t eraseEnd = eraseAddr + eraseSize;
-      while (eraseCursor < eraseEnd) {
-        if (kickWatchdog) kickWatchdog();
-        uint32_t ss = flash.get_sector_size(eraseCursor);
-        flashResult = flash.erase(eraseCursor, ss);
-        if (flashResult != 0) {
-          Serial.print(F("IAP DFU: Flash erase failed at 0x"));
-          Serial.print(eraseCursor, HEX);
-          Serial.print(F(": "));
-          Serial.println(flashResult);
-          break;
-        }
-        eraseCursor += ss;
-      }
-    }
-    if (flashResult != 0) {
-      flash.deinit();
-      goto iap_restore_hub;
-    }
-    if (kickWatchdog) kickWatchdog();
-
-    Serial.println(F("IAP DFU: Flash erased, reading firmware chunks..."));
-
-    // --- Step 4: Read firmware chunks via dfu.get and program flash ---
-    // Buffer must be page-aligned in size for FlashIAP.program()
-    const uint32_t chunkSize = DFU_IAP_CHUNK_SIZE;
-    // Page-align the program buffer size
-    uint32_t alignedBufSize = ((chunkSize + pageSize - 1) / pageSize) * pageSize;
-    uint8_t *progBuf = (uint8_t *)malloc(alignedBufSize);
-
-    if (!progBuf) {
-      Serial.println(F("IAP DFU: Failed to allocate program buffer"));
-      free(progBuf);
-      flash.deinit();
-      goto iap_restore_hub;
-    }
-
-    uint32_t offset = 0;
-    uint32_t lastProgressPct = 0;
-    uint32_t downloadCrc = 0xFFFFFFFF;  // Running CRC over downloaded bytes
-
-    while (offset < firmwareLength) {
-      if (kickWatchdog) kickWatchdog();
-
-      uint32_t remaining = firmwareLength - offset;
-      uint32_t thisChunk = (remaining < chunkSize) ? remaining : chunkSize;
-
-      // Retry loop for this chunk
-      bool chunkOk = false;
-      for (uint8_t retry = 0; retry < DFU_IAP_CHUNK_RETRIES; retry++) {
-        J *req = notecard.newRequest("dfu.get");
-        if (!req) {
-          delay(500);
-          if (kickWatchdog) kickWatchdog();
-          continue;
-        }
-        JAddNumberToObject(req, "length", (int)thisChunk);
-        if (offset > 0) {
-          JAddNumberToObject(req, "offset", (int)offset);
-        }
-
-        if (kickWatchdog) kickWatchdog();
-        J *rsp = notecard.requestAndResponse(req);
-        if (kickWatchdog) kickWatchdog();
-        if (!rsp) {
-          Serial.print(F("IAP DFU: dfu.get no response at offset "));
-          Serial.println(offset);
-          delay(500);
-          if (kickWatchdog) kickWatchdog();
-          continue;
-        }
-
-        const char *err = JGetString(rsp, "err");
-        if (err && err[0] != '\0') {
-          Serial.print(F("IAP DFU: dfu.get error: "));
-          Serial.println(err);
-          notecard.deleteResponse(rsp);
-          delay(500);
-          if (kickWatchdog) kickWatchdog();
-          continue;
-        }
-
-        const char *payload = JGetString(rsp, "payload");
-        if (!payload || payload[0] == '\0') {
-          Serial.println(F("IAP DFU: Empty payload"));
-          notecard.deleteResponse(rsp);
-          delay(500);
-          if (kickWatchdog) kickWatchdog();
-          continue;
-        }
-
-        // Decode base64 payload
-        memset(progBuf, flash.get_erase_value(), alignedBufSize);
-        int decoded = tankalarm_b64decode(progBuf, payload, alignedBufSize);
-        notecard.deleteResponse(rsp);
-
-        if (decoded <= 0) {
-          Serial.println(F("IAP DFU: Base64 decode failed"));
-          delay(500);
-          if (kickWatchdog) kickWatchdog();
-          continue;
-        }
-
-        // Bounds check: decoded bytes must not exceed requested chunk or remaining firmware
-        if ((uint32_t)decoded > thisChunk || (uint32_t)decoded > remaining) {
-          Serial.print(F("IAP DFU: Decoded size "));
-          Serial.print(decoded);
-          Serial.print(F(" exceeds expected "));
-          Serial.print(thisChunk);
-          Serial.println(F(" — aborting"));
-          free(progBuf);
-          flash.deinit();
-          goto iap_restore_hub;
-        }
-
-        // Accumulate CRC over raw decoded bytes (not page-alignment padding)
-        downloadCrc = tankalarm_crc32(progBuf, (size_t)decoded, downloadCrc);
-
-        // Program flash — size must be page-aligned
-        uint32_t programSize = ((uint32_t)decoded + pageSize - 1) / pageSize * pageSize;
-        flashResult = flash.program(progBuf, appStart + offset, programSize);
-        if (flashResult != 0) {
-          Serial.print(F("IAP DFU: Flash program failed at 0x"));
-          Serial.print(appStart + offset, HEX);
-          Serial.print(F(": "));
-          Serial.println(flashResult);
-          // Flash programming failure is fatal — do NOT continue
-          free(progBuf);
-          flash.deinit();
-          goto iap_restore_hub;
-        }
-
-        offset += (uint32_t)decoded;
-        chunkOk = true;
-        break;
-      }
-
-      if (!chunkOk) {
-        Serial.print(F("IAP DFU: Failed to read chunk at offset "));
-        Serial.print(offset);
-        Serial.println(F(" after retries"));
-        free(progBuf);
-        flash.deinit();
-        goto iap_restore_hub;
-      }
-
-      // Progress reporting (every 10%)
-      uint32_t pct = (offset * 100) / firmwareLength;
-      if (pct >= lastProgressPct + 10) {
-        lastProgressPct = pct;
-        Serial.print(F("IAP DFU: "));
-        Serial.print(pct);
-        Serial.print(F("% ("));
-        Serial.print(offset);
-        Serial.print(F("/"));
-        Serial.print(firmwareLength);
-        Serial.println(F(")"));
-      }
-    }
-
-    free(progBuf);
-
-    // Finalize download CRC
-    downloadCrc ^= 0xFFFFFFFF;
-
-    Serial.println(F("IAP DFU: Firmware written to flash, verifying CRC..."));
-
-    // --- Step 4b: Read-back CRC verification ---
-    // Re-use a small read buffer to compute CRC over the written flash region.
-    // Reading directly from flash memory-mapped address (appStart) is safe on STM32.
-    {
-      const uint8_t *flashPtr = (const uint8_t *)appStart;
-      uint32_t readbackCrc = 0xFFFFFFFF;
-      const uint32_t readChunk = 4096;
-      uint32_t remaining = firmwareLength;
-      uint32_t pos = 0;
-
-      while (remaining > 0) {
-        if (kickWatchdog) kickWatchdog();
-        uint32_t toRead = (remaining < readChunk) ? remaining : readChunk;
-        readbackCrc = tankalarm_crc32(flashPtr + pos, toRead, readbackCrc);
-        pos += toRead;
-        remaining -= toRead;
-      }
-      readbackCrc ^= 0xFFFFFFFF;
-
-      Serial.print(F("IAP DFU: Download CRC=0x"));
-      Serial.print(downloadCrc, HEX);
-      Serial.print(F("  Flash CRC=0x"));
-      Serial.println(readbackCrc, HEX);
-
-      if (downloadCrc != readbackCrc) {
-        Serial.println(F("IAP DFU: *** CRC MISMATCH — firmware corrupted during flash write ***"));
-        Serial.println(F("IAP DFU: Aborting update, device will NOT reboot"));
-        flash.deinit();
-        goto iap_restore_hub;
-      }
-
-      Serial.println(F("IAP DFU: CRC verified OK"));
-    }
-
-    flash.deinit();
-  }
-
-  // --- Step 5: Clear DFU state and report success ---
-  {
-    J *req = notecard.newRequest("dfu.status");
-    if (req) {
-      JAddBoolToObject(req, "stop", true);
-      JAddStringToObject(req, "status", "firmware update successful");
-      JAddStringToObject(req, "name", "user");
-      J *rsp = notecard.requestAndResponse(req);
-      if (rsp) notecard.deleteResponse(rsp);
-    }
-  }
-
-  // --- Step 6: Restore hub mode ---
-  {
-    J *req = notecard.newRequest("hub.set");
-    if (req) {
-      JAddStringToObject(req, "mode", hubMode);
-      J *rsp = notecard.requestAndResponse(req);
-      if (rsp) notecard.deleteResponse(rsp);
-    }
-  }
-
-  Serial.println(F("========================================"));
-  Serial.println(F("IAP DFU: UPDATE COMPLETE — REBOOTING"));
-  Serial.println(F("========================================"));
-  Serial.flush();
-  delay(500);
-
-  NVIC_SystemReset();
-  // Never reaches here
-  return true;
-
-iap_restore_hub:
-  // Failure path: restore hub mode so device continues normal operation
-  Serial.println(F("IAP DFU: FAILED — restoring normal operation"));
-  {
-    // Report failure to Notehub
-    J *req = notecard.newRequest("dfu.status");
-    if (req) {
-      JAddBoolToObject(req, "stop", true);
-      JAddStringToObject(req, "status", "firmware update failed");
-      JAddStringToObject(req, "name", "user");
-      J *rsp = notecard.requestAndResponse(req);
-      if (rsp) notecard.deleteResponse(rsp);
-    }
-  }
-  {
-    J *req = notecard.newRequest("hub.set");
-    if (req) {
-      JAddStringToObject(req, "mode", hubMode);
-      J *rsp = notecard.requestAndResponse(req);
-      if (rsp) notecard.deleteResponse(rsp);
-    }
-  }
-  return false;
-}
-
-#if defined(TANKALARM_DFU_MCUBOOT)
-#include <MCUboot.h>
-#include "bootutil/bootutil_public.h"  // boot_set_pending() - call directly to observe the trailer-write return code
-#include "MBRBlockDevice.h"
-#include "FATFileSystem.h"
-#include "TankAlarm_MCUbootConfig.h"
 
 // ----------------------------------------------------------------------------
 // Shared OTA filesystem access  (use the MCUboot core's own "fs" mount)
@@ -1023,6 +604,25 @@ static inline void tankalarm_markOtaReported(const char *targetV, const char *st
   tankalarm_otaFsUnmount();
 }
 
+// Does the file begin with `length` bytes of this CRC-32? False also when it cannot be read.
+static bool tankalarm_otaFileHasCrc(const char *path, uint32_t length, uint32_t crc,
+                                    void (*kickWatchdog)()) {
+  FILE *fp = fopen(path, "rb");
+  if (!fp) return false;
+  uint8_t part[256];
+  uint32_t actual = 0xFFFFFFFF;
+  uint32_t left = length;
+  while (left > 0) {
+    if (kickWatchdog) kickWatchdog();
+    const size_t want = (left < sizeof(part)) ? left : sizeof(part);
+    if (fread(part, 1, want, fp) != want) break;
+    actual = tankalarm_crc32(part, want, actual);
+    left -= want;
+  }
+  fclose(fp);
+  return left == 0 && (actual ^ 0xFFFFFFFF) == crc;
+}
+
 static bool tankalarm_performMcubootUpdate(
     Notecard &notecard,
     const TankAlarmDfuStatus &dfu,   // length + crc32 + name/source for H2
@@ -1260,9 +860,14 @@ static bool tankalarm_performMcubootUpdate(
     }
 
     free(progBuf);
-    fflush(fp);
-    fclose(fp);
+    // What the last writes left in memory goes out now, and fails now.
+    const bool flushed = (fflush(fp) == 0);
+    const bool closed = (fclose(fp) == 0);
     fp = nullptr;
+    if (!flushed || !closed) {
+      Serial.println(F("MCUboot DFU: ERROR - the last writes to /fs/update.bin failed. Fail-closed."));
+      goto mcuboot_restore_hub;
+    }
     downloadCrc ^= 0xFFFFFFFF;
     
     // --- Step 4c: Verify integrity with CRC32 ---
@@ -1273,11 +878,20 @@ static bool tankalarm_performMcubootUpdate(
       Serial.println(dfu.firmwareCrc32, HEX);
       goto mcuboot_restore_hub;
     }
+
+    // --- Step 4d: Read the image back from the flash ---
+    // The bootloader refuses an image that is damaged and starts the old firmware again.
+    // tankalarm_resolvePendingOta() then takes this version for one that does not run, and it is
+    // refused from there on. Found here, the update has only failed and can be sent again.
+    if (!tankalarm_otaFileHasCrc("/fs/update.bin", firmwareLength, downloadCrc, kickWatchdog)) {
+      Serial.println(F("MCUboot DFU: ERROR - /fs/update.bin does not hold what was downloaded. Fail-closed."));
+      goto mcuboot_restore_hub;
+    }
     
-    Serial.println(F("MCUboot DFU: Firmware written, padded and verified."));
+    Serial.println(F("MCUboot DFU: Firmware written, padded, and read back right."));
   }
 
-  // --- Step 4d: Persistent Trial state file pending_ota.json ---
+  // --- Step 4e: Persistent Trial state file pending_ota.json ---
   {
     FILE *f_pending = fopen("/fs/pending_ota.json", "w");
     if (f_pending) {
@@ -1390,8 +1004,6 @@ static inline void tankalarm_markFirmwareHealthy() {
     Serial.println(F("MCUboot: firmware confirmed healthy."));
   }
 }
-#endif // TANKALARM_DFU_MCUBOOT
-
-#endif // ARDUINO_OPTA || ARDUINO_ARCH_MBED
+#endif // TANKALARM_DFU_MCUBOOT on the Opta
 
 #endif // TANKALARM_DFU_H

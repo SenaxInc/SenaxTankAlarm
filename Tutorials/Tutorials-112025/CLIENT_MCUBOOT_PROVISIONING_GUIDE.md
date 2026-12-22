@@ -195,9 +195,9 @@ From a terminal in the repository root, compile with the `security=sien` FQBN. T
 
 Validate staging, swap, and rollback on the bench before shipping the unit:
 
-1. **Staging verification** — Upload a Client `.slot.bin` with a **higher** version than the running one to Notehub and apply it to the bench device ([how](FIRMWARE_UPDATE_GUIDE.md#part-1-update-a-client-over-the-air)). The device should download it, stage it cleanly, and print `MCUboot DFU: Written pending_ota.json for trial boot.`
+1. **Staging verification** — Upload a Client `.slot.bin` with a **higher** version than the running one to Notehub and apply it to the bench device ([how](FIRMWARE_UPDATE_GUIDE.md#part-1-update-a-client-over-the-air)). The device should download it, read its copy back (`MCUboot DFU: Firmware written, padded, and read back right.`) and print `MCUboot DFU: Written pending_ota.json for trial boot.`
 2. **A/B swap & rollback** — Let it auto-restart; the bootloader should mount and confirm the new image without watchdog timeouts.
-3. **Corrupted image rejection** — Stage a corrupted binary; staging must detect the CRC32 mismatch and return to normal operation without rebooting.
+3. **Corrupted image rejection** — Change one byte in the middle of a `.slot.bin`, upload it under a higher version of its own and apply it. Notehub works out its checksum from the file as you uploaded it, so the Client takes the file and restarts. The bootloader must refuse it and start the old firmware again, which then logs `ROLLBACK DETECTED!`.
 4. **Role-mismatch rejection** — Stage a Server `.slot.bin` to the Client; it must abort with:
    ```text
    MCUboot DFU: ERROR - firmware source does not match device role: Client
