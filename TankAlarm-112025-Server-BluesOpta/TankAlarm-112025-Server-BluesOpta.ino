@@ -675,7 +675,7 @@ struct ClientMetadata {
   char lastSystemAlarmType[16];  // "solar", "battery", "power", "battery_failure", "solar_sunset", "i2c-error-rate", or ""
   double lastSystemAlarmEpoch;   // When the last system alarm was received
   double lastSystemSmsEpoch;     // When the last system-alarm text and email went out (per-client limit),
-                                 // but for the solar charger's alarms (charger::wantsText()) and the solar
+                                 // but for the solar charger's alarms (noteChargerAlarm()) and the solar
                                  // panel's, which have rules of their own (handleAlarm()). The panel's:
   double lastPanelSmsEpoch;      // when its last text and email went out,
   bool lastPanelSmsDark;         // whether that one was "panel_dark",
@@ -742,9 +742,10 @@ struct ClientMetadata {
   double solarTelemetryEpoch;  // When the above were last updated from telemetry
 
   // The client's solar charger (TankAlarm_ChargerWatch.h): what its alarms and its last daily report
-  // said of LOAD's cut-off, the charger's faults, the panel's best sweep and the temperatures, and
-  // which of its alarms had a text. RAM-only; not persisted: after a restart the client's next daily
-  // report or alarm brings it again.
+  // said of LOAD's cut-off, the charger's faults, the panel's best sweep and the temperatures, which
+  // of its alarms had a text, and what is still to go out. RAM-only; not persisted: after a restart
+  // the client's next daily report or alarm brings the readings again, and a text or an email that
+  // was still to go out is lost.
   charger::Record solarCharger;
   // The charger's totals of amp hours in the last report that had them, in 0.1 Ah, and that report's
   // time in UTC seconds (0: none yet). Saved, so that a restart does not cost the next report its
@@ -2010,6 +2011,11 @@ static unsigned long gPanelAlertRefusedMillis = 0;
 // the first client, or with one that the table takes in at its end before then.
 static uint8_t gPanelAlertFirst = 0;
 static uint8_t gPanelAlertFirstKind = 0;
+// A text or an email of a solar charger's alarm that was not sent (tellChargerAlarm()) is tried again
+// from loop(), no sooner than this long after the last one that was not: retryOwedChargerAlarms().
+#define CHARGER_ALARM_RETRY_MS 300000UL
+static unsigned long gChargerAlarmRefusedMillis = 0;
+static uint16_t gChargerAlarmFirst = 0;  // the turn that the next pass begins with
 
 // POSIX file helpers - use tankalarm_ prefixed versions from shared library
 // Keep posix_write_file and posix_read_file locally as they have custom implementations
@@ -3610,7 +3616,8 @@ static ClientSerialBuffer *findOrCreateClientSerialBuffer(const char *clientUid)
 static void addClientSerialLog(const char *clientUid, const char *message, double timestamp, const char *level = "info", const char *source = "client");
 static SerialRequestResult requestClientSerialLogs(const char *clientUid, String &errorMessage);
 static SensorRecord *upsertSensorRecord(const char *clientUid, uint8_t sensorIndex);
-static uint8_t sendSmsAlert(const char *message, const char *alarmId = nullptr, const char *listKey = "smsAlertRecipients");
+static uint8_t sendSmsAlert(const char *message, const char *alarmId = nullptr, const char *listKey = "smsAlertRecipients",
+                            bool *failed = nullptr);
 static uint8_t sendServerSmsAlert(const char *message);
 static uint8_t sendEmailAlert(const char *subject, const char *message, const char *alarmId = nullptr,
                               bool *failed = nullptr, const char *messageId = nullptr);
@@ -3664,6 +3671,9 @@ static void holdPanelArrival(const panelday::Arrival &arrival);
 static PanelClient *takePanelArrival(const panelday::Arrival &arrival);
 static uint8_t sendOwedPanelAlerts(PanelClient &client, uint8_t fromKind, uint8_t toKind, uint8_t *refused);
 static void retryOwedPanelAlerts();
+static bool noteChargerAlarm(ClientMetadata &meta, JsonDocument &doc, double epoch);
+static bool tellChargerAlarm(ClientMetadata &meta, const char *site, charger::Owed alarm);
+static void retryOwedChargerAlarms();
 static void unlinkPanelClient(uint8_t at);
 static void foldPanelEstimates(PanelClient &held);
 static bool notePanelEstimateInputs(PanelClient &held);
@@ -5977,6 +5987,8 @@ void loop() {
   // The panel alert emails that a daily report just made due (notePanelDay()), those that were
   // not sent, and those that days which waited owe
   retryOwedPanelAlerts();
+  // And the solar charger alarms' texts and emails that were not sent
+  retryOwedChargerAlarms();
 
   // The panel estimates: their file when it could not be read whole when the panel days were
   // taken up, the settings of the estimates not read since the start or a restore (and then the
@@ -15693,6 +15705,109 @@ static void handleTelemetry(JsonDocument &doc, double epoch) {
   recordTelemetrySnapshot(clientUid, siteName, sensorIndex, recordHeight, newLevel, noteVin, telemetryEpoch);
 }
 
+// A client's solar alarm about its charger: its LOAD output, from which a TankAlarm may run, is close
+// to being switched off at a low battery, was, or is out of it again; or the charger has a fault.
+// False when the note is another alarm's. What it says is kept with the client, for the site page
+// (TankAlarm_ChargerWatch.h), also when the client asks for no text ("se").
+// The text and the email stand apart from the limit that the client's other system alarms share, as
+// the solar panel's do: the client tells each of these alarms once, and the warning that LOAD is about
+// to be switched off can be the last that a client running from it says. What is not told is one
+// that came late, after a newer note that says otherwise, and one that says what the last text said
+// within 12 hours of it, as a client that restarted would (charger::wantsText()).
+static bool noteChargerAlarm(ClientMetadata &meta, JsonDocument &doc, double epoch) {
+  charger::Owed alarm;
+  if (!charger::readAlert(doc.as<JsonObjectConst>(), &alarm.alert)) {
+    return false;
+  }
+  const double now = currentEpoch();
+  alarm.at = panelday::noteTime(doc["t"] | 0.0, epoch, now);
+  alarm.text = alarm.email = doc["se"] | false;
+  charger::noteAlert(alarm.alert, alarm.at, &meta.solarCharger);
+  if (!alarm.text) {
+    return true;
+  }
+  if (charger::wantsText(alarm.alert, alarm.at, (uint32_t)now, meta.solarCharger)) {
+    tellChargerAlarm(meta, doc["s"] | "", alarm);
+  } else {
+    Serial.println(F("Solar charger alarm text and email not sent: told lately, or a newer note came before it"));
+  }
+  return true;
+}
+
+// Sends of a solar charger's alarm the text and the email, or the one of the two that is still to go
+// out. What was not sent (the Notecard did not take it, or the contacts could not be read) is owed,
+// in the client's record: false then, and loop() tries it again. So is an alarm that comes while the
+// server's clock is not set. The email has the same message id at every try, for the reason that the
+// panel alerts' have (sendOwedPanelAlerts()).
+static bool tellChargerAlarm(ClientMetadata &meta, const char *site, charger::Owed alarm) {
+  charger::Owed &owed =
+      alarm.alert.event == charger::EVENT_FAULT ? meta.solarCharger.owedFault : meta.solarCharger.owedCut;
+  charger::takeOwedFaults(meta.solarCharger, &alarm);
+  const double now = currentEpoch();
+  if (now > 0.0) {
+    char message[160];
+    charger::describeAlert(alarm.alert, site[0] != '\0' ? site : meta.clientUid, message, sizeof(message));
+    uint8_t queued = 0;
+    if (alarm.text) {
+      queued += sendSmsAlert(message, nullptr, "smsAlertRecipients", &alarm.text);
+    }
+    if (alarm.email) {
+      char messageId[sizeof(gServerUid) + sizeof(meta.clientUid) + 32];
+      snprintf(messageId, sizeof(messageId), "%s-%s-%s-%u", gServerUid, charger::EVENT_NAMES[alarm.alert.event],
+               meta.clientUid, (unsigned)alarm.at);
+      queued += sendEmailAlert("TankAlarm Alert", message, nullptr, &alarm.email, alarm.at != 0 ? messageId : nullptr);
+    }
+    // The wait for the Notecard's answer can take most of the watchdog's time.
+    dfuKickWatchdog();
+    if (queued > 0) {
+      charger::noteTold(alarm.alert, (uint32_t)now, &meta.solarCharger);
+    }
+  }
+  const bool done = !alarm.text && !alarm.email;
+  if (done) {
+    alarm.alert.event = charger::EVENT_NONE;
+  } else {
+    gChargerAlarmRefusedMillis = millis();
+    Serial.print(F("Solar charger alarm of "));
+    Serial.print(meta.clientUid);
+    Serial.print(alarm.text && alarm.email ? F(": text and email") : alarm.text ? F(": text") : F(": email"));
+    Serial.print(F(" not sent, trying again in "));
+    Serial.print(CHARGER_ALARM_RETRY_MS / 60000UL);
+    Serial.println(F(" minutes"));
+  }
+  owed = alarm;
+  return done;
+}
+
+// From loop(): what is owed of the solar chargers' alarms, CHARGER_ALARM_RETRY_MS after the last one
+// that was not sent. One that a newer note contradicts by now is owed no more. A pass ends with one
+// that is not sent, as the next would most often fare no better, and the next pass begins with the
+// one after it. Not while the server is paused, its Notecard is known not to answer, or its clock is
+// not set.
+static void retryOwedChargerAlarms() {
+  if (gPaused || !gNotecardAvailable || currentEpoch() <= 0.0 ||
+      (millis() - gChargerAlarmRefusedMillis) < CHARGER_ALARM_RETRY_MS) {
+    return;
+  }
+  // Two turns for each client: its alarm of LOAD's, and the one of its charger's faults.
+  const uint16_t turns = (uint16_t)(2U * gClientMetadataCount);
+  const uint16_t first = gChargerAlarmFirst;
+  for (uint16_t n = 0; n < turns; ++n) {
+    const uint16_t turn = (uint16_t)((first + n) % turns);
+    ClientMetadata &meta = gClientMetadata[turn / 2U];
+    charger::Owed &owed = turn % 2U == 0 ? meta.solarCharger.owedCut : meta.solarCharger.owedFault;
+    if (owed.alert.event == charger::EVENT_NONE) {
+      continue;
+    }
+    if (charger::overruled(owed.alert, owed.at, meta.solarCharger)) {
+      owed.alert.event = charger::EVENT_NONE;
+    } else if (!tellChargerAlarm(meta, panelSiteName(meta.clientUid), owed)) {
+      gChargerAlarmFirst = (uint16_t)(turn + 1U);
+      return;
+    }
+  }
+}
+
 static void handleAlarm(JsonDocument &doc, double epoch) {
   const char *clientUid = doc["c"] | "";
   const char *type = doc["y"] | "";
@@ -15733,22 +15848,15 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
     panelday::Alert panelAlert;
     const bool isPanelAlarm =
         strcmp(type, "solar") == 0 && notePanelAlarm(clientUid, doc, epoch, &panelAlert);
-    // The solar charger's own alarms: its LOAD output, from which a TankAlarm may run, is close to
-    // being switched off at a low battery, was, or is out of it again; or the charger has a fault.
-    // What they say is kept with the client, for the site page (TankAlarm_ChargerWatch.h).
-    charger::Alert chargerAlert;
-    const bool isChargerAlarm = !isPanelAlarm && strcmp(type, "solar") == 0 &&
-                                charger::readAlert(doc.as<JsonObjectConst>(), &chargerAlert);
-    const uint32_t chargerAlarmAt =
-        isChargerAlarm ? panelday::noteTime(doc["t"] | 0.0, epoch, currentEpoch()) : 0;
-    if (isChargerAlarm && meta) {
-      charger::noteAlert(chargerAlert, chargerAlarmAt, &meta->solarCharger);
-    }
     Serial.print(F("System alarm from "));
     Serial.print(clientUid);
     Serial.print(F(": "));
     Serial.println(type);
     addServerSerialLog("System alarm received", "warn", "alarm");
+    // The solar charger's own alarms, with rules of their own for the text and the email
+    if (meta && !isPanelAlarm && strcmp(type, "solar") == 0 && noteChargerAlarm(*meta, doc, epoch)) {
+      return;
+    }
     // SMS for system alarms if client flagged as critical (se=true)
     // BugFix v1.6.2 (I-14): Rate-limit system alarm SMS — they previously bypassed
     // the per-sensor rate limiter, allowing SMS floods from rapid power transitions.
@@ -15776,11 +15884,6 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
     // client's panel, which the file of panel days keeps, so it holds over a restart; while the
     // file is still to be taken up, by the lines read so far and what arrived since the start. As
     // for the other system alarms, nothing is told while the server's clock is not set.
-    // The solar charger's alarms stand apart from the shared limit too, for the same reason: the
-    // client tells each of them once, and the warning that LOAD is about to be switched off can be
-    // the last that a client running from it says. What is not told is one that came late, after a
-    // newer note that says otherwise, and one that says what the last text said within 12 hours of
-    // it, as a client that restarted would (charger::wantsText()).
     bool smsRequested = doc["se"] | false;
     bool panelNotNewer = false;
     bool panelOverruled = false;
@@ -15806,18 +15909,10 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
       if (isPanelAlarm && meta) {
         lastSms = (meta->lastPanelSmsDark == panelAlert.dark) ? meta->lastPanelSmsEpoch : 0.0;
       }
-      bool chargerNotTold = false;
-      if (isChargerAlarm) {
-        lastSms = 0.0;
-        chargerNotTold = meta && smsNow > 0.0 &&
-                         !charger::wantsText(chargerAlert, chargerAlarmAt, (uint32_t)smsNow, &meta->solarCharger);
-      }
       if (panelNotNewer) {
         Serial.println(F("Solar panel alarm text and email not sent: no newer than one before it"));
       } else if (panelOverruled) {
         Serial.println(F("Solar panel alarm text and email not sent: the client said otherwise since"));
-      } else if (chargerNotTold) {
-        Serial.println(F("Solar charger alarm text and email not sent: told lately, or the client said otherwise since"));
       } else if (smsNow - lastSms >= MIN_SMS_ALERT_INTERVAL_SECONDS) {
         const char *siteName = doc["s"] | "";
         char message[160];
@@ -15833,10 +15928,6 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
           // (panelday::readingsToTell()).
           panelday::describeAlert(panelAlert, siteName[0] != '\0' ? siteName : clientUid, doc["bv"] | 0.0f,
                                   doc["av"] | (float)NAN, message, sizeof(message));
-          written = (int)strlen(message);
-        } else if (isChargerAlarm) {
-          // In words too; it always fits.
-          charger::describeAlert(chargerAlert, siteName[0] != '\0' ? siteName : clientUid, message, sizeof(message));
           written = (int)strlen(message);
         } else if (strcmp(type, "solar") == 0) {
           const char *alert = doc["alert"] | "unknown";
@@ -15867,7 +15958,7 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
           if (isPanelAlarm) {
             meta->lastPanelSmsEpoch = smsNow;
             meta->lastPanelSmsDark = panelAlert.dark;
-          } else if (!isChargerAlarm) {
+          } else {
             meta->lastSystemSmsEpoch = smsNow;
           }
           gClientMetadataDirty = true;
@@ -19203,13 +19294,21 @@ static uint8_t sendServerSmsAlert(const char *message) {
   return sendSmsAlert(message, nullptr);
 }
 
-static uint8_t sendSmsAlert(const char *message, const char *alarmId, const char *listKey) {
+// Returns how many recipients the text was queued for. `failed`, when given, tells the two kinds of 0
+// apart, as sendEmailAlert() does: true when the Notecard took it for none of them, or when nobody was
+// found and the contacts could not be read or do not parse (worth another try later); false when
+// there is nobody to send it to.
+static uint8_t sendSmsAlert(const char *message, const char *alarmId, const char *listKey, bool *failed) {
+  if (failed) {
+    *failed = false;
+  }
   if (!message || message[0] == '\0') {
     return 0;
   }
 
   JsonDocument contactsDoc;
-  bool loaded = loadContactsConfig(contactsDoc);
+  const TankAlarmStored contactsFound = readContactsConfig(contactsDoc);
+  const bool loaded = (contactsFound == TANKALARM_STORED_READ);
 
   // Resolve recipient phone numbers (contacts first; legacy fallback below). Pointers
   // reference contactsDoc/gConfig storage, both alive for the whole function.
@@ -19278,6 +19377,9 @@ static uint8_t sendSmsAlert(const char *message, const char *alarmId, const char
   }
 
   if (numberCount == 0) {
+    if (failed) {
+      *failed = (contactsFound == TANKALARM_STORED_UNREAD || contactsFound == TANKALARM_STORED_DAMAGED);
+    }
     return 0;  // nothing configured (or all recipients filtered out)
   }
 
@@ -19349,6 +19451,9 @@ static uint8_t sendSmsAlert(const char *message, const char *alarmId, const char
     Serial.print(queued);
     Serial.print(F(" recipient(s): "));
     Serial.println(message);
+  }
+  if (failed) {
+    *failed = (queued == 0);
   }
   return queued;
 }

@@ -65,6 +65,13 @@ inline bool batteryIsLeadAcid(BatteryType t) {
 }
 
 /**
+ * Returns true if the battery type is a lithium pack that a solar charger charges.
+ */
+inline bool batteryIsLithium(BatteryType t) {
+  return t == BATTERY_TYPE_LIFEPO4 || t == BATTERY_TYPE_LI_ION;
+}
+
+/**
  * Returns true if the battery type supports equalization charging.
  * Only flooded lead-acid benefits from periodic equalization.
  */

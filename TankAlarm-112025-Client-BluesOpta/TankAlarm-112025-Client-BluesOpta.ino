@@ -1222,6 +1222,11 @@ static unsigned long gNoteFlushRetryMs = NOTE_FLUSH_RETRY_START_MS;
 static bool gNoteFlushRetryMovedByNote = false;
 static bool gNoteFlushRetrySoonPaused = true;
 #endif
+// Whether the note buffer is known to end with a whole line: a note was added since the start, and
+// nothing went wrong or rewrote the buffer since. Where it is not known, a write that failed may
+// have left the first part of a line at its end, and a note written right behind that would be lost
+// with it: the note then begins on a new line (bufferNoteForRetry()). A flush passes over empty lines.
+static bool gNoteBufferEndsWhole = false;
 static uint8_t gNotecardFailureCount = 0;
 static bool gNotecardAvailable = true;
 #define NOTECARD_RETRY_INTERVAL 60000UL  // Retry after 60 seconds
@@ -1807,6 +1812,7 @@ static void updatePowerState();
 static void sendPowerStateChange(PowerState oldState, PowerState newState, float voltage);
 static const char* getPowerStateDescription(PowerState state);
 static unsigned long getPowerStateSleepMs(PowerState state);
+static unsigned long loopSleepMs();
 static int notecardInboundMinutes(PowerState state);
 static int notecardOutboundMinutes(PowerState state);
 static void followPowerStateWithNotecard(unsigned long now);
@@ -2902,8 +2908,7 @@ void loop() {
   // Higher states = longer sleep = lower power draw.
   // For sleep durations longer than the watchdog timeout, we sleep in chunks
   // and kick the watchdog between each chunk to prevent a hardware reset.
-  unsigned long sleepMs = getPowerStateSleepMs(gPowerState);
-  safeSleep(sleepMs);
+  safeSleep(loopSleepMs());
 }
 
 // Helper: Get recommended pulse sampling parameters based on expected rate
@@ -8126,7 +8131,8 @@ static void noteChargerPoll() {
   if (gSolarManager.lastPollClean()) {
     const SolarData &data = gSolarManager.getData();
     const charger::Reads reads = gChargerRounds.next(gSolarManager);
-    gChargerWatch.add(data.batteryVoltage, data.loadCurrentRead ? data.loadCurrent : NAN, reads, (uint32_t)millis());
+    gChargerWatch.add(data.batteryVoltage, data.loadCurrentRead ? data.loadCurrent : NAN, reads,
+                      batteryIsLithium(gConfig.batteryMonitor.batteryType), (uint32_t)millis());
   } else {
     gChargerWatch.missed();
   }
@@ -9152,6 +9158,17 @@ static unsigned long getPowerStateSleepMs(PowerState state) {
   }
 }
 
+// The sleep at the end of a pass of loop(): the power state's, but no longer than
+// SOLAR_LATE_REPLY_MS while a poll of the solar charger is still without its answer. Its next try is
+// made after that time, and not only after the 5 minutes of CRITICAL_HIBERNATE: a battery that
+// recovers, or that is close to LOAD's cut-off, is seen by it.
+// (tests/host/charger_watch lifts this function from this file by name, and runs it, as it does
+// updatePowerState() below.)
+static unsigned long loopSleepMs() {
+  const unsigned long sleepMs = getPowerStateSleepMs(gPowerState);
+  return gSolarManager.pollUnderWay() && sleepMs > SOLAR_LATE_REPLY_MS ? SOLAR_LATE_REPLY_MS : sleepMs;
+}
+
 /**
  * Send a server notification when the power state changes.
  * Logs the transition so the server has a clear record of hibernation
@@ -9705,6 +9722,13 @@ static float getEffectiveBatteryVoltage() {
  * Called once per loop iteration, after battery/solar polling.
  */
 static void updatePowerState() {
+  // Passes are counted here, and stand for time: those in a row that ask for another state, and
+  // those in CRITICAL_HIBERNATE toward a failed battery. One that ends with a shorter sleep than the
+  // state's (loopSleepMs()) is not one of them. The pass that ends the charger's poll is.
+  if (loopSleepMs() < getPowerStateSleepMs(gPowerState)) {
+    return;
+  }
+
   float voltage = getEffectiveBatteryVoltage();
   
   // If no battery monitoring is active, stay in NORMAL
@@ -9930,6 +9954,7 @@ static void sendDailyReport() {
   size_t monitorCursor = 0;
   uint8_t part = 0;
   bool queuedAny = false;
+  bool firstPartSafe = false;    // the part with the solar block is with the Notecard, or buffered
   bool lastPartSynced = false;   // the last part that went out asked the Notecard for a sync
   uint8_t leftOutForMemory = 0;  // monitors that were left out for lack of memory
 
@@ -10082,7 +10107,10 @@ static void sendDailyReport() {
 
     doc["m"] = (monitorCursor < eligibleCount);  // more parts follow (its place taken above)
     bool syncNow = (monitorCursor >= eligibleCount);
-    publishNote(DAILY_FILE, doc, syncNow);
+    const bool safe = publishNote(DAILY_FILE, doc, syncNow);
+    if (part == 0) {
+      firstPartSafe = safe;
+    }
     queuedAny = true;
     lastPartSynced = syncNow;
     ++part;
@@ -10153,8 +10181,11 @@ static void sendDailyReport() {
   // after the report, as those before it can be of an older reading (startBatteryDay()).
   gSolarManager.resetDailyStats();
   startBatteryDay();
-  // ... and what the charger's other registers brought.
-  gChargerWatch.finishDay();
+  // ... and what the charger's other registers brought, unless the part that had it is lost: its
+  // faults, the panel's best sweep and the temperatures then go with the next report.
+  if (firstPartSafe) {
+    gChargerWatch.finishDay();
+  }
 }
 
 static bool appendDailyMonitor(JsonDocument &doc, JsonArray &array, uint8_t monitorIndex, size_t payloadLimit) {
@@ -10331,7 +10362,8 @@ static void trimTelemetryOutbox() {
 // True once the note is safe: the Notecard took it, or the note buffer in flash did, and
 // flushBufferedNotes() sends it later. False when it is lost: there was no memory for it, or
 // neither of the two took it. Most callers do not ask, as their next note says the same or more; an
-// alarm that is told only once does (sendChargerAlarm()).
+// alarm that is told only once does (sendChargerAlarm()), and the daily report, which ends the
+// charger's day (sendDailyReport()).
 // (tests/host/charger_watch lifts this function from this file by name, and runs it.)
 static bool publishNote(const char *fileName, JsonDocument &doc, bool syncNow) {
   // Build serialized payload once for both live send and buffering
@@ -10534,7 +10566,8 @@ static bool bufferNoteForRetry(const char *fileName, const char *payload, bool s
       Serial.println(F("Failed to open note buffer; dropping payload"));
       return false;
     }
-    const bool written = fprintf(file, "%s\t%c\t%s\n", fileName, syncNow ? '1' : '0', payload) >= 0;
+    const bool written = fprintf(file, "%s%s\t%c\t%s\n", gNoteBufferEndsWhole ? "" : "\n", fileName,
+                                 syncNow ? '1' : '0', payload) >= 0;
     const bool closed = fclose(file) == 0;
     const bool buffered = written && closed;
   #else
@@ -10542,6 +10575,9 @@ static bool bufferNoteForRetry(const char *fileName, const char *payload, bool s
     if (!file) {
       Serial.println(F("Failed to open note buffer; dropping payload"));
       return false;
+    }
+    if (!gNoteBufferEndsWhole) {
+      file.print('\n');
     }
     size_t written = file.print(fileName);
     written += file.print('\t');
@@ -10552,6 +10588,7 @@ static bool bufferNoteForRetry(const char *fileName, const char *payload, bool s
     const bool buffered = written > strlen(fileName) + 3 + strlen(payload);
   #endif
   Serial.println(buffered ? F("Note buffered for retry") : F("Note buffer failed to take the payload"));
+  gNoteBufferEndsWhole = buffered;
   pruneNoteBufferIfNeeded();
   return buffered;
 #else
@@ -10626,6 +10663,7 @@ static void flushBufferedNotes() {
       noteFlushNotMade();
       return;
     }
+    gNoteBufferEndsWhole = false;
     
     bool wroteFailures = false;
     bool sentNote = false;
@@ -10841,6 +10879,7 @@ static void flushBufferedNotes() {
       src.close();
       return;
     }
+    gNoteBufferEndsWhole = false;
 
     bool wroteFailures = false;
     uint8_t flushCount = 0;
@@ -11041,6 +11080,7 @@ static void pruneNoteBufferIfNeeded() {
       fclose(file);
       return;
     }
+    gNoteBufferEndsWhole = false;
 
     // Use buffered copy for better performance
     char copyBuffer[256];
@@ -11121,6 +11161,7 @@ static void pruneNoteBufferIfNeeded() {
       file.close();
       return;
     }
+    gNoteBufferEndsWhole = false;
 
     while (file.available()) {
       tmp.write(file.read());

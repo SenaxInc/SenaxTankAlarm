@@ -367,6 +367,9 @@ public:
   // goes on in a later call: every try waits until SOLAR_LATE_REPLY_MS have passed since the last
   // request without an answer. Until the poll is over, the data stay those of the one before.
   bool poll(unsigned long nowMillis);
+  // Whether one goes on: its next try is made by the first call after that time. (The client's
+  // loop() sleeps no longer than that then.)
+  bool pollUnderWay() const { return isEnabled() && _pollTries > 0; }
   
   // Data access
   const SolarData& getData() const { return _data; }

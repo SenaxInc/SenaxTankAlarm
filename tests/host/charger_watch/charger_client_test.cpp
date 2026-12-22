@@ -1,9 +1,10 @@
 // The client's own charger code on a simulated SunSaver MPPT: the Opta's side of
 // TankAlarm-112025-Common/src/TankAlarm_Solar.cpp, whole, with TankAlarm_ChargerWatch.h, and the
-// client sketch's noteChargerPoll(), sendChargerAlarm() and publishNote(), lifted out of the sketch
-// (../tools/lift_from_sketch.py). What is asked of the charger, and when; that nothing is written
-// to it; that a reply which comes late is never taken for another register's; and the alarm notes,
-// each kept until it is safe with the Notecard or in the note buffer.
+// client sketch's noteChargerPoll(), sendChargerAlarm() and publishNote(), and its loopSleepMs() and
+// updatePowerState(), lifted out of the sketch (../tools/lift_from_sketch.py). What is asked of the
+// charger, and when; that nothing is written to it; that a reply which comes late is never taken for
+// another register's; the alarm notes, each kept until it is safe with the Notecard or in the note
+// buffer; and that a poll goes on soon after a lost reply, however long the client sleeps.
 //
 //   make -C tests/host/charger_watch test ARDUINOJSON_DIR=/path/to/ArduinoJson/src    # v7.4.3
 
@@ -83,6 +84,7 @@ class Watchdog {
 #define TANKALARM_WATCHDOG_KICK(watchdog) (watchdog).kick()
 #include "TankAlarm_Solar.cpp"
 
+#include "TankAlarm_Battery.h"
 #include "TankAlarm_ChargerWatch.h"
 
 // ---------------------------------------------------------------------------------------------
@@ -98,9 +100,22 @@ static SolarManager gSolarManager;
 static charger::Rounds gChargerRounds;
 static charger::Watch gChargerWatch;
 static char gDeviceUID[48] = "dev:860000000000001";
+struct MonitorConfig {
+  char name[4], relayTargetClient[4];
+  uint8_t relayMask, relayMode;
+};
 struct {
   char siteName[32];
   SolarConfig solarCharger;
+  BatteryConfig batteryMonitor;
+  // For updatePowerState(): no thresholds of its own, and no monitor whose relays it would move.
+  float powerEcoEnterV, powerLowEnterV, powerCriticalEnterV, powerEcoExitV, powerLowExitV, powerCriticalExitV;
+  uint8_t monitorCount;
+  MonitorConfig monitors[1];
+  struct {
+    bool enabled, batteryFailureFallback;
+    uint8_t batteryFailureThreshold;
+  } solarOnlyConfig;
 } static gConfig;
 
 static double gClockAtStart = T0;  // 0: not set
@@ -204,6 +219,25 @@ static void dfuKickWatchdog() {
 }
 #define TANKALARM_WATCHDOG_AVAILABLE
 #define mbedWatchdog Watchdog::get_instance()
+
+// And what updatePowerState() uses of the sketch: PowerState as it is there, and stand-ins that
+// have nothing to do here, as no monitor is configured.
+enum PowerState : uint8_t { POWER_STATE_NORMAL = 0, POWER_STATE_ECO = 1, POWER_STATE_LOW_POWER = 2, POWER_STATE_CRITICAL_HIBERNATE = 3 };
+enum { MAX_RELAYS = 4, RELAY_MODE_MOMENTARY = 0, RELAY_SRC_ALARM = 1 };
+struct {
+  bool highAlarmLatched, lowAlarmLatched;
+} static gMonitorState[1];
+static void setRelayState(uint8_t, bool on) { CHECK(!on); }
+static bool isMonitorRelayActive(uint8_t) { return false; }
+static void triggerRemoteRelays(const char *, uint8_t, bool) {}
+static void activateRelayForMonitor(uint8_t, uint8_t, int, unsigned long) {}
+static void takeStoredSolarCounters() {}
+static void saveSolarStateToFlash() {}
+static uint32_t noteEpochMinute(double epoch) { return (uint32_t)epoch / 60 * 60; }
+static float getEffectiveBatteryVoltage() { return gSolarManager.isCommunicationOk() ? gSolarManager.getData().batteryVoltage : 0.0f; }
+static std::string gStates;  // that the client went into
+static void sendPowerStateChange(PowerState, PowerState to, float) { gStates += (char)('0' + to); }
+
 static bool gHeapIsEmpty = false;  // for publishNote()'s own buffer
 static void *hostMalloc(size_t size) { return gHeapIsEmpty ? nullptr : malloc(size); }
 
@@ -255,7 +289,9 @@ static void startClient(uint32_t timeoutMs = 1000) {
   gHeapIsEmpty = false;
   gClockAtStart = T0;
   heapLeft(-1);
+  gConfig = decltype(gConfig)();
   strcpy(gConfig.siteName, "Silas");
+  gConfig.batteryMonitor.batteryType = BATTERY_TYPE_AGM;
   gSolarManager = SolarManager();
   gSolarManager.resetModbusErrorStats();
   gChargerRounds = charger::Rounds();
@@ -321,6 +357,17 @@ static std::string block(bool linkUp = true) {
 
 static const char *const GROUPS[charger::Rounds::GROUPS] = {"12 1B 23 24", "2F 30 31 32", "28 29 2A 28",
                                                             "0D 0F 10",    "17 18 17",    "1F 20 1F"};
+// Those of the `round`-th round since the reader's start, from 0: the faults' and the temperatures'
+// groups begin with another register each time they come round.
+static std::string ofRound(int round) {
+  const int group = round % charger::Rounds::GROUPS, lap = round / charger::Rounds::GROUPS;
+  const std::string all = GROUPS[group];
+  if (group != 0 && group != 1 && group != 3) {
+    return all;
+  }
+  const size_t first = 3 * (size_t)(lap % (group == 3 ? 3 : 4));
+  return first == 0 ? all : all.substr(first) + " " + all.substr(0, first - 1);
+}
 static const std::string POLL = "08 09 0B 0C";
 // The setpoints' probe, while one of its registers is refused: at the reader's start, and then with
 // every eleventh poll.
@@ -343,7 +390,7 @@ static void testWhatIsAsked() {
   CHECK_TEXT(asked(), POLL + PROBE);
   for (int poll = 1; poll <= 6 * charger::Rounds::GROUPS; ++poll) {
     nextPoll();
-    CHECK_TEXT(asked(), POLL + (poll % PROBE_EVERY == 0 ? PROBE : "") + " 1A 1C " + GROUPS[(poll - 1) % charger::Rounds::GROUPS]);
+    CHECK_TEXT(asked(), POLL + (poll % PROBE_EVERY == 0 ? PROBE : "") + " 1A 1C " + ofRound(poll - 1));
     CHECK(gSolarManager.lastPollClean());
   }
   CHECK(gNotes.empty());
@@ -366,7 +413,7 @@ static void testWhatIsAsked() {
   CHECK_TEXT(asked(), POLL + " 33 35 36 1A 1C 2F 30 31 32");
   for (int poll = 0; poll < 3 * PROBE_EVERY; ++poll) {
     nextPoll();
-    CHECK_TEXT(asked(), POLL + " 1A 1C " + GROUPS[(poll + 2) % charger::Rounds::GROUPS]);
+    CHECK_TEXT(asked(), POLL + " 1A 1C " + ofRound(poll + 2));
   }
   // One that has setpoints there: read once. It is not asked again, also when the first try was for
   // nothing, nor is it while the polls fail.
@@ -603,7 +650,7 @@ static void testOnlyAfterACleanPoll() {
     CHECK(gSolarManager.getData().lastPollOk);
     // The next one, all answered: on with the group whose turn it was.
     nextPoll();
-    CHECK_TEXT(asked(), POLL + " 1A 1C " + GROUPS[(PROBE_EVERY - 1) % charger::Rounds::GROUPS]);
+    CHECK_TEXT(asked(), POLL + " 1A 1C " + ofRound(PROBE_EVERY - 1));
   }
 
   // A controller that never answers for one of the setpoints' registers: its other registers are
@@ -622,7 +669,7 @@ static void testOnlyAfterACleanPoll() {
         CHECK(requests.find(" 33") != std::string::npos && requests.find("1A") == std::string::npos);
         CHECK(!gSolarManager.lastPollClean());
       } else {
-        CHECK_TEXT(requests, POLL + " 1A 1C " + GROUPS[group++ % charger::Rounds::GROUPS]);
+        CHECK_TEXT(requests, POLL + " 1A 1C " + ofRound(group++));
       }
       CHECK(gSolarManager.getData().lastPollOk);
     }
@@ -683,23 +730,29 @@ static void testStopsAtAMiss() {
       CHECK_NUM(gSolarManager.getLastModbusFailAddress(), 0x35);
       CHECK(gSolarManager.getLastModbusResponseMs() < 100);
       nextPoll();
-      const size_t next = lost < firstExtra + 2 ? group : (group + 1) % charger::Rounds::GROUPS;
-      CHECK_TEXT(asked(), POLL + " 1A 1C " + GROUPS[next]);
+      CHECK_TEXT(asked(), POLL + " 1A 1C " + ofRound((int)group + (lost < firstExtra + 2 ? 0 : 1)));
     }
   }
 }
 
-// A register that this controller does not have costs its group, and no more.
+// A register that this controller does not have costs its own figure, and no more.
 static void testRefusals() {
   startClient();
   gWire.registers.erase(0x1B);
   gWire.registers.erase(0x1C);
   gWire.registers.erase(0x2A);
+  gWire.registers.erase(0x0F);
   beginCharger();
   nextPolls(6);
-  CHECK_TEXT(asked(), POLL + " 1A 1C 12 1B " + POLL + " 1A 1C 2F 30 31 32 " + POLL + " 1A 1C 28 29 2A " + POLL + " 1A 1C 0D 0F 10 " +
+  CHECK_TEXT(asked(), POLL + " 1A 1C 12 1B 23 24 " + POLL + " 1A 1C 2F 30 31 32 " + POLL + " 1A 1C 28 29 2A " + POLL + " 1A 1C 0D 0F 10 " +
                           POLL + " 1A 1C 17 18 17 " + POLL + " 1A 1C 1F 20 1F");
-  CHECK_TEXT(block(), "{\"chg\":{\"ls\":1,\"flt\":[0,64,128],\"fltp\":1,\"ai\":135732,\"ao\":82721,\"ta\":[19,19],\"th\":33,\"tb\":[17,17]}}");
+  CHECK_TEXT(block(), "{\"chg\":{\"ls\":1,\"flt\":[0,64,192],\"fltp\":1,\"ai\":135732,\"ao\":82721,\"th\":33,\"tb\":[17,17]}}");
+  // A fault is seen beside one: here an overload, of the controller's day alone.
+  gWire.registers.erase(0x31);
+  gWire.registers[0x30] = SS_LOAD_FAULT_OVERCURRENT;
+  nextPolls(6);
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK(gNotes[0].json.find("\"alert\":\"charger_fault\",\"flt\":[0,2,") != std::string::npos);
 }
 
 // The four texts of the library's that say that the controller refused; every other error is a
@@ -1062,6 +1115,50 @@ static void testAlarmNotes() {
   CHECK(gNotes[0].json.find("\"charger_fault\"") != std::string::npos);
 }
 
+// How close is close goes by the battery that the settings name, and by a cut-off that is of LOAD's
+// present current: 0.15 V above it is near for a lead-acid battery, and not for a lithium one.
+static void testAlarmByTheBattery() {
+  struct Case {
+    BatteryType type;
+    float above;  // of the cut-off
+    bool near;
+  };
+  for (const Case &c : {Case{BATTERY_TYPE_AGM, 0.15f, true}, Case{BATTERY_TYPE_NONE, 0.15f, true}, Case{BATTERY_TYPE_CUSTOM, 0.15f, true},
+                        Case{BATTERY_TYPE_LIFEPO4, 0.15f, false}, Case{BATTERY_TYPE_LI_ION, 0.15f, false},
+                        Case{BATTERY_TYPE_LIFEPO4, 0.05f, true}, Case{BATTERY_TYPE_AGM, 0.25f, false}}) {
+    startClient();
+    gConfig.batteryMonitor.batteryType = c.type;
+    gWire.registers[0x08] = (uint16_t)(3768 + rawVolts(c.above));
+    beginCharger();
+    nextPolls(5);
+    CHECK_NUM(gNotes.size(), c.near ? 1 : 0);
+  }
+  // The register of the cut-off falls silent, and a pump draws 3 A from LOAD: whether the battery is
+  // near it is not known then, and the controller's own warning, which counts, goes without it.
+  startClient();
+  beginCharger();
+  nextPoll();
+  gWire.silent.insert(0x1C);
+  gWire.registers[0x0C] = (uint16_t)(3.0f * SS_SCALE_DIVISOR / SS_SCALE_CURRENT_12V);
+  gWire.registers[0x08] = (uint16_t)(3768 + rawVolts(0.1f));
+  nextPolls(20);
+  CHECK(gNotes.empty());
+  CHECK(fabsf(gSolarManager.getData().loadCurrent - 3.0f) < 0.01f);
+  gWire.registers[0x1A] = LOAD_STATE_LVD_WARNING;
+  nextPoll();
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK(gNotes[0].json.find("\"load_cut_near\",\"bv\"") != std::string::npos);
+  // The pump off again, it is known.
+  startClient();
+  beginCharger();
+  nextPoll();
+  gWire.silent.insert(0x1C);
+  gWire.registers[0x08] = (uint16_t)(3768 + rawVolts(0.1f));
+  nextPolls(20);
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK(gNotes[0].json.find("\"load_cut_near\",\"lvd\":11.12,") != std::string::npos);
+}
+
 // publishNote() says whether the note is safe: with the Notecard, or else in the note buffer. For a
 // note that fits its own buffer, and for a longer one, which takes memory from the heap.
 static void testWhetherANoteIsSafe() {
@@ -1176,6 +1273,179 @@ static void testNoteWithoutMemory() {
 // The sketch's loop()
 // ---------------------------------------------------------------------------------------------
 
+// A whole pass of loop(), as far as the charger and the power state go: testLoop() holds this against
+// the sketch. Returns the sleep at its end.
+static uint32_t wholePass() {
+  loopPass(millis());
+  updatePowerState();
+  const uint32_t sleepMs = (uint32_t)loopSleepMs();
+  hostMillis += sleepMs;
+  return sleepMs;
+}
+static const uint32_t STATE_SLEEP_MS[] = {100, 5000, 30000, 300000};
+static const float STATE_VOLTS[] = {12.60f, 12.05f, 11.90f, 11.40f};  // at which the state stays as it is
+
+static void startInState(uint8_t state) {
+  startClient();
+  // Far from LOAD's cut-off at all of them: no alarm of it.
+  gWire.registers[0x1C] = rawVolts(10.8f);
+  gWire.registers[0x08] = rawVolts(STATE_VOLTS[state]);
+  gConfig.solarOnlyConfig.batteryFailureFallback = true;
+  gConfig.solarOnlyConfig.batteryFailureThreshold = 10;
+  gPowerState = (PowerState)state;
+  gPowerStateDebounce = gSolarOnlyBatFailCount = 0;
+  gSolarOnlyBatteryFailed = false;
+  gStates.clear();
+  beginCharger();
+}
+
+// The client sleeps for up to 5 minutes at the end of a pass, and the poll of the charger is made in
+// a pass. One whose try got no answer goes on SOLAR_LATE_REPLY_MS later all the same.
+static void testSleepWhileAPollGoesOn() {
+  for (uint8_t state = POWER_STATE_NORMAL; state <= POWER_STATE_CRITICAL_HIBERNATE; ++state) {
+    const uint32_t stateMs = STATE_SLEEP_MS[state];
+    CHECK_NUM(getPowerStateSleepMs((PowerState)state), stateMs);
+    for (int lost = 0; lost <= 3; ++lost) {
+      startInState(state);
+      // The passes before the poll that loses its first requests, each with the state's own sleep.
+      nextPolls(3);
+      asked();
+      for (int i = 0; i < lost; ++i) {
+        gWire.replyMsOf[(size_t)i] = SunSaverWire::NEVER;
+      }
+      while (gWire.requests.empty()) {
+        const uint32_t startMs = hostMillis;
+        const uint32_t sleepMs = wholePass();
+        CHECK_NUM(sleepMs, gWire.requests.empty() || lost == 0 ? stateMs : std::min(stateMs, (uint32_t)SOLAR_LATE_REPLY_MS));
+        CHECK(hostMillis - startMs >= sleepMs);
+      }
+      const uint32_t startMs = gWire.requests[0].atMs;
+      while (gSolarManager.pollUnderWay()) {
+        wholePass();
+      }
+      // "08", then "04:08" (which is lost, or refused) and "08" again.
+      CHECK_NUM(std::count_if(gWire.requests.begin(), gWire.requests.end(), [](const SunSaverWire::Request &r) { return r.address == 0x08; }),
+                lost == 0 ? 1 : 3);
+      CHECK(gSolarManager.lastPollClean() == (lost < 3));
+      // Three tries at the most, with one time-out and one wait after each, and what is read at last.
+      CHECK(gWire.requests.back().atMs - startMs < std::min(lost, 2) * (1000 + SOLAR_LATE_REPLY_MS + TICK_MS) + 1500);
+      asked();
+      CHECK_NUM(wholePass(), stateMs);
+      CHECK_NUM(gPowerState, state);
+      CHECK(gStates.empty() && gNotes.empty());
+    }
+  }
+
+  // With the charger switched off in the settings in the middle of a poll, nothing goes on.
+  startInState(POWER_STATE_CRITICAL_HIBERNATE);
+  gWire.replyMs = SunSaverWire::NEVER;
+  hostMillis += POLL_MS;
+  CHECK_NUM(wholePass(), SOLAR_LATE_REPLY_MS);
+  gConfig.solarCharger.enabled = false;
+  gSolarManager.setConfig(gConfig.solarCharger);
+  CHECK_NUM(loopSleepMs(), 300000);
+}
+
+// updatePowerState() counts passes, which stand for time. The short ones, while a poll goes on, are
+// not counted: by them a battery would be taken for failed in a part of the time.
+static void testShortPassesAreNotCounted() {
+  // The battery stays critical, and every poll loses its first try: ten passes of 5 minutes.
+  for (bool lossy : {false, true}) {
+    startInState(POWER_STATE_CRITICAL_HIBERNATE);
+    hostMillis += POLL_MS;
+    const uint32_t startMs = hostMillis;
+    int passes = 0, whole = 0;
+    while (gNotes.empty() && passes < 100) {
+      asked();
+      if (lossy && !gSolarManager.pollUnderWay()) {
+        gWire.replyMsOf[0] = SunSaverWire::NEVER;
+      }
+      const uint8_t before = gSolarOnlyBatFailCount;
+      const bool full = wholePass() == 300000;
+      CHECK_NUM(gSolarOnlyBatFailCount - before, full ? 1 : 0);
+      whole += full ? 1 : 0;
+      ++passes;
+    }
+    CHECK_NUM(whole, 10);
+    CHECK_NUM(passes, lossy ? 20 : 10);
+    CHECK(hostMillis - startMs >= 10 * 300000u && hostMillis - startMs < 10 * 310000u);
+    CHECK_NUM(gNotes.size(), 1);
+    CHECK(gNotes[0].json.find("\"y\":\"battery_failure\"") != std::string::npos);
+    CHECK(gNotes[0].json.find("\"failCount\":10,") != std::string::npos);
+  }
+
+  // It recovers: seen seconds after a poll's first try got no answer, and believed after three passes
+  // of the state's own length, as ever.
+  for (int lost = 0; lost < 3; ++lost) {
+    startInState(POWER_STATE_CRITICAL_HIBERNATE);
+    hostMillis += POLL_MS;
+    wholePass();
+    asked();
+    gWire.registers[0x08] = rawVolts(12.8f);
+    for (int i = 0; i < lost; ++i) {
+      gWire.replyMsOf[(size_t)i] = SunSaverWire::NEVER;
+    }
+    const uint32_t startMs = hostMillis;
+    while (gSolarManager.getData().batteryVoltage < 12.0f && hostMillis - startMs < 3000000) {
+      CHECK_NUM(gPowerStateDebounce, 0);
+      loopPass(millis());
+      if (gSolarManager.pollUnderWay()) {
+        updatePowerState();
+        hostMillis += (uint32_t)loopSleepMs();
+      }
+    }
+    CHECK(hostMillis - startMs < (uint32_t)lost * 7000 + 1000);
+    updatePowerState();
+    CHECK_NUM(gPowerStateDebounce, 1);
+    hostMillis += (uint32_t)loopSleepMs();
+    wholePass();
+    CHECK_NUM(gPowerStateDebounce, 2);
+    CHECK(gStates.empty());
+    wholePass();
+    CHECK_TEXT(gStates, "2");
+    CHECK_NUM(gPowerState, POWER_STATE_LOW_POWER);
+  }
+
+  // On a poor line, by chance: a pass is counted where it sleeps for the state's time, and only then.
+  uint32_t seed = 11;
+  const auto below = [&seed](uint32_t n) {
+    seed = seed * 1664525u + 1013904223u;
+    return (seed >> 8) % n;
+  };
+  unsigned long shorts = 0, fulls = 0;
+  for (int run = 0; run < 300; ++run) {
+    const uint8_t state = run % 2 == 0 ? POWER_STATE_CRITICAL_HIBERNATE : POWER_STATE_LOW_POWER;
+    startInState(state);
+    gConfig.solarOnlyConfig.batteryFailureThreshold = 255;
+    for (int pass = 0; pass < 200; ++pass) {
+      asked();
+      for (size_t i = 0; i < 12; ++i) {
+        if (below(12) == 0) {
+          gWire.replyMsOf[i] = SunSaverWire::NEVER;
+        }
+      }
+      const uint8_t before = gSolarOnlyBatFailCount;
+      const bool goesOn = gSolarManager.pollUnderWay();
+      const uint32_t sleepMs = wholePass();
+      if (!gSolarManager.isCommunicationOk()) {
+        break;  // five polls in a row failed: there is no voltage to go by any more
+      }
+      const bool full = sleepMs == STATE_SLEEP_MS[state];
+      CHECK(full || sleepMs == SOLAR_LATE_REPLY_MS);
+      CHECK(full == !gSolarManager.pollUnderWay());
+      CHECK(!goesOn || !gWire.requests.empty());  // a short sleep is long enough for the next try
+      CHECK_NUM((uint8_t)(gSolarOnlyBatFailCount - before), state == POWER_STATE_CRITICAL_HIBERNATE && full ? 1 : 0);
+      shorts += full ? 0 : 1;
+      fulls += full ? 1 : 0;
+    }
+    CHECK(!gSolarManager.isCommunicationOk() || gPowerState == state);
+  }
+  CHECK(shorts > 5000 && fulls > 20000);
+  if (shorts <= 5000 || fulls <= 20000) {
+    printf("sleeps: %lu short, %lu full\n", shorts, fulls);
+  }
+}
+
 // loop() calls noteChargerPoll() once, after every poll that is over, in any power state: in
 // the block of poll(), at its first level, ahead of the solar alarms that can hold the loop, and
 // before the panel's watch.
@@ -1202,6 +1472,15 @@ static void testLoop() {
     ++calls;
   }
   CHECK_NUM(calls, 3);  // its declaration, the call and itself
+
+  // And after it, whatever the poll brought, the power state; and it ends with the sleep.
+  const size_t loop = sketch.find("\nvoid loop() {\n"), end = sketch.find("\n}\n", loop);
+  CHECK(loop != std::string::npos && end != std::string::npos && loop < poll);
+  const size_t state = sketch.find("\n  updatePowerState();\n", loop);
+  CHECK(state != std::string::npos && state > at && state < end);
+  const std::string sleep = "\n  safeSleep(loopSleepMs());";
+  CHECK(sketch.compare(end - sleep.size(), sleep.size(), sleep) == 0);
+  CHECK(sketch.find("safeSleep(", loop) == end - sleep.size() + 3);
 }
 
 int main() {
@@ -1219,9 +1498,12 @@ int main() {
   testStartAfterAMiss();
   testWatchdogIsKicked();
   testAlarmNotes();
+  testAlarmByTheBattery();
   testWhetherANoteIsSafe();
   testAlarmUntilItIsSafe();
   testNoteWithoutMemory();
+  testSleepWhileAPollGoesOn();
+  testShortPassesAreNotCounted();
   testLoop();
   printf("charger_client: %lu checks, %lu failures\n", gChecks, gFailures);
   return gFailures == 0 ? 0 : 1;

@@ -26,6 +26,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <set>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -133,14 +134,22 @@ struct Note {
   double clock;  // where the clock stood as the note went out
 };
 static std::vector<Note> gNotes;
+// The parts of a report that neither the Notecard nor the note buffer takes, by their number.
+static std::set<int> gLostParts;
+static std::vector<std::string> gLostNotes;
 // As the sketch's publishNote() begins (daily_extract.py checks that it does): the schema and the
-// firmware version go into the note itself.
-static void publishNote(const char *fileName, JsonDocument &doc, bool syncNow) {
+// firmware version go into the note itself. It says whether the note is safe.
+static bool publishNote(const char *fileName, JsonDocument &doc, bool syncNow) {
   doc["_sv"] = NOTEFILE_SCHEMA_VERSION;
   doc["fv"] = FIRMWARE_VERSION;
   std::string json;
   serializeJson(doc, json);
+  if (gLostParts.count(doc["p"] | -1) != 0) {
+    gLostNotes.push_back(json);
+    return false;
+  }
   gNotes.push_back({fileName, json, syncNow, gNow});
+  return true;
 }
 // The Notecard, for the one request that sendDailyReport() makes of it itself: the sync of a
 // report whose last part did not ask for one. A request is noted when it is sent, with how many
@@ -403,6 +412,8 @@ static void start(uint8_t monitors, bool dailyOn) {
   gNow = 1796400030.5;
   gClockStep = 0.0;
   gNotes.clear();
+  gLostParts.clear();
+  gLostNotes.clear();
   gRequests.clear();
   gCardTrace.clear();
   gRequestMs = 0;
@@ -2694,9 +2705,10 @@ static const char *const kFullChargerDay =
 static void fullChargerDay() {
   charger::Reads r;
   memset(&r, 0, sizeof(r));
-  // The faults that are on, without those kept for the day (hasDay): the report marks them as not all
-  // read ("fltp").
-  r.hasState = r.hasCutoff = r.hasLive = r.hasSweep = r.hasTemps = r.hasCharge = r.hasLoad = true;
+  // The faults that are on, without those kept for the day (dayRead): the report marks them as not
+  // all read ("fltp").
+  r.hasState = r.hasCutoff = r.hasSweep = r.hasHeatsink = r.hasAmbient = r.hasRemote = r.hasCharge = r.hasLoad = true;
+  r.liveRead = charger::ALL_WORDS;
   r.state = LOAD_STATE_LVD;
   r.cutoff = 10800;
   r.live = charger::words(SS_ARRAY_FAULT_KNOWN, SS_LOAD_FAULT_KNOWN, SS_ALARM_KNOWN);
@@ -2704,11 +2716,11 @@ static void fullChargerDay() {
   r.vmp = r.voc = 30440;
   r.pmax = 1;
   r.heatsink = r.ambient = r.remote = (uint8_t)-40;
-  gChargerWatch.add(30.0f, 1.0f, r, 60000);
+  gChargerWatch.add(30.0f, 1.0f, r, false, 60000);
   // Another sweep, so that it counts as one of this day, and the other end of the temperatures.
   r.pmax = 65535;
   r.heatsink = r.ambient = r.remote = 120;
-  gChargerWatch.add(30.0f, 1.0f, r, 120000);
+  gChargerWatch.add(30.0f, 1.0f, r, false, 120000);
 }
 static void testLargestFirstPartFits() {
   printf("== the longest first part of a daily report, with the panel's profile\n");
@@ -2834,8 +2846,8 @@ static void testLargestFirstPartFits() {
 
 // The charger's other registers in the report (solar.chg, TankAlarm_ChargerWatch.h): what the watch
 // has when the report is made. The day's part of it, the faults, the best sweep and the
-// temperatures, begins anew with a report that was sent, and with no other; of a link that is down
-// that part alone is told.
+// temperatures, begins anew once the report's first part, which has it, is safe with the Notecard or
+// in the note buffer, and with no other report; of a link that is down that part alone is told.
 static std::string chargerIn(const std::string &json) {
   const size_t at = json.find("\"chg\":{");
   return at == std::string::npos ? "" : json.substr(at, json.find('}', at) + 1 - at);
@@ -2852,7 +2864,8 @@ static void testChargerInTheReport() {
 
   charger::Reads r;
   memset(&r, 0, sizeof(r));
-  r.hasState = r.hasCutoff = r.hasLive = r.hasDay = r.hasSweep = r.hasTemps = r.hasCharge = r.hasLoad = true;
+  r.hasState = r.hasCutoff = r.hasSweep = r.hasHeatsink = r.hasAmbient = r.hasRemote = r.hasCharge = r.hasLoad = true;
+  r.liveRead = r.dayRead = charger::ALL_WORDS;
   r.state = LOAD_STATE_ON;
   r.cutoff = 3768;  // 11.5 V in the specification's scale, 11.12 V in the one the client goes by
   r.chargeTenths = 41230;
@@ -2863,13 +2876,13 @@ static void testChargerInTheReport() {
   r.heatsink = 31;
   r.ambient = 4;
   r.remote = SS_REMOTE_TEMP_NONE;
-  gChargerWatch.add(kSunB, 0.07f, r, (uint32_t)(2 * kMin));
+  gChargerWatch.add(kSunB, 0.07f, r, false, (uint32_t)(2 * kMin));
   r.pmax = 3650;
   r.ambient = 19;
   r.live.load = SS_LOAD_FAULT_OVERCURRENT;
-  gChargerWatch.add(kSunB, 0.07f, r, (uint32_t)(3 * kMin));
+  gChargerWatch.add(kSunB, 0.07f, r, false, (uint32_t)(3 * kMin));
   r.live.load = 0;
-  gChargerWatch.add(kSunB, 0.07f, r, (uint32_t)(4 * kMin));
+  gChargerWatch.add(kSunB, 0.07f, r, false, (uint32_t)(4 * kMin));
   const std::string lasting = "\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[0,2,0],\"ai\":41230,\"ao\":9120,\"pm\":55.1,"
                               "\"vmp\":17.5,\"voc\":21.4,\"ta\":[4,19],\"th\":31}";
 
@@ -2900,7 +2913,7 @@ static void testChargerInTheReport() {
   // fault that was seen has a mark that there may be others ("fltp").
   r.live.load = SS_LOAD_FAULT_OVERCURRENT;
   r.pmax = 3660;
-  gChargerWatch.add(kSunB, 0.07f, r, (uint32_t)(5 * kMin));
+  gChargerWatch.add(kSunB, 0.07f, r, false, (uint32_t)(5 * kMin));
   gSolarManager._data.communicationOk = false;
   gNotes.clear();
   sendDailyReport();
@@ -2911,6 +2924,50 @@ static void testChargerInTheReport() {
   gNotes.clear();
   sendDailyReport();
   CHECK(gNotes.size() == 1 && gNotes[0].json.find("\"chg\"") == std::string::npos);
+
+  // A report of two parts, the first of which has the charger. Where that one is lost, the day goes
+  // on: the next report has it, with what came since. The other one does not matter to it.
+  for (int lost = -1; lost <= 1; ++lost) {
+    wipeFlash();
+    start(MAX_MONITORS, true);
+    for (uint8_t i = 0; i < MAX_MONITORS; ++i) {
+      memset(gConfig.monitors[i].name, 'n', sizeof(gConfig.monitors[i].name) - 1);
+      gConfig.monitors[i].name[sizeof(gConfig.monitors[i].name) - 1] = '\0';
+    }
+    poll(kMin, kSunB, kSunP, kSunA);
+    r.pmax = 3643;
+    r.ambient = 4;
+    r.live.load = SS_LOAD_FAULT_OVERCURRENT;
+    gChargerWatch.add(kSunB, 0.07f, r, false, (uint32_t)(2 * kMin));
+    r.pmax = 3650;
+    gChargerWatch.add(kSunB, 0.07f, r, false, (uint32_t)(3 * kMin));
+    gLostParts = {lost};
+    sendDailyReport();
+    CHECK_NUM(gNotes.size() + gLostNotes.size(), 2);
+    CHECK_NUM(gLostNotes.size(), lost < 0 ? 0 : 1);
+    const std::string first = lost == 0 && !gLostNotes.empty() ? gLostNotes[0] : gNotes.empty() ? "" : gNotes[0].json;
+    CHECK_TEXT(chargerIn(first), "\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[0,2,0],\"ai\":41230,\"ao\":9120,\"pm\":55.1,\"vmp\":17.5,"
+                                 "\"voc\":21.4,\"ta\":[4,4],\"th\":31}");
+    r.live.load = 0;
+    r.day.array = SS_ARRAY_FAULT_ARRAY_HVD;
+    r.pmax = 3000;  // a new sweep, less good than the one before the report
+    r.ambient = 19;
+    gChargerWatch.add(kSunB, 0.07f, r, false, (uint32_t)(4 * kMin));
+    r.day.array = 0;
+    gLostParts.clear();
+    gNotes.clear();
+    sendDailyReport();
+    CHECK_NUM(gNotes.size(), 2);
+    CHECK_TEXT(gNotes.empty() ? "" : chargerIn(gNotes[0].json),
+               lost == 0 ? "\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[16,2,0],\"ai\":41230,\"ao\":9120,\"pm\":55.1,\"vmp\":17.5,"
+                           "\"voc\":21.4,\"ta\":[4,19],\"th\":31}"
+                         : "\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[16,0,0],\"ai\":41230,\"ao\":9120,\"pm\":45.3,\"vmp\":17.5,"
+                           "\"voc\":21.4,\"ta\":[19,19],\"th\":31}");
+    // And that one ended the day.
+    gNotes.clear();
+    sendDailyReport();
+    CHECK_TEXT(gNotes.empty() ? "" : chargerIn(gNotes[0].json), "\"chg\":{\"ls\":1,\"lvd\":11.12,\"ai\":41230,\"ao\":9120}");
+  }
 }
 
 // One minute of loop(): a poll, and the pass that looks whether a report is due (duePass(), which

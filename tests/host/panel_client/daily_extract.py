@@ -129,7 +129,8 @@ assert pub.count('  doc["_sv"] = NOTEFILE_SCHEMA_VERSION;\n  doc["fv"] = FIRMWAR
 # which a longer note leaves for memory from the heap, and the Opta's line in which
 # flushBufferedNotes() reads back a note that waited in the note buffer, which skips a longer
 # line. The line holds the file's name, the sync's flag and the note, with a tab after each of
-# the first two and the line's end after the note (bufferNoteForRetry()).
+# the first two and the line's end after the note (bufferNoteForRetry(), which can end the line
+# before it first).
 size = re.findall(r'\n  static char staticBuf\[(\d+)\];\n', pub)
 assert len(size) == 1, "publishNote()'s buffer"
 assert pub.count('\n  if (needed >= sizeof(staticBuf)) {\n') == 1
@@ -142,7 +143,8 @@ assert flush.count('\n    while (readNoteBufferLine(lineBuffer, sizeof(lineBuffe
 assert function('readNoteBufferLine').count('fgets(line, (int)lineSize, src)') == 1
 assert flush.count("\n      if (len == sizeof(lineBuffer) - 1 && lineBuffer[len - 1] != '\\n') {\n") == 1
 put = function('bufferNoteForRetry')
-assert put.count('fprintf(file, "%s\\t%c\\t%s\\n", fileName, syncNow ? \'1\' : \'0\', payload)') == 1
+assert put.count('fprintf(file, "%s%s\\t%c\\t%s\\n", gNoteBufferEndsWhole ? "" : "\\n", fileName,\n'
+                 '                                 syncNow ? \'1\' : \'0\', payload)') == 1
 
 # The room of the reader's last Modbus error, which it copies from the library's text.
 room = re.findall(r'\nstatic char\s+sSolarLastModbusError\[(\d+)\] = \{0\};\n', solar)

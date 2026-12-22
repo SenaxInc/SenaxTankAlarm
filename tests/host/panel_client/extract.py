@@ -311,7 +311,8 @@ assert all(line.lstrip().startswith('//') for line in between_them.split('\n') i
 once(report, '      appendPanelDayToDaily(doc, reportEpoch);\n    }\n\n    JsonArray sensors = doc["sensors"].to<JsonArray>();\n',
      'sendDailyReport()')
 # Nothing is published, counted or started over before the check.
-for later in ['    publishNote(DAILY_FILE, doc, syncNow);\n', '  gCurrentLoopI2cErrors = 0;\n', '  gSolarManager.resetModbusErrorStats();\n',
+for later in ['    const bool safe = publishNote(DAILY_FILE, doc, syncNow);\n', '  gCurrentLoopI2cErrors = 0;\n',
+              '  gSolarManager.resetModbusErrorStats();\n',
               '    publishNote(ALARM_FILE, doc, true);\n']:
     once(report, later, 'sendDailyReport()')
     assert report.index(later) > check_at, later
@@ -445,7 +446,9 @@ assert report_code.count('leftOutForMemory') == 4, report_code.count('leftOutFor
 # twenty-ninth review): the Notecard library waits up to 30 seconds for its answer, and the pass
 # can then go on to safeSleep() with no other kick. Every kick of the report is dfuKickWatchdog(),
 # which daily_harness.cpp traces (testSyncWhenTheLastIsLeftOut() runs the request slow).
-once(report_code, '    bool syncNow = (monitorCursor >= eligibleCount);\n    publishNote(DAILY_FILE, doc, syncNow);\n'
+once(report_code, '    bool syncNow = (monitorCursor >= eligibleCount);\n'
+                  '    const bool safe = publishNote(DAILY_FILE, doc, syncNow);\n'
+                  '    if (part == 0) {\n      firstPartSafe = safe;\n    }\n'
                   '    queuedAny = true;\n    lastPartSynced = syncNow;\n    ++part;\n  }\n', 'sendDailyReport()')
 once(report_code, '  bool lastPartSynced = false;', 'sendDailyReport()')
 assert report_code.count('lastPartSynced') == 3, report_code.count('lastPartSynced')  # defined, set, asked
@@ -556,7 +559,12 @@ assert solar.count('  unsigned long intervalMs = (unsigned long)_config.pollInte
                    '  if (_pollTries == 0 && nowMillis - _lastPollMillis < intervalMs) {\n') == 1, 'SolarManager::poll() and its interval'
 assert solar.count('  if (_pollTries == 0) {\n    _lastPollMillis = nowMillis;\n  }\n  return readRegisters();\n') == 1, \
     'SolarManager::poll() and its time'
-once(loop, '  unsigned long sleepMs = getPowerStateSleepMs(gPowerState);\n  safeSleep(sleepMs);\n', 'loop()')
+# A pass ends with the power state's sleep, which solarPollSpacingMs() goes by, or with a shorter one
+# while a poll waits for its next try.
+once(loop, '  safeSleep(loopSleepMs());\n', 'loop()')
+once(function('loopSleepMs'), '  const unsigned long sleepMs = getPowerStateSleepMs(gPowerState);\n'
+     '  return gSolarManager.pollUnderWay() && sleepMs > SOLAR_LATE_REPLY_MS ? SOLAR_LATE_REPLY_MS : sleepMs;\n',
+     'loopSleepMs()')
 # What a read of the charger leaves (SolarManager::readRegisters()), which timeSolarPoll() and
 # notePanelStartRead() go by: the time and the mark of a read that succeeded, the mark alone of
 # one that failed. The reader reads in two places, as it starts and at a poll, and begin() reads

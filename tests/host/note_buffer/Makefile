@@ -38,7 +38,8 @@ LIFT_DEFINES   := NOTE_BUFFER_MAX_BYTES NOTE_BUFFER_MIN_HEADROOM NOTE_FLUSH_RETR
                   NOTE_FLUSH_RETRY_MAX_MS NOTE_REPLAY_LINE_MAX FIRMWARE_MARKER_FILE \
                   NOTE_FLUSH_RETRY_START_MS
 LIFT_VARIABLES := gNoteFlushFailedMillis gNoteFlushHoldMs gNoteFlushRetryFromMillis \
-                  gNoteFlushRetryMs gNoteFlushRetryMovedByNote gNoteFlushRetrySoonPaused
+                  gNoteFlushRetryMs gNoteFlushRetryMovedByNote gNoteFlushRetrySoonPaused \
+                  gNoteBufferEndsWhole
 LIFT_FUNCTIONS := recoverOrphanedTmpFiles bufferNoteForRetry readNoteBufferLine flushBufferedNotes \
                   flushBufferedNotesAfterWait pruneNoteBufferIfNeeded \
                   scheduleNoteFlushRetry noteFlushRetrySoon noteFlushNotMade

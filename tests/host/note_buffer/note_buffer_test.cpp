@@ -26,6 +26,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <map>
@@ -141,6 +142,7 @@ static int gStatFailsAfter = 0;  // ... after so many looks at that path that st
 static int gStats = 0;  // stat() calls: the looks at the folder
 static bool gAppendsFail = false;  // fopen(..., "a") fails with EIO
 static bool gAppendWritesFail = false;  // a write to the buffer (a note's append) fails for no room
+static size_t gAppendPart = 0;  // ... after so many bytes of the note, which the close puts on the flash
 // The close of a note's append says no after the note reached the flash: LittleFS wrote the
 // buffer's entry in the folder, and its read of what it wrote failed. The next file call is then
 // shown the folder as it was before (gOlderViewNext): to it the buffer is without that note.
@@ -365,13 +367,19 @@ static bool tmpWriteFails(FILE *fp) {
 }
 __attribute__((format(printf, 2, 3))) static int h_fprintf(FILE *fp, const char *format, ...) {
   if (tmpWriteFails(fp)) return -1;
+  va_list args;
+  va_start(args, format);
   if (fp == gAppendHandle && gAppendWritesFail) {
+    char *text = nullptr;
+    if (vasprintf(&text, format, args) >= 0) {
+      fwrite(text, 1, std::min(gAppendPart, strlen(text)), fp);
+      free(text);
+    }
+    va_end(args);
     errno = ENOSPC;
     dataCallFailed();
     return -1;
   }
-  va_list args;
-  va_start(args, format);
   const int n = vfprintf(fp, format, args);
   va_end(args);
   if (fp == gTmpWriteHandle && n > 0) gTmpGotBytes = true;
@@ -737,6 +745,7 @@ static void clean(const char *name) {
   gLookAfterReadFails = false;
   gAppendsFail = false;
   gAppendWritesFail = false;
+  gAppendPart = 0;
   gAppendCloseFails = false;
   gLookAfterAppendCloseFails = false;
   gOlderViewIsWithoutTheBuffer = false;
@@ -783,6 +792,7 @@ static void clean(const char *name) {
   gNoteFlushRetryMs = 0;
   gNoteFlushRetryMovedByNote = false;
   gNoteFlushRetrySoonPaused = false;
+  gNoteBufferEndsWhole = true;  // ... and the last it had went in whole
   later(1000);
 }
 static std::string line(int i) { return "alarm.qo\t1\t{\"n\":" + std::to_string(i) + "}\n"; }
@@ -866,6 +876,7 @@ static void start() {
   gNoteFlushRetryMs = NOTE_FLUSH_RETRY_START_MS;
   gNoteFlushRetryMovedByNote = false;
   gNoteFlushRetrySoonPaused = true;  // notes bring no pass forward until a pass sends one, or no note waits
+  gNoteBufferEndsWhole = false;  // how the buffer ends is not known: a start does not read it
   gInStart = true;
   recoverOrphanedTmpFiles();
   gInStart = false;
@@ -934,6 +945,51 @@ static void threeNotesAtTheLongestWait() {
   gRenamesFail = false;
 }
 
+// A note's write failed, and left the first part of its line in the buffer: the next note begins on
+// a line of its own, so that it is not lost with that one.
+static void notesAfterAPartOfALine() {
+  // However long the part is. It is no note, and a flush passes over it, or sends it where it lacks
+  // its line end alone (its caller was told that it is lost: twice rather than never).
+  for (size_t part = 0; part <= line(2).size(); ++part) {
+    clean("1 a note's write fails partway");
+    CHECK(note(1));
+    gAppendWritesFail = true;
+    gAppendPart = part;
+    CHECK(!note(2) && files(line(1) + line(2).substr(0, part), NONE));
+    gAppendWritesFail = false;
+    CHECK(note(3) && note(4));
+    CHECK(files(line(1) + line(2).substr(0, part) + "\n" + line(3) + line(4), NONE));
+    flush();
+    CHECK(order() == (part + 1 >= line(2).size() ? "1 2 3 4" : "1 3 4") && files(NONE, NONE));
+  }
+  // Two of them in a row.
+  clean("1 two notes' writes fail partway");
+  CHECK(note(1));
+  gAppendWritesFail = true;
+  gAppendPart = 12;
+  CHECK(!note(2) && !note(3));
+  gAppendWritesFail = false;
+  CHECK(note(4));
+  CHECK(files(line(1) + line(2).substr(0, 12) + "\n" + line(3).substr(0, 11) + "\n" + line(4), NONE));
+  flush();
+  CHECK(order() == "1 4" && files(NONE, NONE));
+  // The client started in between: a start does not read how the buffer ends. (Where it ended with a
+  // whole note, that is one empty line, which a flush passes over.)
+  for (bool fails : {true, false}) {
+    clean(fails ? "1 a note's write fails partway, then a start" : "1 the first notes after a start");
+    CHECK(note(1));
+    gAppendWritesFail = fails;
+    gAppendPart = 12;
+    if (fails) CHECK(!note(2));
+    gAppendWritesFail = false;
+    start();
+    CHECK(note(3) && note(4));
+    CHECK(files(line(1) + (fails ? line(2).substr(0, 12) : "") + "\n" + line(3) + line(4), NONE));
+    flush();
+    CHECK(order() == "1 3 4" && files(NONE, NONE));
+  }
+}
+
 int main(int argc, char **argv) {
   if (argc != 2) {
     fprintf(stderr, "usage: note_buffer_test <folder>\n");
@@ -950,6 +1006,8 @@ int main(int argc, char **argv) {
   CHECK(gNoteFlushHoldMs == 0);
   CHECK(gNoteFlushRetryMs == NOTE_FLUSH_RETRY_START_MS && gNoteFlushRetryFromMillis == 0);
   CHECK(gNoteFlushRetrySoonPaused && !gNoteFlushRetryMovedByNote);
+  // ... and the first note begins on a new line, as a start does not read how the buffer ends.
+  CHECK(!gNoteBufferEndsWhole);
 
   // 1. Notes go into the buffer, and a flush sends them and leaves no file.
   clean("1 notes buffered and sent");
@@ -991,14 +1049,19 @@ int main(int argc, char **argv) {
   CHECK(!note(2) && files(line(1), NONE));
   CHECK(printed("Note buffer failed to take the payload") && !printed("Note buffered for retry"));
   gAppendWritesFail = false;
-  CHECK(note(3) && files(line(1) + line(3), NONE));
+  CHECK(note(3) && files(line(1) + "\n" + line(3), NONE));
+  // ... nor the notes after it, where the write left the first part of its line in the buffer,
+  notesAfterAPartOfALine();
   // ... one whose close fails counts as lost, though it can be there: its caller then sends it
-  // twice, and not never,
+  // twice, and not never; and the next note begins on a line of its own,
   clean("1 a note's close fails");
   gAppendCloseFails = true;
   CHECK(!note(1) && files(line(1), NONE));
   CHECK(printed("Note buffer failed to take the payload") && !printed("Note buffered for retry"));
   gAppendCloseFails = false;
+  CHECK(note(2) && files(line(1) + "\n" + line(2), NONE));
+  flush();
+  CHECK(order() == "1 2" && files(NONE, NONE));
   // ... and so does one for which the buffer does not open, or is not to be written now.
   clean("1 a note's buffer does not open");
   gAppendsFail = true;
@@ -1466,8 +1529,8 @@ int main(int argc, char **argv) {
   CHECK(order() == "1 2 1" && gRewriteOpens == 2);
   CHECK(files(line(1) + line(2) + line(3) + line(4), line(2) + line(3) + line(4)));
   gRenamesFail = false;
-  note(5);  // joins the buffer; the .tmp beside it is no part of this
-  CHECK(files(line(1) + line(2) + line(3) + line(4) + line(5), line(2) + line(3) + line(4)));
+  note(5);  // joins the buffer, on a new line after a flush; the .tmp beside it is no part of this
+  CHECK(files(line(1) + line(2) + line(3) + line(4) + "\n" + line(5), line(2) + line(3) + line(4)));
   notecard.accept = 100;
   later(2 * NOTE_FLUSH_RETRY_MS);
   flush();
@@ -1531,7 +1594,7 @@ int main(int argc, char **argv) {
   }
   // ... a note is buffered meanwhile as ever,
   note(4);
-  CHECK(files(line(1) + line(2) + line(3) + line(4), NONE));
+  CHECK(files(line(1) + line(2) + line(3) + "\n" + line(4), NONE));
   // ... and when it is over the notes go out, the one that went before a second time.
   later(1);
   flush();
@@ -2877,6 +2940,8 @@ int main(int argc, char **argv) {
   CHECK(after.size() <= NOTE_BUFFER_MAX_BYTES && after.size() > 8000 && !exists(TMP));
   CHECK(after.size() >= line(777).size() &&
         after.compare(after.size() - line(777).size(), std::string::npos, line(777)) == 0);
+  // ... and the note after a prune begins on a new line.
+  CHECK(note(778) && files(after + "\n" + line(778), NONE));
   // The close of a note's append can fail after the note reached the flash (see
   // gAppendCloseFails). On LittleFS the file call right after it is then shown the folder as it
   // was one change earlier: an open of the buffer would read it without that note, with no error,
@@ -3320,7 +3385,8 @@ int main(int argc, char **argv) {
     CHECK(gRenames == 1 && notecard.sent.empty() && gNoteFlushRetryMs == 2 * NOTE_FLUSH_RETRY_MS);
   }
   // ... and where it took some, the next is due NOTE_FLUSH_RETRY_MS after, and the time it doubles
-  // from stays as it is (here a note it refuses is the first, and the retry has grown).
+  // from stays as it is (here a note it refuses is the first, and the retry has grown; the empty
+  // line that the first note after a pass begins with is one of the 20 lines that a pass takes).
   clean("12 a pass that sends notes and stops at its limit");
   refusedNote(1);
   later(NOTE_FLUSH_RETRY_MS);
@@ -3333,7 +3399,7 @@ int main(int argc, char **argv) {
   loopPass();
   {
     std::string first;
-    for (int i = 2; i <= 20; ++i) first += (i > 2 ? " " : "") + std::to_string(i);
+    for (int i = 2; i <= 19; ++i) first += (i > 2 ? " " : "") + std::to_string(i);
     CHECK(order() == first && gRenames == 3 && gNoteFlushRetryMs == 4 * NOTE_FLUSH_RETRY_MS &&
           millis() - gNoteFlushRetryFromMillis == 3 * NOTE_FLUSH_RETRY_MS);
   }
@@ -3847,18 +3913,19 @@ int main(int argc, char **argv) {
     loopPass();
     CHECK(order() == "2" && gRenames == 3 && files(refusedLine(1), NONE));
   }
-  // So they do after a pass that sends notes: here one that stops at its limit, also where the
-  // pass after it sends none.
+  // So they do after a pass that sends notes: here one that stops at its limit (of 20 lines, the
+  // first of them the empty one that a note begins with after a start), also where the pass after
+  // it sends none.
   clean("12 a start whose pass stops at its limit: notes bring passes forward again");
   start();
   for (int i = 1; i <= 25; ++i) note(i);
   later(NOTE_FLUSH_RETRY_START_MS);
   loopPass();
-  CHECK(notecard.sent.size() == 20 && gNoteFlushRetryMs == NOTE_FLUSH_RETRY_START_MS);
+  CHECK(notecard.sent.size() == 19 && gNoteFlushRetryMs == NOTE_FLUSH_RETRY_START_MS);
   notecard.accept = 0;
   later(NOTE_FLUSH_RETRY_MS);
   loopPass();
-  CHECK(notecard.sent.size() == 20 && gNoteFlushRetryMs == 2 * NOTE_FLUSH_RETRY_START_MS);
+  CHECK(notecard.sent.size() == 19 && gNoteFlushRetryMs == 2 * NOTE_FLUSH_RETRY_START_MS);
   notecard.accept = 1000000;
   later(NOTE_FLUSH_RETRY_MS);
   note(26);
