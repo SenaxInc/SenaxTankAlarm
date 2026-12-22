@@ -1,530 +1,76 @@
 # TankAlarm 112025 Client - Blues Opta
 
-Multi-purpose monitoring client using Arduino Opta with Blues Wireless Notecard cellular connectivity.
+The unit at the site: an Arduino Opta with a Blues Notecard. It reads up to eight sensors, checks them against their alarm limits, and sends readings, alarms and a daily report to the Server over the cellular network. Its settings come from the Server's web pages.
 
-## Overview
+**To set one up:** [Client Installation Guide](../Tutorials/Tutorials-112025/CLIENT_INSTALLATION_GUIDE.md) (also explains every setting) and [Wiring and Connections](../Tutorials/Tutorials-112025/WIRING_DIAGRAM.md). This file covers what those leave out: how the Client watches a solar charger, a panel and a battery, its files, and notes for development.
 
-The TankAlarm 112025 Client monitors tanks, engines, pumps, and other equipment using various sensor types and reports data to a central server via Blues Wireless Notecard. Key features include:
+*Checked against firmware v2.3.1, December 2026*
 
-- **Cellular connectivity** via Blues Wireless Notecard
-- **Multi-monitor support** - Monitor up to 8 sensors per device
-- **Flexible object types** - Tanks, engines, pumps, gas systems, flow meters
-- **Multiple sensor interfaces** - Digital, analog voltage, 4-20mA, pulse/RPM
-- **Configurable alarms** - High and low thresholds per monitor
-- **Remote configuration** - Update settings from server web interface
-- **Persistent storage** - LittleFS internal flash (no SD card needed)
-- **Fleet-based communication** - Simplified device-to-device routing
-- **Watchdog protection** - Auto-recovery from hangs (30 seconds; once it runs, the Notecard library kicks it before and right after each request, so a request that the Notecard answers late does not restart the client)
+## Contents
 
-## Architecture
+- [What It Does](#what-it-does)
+- [Solar Charger Monitoring (SunSaver MPPT)](#solar-charger-monitoring-sunsaver-mppt)
+- [Solar Panel Watch](#solar-panel-watch)
+- [Battery Voltage](#battery-voltage)
+- [Daily Report When Memory Is Short](#daily-report-when-memory-is-short)
+- [Stored Files](#stored-files)
+- [Development](#development)
 
-### Object Types (What You're Monitoring)
-The system separates **what** is being monitored from **how** it's measured:
+## What It Does
 
-| Object Type | Description | Typical Sensors |
-|-------------|-------------|-----------------|
-| `tank` | Liquid storage tank | 4-20mA level sensor, float switch |
-| `engine` | Engine or motor | Hall effect RPM sensor |
-| `pump` | Pump operation | Digital status, flow meter |
-| `gas` | Gas pressure system | 4-20mA pressure transducer |
-| `flow` | Flow measurement | Pulse-based flow meter |
-| `custom` | User-defined | Any sensor type |
+| | |
+|---|---|
+| **Watches** | Tanks, gas pressure, engines, pumps, flow |
+| **Reads** | 4-20mA sensors on an A0602 expansion module, 0-10V sensors on the Opta's own inputs |
+| **Samples** | Every 30 minutes, or as set (1 minute to about 18 hours) |
+| **Alarms** | A high and a low limit for each sensor, after three readings in a row; also a failed or stuck sensor |
+| **Sends** | Each alarm at once, a daily report, a reading when somebody asks for one or when the level moved by a set amount. It does not send every sample. |
+| **On solar** | Reads a SunSaver MPPT charger over RS-485, watches the panel, and saves power when the battery runs low |
+| **Updates** | Over the air through Notehub, with a return to the old firmware if the new one does not start |
+| **Keeps going** | A watchdog restarts it after 30 seconds without a sign of life. The Notecard library kicks it before and after each request, so a late answer of the Notecard does not restart the Client. Notes that the Notecard does not take are kept in flash. |
 
-### Sensor Interfaces (How You're Measuring)
-| Interface | Description | Output Type |
-|-----------|-------------|-------------|
-| `digital` | Binary on/off | Float state (0/1) |
-| `analog` | Voltage output | Raw voltage (V) |
-| `currentLoop` | 4-20mA | Raw milliamps (mA) |
-| `pulse` | Pulse counting | RPM or flow rate |
+Every message with its fields is in the [Firmware Communication Guide](../Tutorials/Tutorials-112025/FIRMWARE_COMMUNICATION_GUIDE.md).
 
-## Hardware
+**What does not work yet in v2.3.1:** the Opta's relays do not switch, and float switches, pulse (Hall RPM) sensors and a clear button on the Opta's inputs are not read: the firmware addresses the wrong pins for them. 0-10V sensors read about 8% low, and a battery voltage over a resistor divider reads far too low. See [Known Limitations](../README.md#-known-limitations).
 
-- **Arduino Opta Lite** - Industrial controller with built-in connectivity
-- **Blues Wireless for Opta** - Cellular Notecard carrier
-- **Arduino Opta Ext A0602** - Analog expansion module for sensors
-- Analog sensors compatible with 0-10V or 4-20mA inputs
+## Solar Charger Monitoring (SunSaver MPPT)
 
-## Quick Start
+The Client reads a Morningstar SunSaver MPPT over RS-485: battery voltage, panel voltage, charge current and the current of the LOAD output. This needs an Opta RS485 (AFX00001) or WiFi (AFX00002) and Morningstar's MRC-1 adapter. Wiring, the meaning of the MRC-1's light and its power switch, which has to be ON: [Battery Voltage](../Tutorials/Tutorials-112025/WIRING_DIAGRAM.md#5-battery-voltage).
 
-### 1. Hardware Setup
-1. Install Blues Wireless for Opta carrier on Arduino Opta
-2. Activate Notecard with Blues Wireless (see [blues.io](https://blues.io))
-3. Connect Arduino Opta Ext A0602 for analog inputs
-4. Connect sensors to appropriate inputs
+On the configuration page, choose **Voltage Monitor**: *RS485 (SunSaver Modbus)*. That sets `solarCharger.enabled`; the other values keep their defaults. To change one, send it as described in [Settings without a field](../Tutorials/Tutorials-112025/ADVANCED_CONFIGURATION_GUIDE.md#settings-without-a-field).
 
-### 2. Software Setup
-1. Install Arduino IDE 2.x or later
-2. Install Arduino Mbed OS Opta Boards core via Boards Manager
-3. Install required libraries:
-   - **ArduinoJson** (version 7.x or later)
-   - **Blues Wireless Notecard** (latest)
-   - LittleFS (built into Mbed core)
-4. Open `TankAlarm-092025-Client-BluesOpta.ino` in Arduino IDE
-5. Update `PRODUCT_UID` to match your Blues Notehub project
-6. Compile and upload to Arduino Opta
-
-**For detailed step-by-step instructions, see [INSTALLATION.md](INSTALLATION.md)**
-
-**For Notecard I2C diagnostics/recovery, see [../Tutorials/Tutorials-112025/I2C_UTILITY_GUIDE.md](../Tutorials/Tutorials-112025/I2C_UTILITY_GUIDE.md)**
-
-### 3. Blues Notehub Setup
-1. Create account at [notehub.io](https://notehub.io)
-2. Create a product for your tank alarm system
-3. Create fleet named `tankalarm-clients`
-4. Assign client Notecards to the client fleet
-5. Claim your Notecard into the product
-
-### 4. Configuration
-The client creates a default configuration on first boot. You can update configuration:
-
-**Via Server Web Interface (Recommended):**
-1. Deploy the TankAlarm 112025 Server
-2. Access server dashboard at `http://<server-ip>/`
-3. Select client from dropdown
-4. Update settings (site name, monitors, thresholds, etc.)
-5. Click "Send Config to Client"
-
-**Default Configuration:**
-- Sample interval: 1800 seconds (30 minutes)
-- Single monitor: "Tank A" (tank, analog)
-- High alarm: 110 inches
-- Low alarm: 18 inches
-- Server fleet: "tankalarm-server"
-
-## Configuration Fields
-
-### Basic Settings
-- **Site Name**: Descriptive location (e.g., "North Tank Farm")
-- **Device Label**: Short identifier (e.g., "Tank-01")
-- **Server Fleet**: Fleet name for routing data (default: "tankalarm-server")
-
-### Sampling Settings
-- **Sample Interval**: Seconds between sensor readings (default: 1800)
-- **Level Change Threshold**: Change amount to trigger telemetry (0 to disable)
-
-### Monitor Configuration (per monitor)
-- **Monitor ID**: Single letter identifier (A-H)
-- **Monitor Name**: Descriptive name
-- **Object Type**: What is being monitored (tank, engine, pump, gas, flow, custom)
-- **Sensor Interface**: How measurement is taken (digital, analog, currentLoop, pulse)
-- **High Alarm**: Threshold for high alarm
-- **Low Alarm**: Threshold for low alarm
-- **Measurement Unit**: Display unit ("inches", "rpm", "psi", "gpm", etc.)
-- **Analog Pin**: Arduino Opta analog input (A0-A7, I1-I8)
-
-### 4-20mA Current Loop Sensor Configuration
-
-For 4-20mA current loop sensors, two mounting options are supported. The implementation uses the sensor's **native measurement range** (sensorRangeMin/Max/Unit) for accurate pressure-to-height conversions.
-
-#### Pressure Sensor (Bottom-Mounted)
-Used for sensors like the Dwyer 626-06-CB-P1-E5-S1 (0-5 PSI) mounted near the bottom of the tank.
-
-- **Current Loop Type**: "pressure"
-- **How it works**: Measures the pressure of the liquid column above the sensor
-  - 4mA = `sensorRangeMin` (e.g., 0 PSI = no liquid above sensor)
-  - 20mA = `sensorRangeMax` (e.g., 5 PSI = max liquid height)
-- **Sensor Range**: The native measurement range from the sensor datasheet
-  - `sensorRangeMin`: Minimum pressure at 4mA (typically 0)
-  - `sensorRangeMax`: Maximum pressure at 20mA (e.g., 5 for 0-5 PSI)
-  - `sensorRangeUnit`: Pressure unit - "PSI", "bar", "kPa", "mbar", or "inH2O"
-- **Sensor Mount Height**: Height of sensor above tank bottom (usually 0-2 inches)
-
-**Known Limitation - Blind Spot:** Pressure sensors cannot detect liquid levels below their mount height. When the tank is empty (0 PSI), the reported level will be the sensor mount height (e.g., 2"), not 0". Mount the sensor as close to the tank bottom as possible to minimize this blind spot.
-
-**Pressure-to-Height Conversion:**
-The system automatically converts pressure to inches using these factors:
-- 1 PSI = 27.68 inches of water
-- 1 bar = 401.5 inches of water
-- 1 kPa = 4.015 inches of water
-- 1 mbar = 0.4015 inches of water
-- 1 inH2O = 1 inch of water
-
-**Example Configuration** (0-5 PSI sensor on 120" tank):
-- Sensor mounted 2 inches above tank bottom
-- Max sensor range = 5 PSI = ~138 inches of water column
-- Configuration:
-  - `currentLoopType`: "pressure"
-  - `sensorRangeMin`: 0
-  - `sensorRangeMax`: 5
-  - `sensorRangeUnit`: "PSI"
-  - `sensorMountHeight`: 2.0
-
-**How It Works:**
-1. 4mA → 0 PSI → 0 inches of liquid above sensor
-2. Total height = 0 + 2" mount height = 2" (minimum reported value due to blind spot)
-3. When tank fills: 12mA → 2.5 PSI → 69.2" + 2" = 71.2" total
-
-#### Ultrasonic Sensor (Top-Mounted)
-Used for sensors like the Siemens Sitrans LU240 mounted on top of the tank looking down.
-
-- **Current Loop Type**: "ultrasonic"
-- **How it works**: Measures the distance from the sensor to the liquid surface
-  - 4mA = `sensorRangeMin` (minimum distance, typically a blind spot)
-  - 20mA = `sensorRangeMax` (maximum measurable distance)
-- **Sensor Range**: The native measurement range from the sensor datasheet
-  - `sensorRangeMin`: Minimum distance at 4mA (e.g., 0.5m for blind spot)
-  - `sensorRangeMax`: Maximum distance at 20mA (e.g., 10m)
-  - `sensorRangeUnit`: Distance unit - "m", "cm", "ft", or "in"
-- **Sensor Mount Height**: Distance from sensor to tank bottom when tank is empty (in inches)
-
-**Distance Unit Conversion:**
-The system automatically converts distance to inches using:
-- 1 m = 39.3701 inches
-- 1 cm = 0.393701 inches
-- 1 ft = 12 inches
-
-**Example Configuration** (ultrasonic sensor with 0.5-10m range on 10-foot tank):
-- Sensor mounted 124 inches above tank bottom (tank is 120" + 4" clearance)
-- Configuration:
-  - `currentLoopType`: "ultrasonic"
-  - `sensorRangeMin`: 0.5 (blind spot in meters)
-  - `sensorRangeMax`: 10.0 (max range in meters)
-  - `sensorRangeUnit`: "m"
-  - `sensorMountHeight`: 124.0
-
-**How It Works:**
-1. 4mA → 0.5m (19.7") → liquid level = 124" - 19.7" = 104.3" (nearly full)
-2. 20mA → 10m (393.7") → liquid level = 124" - 393.7" = clamped to 0" (empty/beyond range)
-
-**Calibration Tips for 4-20mA Sensors:**
-1. Record the actual mA output at known liquid levels (empty, half-full, full)
-2. Verify sensor mount height is accurate using a tape measure
-3. Enter the correct sensor native range (as specified in sensor datasheet)
-4. For pressure sensors: account for specific gravity if not measuring water (multiply PSI by 1.0/SG)
-5. Check for temperature effects on readings (cold liquids are denser)
-
-### Float Switch Configuration (Digital Sensors)
-Float switches can be configured as either normally-open (NO) or normally-closed (NC):
-
-- **Digital Switch Mode**: "NO" (normally-open) or "NC" (normally-closed)
-  - **NO (Normally-Open)**: Switch is open by default, closes when fluid reaches the switch position
-  - **NC (Normally-Closed)**: Switch is closed by default, opens when fluid reaches the switch position
-- **Digital Trigger**: When to trigger the alarm
-  - "activated": Alarm when switch is activated (fluid present)
-  - "not_activated": Alarm when switch is not activated (fluid absent)
-
-**Wiring Note**: For both NO and NC float switches, connect the switch between the digital input pin and GND. The Arduino uses an internal pull-up resistor, and the software interprets the signal based on your configured switch mode. The wiring is the same for both modes - only the software interpretation changes.
-
-### Analog Voltage Sensor Configuration
-
-For analog voltage sensors (like the Dwyer 626 series with voltage output), the system supports the same native range configuration as 4-20mA sensors. This allows you to specify both the voltage range and pressure range for accurate pressure-to-height conversion.
-
-**Supported Voltage Output Configurations:**
-- 0-10V (default)
-- 0-5V
-- 1-5V  
-- 0.5-4.5V
-- 2-10V
-- Any configurable range
-
-**Configuration Parameters:**
-- `analogVoltageMin`: Minimum voltage output (e.g., 0.0 for 0-10V, 1.0 for 1-5V)
-- `analogVoltageMax`: Maximum voltage output (e.g., 10.0 for 0-10V, 5.0 for 1-5V)
-- `sensorRangeMin` / `sensorRangeMax`: Pressure range in native units
-- `sensorRangeUnit`: Pressure unit - "PSI", "bar", "kPa", "mbar", or "inH2O"
-- `sensorMountHeight`: Height of sensor above tank bottom (inches)
-
-**Example Configuration** (Dwyer 626 with 1-5V output, 0-5 PSI range):
-- Configuration:
-  - `sensorType`: "analog"
-  - `analogVoltageMin`: 1.0
-  - `analogVoltageMax`: 5.0
-  - `sensorRangeMin`: 0
-  - `sensorRangeMax`: 5
-  - `sensorRangeUnit`: "PSI"
-  - `sensorMountHeight`: 2.0
-
-### Hall Effect RPM Sensor Configuration
-
-Hall effect sensors can be used to measure RPM (rotations per minute) for applications such as pump monitoring, motor speed tracking, or flow measurement. The system supports multiple types of hall effect sensors and detection methods.
-
-**Sensor Types:**
-
-1. **Unipolar** (default)
-   - Triggered by a single magnetic pole (usually South pole)
-   - Resets when magnetic field is removed
-   - Output: Active LOW when magnet present, HIGH when absent
-   - Use case: Simple magnet detection, one pulse per rotation
-
-2. **Bipolar (Latching)**
-   - Requires South pole to turn ON and North pole to turn OFF
-   - Maintains state until opposite pole is detected
-   - Output: Latches between HIGH and LOW states
-   - Use case: Motor applications, precise position sensing
-
-3. **Omnipolar**
-   - Responds to either North or South pole
-   - Simplifies magnet placement and orientation
-   - Output: Toggles on any magnetic field
-   - Use case: Flexible installations, bidirectional sensing
-
-4. **Analog (Linear)**
-   - Outputs voltage proportional to magnetic field strength
-   - Can be used in digital threshold mode
-   - Output: Voltage varies with field strength
-   - Use case: Distance or angle measurement, fuel gauges
-
-**Detection Methods:**
-
-1. **Pulse Counting** (default)
-   - Counts all pulses over a configurable sampling period (default 60 seconds)
-   - More accurate for steady speeds
-   - Averages multiple revolutions for better precision
-   - Formula: RPM = (pulses × 60000) / (sample_duration_ms × pulses_per_rev)
-   - Minimum detectable RPM = 60000 / (sample_duration_ms × pulses_per_rev)
-     - With 60s sampling and 1 pulse/rev: minimum 1 RPM
-
-2. **Time-Based**
-   - Measures the period between two consecutive pulses
-   - More responsive to speed changes
-   - Works with fewer pulses (minimum 2)
-   - More flexible for different magnet types and orientations
-   - Formula: RPM = 60000 / (period_ms × pulses_per_rev)
-
-3. **Accumulated Mode** (for very low RPM < 1)
-   - Counts pulses between telemetry reports (e.g., 30 minutes)
-   - Enable with `rpmAccumulatedMode: true`
-   - Ideal for slow-moving pumps, flow meters, or agitators
-   - Formula: RPM = (accumulated_pulses × 60000) / (elapsed_ms × pulses_per_rev)
-   - With sampleSeconds=1800 (30 min) and 1 pulse/rev: detects down to 0.033 RPM
-
-**Configuration Parameters:**
-- `sensorType`: "rpm"
-- `rpmPin`: Digital input pin for hall effect sensor (uses internal pull-up)
-- `pulsesPerRevolution`: Number of pulses generated per complete rotation (default: 1)
-  - Single magnet: 1 pulse per revolution
-  - Multiple magnets: Set to number of magnets
-  - **Note:** For **bipolar** or **omnipolar** sensors, a single magnet generates 2 pulses per revolution (one for each pole). Set `pulsesPerRevolution` to `2 × number of magnets` in these cases.
-- `hallEffectType`: Sensor type - "unipolar", "bipolar", "omnipolar", or "analog"
-- `hallEffectDetection`: Detection method - "pulse" or "time"
-- `rpmSampleDurationMs`: Sample duration in milliseconds (default: 60000 = 60 seconds)
-  - Longer durations detect lower RPM but increase measurement time
-  - For 0.1 RPM detection without accumulated mode: use 600000 (10 minutes)
-- `rpmAccumulatedMode`: Set to `true` for very low RPM measurement (< 1 RPM)
-  - Counts pulses between telemetry reports instead of during a fixed sample window
-  - Best for applications where RPM is very slow (e.g., 0.1 RPM = 1 rotation per 10 minutes)
-- `highAlarm`: Maximum expected RPM for alarm (e.g., 3000)
-- `lowAlarm`: Minimum expected RPM for alarm (e.g., 100)
-
-**Example Configuration** (Motor monitoring with 4 magnets):
-```json
-{
-  "sensor": "rpm",
-  "rpmPin": 2,
-  "pulsesPerRev": 8,
-  "hallEffectType": "omnipolar",
-  "hallEffectDetection": "time",
-  "highAlarm": 3000,
-  "lowAlarm": 500
-}
-```
-Note: With omnipolar sensor and 4 magnets, use pulsesPerRev = 8 (2 pulses per magnet × 4 magnets)
-
-**Example Configuration** (Slow pump flow meter - 0.1 RPM detection):
-```json
-{
-  "sensor": "rpm",
-  "rpmPin": 3,
-  "pulsesPerRev": 1,
-  "hallEffectType": "unipolar",
-  "hallEffectDetection": "pulse",
-  "rpmAccumulatedMode": true,
-  "highAlarm": 10,
-  "lowAlarm": 0.05
-}
-```
-Note: With accumulated mode enabled and 30-minute sample intervals, this can detect down to 0.033 RPM
-
-**Wiring:**
-- Connect hall effect sensor VCC to 5V or 3.3V (check sensor datasheet)
-- Connect sensor GND to Arduino GND
-- Connect sensor output to configured digital pin
-- No external pull-up needed (Arduino uses internal pull-up)
-
-**Tips:**
-- Use "time" detection for faster response to speed changes
-- Use "pulse" detection for better accuracy at steady speeds
-- Use `rpmAccumulatedMode: true` for very slow rotation (< 1 RPM)
-- For multiple magnets, set `pulsesPerRev` to the number of magnets
-- For omnipolar sensors, each magnet passing creates 2 pulses (both N and S poles trigger)
-- Monitor both high and low thresholds to detect over-speed and stall conditions
-
-### Solar Charger Monitoring (SunSaver MPPT)
-
-The system supports optional monitoring of Morningstar SunSaver MPPT solar battery chargers via Modbus RTU over RS-485. This enables:
-
-- **Battery voltage monitoring** - Track charge state and detect low battery conditions
-- **Solar panel voltage monitoring** - Verify solar input is functioning
-- **Charge current monitoring** - See how much power is being harvested
-- **Fault detection** - Immediate alerts for overcurrent, overvoltage, or hardware faults
-- **Daily statistics** - Min/max voltage, amp-hours charged, included in daily reports
-- **Battery health alerts** - SMS/email warnings when battery voltage drops below thresholds
-
-**Required Hardware:**
-
-1. **Arduino Opta with RS485** - Use Opta WiFi (AFX00002) or Opta RS485 (AFX00001), both of which include built-in RS485. Opta Lite (AFX00003) requires an external RS485 transceiver.
-
-2. **Morningstar MRC-1 Adapter** (MeterBus to EIA-485)
-   - Converts SunSaver's proprietary RJ-11 MeterBus to industry-standard RS-485
-   - Powered by the SunSaver via RJ-11 cable - no external power needed
-   - **⚠ The MRC-1's power switch MUST be ON.** With the switch OFF the adapter's LED still
-     glows solid green (it idles on MeterBus power), but its RS-485 side is completely inert —
-     it will not translate or respond to any bus traffic. This exact condition caused a
-     months-long "dead link" on the bench (2026-04→07): two different MRC-1 units, correct
-     wiring, healthy SunSaver, LED green — zero communication until the switch was flipped ON.
-   - Simply connect to SunSaver RJ-11 port, wire RS-485 terminals to Opta, **switch ON**
-   - Purchase from Morningstar or authorized distributors
-
-3. **SunSaver MPPT Solar Charge Controller** - Any model in the SunSaver MPPT family
-
-**RS-485 Wiring (Using MRC-1):**
-
-Morningstar uses the older convention where their Terminal A is the inverting/negative line (DATA-) and Terminal B is the non-inverting/positive line (DATA+). This is opposite of the modern DATA+/DATA- convention used on the Arduino Opta, so the wires must be **crossed**:
-
-| Arduino Opta RS485 | MRC-1 Terminal | Function |
-|--------------------|----------------|----------|
-| **A** (DATA+) | **Terminal B** (Morningstar "+", non-inverting, MARK=high) | Data Positive |
-| **B** (DATA-) | **Terminal A** (Morningstar "-", inverting, MARK=low) | Data Negative |
-| **GND** | **Terminal G** | Signal Ground |
-
-> **Source:** Morningstar Technical Support — Terminal A on Morningstar charge controllers and the MRC-1 is inverted from the UART pin (MARK=low), and Terminal B is the same as the UART pin (MARK=high). Most modern RS-485 adapters use the opposite convention, so Morningstar A connects to the adapter's B / DATA-, and Morningstar B connects to the adapter's A / DATA+.
->
-> **Troubleshooting:** If communication fails after correct wiring, verify (1) **the MRC-1's
-> power switch is ON** — a solid-green LED does NOT confirm this; the adapter idles green on
-> MeterBus power with its RS-485 side dead when the switch is OFF, (2) Signal Ground is
-> connected, (3) the SunSaver's RJ-11 cable is fully seated into the MRC-1 (the MRC-1 is
-> bus-powered from the SunSaver), (4) Modbus framing is 8N2, and (5) slave ID and baud rate
-> match the SunSaver. A healthy link makes the MRC-1 LED flicker amber/red on every poll;
-> steady green during active polling means the adapter is not seeing/translating traffic.
-
-**Configuration Parameters:**
-
-```json
-{
-  "solarCharger": {
-    "enabled": true,
-    "slaveId": 1,
-    "baudRate": 9600,
-    "timeoutMs": 200,
-    "pollIntervalSec": 60,
-    "batteryLowV": 11.8,
-    "batteryCriticalV": 11.5,
-    "batteryHighV": 14.8,
-    "alertOnLow": true,
-    "alertOnFault": true,
-    "alertOnCommFail": false,
-    "includeInDaily": true
-  }
-}
-```
-
-**Configuration Fields:**
-
-| Field | Default | Description |
+| `solarCharger` | Default | Meaning |
 |-------|---------|-------------|
-| `enabled` | `false` | Enable solar charger monitoring |
-| `slaveId` | `1` | Modbus slave ID of SunSaver (usually 1) |
-| `baudRate` | `9600` | Serial baud rate (typically 9600) |
-| `timeoutMs` | `200` | Modbus read timeout in milliseconds |
-| `pollIntervalSec` | `60` | How often to poll charger (seconds) |
-| `batteryLowV` | `11.8` | Low voltage warning threshold (12V AGM) |
-| `batteryCriticalV` | `11.5` | Critical voltage alarm threshold |
-| `batteryHighV` | `14.8` | High voltage (overcharge) threshold |
-| `alertOnLow` | `true` | Send alerts for low battery, and for a solar panel without steady sun (see Solar panel watch) |
-| `alertOnFault` | `true` | Send alerts for charger faults |
-| `alertOnCommFail` | `false` | Alert on RS-485 communication failure |
-| `includeInDaily` | `true` | Include solar data in daily report |
+| `slaveId` | 1 | Modbus address of the SunSaver |
+| `baudRate` | 9600 | The speed the SunSaver MPPT uses |
+| `timeoutMs` | 1000 | How long to wait for an answer |
+| `pollIntervalSec` | 60 | Time between two readings, 5 to 3600 |
+| `batteryLowV` | 11.8 | Alert `battery_low`, without a text |
+| `batteryCriticalV` | 11.5 | Alert `battery_critical`, with a text and an email |
+| `batteryHighV` | 14.8 | Alert `battery_high`, without a text |
+| `alertOnLow` | true | Texts and emails for a critical battery and for a panel without sun |
+| `alertOnFault` | true | No effect: see below |
+| `alertOnCommFail` | false | Alert when the charger does not answer five times in a row |
+| `includeInDaily` | true | The charger's figures in the daily report |
 
-**Battery Voltage Thresholds (12V AGM):**
+The three voltages are for a 12V battery and are not converted for a 24V one: enter them yourself there.
 
-| Voltage | State | Description |
-|---------|-------|-------------|
-| < 11.5V | Critical | Battery damage imminent, immediate alarm |
-| 11.5-11.8V | Low | Battery should be charged soon, warning |
-| 12.0-13.4V | Normal | Healthy operating range |
-| 13.4-14.4V | Charging | Bulk or absorption charging |
-| 14.4-14.8V | Float | Fully charged, maintenance mode |
-| > 14.8V | High | Overcharge condition, investigate |
+**Alerts:**
 
-**Charge States:**
+| Alert | When |
+|---|---|
+| `battery_critical`, `battery_low`, `battery_high` | The battery is outside the limits above |
+| `no_charge` | Three readings in a row with daylight on the panel (3V above the battery), a battery that is not full, and under 0.1A going in |
+| `comm_fail` | The charger does not answer |
+| `panel_dark`, `panel_ok` | The panel has had no steady sun for 26 hours, and its end (next section) |
 
-| State | Description |
-|-------|-------------|
-| Night | Solar offline, battery supplying loads |
-| Bulk | Rapid charging (battery < 80%) |
-| Absorption | Finishing charge (battery 80-100%) |
-| Float | Fully charged, maintenance mode |
-| Equalize | Optional equalization charge |
-| Fault | Hardware fault detected |
+An alert is sent again after an hour at the earliest while it lasts.
 
-**Data Included in Daily Report:**
+<a id="known-gaps-in-fault-detection"></a>**Not reported:** the charger's own faults and alarms (a wrong DIP switch, the temperature sensor, the battery sense wires, overheating), its charge state and its temperatures. The firmware skips these registers, because the values read on the bench made no sense. The likely reason: the register numbers in `TankAlarm_Solar.h` for them do not match Morningstar's Modbus document (version 11). See [TankAlarm_Solar.cpp](../TankAlarm-112025-Common/src/TankAlarm_Solar.cpp) and [the review of June 25, 2026](../CODE%20REVIEW/CODE_REVIEW_06252026_RS485_SUNSAVER_COMMUNICATION.md). To look at the registers yourself, use [OptaView](../OptaView/README.md).
 
-When `includeInDaily` is enabled, the daily report includes:
-- Current battery voltage
-- Current array (solar) voltage  
-- Current charge current
-- Charge state
-- Daily min/max battery voltage
-- Amp-hours charged today
-- Health status (battery OK, communication OK)
-- Any active faults or alarms
-- The solar panel's day (`solar.panel`): the minutes that polls covered, the minutes of them with sun on the panel, the panel's highest voltage and the best charging power; and, once the client's clock is set, its profile of the last 24 hours by the half hour (`wh`, `pk`, `prof`: see Solar panel watch), and what the charger's LOAD output gave in the day (`use`, Wh), for a day of which every poll read it
+**Other chargers** (a SunKeeper-6 or any other without RS-485): choose *Solar (Passive Charger)* or *Solar + Non-Monitored MPPT* as the **Power Source**, and no Voltage Monitor. The Client then runs its solar schedule, but knows neither battery nor panel voltage, sends no alert for them and does not save power on a low battery.
 
-**Example Alert Message:**
-
-```
-
-### Non-Modbus Solar Charger Support (SunKeeper-6 / Basic Regulators)
-
-You can still run solar-powered deployments without Modbus telemetry.
-
-Use this path when the charge controller does not expose RS-485/Modbus data
-(for example, SunKeeper-6 style PWM regulators).
-
-What remains supported in firmware:
-
-- Power-state control via `solarPowered`
-- Battery health via `batteryMonitor` (sources from SunSaver MPPT or Vin divider; never the
-  Notecard on Opta — see "Battery Voltage Monitoring" below)
-- Optional analog divider voltage monitoring (`vinMonitor`)
-- Daily reporting and alarm logic based on available battery sources
-
-What is not available in this mode:
-
-- SunSaver register telemetry (charge state, fault/alarm bitfields, array voltage, charge current)
-- RS-485 communication diagnostics for the charger
-
-Configuration guidance:
-
-- Keep `solarPowered: true`
-- Keep `solarCharger.enabled: false` (this disables Modbus path)
-- Use `powerSource: solar` or `powerSource: solar_vin` for basic PWM chargers (for example SunKeeper-6)
-- Use `powerSource: solar_mppt` for higher-quality non-monitored chargers (still no RS-485 monitoring)
-- Enable `batteryMonitor` and/or `vinMonitor` to keep battery protection features
-
-Hardware guidance:
-
-- Opta Lite (AFX00003) is sufficient for this mode
-- No RS-485 transceiver or MRC-1 adapter is required
-Solar: Battery voltage CRITICAL (11.3V)
-Site: North Tank Farm
-Charge State: Night
-Faults: None
-Action: Check solar panel connections and battery
-```
-
-**Troubleshooting:**
-
-| Issue | Solution |
-|-------|----------|
-| No communication | Check RS-485 wiring, swap A/B if needed |
-| Slave not found | Verify Modbus slave ID (check SunSaver DIP switches) |
-| Intermittent reads | Increase `timeoutMs` to 500, check cable length |
-| No data in daily | Verify `includeInDaily` is true |
-| No alerts | Check `alertOnLow` and `alertOnFault` settings |
-
-#### Solar panel watch
+## Solar Panel Watch
 
 A panel that stops giving power used to show only weeks later, as a flat battery: the daily report carries the panel's voltage as it is when the report is built, which is at night. So the client judges every poll of the SunSaver MPPT that succeeds. There is sun on the panel when the panel reads at least 1 V above the battery, or at least 0.2 A is going into the battery. Both voltages come from the controller on the same scale, so the test does not depend on that scale. A panel voltage or a charge current that the controller gives out of its range is not taken (the solar reader keeps the value of the poll before in its place, which the daily report's `solar.av` and the other solar alarms then carry): the watch judges such a poll by the other reading alone, and the reading that is missing is never the day's highest voltage and gives no power. So a poll without a panel voltage and with under 0.2 A going into the battery counts as no sun, which is wrong for a full battery in the sun whose panel voltage could not be read.
 
@@ -542,239 +88,63 @@ The code is in [TankAlarm-112025-Common/src/TankAlarm_PanelDay.h](../TankAlarm-1
 
 The battery's capacity and model, which the same page keeps beside the battery's type and voltage in `batteryConfig` (`capacityAh`, `model`), are the server's in the same way: the client reads only `enabled`, `batteryType` and `nominalVoltage` of that block, and its copy on flash keeps only those three.
 
-**The site's use.** With each poll of the SunSaver MPPT the client also reads the current of the charger's LOAD output, and adds up what that output gave over the panel's day: the battery's voltage times the LOAD current, for the time that the poll covers. A day of which every poll read it carries the total in its daily report (`solar.panel.use`, Wh to the tenth); a day with any time without a reading, such as the day under way when the client is updated from a version that did not read it, carries none. The server takes a typical day of the last week from it (the median of the days measured, with 3 of them to begin), adds the SunSaver's own draw of 35 mA, which neither of its current readings sees (its datasheet's figure: about 10 Wh a day at 12 V, 20 Wh at 24 V), and judges whether the panel keeps up with the site and how many days the battery lasts (see Battery capacity and model in the server's README). A typical day of the LOAD output under 40 mA, reckoned at the pack's nominal 12 or 24 V (0.48 W, about 11.5 Wh a day, at 12 V, and 0.96 W, about 23 Wh, at 24 V), counts as no use measured, and then neither is judged. At 24 V the TankAlarm's own draw, estimated at about 1.2 W and not yet checked on a bench, is only a quarter above that floor: one that draws less there may read as no use measured. **Wiring:** the use is measured only when the TankAlarm takes its power from the SunSaver's LOAD terminals. Wired to the battery's posts, as the solar wiring diagram in the tutorials draws it, its draw does not pass the LOAD output, the use reads as nothing, and the server judges neither. On the LOAD terminals the TankAlarm is behind the SunSaver's low-voltage disconnect, which switches it off with the rest of LOAD when the battery runs low: set the disconnect and the client's critical battery voltage together, so that the critical alarm goes out before the TankAlarm loses its power. With the SunSaver as the battery's source that alarm is the charger's, below `solarCharger.batteryCriticalV` (11.5 V by default, in the Configuration Fields above); the Battery Type Defaults below give the alarm only when the Vin divider is the source. Once the server says that the panel barely keeps up, or that the battery holds few days of backup, days that the disconnect cuts short begin neither: those that polls still covered for 6 hours or more hold it with any use over the 40 mA floor that they give, and end it where they give none, and a week in which polls covered no day for 6 hours shows nothing of the use, and holds it without one (see Battery capacity and model in the server's README, which says what else ends it). **Before the use is trusted**, check two things on the bench with the site's charger: that LOAD reads close to 0 A with nothing on it, by day and by night, and that the TankAlarm alone on LOAD reads within 10% of a meter in series with it, on a 24 V pack as well, where its draw is close to the floor. The server's 40 mA is reckoned at the nominal voltage, so from a battery at 13.7 V about 35 mA already comes to as much: a charger whose LOAD reads that or more with nothing on it would make a site wired to the battery's posts look measured, and the panel's keeping up and the days of backup would be judged from that reading. A note on PR 335, which programs the charger and is not part of this code: as that pull request stands, it refuses to begin while more than 0.05 A flows from the LOAD terminals, unless the request is marked as for an Opta that is not powered from them, and its guide asks for an Opta on the LOAD terminals to be moved to the battery before its charger is programmed. So a TankAlarm on LOAD, which the site's use needs, and that programming do not go together yet.
+**The site's use.** With each poll of the SunSaver MPPT the client also reads the current of the charger's LOAD output, and adds up what that output gave over the panel's day: the battery's voltage times the LOAD current, for the time that the poll covers. A day of which every poll read it carries the total in its daily report (`solar.panel.use`, Wh to the tenth); a day with any time without a reading, such as the day under way when the client is updated from a version that did not read it, carries none. The server takes a typical day of the last week from it (the median of the days measured, with 3 of them to begin), adds the SunSaver's own draw of 35 mA, which neither of its current readings sees (its datasheet's figure: about 10 Wh a day at 12 V, 20 Wh at 24 V), and judges whether the panel keeps up with the site and how many days the battery lasts (see Battery capacity and model in the server's README). A typical day of the LOAD output under 40 mA, reckoned at the pack's nominal 12 or 24 V (0.48 W, about 11.5 Wh a day, at 12 V, and 0.96 W, about 23 Wh, at 24 V), counts as no use measured, and then neither is judged. At 24 V the TankAlarm's own draw, estimated at about 1.2 W and not yet checked on a bench, is only a quarter above that floor: one that draws less there may read as no use measured. **Wiring:** the use is measured only when the TankAlarm takes its power from the SunSaver's LOAD terminals. Wired to the battery's posts, as an older wiring drawing in the tutorials showed it, its draw does not pass the LOAD output, the use reads as nothing, and the server judges neither. On the LOAD terminals the TankAlarm is behind the SunSaver's low-voltage disconnect, which switches it off with the rest of LOAD when the battery runs low: set the disconnect and the client's critical battery voltage together, so that the critical alarm goes out before the TankAlarm loses its power. With the SunSaver as the battery's source that alarm is the charger's, below `solarCharger.batteryCriticalV` (11.5 V by default, in the table above); the Battery Type Defaults below give the alarm only when the Vin divider is the source. Once the server says that the panel barely keeps up, or that the battery holds few days of backup, days that the disconnect cuts short begin neither: those that polls still covered for 6 hours or more hold it with any use over the 40 mA floor that they give, and end it where they give none, and a week in which polls covered no day for 6 hours shows nothing of the use, and holds it without one (see Battery capacity and model in the server's README, which says what else ends it). **Before the use is trusted**, check two things on the bench with the site's charger: that LOAD reads close to 0 A with nothing on it, by day and by night, and that the TankAlarm alone on LOAD reads within 10% of a meter in series with it, on a 24 V pack as well, where its draw is close to the floor. The server's 40 mA is reckoned at the nominal voltage, so from a battery at 13.7 V about 35 mA already comes to as much: a charger whose LOAD reads that or more with nothing on it would make a site wired to the battery's posts look measured, and the panel's keeping up and the days of backup would be judged from that reading. A note on PR 335, which programs the charger and is not part of this code: as that pull request stands, it refuses to begin while more than 0.05 A flows from the LOAD terminals, unless the request is marked as for an Opta that is not powered from them, and its guide asks for an Opta on the LOAD terminals to be moved to the battery before its charger is programmed. So a TankAlarm on LOAD, which the site's use needs, and that programming do not go together yet.
 
-#### Known gaps in fault detection
+## Battery Voltage
 
-The SunSaver MPPT status / fault / alarm registers at `0x002B`, `0x002C`, `0x002E` were not
-reliably decodable on the bench-tested firmware revision (returned `faults=0x4235` on a
-physically healthy unit, 2026-04-22). They are intentionally bypassed in production builds
-until the addresses can be re-verified — see the bench-verification TODO in
-[TankAlarm-112025-Common/src/TankAlarm_Solar.cpp](../TankAlarm-112025-Common/src/TankAlarm_Solar.cpp).
+The Client takes the battery's voltage from the SunSaver MPPT if one is set up, else from a [resistor divider](../Tutorials/Tutorials-112025/WIRING_DIAGRAM.md#over-a-resistor-divider) on an Opta input (**do not use the divider with firmware up to v2.3.1**). It never uses the Notecard's own voltage: on this hardware that is the 5V of the carrier board. With neither source there is no battery figure at all.
 
-The alerts that **ARE** still produced from verified electrical readings:
+The voltage goes along with each reading and the daily report (with the lowest and highest since the last report), and decides the [power states](../Tutorials/Tutorials-112025/CLIENT_INSTALLATION_GUIDE.md#on-a-battery).
 
-| Alert | Trigger | Source |
-|---|---|---|
-| `SOLAR_ALERT_BATTERY_CRITICAL` | `batteryVoltage < criticalVoltage` | live ADC block |
-| `SOLAR_ALERT_BATTERY_LOW` | `batteryVoltage < lowVoltage` | live ADC block |
-| `SOLAR_ALERT_BATTERY_HIGH` | `batteryVoltage > highVoltage` | live ADC block |
-| `SOLAR_ALERT_NO_CHARGE` | daylight detected + zero charge current for 3 consecutive polls | live ADC block |
-| `SOLAR_ALERT_COMM_FAILURE` | Modbus link dead | transport |
-| `panel_dark`, `panel_ok` (solar panel watch) | no steady sun on the panel for 26 hours of polls, and its end | live ADC block |
+**Alerts.** With a SunSaver they are the charger's, by the limits above. With a divider they come from the battery type on the configuration page:
 
-Failure modes that are **NOT** currently surfaced (would require status / fault / alarm
-register verification first):
+**Battery Type Defaults** (for 12V, doubled for 24V):
 
-- DIP-switch tampering (`SS_FAULT_DIP_SW_FAULT`)
-- EEPROM corruption (`SS_FAULT_RESET_FAULT`, `SS_ALARM_EEPROM`)
-- Battery temperature sensor (RTS) wiring faults (`SS_FAULT_RTS_DISCONN/SHORT`,
-  `SS_ALARM_RTS_*`, `SS_ALARM_RTS_MISWIRE`)
-- Battery sense lead wiring (`SS_ALARM_BATT_SENSE`, `SS_ALARM_BATT_SENSE_DISC`)
-- Controller uncalibrated (`SS_ALARM_UNCALIBRATED`)
-- Internal heatsink overtemp limit (`SS_FAULT_HEATSINK_LIMIT`,
-  `SS_ALARM_HEATSINK_LIMIT`) — the heatsink temperature register is also among the
-  unverified set.
+| Battery Type | Low | Critical | High |
+|--------------|-------|------------|--------|
+| AGM, SLA, Gel | 12.0 | 11.8 | 14.8 |
+| Flooded | 12.0 | 11.8 | 15.5 |
+| LiFePO4 | 12.8 | 12.0 | 14.8 |
+| Li-ion (3 cells) | 10.5 | 9.9 | 12.6 |
+| LiPo (1 cell) | 3.2 | 3.0 | 4.6 |
+| Custom | 11.5 | 11.0 | 15.0 |
 
-For most field deployments the electrical-derived alerts cover the conditions that matter
-operationally; the unverified registers add wiring/hardware-integrity diagnostics that are
-rare in the field. See review document
-[CODE REVIEW/CODE_REVIEW_06252026_RS485_SUNSAVER_COMMUNICATION.md](../CODE%20REVIEW/CODE_REVIEW_06252026_RS485_SUNSAVER_COMMUNICATION.md)
-§2 Inconsistency E for full rationale.
+There are no fields for limits of your own; *Custom* means the last row. The limits of the power states are apart from these and are not doubled for 24V.
 
-### Battery Voltage Monitoring
+## Daily Report When Memory Is Short
 
-The system tracks battery voltage from one of two physical sources, auto-selected by the firmware with strict priority MPPT > Vin divider (Fix 9):
+The report goes out in parts of at most 960 bytes. Two rules keep it honest when the Client runs short of memory:
 
-1. **SunSaver MPPT via Modbus RS-485** (preferred) — the most accurate reading, comes from the charge controller's own measurement of the battery terminal.
-2. **Analog Vin voltage divider** (fallback) — a pair of external resistors on an Opta analog input.
-
-The Notecard's `card.voltage` API is **not** used as a battery source on the Blues "Wireless for Opta" carrier (the Notecard V+ is the carrier's regulated ~5V DC-DC rail and physically cannot represent the 12V battery; see Fix 9/11). With neither source enabled the battery monitor is silent — `pollBatteryVoltage()` returns `false` and the battery alert path / daily-report battery section are skipped.
-
-The server's Client Configuration page exposes a single **Voltage Monitor** dropdown with three options — *None*, *Voltage Divider*, *RS485 (SunSaver Modbus)* — that drives `solarCharger.enabled` and `vinMonitor.enabled` in the emitted config.
-
-**What `batteryMonitor` provides:**
-
-- Real-time voltage tracking from the active source
-- Low / critical / high / recovery alerts (suppressed when the active source is MPPT, so the alert path does not duplicate `solarCharger.alertOnLowBattery`)
-- The lowest and highest voltage sampled (every few minutes, and at the report) from readings made since the last daily report, in the daily report (until the first of them, the last reading before it stands in)
-- Source identifier (`mppt` / `vin-divider`) emitted on telemetry (`vs`) and the daily-report `battery.src`
-
-**What `batteryMonitor` no longer provides** (was previously sourced from the Notecard's trend window; removed with Fix 11):
-
-- Daily / weekly / monthly voltage trend statistics
-- State-of-charge estimation from voltage curves
-- USB power fallback detection
-
-**Configuration Parameters:**
-
-```json
-{
-  "batteryConfig": {
-    "enabled": true,
-    "batteryType": 1,
-    "batteryTypeName": "agm",
-    "nominalVoltage": 12,
-    "capacityAh": 75,
-    "model": "Optima YELLOWTOP D31T"
-  },
-  "batteryMonitor": {
-    "enabled": true,
-    "pollIntervalSec": 300,
-    "alertOnLow": true,
-    "alertOnCritical": true,
-    "includeInDailyReport": true
-  }
-}
-```
-
-Threshold voltages (`lowVoltage` / `criticalVoltage` / `highVoltage`) are derived automatically from `batteryConfig.batteryType` + `nominalVoltage` via `initBatteryConfig()`; the 12V baseline scales 2x for 24V packs.
-
-`capacityAh` (whole amp hours of the whole bank, from 1 to 5000) and `model` are for the server, which judges the battery's size and its days of backup with the capacity (see Battery capacity and model in the server's README). The client takes no notice of either, and leaves both out of its copy of the settings on flash.
-
-**Battery Type Defaults (12V baseline; scaled 2x for 24V):**
-
-| Battery Type | Low V | Critical V | High V | Notes |
-|--------------|-------|------------|--------|-------|
-| AGM / SLA / Gel | 12.0 | 11.8 | 14.4 | Sealed lead-acid family |
-| Flooded | 12.0 | 11.8 | 15.0 | Higher equalization ceiling |
-| LiFePO4 12V | 12.8 | 12.0 | 14.6 | 4S LiFePO4 pack |
-| Li-ion (NMC) | 11.4 | 10.5 | 12.6 | 3S NMC pack |
-| LiPo (single cell) | 3.5 | 3.2 | 4.2 | Pack voltage scaling not applied |
-| Custom | User | User | User | Set all thresholds manually |
-
-**Data Included in Daily Report (`battery` sub-object):**
-
-When `includeInDailyReport` is enabled and a valid voltage was sampled:
-
-- `v` — current battery voltage
-- `src` — active source identifier (`"mppt"` | `"vin-divider"`)
-- `vMin`, `vMax` — the lowest and highest voltage sampled (every few minutes, and at the report itself) from readings made since the last daily report (until the first of them, the last reading before it stands in)
-
-**Example Alert Message:**
-
-```
-Battery: low (11.95V)
-Site: North Tank Farm
-```
-
-## Operation
-
-### Normal Operation
-1. Client wakes up at scheduled interval
-2. Reads all configured tank sensors
-3. Checks for alarm conditions (high/low thresholds)
-4. Sends telemetry to server via Blues Notehub if:
-   - Alarm condition detected, OR
-   - Level changed by more than threshold, OR
-   - Daily report time reached
-5. Sleeps until next sample interval
-
-### Alarm Handling
-- High alarm: Tank level exceeds high threshold
-- Low alarm: Tank level below low threshold
-- Alarms sent immediately via Blues Notehub to server
-- Server forwards alarms via SMS and/or email
-
-### Daily Reports
-- Sent once per day regardless of level changes
-- Default time: 7:00 AM (configurable on server)
-- Includes all tank levels and status
-- When the client lacks the memory to make the report's first part, it sends nothing of that report. That part holds the list of the tank alarms that are on, and the server clears every tank alarm of the client that the list does not name, so a part that came out short could clear an alarm that is on. The report stays due and is tried again every 15 minutes, also when a config update has scheduled the next report meanwhile, nine tries in all, the last one a little over two hours after the first (each comes 15 minutes after the one before was made). After that the day's report is given up (the serial log says so), and the next one comes at its own time. No try is made in the client's lowest power state (the battery nearly flat), in which it sends no daily report at all: the tries go on when that state ends, so the last one can then come much later than that. In solar-only mode a try waits, as any report does there, for that mode's conditions, and the tries do not end while the mode lasts; when it ends, a report that has had nine tries or more is given up at its next try that fails. Nothing is written to flash for a try, and the day's counts are not started over: they go with the report that goes out, which is the next day's after a day that was given up (the I2C error alarm, which goes by the day's count, can then come for the errors of two days). Nothing of the tries is kept over a restart: a client that restarts between two tries sends its next report when one is next due (by the schedule, or in solar-only mode by that mode's rules), and the counts of the day so far are lost, as at any restart
+- When the client lacks the memory to make the report's first part, it sends nothing of that report. That part holds the list of the tank alarms that are on, and the server clears every tank alarm of the client that the list does not name, so a part that came out short could clear an alarm that is on. The report stays due and is tried again every 15 minutes, also when a config update has scheduled the next report meanwhile, nine tries in all, the last one a little over two hours after the first (each comes 15 minutes after the one before was made). After that the day's report is given up (the serial log says so), and the next one comes at its own time. No try is made in the client's lowest power state (the battery nearly flat), in which it sends no daily report at all: the tries go on when that state ends, so the last one can then come much later than that. In solar-only mode a try waits, as any report does there, for that mode's conditions, and the tries do not end while the mode lasts; when it ends, a report that has had nine tries or more is given up at its next try that fails. Nothing is written to flash for a try, and the day's counts are not started over: they go with the report that goes out, which is the next day's after a day that was given up (the I2C error alarm, which goes by the day's count, can then come for the errors of two days). Nothing of the tries is kept over a restart: a client that restarts between two tries sends its next report when one is next due (by the schedule, or in solar-only mode by that mode's rules), and the counts of the day so far are lost, as at any restart.
 - A monitor's entry that the client lacks the memory for is never sent cut short, as the server would read a cut entry as an empty tank. When it finds no memory in a part that already holds something, that part goes out without it, and the entry is tried once more as the first of a new part. An entry that finds no memory as the first of its part is left out of that day's report, so one block of memory that is not to be had at that moment can cost the report one monitor: the serial port says so for each one, and the serial log has one line with their count. The part before it said that more would follow. So when the monitors that are left out are the report's last, no part of it is marked as the last: the server's log calls that report incomplete when the next one arrives (where the part before had the memory to say that more would follow), and the client asks the Notecard itself for the sync that the last part would have asked for, so that the report does not wait for the Notecard's next sync of its own, which is up to 6 hours away on a solar client. (Parts that the Notecard did not take are in the client's note buffer and go out later, without that sync.)
 
-## Communication
+## Stored Files
 
-### Data Sent to Server
-The client sends three types of notes via Blues Notehub:
+The Client keeps its files in the Opta's flash, in two places:
 
-1. **Telemetry** (`telemetry.qo`, delivered as `telemetry.qi` on server via ClientToServerRelay route)
-   - Sent on level change or alarm
-   - Contains all tank levels and status
-   
-2. **Alarms** (`alarm.qo`, delivered as `alarm.qi` on server via ClientToServerRelay route)
-   - Immediate notification of threshold breach
-   - Includes tank ID, name, level, and threshold
-   
-3. **Daily Reports** (`daily.qo`, delivered as `daily.qi` on server via ClientToServerRelay route)
-   - Once per day summary
-   - All tanks included
+| File | Content |
+|------|---------|
+| `/cfg/client_config.json` | The configuration, up to 32 KB |
+| `/cfg/pending_notes.log` | Notes that the Notecard has not taken yet, up to 16 KB. The oldest go first when it is full. |
+| `/cfg/panel_day.json` | The solar panel's day under way, and an alarm that is still to be told |
+| `/cfg/solar_state.json` | Counters for a Client that runs only by day |
+| `/cfg/fw_marker.json` | The firmware that ran last, so that a new one reports at once |
+| `/fs/update.bin`, `/fs/scratch.bin`, `/fs/pending_ota.json`, `/fs/ota_reported.json` | An update over the air, and its result |
 
-### Configuration Received from Server
-The client listens for configuration updates (`config.qi`):
-- Pushed from server web interface
-- Applied immediately on receipt
-- Saved to LittleFS for persistence
-
-## Troubleshooting
-
-### No Serial Output
-- Verify baud rate is 115200
-- Press reset button on Opta
-- Check USB cable and connection
-
-### Notecard Not Connecting
-- Verify Notecard is activated with Blues Wireless
-- Check PRODUCT_UID matches Blues Notehub project
-- Verify SIM card is installed and activated
-- Check cellular coverage in deployment location
-
-### Configuration Not Loading
-- Default config is created automatically on first boot
-- Check serial console for config messages
-- Use server web interface to push new config
-- Verify server fleet name matches
-
-### Sensor Readings Incorrect
-- Check analog input connections
-- Verify sensor type (voltage vs current)
-- Confirm min/max calibration values
-- Check sensor power supply
-
-### Cannot Update from Server
-- Verify client UID is correct in server interface
-- Check that client and server are in correct fleets
-- Confirm Blues Notehub shows note traffic
-- Verify client is online and syncing
+`/cfg` is a LittleFS partition of 7 MB, `/fs` is the FAT partition that the loader (MCUboot) uses. An update or a USB flash leaves both as they are.
 
 ## Development
 
-### Serial Console Commands
-Monitor at 115200 baud for diagnostic output:
-- Startup sequence and hardware detection
-- Configuration loading
-- Sensor readings
-- Notecard communication
-- Alarm conditions
+- Serial output at 115200 baud. The first line names the version, the second says whether updates over the air work ("OTA: MCUboot ENABLED").
+- **Build flag:** the Client has to be built with `--build-property "build.extra_flags=-DTANKALARM_DFU_MCUBOOT"`. Without it the build stops with an explanation. `-DTANKALARM_ALLOW_NON_MCUBOOT_BUILD` makes a version for tests on the bench that cannot be updated over the air. Details: [Firmware Update Guide](../Tutorials/Tutorials-112025/FIRMWARE_UPDATE_GUIDE.md#part-3-build-it-yourself).
+- Libraries and board: [Quick Start Guide](../Tutorials/Tutorials-112025/QUICK_START_GUIDE.md#step-2-install-the-tools).
+- `ClientConfig.h` holds the Product UID: [Config Files Guide](../Tutorials/Tutorials-112025/CONFIG_FILES_GUIDE.md).
+- `TankAlarm_AlarmDebounce.h` and `TankAlarm_SolarState.h` hold functions without Arduino parts, so that a PC can test them. All tests: [tests/host](../tests/host/README.md).
+- The Client runs one loop without threads. A function that can take longer than a few seconds has to kick the watchdog.
+- Diagnostics over I2C: [I2C Utility Guide](../Tutorials/Tutorials-112025/I2C_UTILITY_GUIDE.md).
 
-### Memory Usage
-- Flash: ~60-80% (varies with configuration)
-- RAM: ~40-60% during operation
-- LittleFS: <1KB for configuration file
-
-## Documentation
-
-- **[INSTALLATION.md](INSTALLATION.md)** - Complete setup guide with Arduino IDE and library installation
-- **[FLEET_IMPLEMENTATION_SUMMARY.md](FLEET_IMPLEMENTATION_SUMMARY.md)** - Architecture and design details
-- **[MIGRATION_GUIDE.md](MIGRATION_GUIDE.md)** - Upgrading from route-based to fleet-based setup
-- **[DEVICE_TO_DEVICE_API.md](DEVICE_TO_DEVICE_API.md)** - Technical details on Blues Notecard communication
-
-## Additional Resources
-
-- [Arduino Opta Documentation](https://docs.arduino.cc/hardware/opta)
-- [Blues Wireless Developer Portal](https://dev.blues.io)
-- [ArduinoJson Documentation](https://arduinojson.org/)
-- [TankAlarm 112025 Server](../TankAlarm-112025-Server-BluesOpta/)
-
-## Support
-
-For issues or questions:
-1. Check [INSTALLATION.md](INSTALLATION.md) troubleshooting section
-2. Review serial console output at 115200 baud
-3. Verify Blues Notehub note traffic
-4. Check GitHub issues in this repository
-5. Consult Blues Wireless documentation
+More about single functions: [relays](RELAY_CONTROL.md), [unload tracking](UNLOAD_TRACKING.md), [calibration](../Tutorials/Tutorials-112025/SENSOR_CALIBRATION_GUIDE.md), [moving from an older version](MIGRATION_GUIDE.md).
 
 ## License
 
-See [LICENSE](../LICENSE) file in repository root.
+See the [LICENSE](../LICENSE) file in the repository root.

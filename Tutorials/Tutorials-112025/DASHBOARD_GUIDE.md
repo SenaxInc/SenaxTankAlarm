@@ -1,1186 +1,200 @@
 ﻿# TankAlarm Dashboard Guide
 
-**Using the Server Web Interface for Monitoring and Configuration**
+What each web page of the TankAlarm Server shows, and what its buttons do.
+
+**Applies to:** firmware v2.3.1. Pictures of every page: [Website Preview](../../TankAlarm-112025-Server-BluesOpta/WEBSITE_PREVIEW.md).
+
+| Page | Opened from | What it is for |
+|---|---|---|
+| [Dashboard](#dashboard) | menu | Current value and alarm of every sensor |
+| [Client Console](#client-console) | menu | New clients, one client's details, sites |
+| [Site page](#site-page) | "Manage" beside a site | The clients of one site, their firmware, removing one |
+| [Client Configuration](#client-configuration) | "Edit Config" | Sensors, alarms, power and report time of a client |
+| [Calibration](#calibration) | Client Console | Teaching the server a sensor's true scale |
+| [History](#history) | menu | Trends, alarm counts, supply voltage |
+| [Contacts](#contacts) | menu | Who gets texts, emails and the daily report |
+| [Daily Report Editor](#daily-report-editor) | Contacts, Server Settings | Subject and company line of the daily email |
+| [Server Settings](#server-settings) | menu | Notehub, PIN, FTP backup, viewer, state of the server |
+| [Serial Monitor](#serial-monitor) | Server Settings | Log lines of the server and of clients |
+| [Transmission Log](#transmission-log) | Server Settings | What the server handed to its Notecard |
 
 ---
 
-## Introduction
+## Signing In
 
-The TankAlarm server provides a comprehensive web-based dashboard for real-time tank monitoring, alarm management, and remote client configuration. This guide covers all dashboard features and best practices for effective system management.
+Open `http://<server address>/` in a browser on the same network. The address is on the serial console at the start ("Local IP Address: ...") and in your router's list of devices. The pages use plain HTTP. Keep the server inside your own network or a VPN, and never forward its port to the internet.
 
-### What You'll Learn
+- The PIN has exactly four digits. On a server without a PIN, the first login sets it. Change it under **Server Settings → Change Admin PIN**.
+- After five wrong PINs the login is locked for 30 seconds.
+- **One login at a time.** A login from another browser, or a restart of the server, ends the one before it: that browser goes back to the login page.
+- **Logout** ends the session everywhere.
 
-- Accessing and navigating the dashboard
-- Real-time tank monitoring
-- Configuring clients remotely  
-- Managing alarms and notifications
-- Viewing historical data
-- Controlling relays
-- Customizing the dashboard
-- Mobile browser optimization
+### The "Unpause" Button
 
-### Dashboard Overview
-
-**Access:** `http://<server-ip>/`
-
-**Key Features:**
-- 📊 Real-time tank level visualization
-- 🔔 Alarm status indicators
-- ⚙️ Remote configuration console
-- 📈 Historical data graphs
-- 🎛️ Relay control buttons
-- 📱 Mobile-responsive design
-- 🔒 PIN-protected admin functions
+A paused server takes no data from its Notecard. The menu then shows **Unpause** on every page. A new server starts paused so that you can set it up or restore a backup first. **Server Settings → Pause Server** pauses it on purpose.
 
 ---
 
-## Accessing the Dashboard
+## Dashboard
 
-### Initial Setup
+The four figures at the top count the clients, the sensors, the sensors in alarm, and the sensors without a reading for more than 49 hours ("Stale").
 
-**Step 1: Determine Server IP Address**
+Below them stands one section per site. Its dots are the clients of the site: green for online, red for an alarm, yellow for stale or no data. Click a dot for the client's UID, last update, supply voltage and charger link, and for **Edit Config**, **Site Config** and **Remove Client**. (Up to v2.3.1 these details close at the next refresh of the page.)
 
-**Method A: Serial Monitor**
+### A Sensor's Card
 
-1. Connect server Opta via USB-C
-2. Open Arduino IDE serial monitor (115200 baud)
-3. Look for startup messages:
+| Part | Meaning |
+|---|---|
+| Type, name, `#` | What is measured, the name from the configuration, and the number you gave the sensor |
+| Large value | The last reading: inches, psi, rpm and so on. A float switch shows ON or OFF. **FAULT** in red means that the sensor itself fails |
+| mA | The raw current of a 4-20 mA sensor |
+| Trend line | Up to 90 stored readings (tanks, gas and flow) |
+| `+9.3 in/24h` | The change over the 24 hours before the reading. It is left out where there is no reading that old |
+| `ALARM: high` | The alarm that is active, on a card with a red edge |
+| `Updated 22m ago` | Age of the reading. **Stale** appears after 49 hours |
+| `VIN: 12.98V` | Supply voltage of the client, if it measures one and the figure is under 48 hours old |
 
-```
-Ethernet: CONNECTED
-IP Address: 192.168.1.150  ← This is your dashboard URL
-Subnet: 255.255.255.0
-Gateway: 192.168.1.1
-Web server started at: http://192.168.1.150/
-```
+A reading is as old as it says. A client sends its readings once a day with its report, when an alarm starts or ends, when a value has moved by the "Report on Change" amount of its configuration, and when you ask. It does not send every sample it takes.
 
-**Method B: Router Admin Panel**
+### Buttons on a Card
 
-1. Log into your router (usually `192.168.1.1` or `192.168.0.1`)
-2. Check DHCP leases or connected devices
-3. Look for device named "Arduino-Opta" or with MAC starting with your Opta's ID
+- **Update** asks the client for a fresh reading. The card then says "Update requested" with the longest wait. A client on grid power looks for requests every 10 minutes, a solar client every hour. If no answer came in that time, the button reads **Retry Update**.
+- **Snooze Reminders** (only during an alarm) stops the repeated messages about this alarm. The alarm stays on the page, and the snooze ends with it. Everybody who gets the alarm is told who snoozed it. Texting SNOOZE does the same.
+- **Clear Relay** tells the client to switch off the relays that this sensor's alarm switched on. See [Relay Control](RELAY_CONTROL_GUIDE.md) for what relays can do in this version.
 
-**Method C: Network Scanner**
-
-```bash
-# Windows
-arp -a
-
-# Mac/Linux
-arp -a
-# Or use nmap:
-nmap -sn 192.168.1.0/24
-```
-
-**Step 2: Open Dashboard**
-
-1. From computer on same network
-2. Open web browser (Chrome, Firefox, Edge, Safari)
-3. Navigate to: `http://192.168.1.150/` (use your server's IP)
-4. Bookmark for easy access
-
-**Step 3: Set Admin PIN (First Time)**
-
-1. Dashboard prompts: "Set Admin PIN"
-2. Enter 4-digit PIN (e.g., `1234`)
-3. Confirm PIN
-4. Click **"Set PIN"**
-5. PIN now required for configuration changes
+The page refreshes itself every 60 seconds, and every 10 seconds while an update is on its way. That refresh reads what the server already has. Only **Update** reaches the field.
 
 ---
 
-## Dashboard Layout
+## Client Console
 
-### Main Dashboard (`/`)
-
-**Top Navigation Bar:**
-```
-┌────────────────────────────────────────────────────────┐
-│  TankAlarm Server  │  Last Update: 10:30:15 AM        │
-│  192.168.1.150     │  Status: Connected ●              │
-└────────────────────────────────────────────────────────┘
-```
-
-**Tank Status Grid:**
-```
-┌──────────────────┬──────────────────┬──────────────────┐
-│  North Farm      │  South Farm      │  Main Storage    │
-│  Tank A          │  Tank A          │  Tank A          │
-│                  │                  │                  │
-│  ████████░░      │  ███░░░░░░░      │  █████████░      │
-│  82.5 in         │  31.2 in         │  95.3 in         │
-│  (86% full)      │  (33% full)      │  (99% full)      │
-│                  │  ⚠️ LOW ALARM    │  🔴 HIGH ALARM   │
-│  Updated: 10:29  │  Updated: 10:28  │  Updated: 10:30  │
-│  [Configure]     │  [Configure]     │  [Configure]     │
-│  [Relay R1: ON]  │  [Relay R1: OFF] │  [Relay R1: OFF] │
-└──────────────────┴──────────────────┴──────────────────┘
-```
-
-**Bottom Status Bar:**
-```
-┌────────────────────────────────────────────────────────┐
-│  5 Clients Online │ 1 Alarm Active │ Last Sync: 10:30 │
-│  [Server Config] │ [View History] │ [Serial Monitor]  │
-└────────────────────────────────────────────────────────┘
-```
-
-### Components Explained
-
-**Tank Card:**
-- **Site Name**: Top label (e.g., "North Farm")
-- **Tank ID**: Which tank (A-H)
-- **Level Bar**: Visual fill indicator
-- **Numeric Level**: Current height in inches (or cm)
-- **Percentage**: Calculated from tank height
-- **Alarm Indicators**: Color-coded status
-  - 🟢 Green: Normal operation
-  - 🟡 Yellow: Approaching threshold
-  - 🔴 Red: Alarm active (high or low)
-- **Timestamp**: When last updated
-- **Actions**: Configure, Relay control buttons
-
-**Alarm Color Codes:**
-
-| Color | Meaning | Action Required |
-|-------|---------|-----------------|
-| Green background | Normal | None |
-| Yellow background | Within 10% of threshold | Monitor |
-| Red background | Alarm active | Investigate |
-| Gray background | Stale data (>2 hours) | Check connectivity |
+- **Client Configuration Tool** opens an empty configuration page.
+- **Open Calibration** opens the [Calibration](#calibration) page.
+- **Select Client** lists every client. The chosen one shows its site, its latest reading and UID, and **Edit Configuration**.
+  - A client marked **STALE** has not been heard for a week. **Approve Deletion** removes it. The server never removes a client that has readings by itself.
+  - **Refresh Selected Site** reads the server's own data again. To ask the client for a reading, use **Update** on the dashboard.
+  - **Request GPS Location** asks the client's Notecard for its position, which the server uses for weather data.
+- **New Sites (Unconfigured)** lists clients that still have the factory configuration. **Configure** opens their configuration page.
+  Firmware up to v2.3.1 does not recognise a client that comes straight from the factory: it stands under **Active Sites** as "Opta Tank Site" with the sensor "Primary Tank". Press **Manage Site**, then **Edit Config** there.
+- **Active Sites** shows one card per client with the reading that came last. A client with several sensors shows them all on the dashboard and on its site page.
 
 ---
 
-## Real-Time Monitoring
+## Site Page
 
-### Understanding Tank Display
+**Manage** beside a site opens it. For each client you see the firmware version, the UID, the supply voltage and every sensor with its last reading. Solar clients also have badges for the panel; hold the mouse over one, or press it, for details. What they mean is in the server README under [Solar panel and battery checks](../../TankAlarm-112025-Server-BluesOpta/README.md#solar-panel-and-battery-checks).
 
-**Level Visualization:**
+- **+ Add Client** opens the configuration page for a client of this site. You need its UID.
+- **Edit Config** opens the client's configuration.
+- **Expect Update** tells the server which firmware version the client should report soon. Leave the field empty for the server's own version. Until the client reports it, the page shows "OTA pending", and after 26 hours "stalled". It installs nothing: updates are started in Notehub, see the [Firmware Update Guide](FIRMWARE_UPDATE_GUIDE.md).
+- **Remove Client** deletes the client's readings, configuration and calibration from the server after a question. With FTP archiving on, the server first writes a client that is older than 30 days to the FTP server. This cannot be undone. A client that still runs comes back with its next report.
 
-```
-Tank Height: 96 inches (full scale)
-Current Level: 48 inches
-
-Visual bar shows:
-████████████░░░░░░░░░░░░░  50% filled
-```
-
-**Bar fills from bottom:**
-- Empty (0%): Completely white/empty
-- Half (50%): Half filled
-- Full (100%): Completely filled
-- Overfill (>100%): Special indicator
-
-**Numeric Readout:**
-
-```
-48.5 in
-(51% full)
-```
-
-- **48.5 in**: Actual measured height
-- **(51% full)**: Percentage based on tank configuration
-  - Calculated as: `(current - emptyLevel) / (fullLevel - emptyLevel) × 100`
-  - Accounts for unusable heel and headspace
-
-**Example Calculation:**
-```
-Tank config:
-  tankHeight = 96 in (physical tank)
-  fullLevel = 90 in (usable max, accounting for headspace)
-  emptyLevel = 6 in (heel/unusable)
-
-Current reading: 48 in
-
-Percentage = (48 - 6) / (90 - 6) × 100
-           = 42 / 84 × 100
-           = 50%
-```
-
-### Data Freshness
-
-**Timestamp Indicators:**
-
-```
-Updated: 10:30 AM  ← Fresh (green)
-Updated: 9:45 AM   ← Recent (green)
-Updated: 6:15 AM   ← Stale (yellow)
-Updated: Yesterday ← Very stale (red)
-```
-
-**Auto-Refresh:**
-- Dashboard polls server every 30 seconds
-- New data appears automatically
-- No manual refresh needed
-
-**Manual Refresh:**
-- Click **"Refresh"** button in navigation
-- Or use browser refresh (F5)
-- Force update: Ctrl+F5 (clears cache)
-
-### Alarm Monitoring
-
-**Active Alarms:**
-
-Dashboard highlights in red:
-```
-┌──────────────────┐
-│  🔴 HIGH ALARM   │
-│  North Farm - A  │
-│  95.3 in / 90.0  │
-│  Triggered: 10:15│
-└──────────────────┘
-```
-
-**Alarm Details:**
-- **Threshold**: 95.3 in exceeds high alarm of 90.0 in
-- **Duration**: How long in alarm state
-- **Notification Status**: SMS/email sent indicator
-
-**Alarm Summary:**
-
-```
-Active Alarms (3):
-├─ North Farm Tank A: HIGH (95.3 > 90.0)
-├─ South Farm Tank B: LOW (8.2 < 10.0)
-└─ East Site Tank A: HIGH (112.0 > 110.0)
-```
-
-**Clearing Alarms:**
-- Alarms clear automatically when level returns to normal
-- Must cross hysteresis threshold
-  - High alarm @ 90 with 5" hysteresis: Must drop to ≤85 to clear
-  - Low alarm @ 10 with 5" hysteresis: Must rise to ≥15 to clear
+**Client UID Quick Reference** lists the UIDs. Click one to copy it.
 
 ---
 
-## Client Configuration Console
+## Client Configuration
 
-Access via: `http://<server-ip>/client-console`
+Every field is explained in the [Client Installation Guide, section 4](CLIENT_INSTALLATION_GUIDE.md#4-configure-it-from-the-dashboard). In short:
 
-### Selecting a Client
+1. Open the page with **Edit Config** or **Configure**, so that the Device UID is filled in and the stored configuration is loaded. **Load from Cloud** loads it again.
+2. Change what you need. A client has at most eight sensors.
+3. Press **Save to Device**. The server stores the configuration and sends it through Notehub. The client takes it at its next check for messages, within 10 minutes on grid power and within an hour on solar.
+4. The line under the buttons says when the client has confirmed it. **Retry Send to Notecard** sends it again if it did not leave the server. The server itself tries again every hour, five times at most.
 
-**Client Dropdown:**
-```
-Select Client: [  North Farm Tank-01  ▼ ]
-```
-
-**Dropdown shows:**
-- Site name + device label (if configured)
-- Or device UID (if no label)
-- Online status indicator (● green = online, ● gray = offline)
-
-**After selecting:**
-- Current configuration loads
-- Editable form appears
-- All settings visible
-
-### Configuration Sections
-
-**1. Device Identification**
-
-```
-┌─ Device Settings ───────────────────────────┐
-│                                              │
-│  Site Name:     [North Farm           ]     │
-│  Device Label:  [Tank-01              ]     │
-│  Location:      [40.7128, -74.0060    ]     │
-│                  (Optional GPS)              │
-│                                              │
-│  Device UID:    dev:864475044012345          │
-│  Last Seen:     10:30:15 AM (2 min ago)      │
-│  Firmware:      v1.1.2                       │
-└──────────────────────────────────────────────┘
-```
-
-**Fields:**
-- **Site Name**: Friendly location name (e.g., "North Farm")
-- **Device Label**: Specific identifier (e.g., "Diesel Tank")
-- **Location**: GPS coordinates (optional, for mapping)
-- **Device UID**: Read-only, unique identifier
-- **Last Seen**: When last telemetry received
-- **Firmware**: Client firmware version
-
-**2. Sampling Configuration**
-
-```
-┌─ Sampling Settings ──────────────────────────┐
-│                                              │
-│  Sample Interval:  [1800] seconds (30 min)  │
-│  Level Change Threshold: [1.0] inches        │
-│                                              │
-│  ☐ Event-based reporting (send on change)   │
-│  ☑ Periodic reporting (send on schedule)    │
-└──────────────────────────────────────────────┘
-```
-
-**Settings:**
-- **Sample Interval**: How often sensors are read (seconds)
-  - Minimum: 300 (5 min)
-  - Default: 1800 (30 min)
-  - Maximum: 86400 (24 hours)
-- **Level Change Threshold**: Send telemetry if level changes by this amount
-  - Enables event-based reporting
-  - Saves cellular data when tank stable
-- **Reporting Mode**:
-  - Event-based: Only send when level changes significantly
-  - Periodic: Send every sample regardless of change
-  - Both: Send on change OR schedule (recommended)
-
-**3. Tank Configuration**
-
-Each client supports up to 8 tanks (A-H):
-
-```
-┌─ Tank A Configuration ───────────────────────┐
-│                                              │
-│  ☑ Enabled                                   │
-│  Tank Name:        [Diesel             ]     │
-│  Tank Height:      [96.0] inches             │
-│  Full Level:       [90.0] inches (usable)    │
-│  Empty Level:      [6.0] inches (heel)       │
-│                                              │
-│  Sensor Type:      [4-20mA          ▼ ]     │
-│  Sensor Channel:   [CH0 (A0)        ▼ ]     │
-│                                              │
-│  ☑ High Alarm Enabled                        │
-│    Threshold:      [85.0] inches             │
-│    Hysteresis:     [5.0] inches              │
-│  ☑ Low Alarm Enabled                         │
-│    Threshold:      [10.0] inches             │
-│    Hysteresis:     [5.0] inches              │
-│                                              │
-│  ☐ Track Unloads (fill-and-empty detection) │
-│  ☐ Enable Relay Control                     │
-│                                              │
-│  [Calibration...] [Test Reading]             │
-└──────────────────────────────────────────────┘
-```
-
-**Tank Settings:**
-
-**Basic:**
-- **Enabled**: Turn this tank on/off
-- **Tank Name**: Friendly label (e.g., "Diesel", "Propane")
-- **Tank Height**: Physical tank height (inches or cm)
-- **Full Level**: Maximum usable level (accounting for headspace)
-- **Empty Level**: Minimum level (unusable heel)
-
-**Sensor:**
-- **Sensor Type**: 4-20mA, 0-10V, Digital/SDI-12
-- **Sensor Channel**: Which analog input (CH0-CH7 = A0-A7)
-
-**Alarms:**
-- **High Alarm**: Trigger when level exceeds threshold
-  - **Threshold**: Alarm setpoint (inches)
-  - **Hysteresis**: How far below threshold to clear alarm
-- **Low Alarm**: Trigger when level falls below threshold
-  - **Threshold**: Alarm setpoint
-  - **Hysteresis**: How far above threshold to clear alarm
-
-**Advanced:**
-- **Track Unloads**: Enable fill-and-empty cycle detection
-- **Relay Control**: Enable automatic relay activation on alarm
-
-**Actions:**
-- **Calibration**: Opens calibration wizard
-- **Test Reading**: Immediate sensor sample (diagnostic)
-
-**4. Notification Settings**
-
-```
-┌─ Notifications ──────────────────────────────┐
-│                                              │
-│  ☑ SMS Notifications                         │
-│  ☑ Email Notifications                       │
-│  ☑ Include in Daily Report                   │
-│                                              │
-└──────────────────────────────────────────────┘
-```
-
-**Options:**
-- **SMS**: Send text messages on alarms
-- **Email**: Send emails on alarms
-- **Daily Report**: Include this client in daily summary
-
-> **Who receives SMS?** Recipients are managed centrally on the server: Contacts → SMS
-> Alert Recipients. Per-contact **alarm associations** control which alarms each contact
-> receives. Use the **Send Test SMS** button on the server Settings page to verify
-> delivery end-to-end. While an alarm stays active, the server re-sends a reminder SMS
-> every 6 hours (configurable `smsReminderHours`, 0 disables) until the alarm clears.
-
-### Saving Configuration
-
-**Send to Device:**
-
-1. Make changes in form
-2. Scroll to bottom
-3. Enter admin PIN
-4. Click **"Send to Device"**
-
-```
-┌─ Save Configuration ─────────────────────────┐
-│                                              │
-│  Admin PIN: [****]                           │
-│                                              │
-│  [Cancel]  [Send to Device]                  │
-└──────────────────────────────────────────────┘
-```
-
-**Process:**
-1. Server validates changes
-2. Packages configuration as JSON
-3. Sends via Blues Notehub to client
-4. Client receives and saves to LittleFS
-5. Client applies new settings
-6. Confirmation appears in dashboard
-
-**Status Messages:**
-
-```
-✓ Configuration sent successfully
-  Waiting for device acknowledgment...
-✓ Device confirmed receipt
-  Configuration applied
-
-Or:
-
-✗ Error: Could not reach device
-  Device may be offline
-```
-
-**Verification:**
-
-After sending:
-1. Wait 1-2 minutes for confirmation
-2. Check serial monitor on client (if connected):
-   ```
-   Incoming config from server
-   Config saved to LittleFS
-   Applied new configuration
-   ```
-3. Next telemetry will reflect new settings
+**Download JSON** and **Import JSON** save and load a configuration as a file, for example to copy it to a second client. Check the Device UID after an import: the file holds the UID of the first client.
 
 ---
 
-## Calibration Dashboard
+## Calibration
 
-Access via: `http://<server-ip>/calibration`
+A measured level and the sensor's current at the same moment make one point. From two points on, the server works out the sensor's real scale and sends it to the client. How to take good points is in the [Sensor Calibration Guide](SENSOR_CALIBRATION_GUIDE.md).
 
-### Overview
-
-Calibration maps sensor readings (mA or V) to physical tank heights (inches or cm) for accurate level measurement.
-
-**Calibration Screen:**
-
-```
-┌─ Calibration Dashboard ──────────────────────┐
-│                                              │
-│  Select Client: [North Farm Tank-01  ▼ ]    │
-│  Select Tank:   [A - Diesel          ▼ ]    │
-│                                              │
-│  Current Calibration:                        │
-│  ┌────────────┬──────────┬──────────┐        │
-│  │ Point │ Sensor │ Height │ Action │        │
-│  ├────────────┼──────────┼──────────┤        │
-│  │   1   │  4.2 mA │  2.0 in │ [Delete] │    │
-│  │   2   │ 12.3 mA │ 48.5 in │ [Delete] │    │
-│  │   3   │ 19.8 mA │ 94.0 in │ [Delete] │    │
-│  └────────────┴──────────┴──────────┘        │
-│                                              │
-│  [Export CSV] [Import CSV] [Clear All]       │
-│                                              │
-│  Add Calibration Point:                      │
-│  Sensor Reading: [____] mA                   │
-│  Tank Height:    [____] inches               │
-│  [Add Point] [Read Current Sensor]           │
-│                                              │
-│  Visualization:                              │
-│  │                                      •    │
-│  │                                           │
-│  │                            •              │
-│  │                                           │
-│  │              •                            │
-│  │                                           │
-│  │        •                                  │
-│  └───────────────────────────────────────    │
-│   4mA              12mA             20mA     │
-└──────────────────────────────────────────────┘
-```
-
-### Adding Calibration Points
-
-**Method 1: Manual Entry**
-
-For known reference points:
-
-1. Measure actual tank level with dipstick
-2. Note current sensor reading (from dashboard or serial monitor)
-3. Enter both values
-4. Click **"Add Point"**
-
-**Method 2: Live Sampling**
-
-For active client:
-
-1. Physically set tank to known level
-2. Click **"Read Current Sensor"**
-   - Requests immediate reading from client
-   - Shows: "Current sensor: 12.34 mA"
-3. Enter measured height
-4. Click **"Add Point"**
-
-**Best Practices:**
-
-- Add at least 3 points (more is better)
-- Spread across full tank range:
-  - Near empty (10-20%)
-  - Mid-range (40-60%)
-  - Near full (80-95%)
-- Use precise measurements
-- Wait for tank to settle (no sloshing)
-
-**Example:**
-
-```
-Tank: 96 inches tall
-
-Calibration points:
-1. Empty:    4.2 mA →  2.0 in  (minimum)
-2. Quarter: 8.5 mA → 24.0 in
-3. Half:   12.3 mA → 48.0 in
-4. 3/4:    16.1 mA → 72.0 in
-5. Full:   19.8 mA → 94.0 in  (maximum)
-```
-
-### Managing Calibration
-
-**Export Calibration:**
-
-Click **"Export CSV"**:
-```csv
-Site,Tank,Sensor_mA,Height_in,Date
-North Farm,Diesel,4.2,2.0,2026-01-07
-North Farm,Diesel,12.3,48.5,2026-01-07
-North Farm,Diesel,19.8,94.0,2026-01-07
-```
-
-**Use exported CSV for:**
-- Backup/documentation
-- Applying to similar tanks
-- Compliance records
-
-**Import Calibration:**
-
-1. Click **"Import CSV"**
-2. Select CSV file
-3. Preview points
-4. Click **"Apply"**
-
-**Useful for:**
-- Restoring from backup
-- Copying to multiple identical tanks
-- Bulk calibration updates
-
-**Clear All:**
-- Removes all calibration points
-- Reverts to factory default (linear 4-20mA = 0-100%)
-- Requires confirmation
-
-### Testing Calibration
-
-**Verify Accuracy:**
-
-1. Set tank to known level
-2. Check dashboard reading
-3. Compare to physical measurement
-4. Should match within ±2%
-
-**If inaccurate:**
-- Add more calibration points
-- Check for sensor drift (recalibrate)
-- Verify sensor wiring
-- See [Sensor Calibration Guide](SENSOR_CALIBRATION_GUIDE.md)
+- **Add Calibration Reading** pairs the level you enter with the current that the client reported **last**. The time you enter is only noted. So first press **Update** on the sensor's card, wait for the fresh reading, open this page again, and then enter the level you measured.
+- **Calibration Status** shows each calibrated sensor: number of points, fit (R², best near 100 %), slope, and warnings behind the ⚠️ sign, such as too few points or a narrow range.
+- **Calibration Log** lists the points. A point outside 4-20 mA is kept but not used.
+- **Reset** deletes all points of a sensor. Single points cannot be deleted.
 
 ---
 
-## Relay Control
+## History
 
-### Manual Relay Control
+| Section | Content |
+|---|---|
+| Fleet Summary | Number of sensors with history, alarms today and this week, and where data is kept |
+| Level Trends | A line per sensor for the chosen range, with **Export CSV** |
+| Alarm Frequency | High and low alarms per site |
+| Sites & Sensors | Last value, change over 24 hours and a small trend per sensor |
+| VIN Voltage History | Supply voltage of the clients |
+| Archived Clients | Clients that were written to the FTP server before their removal (only if there are any) |
 
-**From Tank Card:**
+Things to know:
 
-Each client card shows relay buttons:
-
-```
-┌─ Client: North Farm Tank-01 ─────────────────┐
-│  ...                                         │
-│  [Relay R1: OFF] [Relay R2: OFF]             │
-│  [Relay R3: OFF] [Relay R4: OFF]             │
-└──────────────────────────────────────────────┘
-```
-
-**To activate relay:**
-
-1. Click button (e.g., **"Relay R1: OFF"**)
-2. Button changes to **"Relay R1: ON"** (green)
-3. Command sent to client
-4. Relay activates within 30-60 seconds
-5. LED on client Opta illuminates
-
-**To deactivate:**
-
-1. Click **"Relay R1: ON"**
-2. Changes back to **"Relay R1: OFF"** (gray)
-3. Relay deactivates
-
-**Status Indicator Colors:**
-
-| Color | State | Meaning |
-|-------|-------|---------|
-| Gray | OFF | Relay open (no power to load) |
-| Green | ON | Relay closed (powering load) |
-| Yellow | PENDING | Command sent, awaiting confirmation |
-| Red | FAULT | Relay failure or communication error |
-
-### Automatic Relay Control
-
-Configure in tank settings:
-
-```
-☑ Enable Relay Control
-  Relay Assignment: [Relay 1 ▼]
-  
-  ☑ Activate on High Alarm
-  ☑ Activate on Low Alarm
-  
-  Relay Behavior:
-    ⦿ Latch (stays on until manually cleared)
-    ○ Follow alarm (turns off when alarm clears)
-```
-
-**Modes:**
-
-**Latch Mode:**
-- Relay turns on when alarm triggers
-- Stays on even after alarm clears
-- Must manually turn off via dashboard
-- **Use for:** Strobes, sirens (want continuous alert)
-
-**Follow Mode:**
-- Relay on during alarm
-- Automatically off when alarm clears
-- Tracks alarm state
-- **Use for:** Pump control, automated valves
-
-### Advanced: Cross-Client Relay Forwarding
-
-Control one client's relay from another client's alarm (server-mediated):
-
-**In Client A config:**
-```json
-{
-  "tanks": [{
-    "id": "A",
-    "relayOnHigh": true,
-    "relayMask": 1,  // Relay D0
-    "relayTargetClient": "dev:864475044056789"  // Client B
-  }]
-}
-```
-
-**Behavior:**
-- Client A's Tank A goes into high alarm
-- Client A sends `relay_forward.qo` to server
-- Server receives via Route #1, re-dispatches via `command.qo` to Client B
-- Client B receives `relay.qi` and activates relay D0
-- Enables cascade control across sites
-
-**Example Use Cases:**
-- Upstream tank fills → downstream pump starts
-- Any tank alarms → master strobe activates
-- Multiple tanks alarm → emergency shutdown
-
-See [Relay Control Guide](RELAY_CONTROL_GUIDE.md) for full details.
+- The charts show the last 90 stored readings of each sensor, for at most 20 sensors. A longer range in the list, such as a year, does not bring more. Older data is on the server's flash as daily figures and in the FTP archive as monthly ones: see [What the server stores](../../TankAlarm-112025-Server-BluesOpta/HISTORICAL_DATA_ARCHITECTURE.md).
+- The browser needs the internet for the charts: it loads the drawing library from `cdn.jsdelivr.net`. In firmware up to v2.3.1 the whole page stays empty without it.
+- In firmware up to v2.3.1 the site and sensor lists go back to "All" each time the page loads data.
 
 ---
 
-## Historical Data
+## Contacts
 
-Access via: `http://<server-ip>/history` (if implemented)
+- **+ Add Contact** takes a name, a phone number with country code (`+15555550123`), an email address or both, and the alarms this person gets. **With no alarm ticked, the person gets every alarm.**
+- The boxes **SMS** and **Email Alerts** in the list switch texts and emails for that person.
+- **SMS Opt-Out List** and **Email Opt-Out List** show who has texted STOP or unsubscribed. The server sends them nothing. **Remove** takes somebody off the list, but the carrier may still block a number until its owner texts START.
+- **Daily Report** sets the time, the time zone and the recipients of the daily email. Tick **Observe DST** while daylight saving time is in effect: the server does not change it by itself.
 
-### Viewing Trends
-
-**Time Range Selector:**
-
-```
-┌─ Historical Data ────────────────────────────┐
-│                                              │
-│  Client:    [North Farm Tank-01  ▼]         │
-│  Tank:      [A - Diesel          ▼]         │
-│  Time Range: ⦿ Last 24 Hours                 │
-│              ○ Last 7 Days                   │
-│              ○ Last 30 Days                  │
-│              ○ Custom Range                  │
-│                                              │
-│  [Generate Graph]                            │
-└──────────────────────────────────────────────┘
-```
-
-**Graph Display:**
-
-```
-Level (inches)
-100 ├─────────────────────────────────────────
- 90 │                              ●●●●
- 80 │                        ●●●●●●
- 70 │                 ●●●●●●●
- 60 │          ●●●●●●●
- 50 │    ●●●●●●
- 40 │●●●●
- 30 │
- 20 │
- 10 │
-  0 └─────────────────────────────────────────
-    Mon  Tue  Wed  Thu  Fri  Sat  Sun
-```
-
-**Features:**
-- Hover for exact values
-- Zoom in on time range
-- Show alarm thresholds (red/yellow lines)
-- Overlay multiple tanks
-- Export data as CSV
-
-### Data Export
-
-**Download Historical Data:**
-
-1. Select client and tank
-2. Choose time range
-3. Click **"Export CSV"**
-
-**CSV Format:**
-
-```csv
-Timestamp,Client,Tank,Level_in,Sensor_mA,Alarm
-2026-01-07 00:00:00,dev:123,A,48.5,12.3,false
-2026-01-07 00:30:00,dev:123,A,48.7,12.4,false
-2026-01-07 01:00:00,dev:123,A,49.1,12.5,false
-...
-```
-
-**Uses:**
-- Compliance reporting
-- Billing (delivery volumes)
-- Trend analysis
-- Troubleshooting
-- Archive for long-term storage
+A person gets a welcome text when SMS is switched on for them. People can text SNOOZE, UNSNOOZE, STOP, START and HELP. How texts and emails leave the server is set up once: see the [Server Installation Guide, section 7](SERVER_INSTALLATION_GUIDE.md#7-contacts-texts-and-email).
 
 ---
 
-## Serial Monitor Dashboard
+## Daily Report Editor
 
-Access via: `http://<server-ip>/serial-monitor`
+The email itself is laid out by the script or service that receives the server's note. With the script from the Email Setup Guide, these fields take effect: **Email Subject** (`{date}` is replaced), **Company/Organization Name** and **Include Server Name**. The other options are stored and passed on, for a layout of your own.
 
-### Real-Time Logs
-
-**Combined serial output:**
-
-```
-┌─ Serial Monitor ─────────────────────────────┐
-│                                              │
-│  [Server Logs] [Client Logs]                 │
-│                                              │
-│  Filter: [_________] ☑ Auto-scroll           │
-│                                              │
-│  [SERVER] 10:30:00 - Received telemetry      │
-│  [SERVER] 10:30:00 - Client dev:123 updated  │
-│  [CLIENT dev:123] 10:30:05 - Sampled Tank A  │
-│  [CLIENT dev:123] 10:30:05 - Level: 48.5in   │
-│  [CLIENT dev:456] 10:30:10 - Config received │
-│  [SERVER] 10:30:15 - Alarm check complete    │
-│  ...                                         │
-│                                              │
-│  [Clear] [Export] [Pause]                    │
-└──────────────────────────────────────────────┘
-```
-
-**Features:**
-
-- **Real-time streaming**: Updates as events occur
-- **Filtering**: Show only specific client or keywords
-- **Auto-scroll**: Follow latest messages
-- **Export**: Download as text file
-- **Color coding**: Errors in red, warnings in yellow
-
-**Use Cases:**
-- Debugging configuration issues
-- Monitoring system health
-- Verifying communication
-- Troubleshooting connectivity
+Press **Save Format** to keep a change. **Preview Email** shows an example. **Reset to Defaults** only fills the form: save it to keep it.
 
 ---
 
-## Mobile Optimization
+## Server Settings
 
-### Accessing Dashboard on Mobile
+The [Server Installation Guide](SERVER_INSTALLATION_GUIDE.md#6-server-settings) explains every setting, and [section 8](SERVER_INSTALLATION_GUIDE.md#8-backup) the FTP backup. Under **Tools & System Info**:
 
-**Mobile Browser Support:**
-- iOS Safari
-- Android Chrome
-- Android Firefox
-- Mobile Edge
-
-**Responsive Layout:**
-
-**Desktop (Wide Screen):**
-```
-┌──────────┬──────────┬──────────┬──────────┐
-│  Tank 1  │  Tank 2  │  Tank 3  │  Tank 4  │
-│          │          │          │          │
-└──────────┴──────────┴──────────┴──────────┘
-┌──────────┬──────────┬──────────┬──────────┐
-│  Tank 5  │  Tank 6  │  Tank 7  │  Tank 8  │
-└──────────┴──────────┴──────────┴──────────┘
-```
-
-**Mobile (Narrow Screen):**
-```
-┌──────────────────┐
-│     Tank 1       │
-│                  │
-└──────────────────┘
-┌──────────────────┐
-│     Tank 2       │
-│                  │
-└──────────────────┘
-┌──────────────────┐
-│     Tank 3       │
-│                  │
-└──────────────────┘
-```
-
-**Mobile-Specific Features:**
-
-- **Touch-friendly**: Large buttons for easy tapping
-- **Collapsible sections**: Tap to expand details
-- **Swipe navigation**: Swipe between tanks
-- **Pull to refresh**: Drag down to update data
-- **Portrait/landscape**: Adapts to orientation
-
-### Creating Home Screen Shortcut
-
-**iOS (Safari):**
-
-1. Open dashboard in Safari
-2. Tap Share icon (box with arrow)
-3. Tap **"Add to Home Screen"**
-4. Name: "TankAlarm"
-5. Tap **"Add"**
-6. Icon appears on home screen
-
-**Android (Chrome):**
-
-1. Open dashboard in Chrome
-2. Tap menu (three dots)
-3. Tap **"Add to Home screen"**
-4. Name: "TankAlarm"
-5. Tap **"Add"**
-6. Confirm prompt
-
-**Behaves like native app:**
-- Opens in full screen
-- No browser UI
-- Fast access
-- Custom icon
+- **System Status**: firmware version and build date, the Notecard's supply voltage, the server's time.
+- **Notecard Status**: whether the Notecard answers, its Product UID and its device UID.
+- **Firmware Update (DFU)**: whether Notehub has an update for the server. The released firmware cannot install it from here; load it over USB as in the [Firmware Update Guide](FIRMWARE_UPDATE_GUIDE.md#part-2-update-the-server-or-the-viewer-over-usb).
+- **Quick Access**: **Pause Server**, **Open Serial Monitor**, **Transmission Log**.
 
 ---
 
-## Dashboard Customization
+## Serial Monitor
 
-### Changing Appearance
+The upper box shows the server's own messages and refreshes every 5 seconds. **Clear Display** empties the box, not the server's memory. The server keeps 60 messages, and none over a restart. (Up to v2.3.1 the page shows the first 50 of them, so on a full log the 10 newest are missing.)
 
-**Basic Customization (HTML/CSS):**
-
-The dashboard is served as HTML from the server. Advanced users can customize:
-
-**Color Scheme:**
-
-In `dashboard.h` (if implemented) or inline CSS:
-
-```css
-/* Default colors */
-:root {
-  --bg-color: #f0f0f0;
-  --card-bg: #ffffff;
-  --text-color: #333333;
-  --alarm-high: #ff3333;
-  --alarm-low: #ff9933;
-  --normal: #33ff33;
-}
-
-/* Dark mode */
-.dark-mode {
-  --bg-color: #1a1a1a;
-  --card-bg: #2a2a2a;
-  --text-color: #e0e0e0;
-}
-```
-
-**Layout:**
-
-Adjust grid columns for tank cards:
-
-```css
-.tank-grid {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);  /* 4 columns */
-  gap: 20px;
-}
-
-@media (max-width: 1200px) {
-  .tank-grid {
-    grid-template-columns: repeat(3, 1fr);  /* 3 on medium screens */
-  }
-}
-
-@media (max-width: 768px) {
-  .tank-grid {
-    grid-template-columns: 1fr;  /* 1 column on mobile */
-  }
-}
-```
-
-**Custom Branding:**
-
-Add company logo:
-
-```html
-<div class="header">
-  <img src="data:image/png;base64,..." alt="Company Logo">
-  <h1>TankAlarm Monitoring System</h1>
-</div>
-```
-
-**Note:** Dashboard HTML is compiled into firmware. Requires recompiling and uploading new firmware to change.
-
-### Adding Custom Features
-
-**Example: Add "Fill Percentage" Button**
-
-Modify dashboard HTML to include custom button:
-
-```html
-<button onclick="showFillPercentages()">Show Fill %</button>
-
-<script>
-function showFillPercentages() {
-  // Calculate fill percentages
-  // Display in modal or overlay
-}
-</script>
-```
-
-**Advanced:** Extend API with new endpoints for custom data.
+For a client's messages, choose the client and press **Add Client Panel**, then **Request Logs**. The client sends its last 20 messages at its next check for requests: within 10 minutes on grid power, within an hour on solar. The server keeps the messages of five clients.
 
 ---
 
-## Troubleshooting Dashboard Issues
+## Transmission Log
 
-### Dashboard Won't Load
+The last 50 things that the server handed to its Notecard or took in: texts, emails, configurations, relay commands, viewer summaries, opt-outs. Filter by type, status or text, and save the list with **Export CSV**.
 
-**Symptoms:** Blank page, timeout, "Unable to connect"
-
-**Solutions:**
-1. Verify server IP address (check serial monitor)
-2. Ping server from computer: `ping 192.168.1.150`
-3. Check Ethernet cable connected
-4. Verify computer on same network
-5. Try different browser
-6. Check firewall settings
-
-See [Troubleshooting Guide](TROUBLESHOOTING_GUIDE.md) for detailed network diagnostics.
-
-### Data Not Updating
-
-**Symptoms:** Levels show old timestamps, not refreshing
-
-**Solutions:**
-1. Check auto-refresh enabled (should update every 30 sec)
-2. Verify clients sending telemetry (check serial monitor)
-3. Check Blues Notehub routes active
-4. Manually refresh: Ctrl+F5 (hard refresh)
-5. Check for JavaScript errors (browser console: F12)
-
-### Configuration Not Saving
-
-**Symptoms:** Changes revert after clicking "Send to Device"
-
-**Solutions:**
-1. Verify correct admin PIN entered
-2. Check client online (green indicator in dropdown)
-3. Wait 1-2 minutes for confirmation
-4. Check client serial monitor for "Config received" message
-5. Verify Blues Notehub route enabled (clients ← server)
-
-### Relay Buttons Not Working
-
-**Symptoms:** Click relay button, nothing happens
-
-**Solutions:**
-1. Check client supports relay control (Opta has 4 relays)
-2. Verify relay configuration enabled
-3. Check admin PIN entered (if required)
-4. Verify client online and connected
-5. Check serial monitor for relay command received
-
-### Mobile Display Issues
-
-**Symptoms:** Layout broken, buttons too small, scrolling problems
-
-**Solutions:**
-1. Ensure using modern browser (Chrome/Safari)
-2. Clear browser cache
-3. Rotate device (portrait/landscape)
-4. Zoom in/out to reset viewport
-5. Update browser to latest version
+**Outbox** means that the Notecard took the message, not that it arrived. Whether Notehub passed it on is in Notehub's own event list. **Cancel** stops the server from sending a configuration again and takes it out of the Notecard if it is still there. The list starts empty after a restart.
 
 ---
 
-## Best Practices
+## Web Addresses for Scripts
 
-### Dashboard Usage
-
-**DO:**
-- ✅ Bookmark dashboard URL for quick access
-- ✅ Create home screen shortcut on mobile
-- ✅ Set strong admin PIN (not 0000 or 1234)
-- ✅ Monitor alarm indicators regularly
-- ✅ Export historical data for records
-- ✅ Test relay controls before production use
-- ✅ Verify configuration changes in serial monitor
-
-**DON'T:**
-- ❌ Share admin PIN with unauthorized users
-- ❌ Leave browser logged in on public computers
-- ❌ Ignore stale data warnings (gray cards)
-- ❌ Make configuration changes without backups
-- ❌ Control relays connected to critical equipment without testing
-- ❌ Expose dashboard to public internet without VPN
-
-### Security Considerations
-
-**Admin PIN:**
-- Change default PIN immediately
-- Use 4-6 digit PIN (not sequential like 1234)
-- Different PIN for each deployment
-- Don't write PIN on equipment
-- Limit who knows PIN
-
-**Network Access:**
-- Dashboard only accessible on local network by default
-- To access remotely:
-  - **Option 1:** VPN (recommended)
-  - **Option 2:** Port forwarding (less secure, requires HTTPS)
-  - **Option 3:** Blues Notehub proxy route (if implemented)
-
-**HTTPS:**
-- Default dashboard is HTTP (unencrypted)
-- For production with remote access, add HTTPS
-- Requires SSL certificate and modified firmware
+The pages use a JSON interface that a script can use too, after a login. It is described in the server README under [Web pages and API](../../TankAlarm-112025-Server-BluesOpta/README.md#web-pages-and-api).
 
 ---
 
-## API Reference
+## If a Page Does Not Work
 
-### GET Endpoints
-
-**`GET /`**
-- Returns main dashboard HTML
-- No authentication required
-- Includes all CSS/JavaScript inline
-
-**`GET /api/tanks`**
-- Returns current tank levels (JSON)
-- Example response:
-  ```json
-  {
-    "tanks": [
-      {
-        "client": "dev:864475044012345",
-        "site": "North Farm",
-        "sensorIndex": "A",
-        "level": 48.5,
-        "sensor": 12.3,
-        "alarm": false,
-        "timestamp": "2026-01-07T10:30:00Z"
-      }
-    ]
-  }
-  ```
-
-**`GET /api/clients`**
-- Returns list of all known clients
-- Includes last seen, firmware version, configuration summary
-
-### POST Endpoints
-
-**`POST /api/config`**
-- Send configuration to client
-- Requires admin PIN
-- Request body:
-  ```json
-  {
-    "pin": "1234",
-    "client": "dev:864475044012345",
-    "config": {
-      "sampleSeconds": 1800,
-      "tanks": [...]
-    }
-  }
-  ```
-
-**`POST /api/relay`**
-- Activate/deactivate relay
-- Requires admin PIN
-- Request body:
-  ```json
-  {
-    "pin": "1234",
-    "client": "dev:864475044012345",
-    "relay": 1,  // 1-4
-    "state": "on"  // "on" or "off"
-  }
-  ```
-
-**`POST /api/refresh`**
-- Request immediate telemetry from client
-- Triggers out-of-band sample
-- Useful for testing
-
-See server README for complete API documentation.
-
----
-
-## Resources
-
-### Related Guides
-
-- [Quick Start Guide](QUICK_START_GUIDE.md) - Initial setup
-- [Server Installation Guide](SERVER_INSTALLATION_GUIDE.md) - Server deployment
-- [Client Installation Guide](CLIENT_INSTALLATION_GUIDE.md) - Client setup
-- [Sensor Calibration Guide](SENSOR_CALIBRATION_GUIDE.md) - Calibration procedures
-- [Relay Control Guide](RELAY_CONTROL_GUIDE.md) - Automation setup
-- [Troubleshooting Guide](TROUBLESHOOTING_GUIDE.md) - Diagnostic procedures
-
-### Tools
-
-- [Modern web browser](https://www.google.com/chrome/) (Chrome recommended)
-- [Network scanner](https://www.advanced-ip-scanner.com/) (Find server IP)
-- Browser dev tools (F12) - JavaScript debugging
-
----
-
-*Dashboard Guide v1.1 | Last Updated: February 20, 2026*  
-*Compatible with TankAlarm Server Firmware 1.1.2+*
+| What you see | What to do |
+|---|---|
+| Back at the login page | Somebody else signed in, or the server restarted. Sign in again |
+| "Failed to load: Request timed out (server busy)" | The server is busy, for example with an FTP backup, which can take minutes. The page tries again by itself |
+| No data on any card, **Unpause** in the menu | The server is paused. Press **Unpause** |
+| One card does not change after **Update** | Look at the client's power and signal, and in Notehub at the client's last session. See [Troubleshooting](TROUBLESHOOTING_GUIDE.md) |
+| History page without any data | The browser cannot reach `cdn.jsdelivr.net` (see [History](#history)) |
+| Old layout after a firmware update | Reload the page with Ctrl+F5 |
