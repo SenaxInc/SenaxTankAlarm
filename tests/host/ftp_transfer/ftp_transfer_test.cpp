@@ -1408,6 +1408,19 @@ static float roundTo(float value, int decimals) {
   return round(value * multiplier) / multiplier;
 }
 
+// The outdoor temperature's store (NwsTemperature.h, tests/host/nws_temp), which is not in a
+// backup: a client's entry that findOrCreateClientMetadata() gives to another client takes the
+// first one's samples with it.
+struct NwsTempStore {
+  std::vector<std::string> forgotten;
+};
+static NwsTempStore gNwsTemp;
+static bool gNwsTempDirty = false;
+static bool nwsForgetClient(NwsTempStore &store, const char *uid) {
+  store.forgotten.push_back(uid);
+  return false;  // none of this suite's clients has samples
+}
+
 static bool prepareLocalBackupFilesForFtp(FtpResult &) { return true; }
 static void writeFtpBackupMarker(const char *) { ++markerWrites; }
 static void ftpsTraceCallback(const char *) {}
@@ -3739,11 +3752,13 @@ static void testTakenUp() {
       CHECK(rec && rec->firstSeenEpoch == 1700000002.0);
       meta = findClientMetadata("dev:222");  // each reading from where it is later
       CHECK(meta && meta->vinVoltage == 12.75f && meta->vinVoltageEpoch == 1766359000.0);
-      CHECK(meta && meta->latitude == 40.5f && meta->nwsGridValid && strcmp(meta->nwsGridOffice, "ILX") == 0);
+      // (The backup's weather grid, "go", "gx" and "gy", is of an older server: the stations are
+      // looked up again from the location.)
+      CHECK(meta && meta->latitude == 40.5f && meta->longitude == -89.75f && meta->locationEpoch == 1765000002.0);
       CHECK(meta && strcmp(meta->firmwareVersion, "2.3.1") == 0 && meta->signalBars == 1);
       CHECK(meta && strcmp(meta->lastSystemAlarmType, "solar") == 0);
       meta = findClientMetadata("dev:111");
-      CHECK(meta && meta->signalBars == 3 && meta->longitude == -88.25f && meta->nwsGridX == 10);
+      CHECK(meta && meta->signalBars == 3 && meta->longitude == -88.25f && meta->latitude == 41.5f);
     }
     CHECK(numberIn(localFiles[SENSOR_REGISTRY_PATH], "dev:111", 1, "un") == 7.0);
     CHECK(numberIn(localFiles[SENSOR_REGISTRY_PATH], "dev:222", 1, "l") == 81.5);

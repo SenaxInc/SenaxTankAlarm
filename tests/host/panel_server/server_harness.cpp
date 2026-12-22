@@ -641,6 +641,17 @@ static int harnessRename(const char *from, const char *to) {
   }
   return rename(hostPath(from).c_str(), hostPath(to).c_str());
 }
+// The outdoor temperature's store (NwsTemperature.h, tests/host/nws_temp): a client's entry that
+// findOrCreateClientMetadata() gives to another client takes the first one's samples with it.
+struct NwsTempStore {
+  std::vector<std::string> forgotten;
+};
+static NwsTempStore gNwsTemp;
+static bool gNwsTempDirty = false;
+static bool nwsForgetClient(NwsTempStore &store, const char *uid) {
+  store.forgotten.push_back(uid);
+  return false;  // none of the harness's clients has samples
+}
 #define fopen harnessFopen
 #define fclose harnessFclose
 #define malloc harnessMalloc

@@ -158,6 +158,18 @@ static void telemetryGoesOn(const char *clientUid, JsonDocument &doc, double epo
   wentOn.push_back(WentOn{clientUid, epoch, doc["k"] | -1});
 }
 
+// The outdoor temperature's store (NwsTemperature.h, tests/host/nws_temp): a client's entry that
+// findOrCreateClientMetadata() gives to another client takes the first one's samples with it.
+struct NwsTempStore {
+  std::vector<std::string> forgotten;
+};
+static NwsTempStore gNwsTemp;
+static bool gNwsTempDirty = false;
+static bool nwsForgetClient(NwsTempStore &store, const char *uid) {
+  store.forgotten.push_back(uid);
+  return false;  // none of this suite's clients has samples
+}
+
 #define strlcpy hostStrlcpy
 #include <monitorless_lifted.inc>  // made by lift_from_sketch.py, in the build folder
 #include <monitorless_starts.inc>  // made by lift_starts.py, there too
