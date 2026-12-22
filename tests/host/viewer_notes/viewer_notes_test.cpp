@@ -7,6 +7,8 @@
 //     (handleContactsPost() of the viewer, handleViewerContacts(), "vc" in the summary). What the
 //     server's own Contacts page sets for one of them stays, and nothing is cut on the way. When
 //     memory runs out on the server, the list is taken up whole or waits.
+//   - The time of the daily report, which the server's Contacts page sends with its lists: both
+//     are saved, or neither is.
 //   - The network profile: one from the server is used at once, and once.
 //   - "Request Update": the server answers with a summary, one a minute at the most.
 //
@@ -76,6 +78,8 @@ char *dtostrf(double, signed char, unsigned char, char *) { abort(); }
 }
 
 #include "TankAlarm_WebAnswer.h"
+#include <unistd.h>  // which the board's core brings, for the server's header:
+#include FLASHSAVE_H  // TankAlarm_FlashSave.h, for its hash
 
 static int failures = 0, checks = 0;
 #define CHECK(cond)                                                              \
@@ -307,7 +311,7 @@ static void respondStatus(EthernetClient &, int code, const __FlashStringHelper 
 }
 static void respondJson(EthernetClient &, const String &body, int code = 200) {
   status = code;
-  answer = body.c_str();
+  answer.assign(body.length() > 0 ? body.c_str() : "", body.length());  // no memory: no text at all
 }
 static bool requireValidPin(EthernetClient &, const char *) { return true; }
 
@@ -327,7 +331,11 @@ struct Settings {
   bool dailyDstEnabled;
 };
 static Settings gConfig;
-static bool saveConfig(const Settings &) { return true; }
+static int settingsSaved = 0;
+static bool saveConfig(const Settings &) {
+  ++settingsSaved;
+  return true;
+}
 static void scheduleNextDailyEmail() {}
 static char gServerUid[48] = "dev:server";
 
@@ -456,6 +464,9 @@ static void startServer() {
   gConfig = Settings();
   strlcpy(gConfig.serverName, "Tulsa", sizeof(gConfig.serverName));
   gConfig.viewerEnabled = true;
+  gConfig.dailyHour = 5;
+  gConfig.dailyMinute = 30;
+  settingsSaved = 0;
   contactsFile.clear();
   contactsRead = true;
   contactsFit = true;
@@ -1273,6 +1284,7 @@ static void testAdminsChange() {
       "{\"id\":\"vc_1_0\",\"name\":\"Ann\",\"phone\":\"+19185550111\",\"cat\":\"viewer\"}",
       "{\"id\":\"vc_1_0\",\"name\":\"Ann\",\"phone\":\"+19185550102\",\"email\":\"a@example.org\",\"cat\":\"viewer\"}",
       "{\"id\":\"vc_1_0\",\"name\":\"Ann\",\"phone\":\"+19185550102\"}",  // no longer the viewer's
+      "{\"id\":\"vc_1_0\",\"name\":\"Ann+\",\"phone\":\"19185550102\",\"cat\":\"viewer\"}",  // the same signs in a row
   };
   for (const char *change : changes) {
     startWithContacts();
@@ -1281,6 +1293,11 @@ static void testAdminsChange() {
     server::handleContactsPost(client, String(text(admin).c_str()));
     CHECK(server::gNextViewerSummaryEpoch == now + 30.0);
   }
+  startWithContacts();
+  admin = stored();
+  admin["contacts"][2]["phone"] = "+19185550199";  // the viewer's second contact
+  server::handleContactsPost(client, String(text(admin).c_str()));
+  CHECK(server::gNextViewerSummaryEpoch == now + 30.0);
 
   // What the viewer does not know is no reason for a summary, nor is a change to the office's.
   startWithContacts();
@@ -1312,6 +1329,65 @@ static void testAdminsChange() {
   admin["contacts"][1]["name"] = "Ann (home)";
   server::handleContactsPost(client, String(text(admin).c_str()));
   CHECK(server::gNextViewerSummaryEpoch == 0.0);
+}
+
+static bool reportTimeIs(int hour, int minute, int offset, bool dst) {
+  const server::Settings &config = server::gConfig;
+  return config.dailyHour == hour && config.dailyMinute == minute && config.dailyTzOffsetMinutes == offset &&
+         config.dailyDstEnabled == dst;
+}
+
+// The server's Contacts page sends the time of the daily report along with the contacts. The time
+// goes into the server's settings and not into the contacts' file. When memory runs out, both are
+// taken up or neither is: with a time that had found no memory, or only a part of it, the page
+// said "saved".
+static void testReportTime() {
+  startWithContacts();
+  JsonDocument page = stored();
+  page["contacts"][0]["name"] = "Office, day";
+  const std::string wanted = text(page);
+  page["dailySchedule"] = json("{\"hour\":17,\"minute\":45,\"tzOffsetMinutes\":-360,\"dst\":true}");
+  page["pin"] = "1234";
+  server::EthernetClient client;
+  server::handleContactsPost(client, String(text(page).c_str()));
+  CHECK(server::status == 200 && reportTimeIs(17, 45, -360, true) && server::settingsSaved == 1);
+  CHECK_TEXT(server::contactsFile, wanted);
+  CHECK_TEXT(text(json(server::answer.c_str())["saved"]), "true");
+  // The same once more changes nothing; a part of it, that part; none, nothing.
+  server::handleContactsPost(client, String(text(page).c_str()));
+  CHECK(server::settingsSaved == 1);
+  server::handleContactsPost(client, String("{\"dailySchedule\":{\"minute\":15}}"));
+  CHECK(reportTimeIs(17, 15, -360, true) && server::settingsSaved == 2);
+  server::handleContactsPost(client, String("{\"dailySchedule\":{\"hour\":99,\"minute\":-4,\"tzOffsetMinutes\":9999}}"));
+  CHECK(reportTimeIs(23, 0, 840, true) && server::settingsSaved == 3);
+  for (const char *none : {"{}", "{\"dailySchedule\":null}", "{\"dailySchedule\":\"17:45\"}", "{\"dailySchedule\":[7]}"}) {
+    server::handleContactsPost(client, String(none));
+    CHECK(server::status == 200 && reportTimeIs(23, 0, 840, true) && server::settingsSaved == 3);
+  }
+  CHECK_TEXT(server::contactsFile, wanted);
+
+  int saved = 0, refused = 0;
+  for (int fromThereOn = 0; fromThereOn < 2; ++fromThereOn) {
+    for (unsigned long request = 1;; ++request) {
+      startWithContacts();
+      const String body(text(page).c_str());
+      memoryAsked = 0;
+      memoryRefusedFrom = request;
+      memoryRefusedTo = fromThereOn ? ULONG_MAX : request;
+      server::handleContactsPost(client, body);
+      memoryRefusedFrom = 0;
+      if (server::contactsFile == wanted) {
+        CHECK(server::status == 200 && reportTimeIs(17, 45, -360, true) && server::settingsSaved == 1);
+        ++saved;
+      } else {
+        CHECK_TEXT(server::contactsFile, STORED_CONTACTS);
+        CHECK(server::status != 200 && reportTimeIs(5, 30, 0, false) && server::settingsSaved == 0);
+        ++refused;
+      }
+      if (memoryAsked < request) break;
+    }
+  }
+  CHECK(saved >= 2 && refused >= 20);
 }
 
 // --- The network profile ---
@@ -1443,6 +1519,7 @@ int main() {
   testViewerShortOfMemory();
   testContactsShortOfMemory();
   testAdminsChange();
+  testReportTime();
   testNetworkProfile();
   testRequestUpdate();
   printf("viewer_notes: %d checks, %d failures\n", checks, failures);

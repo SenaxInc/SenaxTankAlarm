@@ -20510,18 +20510,17 @@ static const char *viewerTextOrStored(const char *text, const char *stored, size
   return cut ? stored : text;
 }
 
-// What a viewer shows of its contacts, as one text: to see whether a save changed any of it.
-static String viewerContactsText(JsonVariantConst contacts) {
+// What a viewer shows of its contacts, as one number: to see whether a save changed any of it.
+static uint32_t viewerContactsHash(JsonVariantConst contacts) {
   static const char *const kShown[] = { "id", "name", "phone", "email" };
-  String text;
+  flashsave::Hash hash;
   for (JsonObjectConst c : contacts.as<JsonArrayConst>()) {
     if (strcmp(c["cat"] | "", "viewer") != 0) continue;
     for (const char *key : kShown) {
-      text += c[key] | "";
-      text += '\n';
+      hash.text(c[key] | "");
     }
   }
-  return text;
+  return hash.value;
 }
 
 static void handleViewerContacts(JsonDocument &doc, double epoch) {
@@ -24176,10 +24175,15 @@ static void handleContactsPost(EthernetClient &client, const String &body) {
     doc["emailOptOut"].to<JsonArray>();
   }
 
-  // Only the contacts and their lists go into the file. The report's schedule belongs to the
-  // server's configuration (below), and a PIN sent along has no business in it.
-  JsonDocument schedule;
-  schedule.set(doc["dailySchedule"]);
+  // v2.2.7: the daily report's schedule, when the page supplies it (the /contacts page is now the
+  // master; time is LOCAL + timezone offset + manual DST toggle). It belongs to the server's
+  // configuration (below): only the contacts and their lists go into the file, and a PIN sent
+  // along has no business in it.
+  const bool haveSchedule = doc["dailySchedule"].is<JsonObject>();
+  int hour = doc["dailySchedule"]["hour"] | (int)gConfig.dailyHour;
+  int minute = doc["dailySchedule"]["minute"] | (int)gConfig.dailyMinute;
+  int tz = doc["dailySchedule"]["tzOffsetMinutes"] | (int)gConfig.dailyTzOffsetMinutes;
+  const bool dst = doc["dailySchedule"]["dst"] | gConfig.dailyDstEnabled;
   doc.remove("dailySchedule");
   doc.remove("pin");
 
@@ -24196,7 +24200,7 @@ static void handleContactsPost(EthernetClient &client, const String &body) {
 
   // A viewer sends its whole list back with every change made there. So it is told of a change
   // that was made here, or its next one would undo it.
-  if (viewerContactsText(stored["contacts"]) != viewerContactsText(doc["contacts"])) {
+  if (viewerContactsHash(stored["contacts"]) != viewerContactsHash(doc["contacts"])) {
     viewerSummarySoon();
   }
 
@@ -24208,14 +24212,7 @@ static void handleContactsPost(EthernetClient &client, const String &body) {
   // before/after this save; also catches an enrolled contact whose number was edited).
   sendWelcomeSmsForNewEnrollments(stored, haveStored, doc);
 
-  // v2.2.7: apply the daily-report schedule when the page supplies it (the /contacts
-  // page is now the master; time is LOCAL + timezone offset + manual DST toggle).
-  if (schedule.is<JsonObject>()) {
-    JsonObject sched = schedule.as<JsonObject>();
-    int hour = sched["hour"] | (int)gConfig.dailyHour;
-    int minute = sched["minute"] | (int)gConfig.dailyMinute;
-    int tz = sched["tzOffsetMinutes"] | (int)gConfig.dailyTzOffsetMinutes;
-    bool dst = sched["dst"] | gConfig.dailyDstEnabled;
+  if (haveSchedule) {
     if (hour < 0) hour = 0;
     if (hour > 23) hour = 23;
     if (minute < 0) minute = 0;
