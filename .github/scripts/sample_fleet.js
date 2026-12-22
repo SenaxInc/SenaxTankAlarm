@@ -36,13 +36,11 @@ function answersAt(now) {
   ];
 
   const CLIENTS = [
-    { c: NORTH, s: 'North Lease', a: true, at: 'high', v: 12.98, ve: now - 9 * HOUR, fv: '2.3.1', os: 'ok',
-      sig: { bars: 3, rssi: -84, rat: 'lte', epoch: now - 9 * HOUR } },
+    { c: NORTH, s: 'North Lease', a: true, at: 'high', v: 12.98, ve: now - 9 * HOUR, fv: '2.3.1', os: 'ok' },
     { c: SOUTH, s: 'South Lease', a: false, v: 13.31, ve: now - 9 * HOUR, fv: '2.3.0', os: 'ok',
-      sig: { bars: 2, rssi: -97, rat: 'lte', epoch: now - 9 * HOUR },
+      sig: { bars: 1, rssi: -89, rsrp: -114, rat: 'lte', epoch: now - 9 * HOUR },
       sol: { init: 1, ok: 1, last: 1, spv: 1, ever: 1, epoch: now - 9 * HOUR } },
-    { c: STATION, s: 'Pump Station', a: false, v: 13.62, ve: now - 9 * HOUR, fv: '2.3.1', os: 'ok',
-      sig: { bars: 4, rssi: -71, rat: 'lte', epoch: now - 9 * HOUR } },
+    { c: STATION, s: 'Pump Station', a: false, v: 13.62, ve: now - 9 * HOUR, fv: '2.3.1', os: 'ok' },
   ];
 
   function clientList() {
@@ -134,6 +132,7 @@ function answersAt(now) {
       ],
       smsAlertRecipients: ['contact_1', 'contact_2'], emailAlertRecipients: ['contact_1'],
       dailyReportRecipients: ['contact_1', 'contact_3'], serverSmsRecipients: ['contact_1'],
+      adminEmailRecipients: ['contact_1'],
       smsOptOut: ['+15555550199'], emailOptOut: [],
       dailySchedule: { hour: 6, minute: 0, tzOffsetMinutes: -360, dst: true },
       sites: ['North Lease', 'South Lease', 'Pump Station'],
@@ -198,23 +197,34 @@ function answersAt(now) {
     return { entries, count: entries.length };
   }
 
-  // What the configuration page sent for the North Lease client.
+  // What the configuration page sent for the North Lease client, with every field, and the client has
+  // confirmed it. A test of the page (tests/host/server_pages) loads it, saves it, and checks that it
+  // is still the same.
   function clientConfig() {
-    const loop = (id, name, contents, number, channel, mount, high, low) => ({
-      id, name, contents, number, userNumber: number, monitorType: 'tank', sensor: 'current', primaryPin: 0,
-      secondaryPin: -1, loopChannel: channel, currentLoopType: 'pressure', sensorMountHeight: mount,
-      sensorRangeMin: 0, sensorRangeMax: 7.5, sensorRangeUnit: 'PSI', measurementUnit: 'inches', alarmsEnabled: true,
-      highAlarm: high, lowAlarm: low, hysteresis: 2, daily: true, upload: true, alarmSms: true, stuckDetection: true,
+    const loop = (id, name, contents, fluidType, number, channel, high, low) => ({
+      id, monitorType: 'tank', name, contents, number, userNumber: number, sensor: 'current', primaryPin: 0,
+      secondaryPin: -1, loopChannel: channel, rpmPin: -1, hysteresis: 2, daily: true, upload: true, reportThreshold: 0,
+      stuckDetection: true, calibrationEnabled: true, currentLoopType: 'pressure', sensorMountHeight: 4,
+      sensorRangeMin: 0, sensorRangeMax: 7.5, sensorRangeUnit: 'PSI', loopPowerEnabled: true, loopPowerMode: 'dac',
+      loopPowerPwmChannel: 0, loopPowerWarmup: 3000, loopPowerSampleDelay: 300, sensorMinVoltage: 10, fluidType,
+      highAlarm: high, lowAlarm: low, alarmsEnabled: true, alarmSms: true,
     });
     return {
       config: {
-        site: 'North Lease', deviceLabel: 'North Lease Tanks', deviceUid: NORTH, clientFleet: 'tankalarm-clients',
-        serverFleet: 'tankalarm-server', productUid: 'com.example.dispatch:tankalarm', sampleSeconds: 1800,
-        reportHour: 9, reportMinute: 0, dailyEmail: '', solarPowered: false, powerSupply: 'grid',
-        sensors: [loop('A', 'Crude Tank', 'Crude oil', 1, 0, 4, 168, 12),
-                  loop('B', 'Water Tank', 'Produced water', 2, 1, 4, 120, 10)],
+        productUid: 'com.example.dispatch:tankalarm', deviceUid: NORTH, site: 'North Lease',
+        deviceLabel: 'North Lease Tanks', clientFleet: 'tankalarm-clients', serverFleet: 'tankalarm-server',
+        sampleSeconds: 1800, reportHour: 9, reportMinute: 0, dailyEmail: '', dailyReportOffsetMinutes: 120,
+        powerSupply: 'grid', solarPowered: false, mpptEnabled: false, solarCharger: { enabled: false },
+        voltageMonitor: 'vin-divider', vinMonitor: { enabled: true, pin: 0, r1Kohm: 22, r2Kohm: 47 },
+        batteryConfig: { enabled: true, batteryType: 1, batteryTypeName: 'agm', nominalVoltage: 12 },
+        solarOnlyConfig: { enabled: false, startupDebounceVoltage: 10, startupDebounceSec: 30, startupWarmupSec: 60,
+                           sensorGateVoltage: 11, sunsetVoltage: 10, sunsetConfirmSec: 120,
+                           opportunisticReportHours: 20, batteryFailureFallback: false, batteryFailureThreshold: 10 },
+        sensors: [loop('A', 'Crude Tank', 'Crude oil', 'crudeOil', 1, 0, 168, 12),
+                  loop('B', 'Water Tank', 'Produced water', 'water', 2, 1, 120, 10)],
+        clearButtonPin: -1, clearButtonActiveHigh: false,
       },
-      dispatch: { pending: false, attempts: 1, lastDispatchEpoch: now - 6 * DAY,
+      dispatch: { pending: false, attempts: 0, answered: true, lastDispatchEpoch: now - 6 * DAY,
                   lastAckEpoch: now - 6 * DAY + 11 * MINUTE, lastAckStatus: 'applied', configVersion: '9C41E07B' },
     };
   }
@@ -283,15 +293,15 @@ function answersAt(now) {
   // `sent` is what the page sent. Nothing is kept of it.
   const SERVER_WRITES = {
     '/api/login': () => ({ success: true, session: 'sample' }),
-    '/api/pause': (sent) => ({ success: true, paused: !!sent.paused }),
+    '/api/pause': (sent) => ({ paused: !!sent.paused }),
     '/api/refresh': clients,
     '/api/contacts': () => ({ success: true, saved: true, message: 'Contacts saved successfully' }),
     '/api/sms/optout': () => ({ success: true }),
     '/api/email/optout': () => ({ success: true }),
     '/api/sms/test': () => ({ success: true, recipients: 2 }),
     '/api/email/test': () => ({ success: true, recipients: 1 }),
-    '/api/ftp-backup': () => ({ success: true, message: 'Sample page: nothing was sent' }),
-    '/api/ftp-restore': () => ({ success: true, message: 'Sample page: nothing was fetched' }),
+    '/api/ftp-backup': () => ({ ok: true, message: 'Sample page: nothing was sent' }),
+    '/api/ftp-restore': () => ({ ok: true, message: 'Sample page: nothing was fetched' }),
     '/api/ftp-test': () => ({ ok: true, message: 'Sample page: nothing was sent', steps: [] }),
     '/api/ftp-discover-fingerprint': () => ({ ok: false, error: 'Sample page: there is no FTPS server' }),
     '/api/dfu/check': () => ({

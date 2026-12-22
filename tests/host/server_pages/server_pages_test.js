@@ -369,6 +369,119 @@ test('configuration page: a loaded configuration is saved with all that it had, 
   page.close();
 });
 
+// What the page saves after it has loaded `config`, and what it says of it.
+async function loadedAndSaved(config) {
+  const usual = sample.answersAt(NOW).server.reads['/api/client']();
+  const page = await openPage('CONFIG_GENERATOR_HTML', '/config-generator?uid=' + encodeURIComponent(NORTH), {
+    'GET /api/client': () => Object.assign({}, usual, { config }),
+  });
+  const status = textOf(page, '#configStatus').join('');
+  await page.click('#sendConfigBtn');
+  const sent = page.sent('POST', '/api/config').map((r) => r.body.config);
+  checkEq('no script errors', page.errors, []);
+  page.close();
+  return { status, sent };
+}
+// Fields in the order of their names: the page may send them in another order than they are stored.
+const inOrder = (value) => JSON.parse(JSON.stringify(value, (k, v) => (
+  v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort()) : v)));
+
+test('configuration page: the client of the website pictures', async () => {
+  const { config } = sample.answersAt(NOW).server.reads['/api/client']();
+  const { status, sent } = await loadedAndSaved(config);
+  checkHas('it has confirmed its configuration', status, 'The client confirmed this configuration on Jun 9, 10:11');
+  checkEq('which the page saves as it was', inOrder(sent), inOrder([config]));
+});
+
+test('configuration page: each kind of sensor is saved as it was stored', async () => {
+  const { config } = sample.answersAt(NOW).server.reads['/api/client']();
+  const loop = config.sensors[0];
+  const { fluidType, ...noFluid } = loop;
+  const { highAlarm, lowAlarm, ...noLimits } = loop;
+  const other = {
+    id: 'A', monitorType: 'tank', name: 'X', contents: '', number: 1, userNumber: 7, primaryPin: 0, secondaryPin: -1,
+    loopChannel: -1, rpmPin: -1, hysteresis: 2, daily: true, upload: true, reportThreshold: 1.5, stuckDetection: false,
+    calibrationEnabled: false, alarmsEnabled: true, alarmSms: false,
+  };
+  const kinds = {
+    'a sensor above the liquid': { ...loop, currentLoopType: 'ultrasonic', sensorMountHeight: 120.5, sensorRangeMin: 0.3,
+                                   sensorRangeMax: 10, sensorRangeUnit: 'm' },
+    'loop power from an output': { ...loop, loopPowerMode: 'pwm', loopPowerPwmChannel: 3, loopPowerWarmup: 50,
+                                   loopPowerSampleDelay: 1000, sensorMinVoltage: 12.5 },
+    'loop power from elsewhere': { ...loop, loopPowerEnabled: false },
+    'a gas pressure': { ...noFluid, monitorType: 'gas', measurementUnit: 'psi' },
+    'a voltage, and a fluid by its gravity': {
+      ...other, sensor: 'analog', primaryPin: 2, sensorMountHeight: 3, sensorRangeMin: 1, sensorRangeMax: 8,
+      sensorRangeUnit: 'bar', analogVoltageMin: 0.5, analogVoltageMax: 4.5, fluidType: 'custom',
+      fluidSpecificGravity: 0.91, highAlarm: 90.5, lowAlarm: 0 },
+    'a float that alarms when it is up': {
+      ...other, sensor: 'digital', primaryPin: 1, hysteresis: 0, digitalSwitchMode: 'NC', fluidType: 'water',
+      digitalTrigger: 'activated', highAlarm: 1 },
+    'a float that alarms when it is down': {
+      ...other, sensor: 'digital', primaryPin: 1, hysteresis: 0, digitalSwitchMode: 'NO', fluidType: 'water',
+      digitalTrigger: 'not_activated', lowAlarm: 0 },
+    'an engine': { ...other, monitorType: 'rpm', sensor: 'rpm', primaryPin: 3, rpmPin: 3, measurementUnit: 'rpm',
+                   pulsesPerRev: 4, highAlarm: 1800, lowAlarm: 600 },
+    'no alarm': { ...noLimits, alarmsEnabled: false, alarmSms: false },
+    'a high alarm alone': { ...noLimits, highAlarm },
+    'a low alarm alone': { ...noLimits, lowAlarm },
+    'relays for a time': { ...loop, relayTargetClient: SOUTH, relayMask: 5, relayTrigger: 'high', relayMode: 'momentary',
+                           relayMomentaryDurations: [10, 0, 65535, 3] },
+    'relays until the alarm ends': { ...loop, relayTargetClient: NORTH, relayMask: 8, relayTrigger: 'low',
+                                     relayMode: 'until_clear' },
+    'relays until they are reset': { ...loop, relayTargetClient: NORTH, relayMask: 15, relayTrigger: 'any',
+                                     relayMode: 'manual_reset', relayMaxOnSeconds: 7200 },
+  };
+  for (const [name, sensor] of Object.entries(kinds)) {
+    const { sent } = await loadedAndSaved({ ...config, sensors: [sensor] });
+    checkEq(name, inOrder(sent.map((c) => c.sensors)), inOrder([[sensor]]));
+  }
+});
+
+test('configuration page: each kind of power is saved as it was stored', async () => {
+  const { config } = sample.answersAt(NOW).server.reads['/api/client']();
+  const noDivider = { enabled: false, pin: 0, r1Kohm: 22, r2Kohm: 47 };
+  const kinds = {
+    'a charge controller that is read, a battery and a panel with their labels': {
+      powerSupply: 'solar_modbus_mppt', solarPowered: true, mpptEnabled: true, solarCharger: { enabled: true },
+      voltageMonitor: 'rs485', vinMonitor: noDivider,
+      batteryConfig: { enabled: true, batteryType: 5, batteryTypeName: 'lifepo4', nominalVoltage: 24, capacityAh: 100,
+                       model: 'Sample 100' },
+      solarPanel: { watts: 100, vmp: 18.5, imp: 5.41, voc: 22.1, isc: 5.8, count: 2, model: 'Sample panel' },
+      solarOnlyConfig: { ...config.solarOnlyConfig, batteryFailureFallback: true, batteryFailureThreshold: 5 },
+      sampleSeconds: 600, dailyReportOffsetMinutes: 90, reportHour: 9, reportMinute: 30,
+    },
+    'a panel without a battery': {
+      powerSupply: 'solar', solarPowered: true, vinMonitor: { enabled: true, pin: 3, r1Kohm: 10, r2Kohm: 33 },
+      batteryConfig: { enabled: false, batteryType: 0, batteryTypeName: 'none', nominalVoltage: 0 },
+      solarOnlyConfig: { enabled: true, startupDebounceVoltage: 11.5, startupDebounceSec: 45, startupWarmupSec: 60,
+                         sensorGateVoltage: 12, sunsetVoltage: 9.5, sunsetConfirmSec: 90, opportunisticReportHours: 12,
+                         batteryFailureFallback: false, batteryFailureThreshold: 7 },
+    },
+    'the same without a voltage divider': {
+      powerSupply: 'solar', solarPowered: true, voltageMonitor: 'none', vinMonitor: noDivider,
+      batteryConfig: { enabled: false, batteryType: 0, batteryTypeName: 'none', nominalVoltage: 0 },
+      solarOnlyConfig: { ...config.solarOnlyConfig, enabled: true, startupWarmupSec: 90 },
+    },
+  };
+  for (const [name, power] of Object.entries(kinds)) {
+    const { sent } = await loadedAndSaved({ ...config, ...power });
+    checkEq(name, inOrder(sent), inOrder([{ ...config, ...power }]));
+  }
+});
+
+test('configuration page: an alarm with both limits off is no alarm', async () => {
+  const page = await openPage('CONFIG_GENERATOR_HTML', '/config-generator?uid=' + encodeURIComponent(NORTH));
+  await page.tick(page.$$('.high-alarm-enabled')[0], false);
+  await page.tick(page.$$('.low-alarm-enabled')[0], false);
+  await page.click('#sendConfigBtn');
+  const alarms = page.sent('POST', '/api/config').map((r) => r.body.config.sensors.map((s) => (
+    [s.alarmsEnabled, s.alarmSms, 'highAlarm' in s, 'lowAlarm' in s])));
+  checkEq('the first sensor has none, the second keeps its own', alarms, [[[false, false, false, false], [true, true, true, true]]]);
+  checkEq('no script errors', page.errors, []);
+  page.close();
+});
+
 test('configuration page: a relay control without a target is not dropped without a word', async () => {
   const page = await openPage('CONFIG_GENERATOR_HTML', '/config-generator?uid=' + encodeURIComponent(NORTH));
   await page.click('.add-relay-btn');
@@ -414,6 +527,7 @@ test('login: only to a page of this server', async () => {
 function directory(contacts, more) {
   return () => Object.assign({
     contacts, smsAlertRecipients: contacts.map((c) => c.id), emailAlertRecipients: [], dailyReportRecipients: [], serverSmsRecipients: [],
+    adminEmailRecipients: [],
     smsOptOut: [], emailOptOut: [], sites: ['North', 'South'], dailySchedule: { hour: 6, minute: 0, tzOffset: -6, dst: true },
     alarms: [{ id: NORTH + '_1', site: 'North', label: 'Crude "A"', type: 'high' }, { id: SOUTH + '_1', site: 'South', label: 'Water', type: 'low' }],
   }, more);

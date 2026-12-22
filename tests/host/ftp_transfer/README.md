@@ -82,6 +82,9 @@ This suite tests the code that now does it:
   restore runs once for each request for memory that it makes, with that one refused, and once more
   with all those after it refused too, and once for each file that cannot be written. A file that is
   named as failed has then left the server's own file and what memory holds as they were.
+- **`noteClientSignal()`** beside it: a weak signal in the backup, or in a daily report that comes
+  late, is no news to a server that has a later report of the client, whatever that one said, and
+  also when the server has restarted since.
 - **`ftpJobBegin()`, `ftpJobEnd()`, `serviceTransferWatchdog()`, `ftpGuardTick()`** and the rest of
   the guard: while an FTP job runs the web server's listener is closed and a ticker kicks the
   watchdog, `FTP_GUARD_KICKS` times at most after the sketch's own last kick. A connect that is

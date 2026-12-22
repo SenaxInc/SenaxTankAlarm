@@ -42,6 +42,7 @@
 #endif
 #include <math.h>
 #include "TankAlarm_CalibrationLog.h"  // one line per calibration log entry (host-tested in tests/host/calibration_log)
+#include "TankAlarm_ClientPower.h"  // when a client's power is worth an email (host-tested in tests/host/client_power)
 #include <string.h>
 #include <ctype.h>
 #include <time.h>
@@ -704,12 +705,12 @@ struct ClientMetadata {
                                  // Notehub). Like lastSystemSmsEpoch, these are kept in RAM only: a restart,
                                  // or the record giving way to another client's, starts them over.
   // Cellular signal strength (from client daily reports)
-  int8_t signalBars;         // 0-4 bars, -1 = unknown
+  int8_t signalBars;         // 1 while the signal is especially weak (tankalarm_signalIsWeak()), -1 = not, or not known
   int16_t signalRssi;        // RSSI in dBm
   int16_t signalRsrp;        // RSRP in dBm (LTE reference signal power)
   int16_t signalRsrq;        // RSRQ in dB  (LTE reference signal quality)
   char signalRat[8];         // Radio access technology (e.g., "lte", "catm")
-  double signalEpoch;        // When signal data was last updated
+  double signalEpoch;        // The newest daily report's time, whether its signal was weak or not (noteClientSignal())
   // Daily report part tracking (runtime only — not persisted)
   double dailyReportEpoch;    // Epoch of most recent daily report batch
   uint8_t dailyPartsReceived; // Bitmask of parts received (bits 0-7)
@@ -825,6 +826,15 @@ static_assert(panelday::REPORTS_TAKEN_MAX >= MAX_CLIENT_METADATA,
 // The days and the alarms that arrive while the file of panel days is still to be taken up, in
 // the order they arrive. See holdPanelArrival() and settlePanelDays().
 static panelday::Arrivals gPanelWaiting;
+
+// What the clients' Notecards last said of their power (handlePowerNote()), and the email to the
+// admin that this owes (sendOwedPowerEmails()). In RAM only.
+struct ClientPower {
+  char clientUid[48];
+  clientpower::Supply supply;
+};
+static ClientPower gClientPower[MAX_CLIENT_METADATA];
+static uint8_t gClientPowerCount = 0;
 
 static ServerSerialBuffer gServerSerial;
 static ClientSerialBuffer gClientSerialBuffers[MAX_CLIENT_SERIAL_LOGS];
@@ -2680,7 +2690,7 @@ tbody tr:nth-child(even){background:#fafafa}
 }
 )HTML";
 
-static const char SERVER_SETTINGS_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Server Settings - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Server Configuration</h2><form id="settingsForm"><h3>Blues Notehub</h3><div class="form-grid"><label class="field"><span>Product UID <span style="color:var(--danger);">*</span></span><input id="productUidInput" type="text" placeholder="com.company.product:project" required></label><label class="field"><span>GitHub Route Alias</span><input id="githubRouteAliasInput" type="text" placeholder="github-api"></label></div><p style="color:var(--muted);font-size:0.85rem;margin:-8px 0 16px;">Required. The Product UID from your Blues Notehub project (e.g. com.company.product:project). Changing this requires a device restart to fully apply.</p><h3>Server Event SMS Recipients</h3><p style="color:var(--muted);font-size:0.85rem;margin-bottom:12px;">Contacts who receive SMS for server events only (power loss/restore, OTA problems, stale clients, tests). Field alarm recipients are managed on the <a href="/contacts">Contacts</a> page. If this list is empty, server events fall back to the general SMS alert list.</p><div id="smsRecipientsList" class="recipient-list"><div class="empty-state">No SMS recipients configured.</div></div><div class="actions" style="margin-bottom:16px;"><button type="button" class="secondary" id="addSmsRecipientBtn">+ Add SMS Recipient</button> <button type="button" class="secondary" id="testSmsBtn">Send Test SMS</button> <button type="button" class="secondary" id="testEmailBtn">Send Test Email</button> <a class="pill secondary" href="/email-setup" style="text-decoration:none;">Email Setup Guide</a> <a class="pill secondary" href="/sms-setup" style="text-decoration:none;">SMS Setup Guide</a></div><div class="toggle-group" style="margin-top:-12px;"><label class="toggle"><span>Server down (power loss &gt; 24h)<span class="tooltip-icon" tabindex="0" data-tooltip="Sends an SMS if the server was offline for at least 24 hours before reboot.">?</span></span><input type="checkbox" id="serverDownSmsToggle" checked></label></div><p style="color:var(--muted);font-size:0.85rem;margin:8px 0 16px;">Daily report recipients, send time, and time zone are managed on the <a href="/contacts">Contacts</a> page (master daily report section). <a href="/email-format">Daily Report Editor</a>.</p><h3>Security</h3><div class="actions" style="margin-bottom: 24px;"><button type="button" class="secondary" id="changePinBtn">Change Admin PIN</button><span id="pinBadge" class="pin-chip hidden">PIN SET</span><span id="pinStatus" style="margin-left:12px;font-size:0.9rem;color:var(--muted)"></span></div><h3>FTP Backup & Restore</h3><div class="form-grid"><label class="field"><span>FTP Host</span><input id="ftpHost" type="text" placeholder="192.168.1.50"></label><label class="field"><span>FTP Port</span><input id="ftpPort" type="number" min="1" max="65535" value="21"></label><label class="field"><span>FTP User</span><input id="ftpUser" type="text" placeholder="user"></label><label class="field"><span>FTP Password <small style="color:var(--muted);font-weight:400;">(leave blank to keep)</small></span><input id="ftpPass" type="password" autocomplete="off"></label><label class="field"><span>FTP Path</span><input id="ftpPath" type="text" placeholder="/tankalarm/server"></label><label class="field"><span>TLS Server Name (SNI)</span><input id="ftpsTlsServerName" type="text" placeholder="ftp.example.com"></label><label class="field"><span>SHA-256 Fingerprint</span><div style="display:flex;gap:6px;align-items:stretch;"><input id="ftpsFingerprint" type="text" placeholder="64 hex chars" style="flex:1;min-width:0;"><button type="button" class="secondary" id="ftpsDiscoverFingerprintBtn" style="white-space:nowrap;">Discover</button></div></label><label class="field"><span>FTPS Trust Mode</span><select id="ftpsTrustMode"><option value="0">Fingerprint</option><option value="1" disabled>Imported Certificate (not available)</option></select></label></div><div class="toggle-group"><label class="toggle"><span>Enable FTP</span><input type="checkbox" id="ftpEnabled"></label><label class="toggle"><span>Passive Mode</span><input type="checkbox" id="ftpPassive" checked></label><label class="toggle"><span>Enable FTPS (Explicit TLS)</span><input type="checkbox" id="ftpsEnabled"></label><label class="toggle"><span>Auto-backup on save</span><input type="checkbox" id="ftpBackupOnChange"></label><label class="toggle"><span>Restore on boot</span><input type="checkbox" id="ftpRestoreOnBoot"></label><label class="toggle"><span>Archive history to FTP<span class="tooltip-icon" tabindex="0" data-tooltip="Uploads monthly history archives to the FTP server so the Historical Data page can chart beyond on-device storage.">?</span></span><input type="checkbox" id="ftpArchiveEnabled" checked></label></div><p style="color:var(--muted);font-size:0.85rem;margin-top:8px;">FTPS trusts exactly the certificate whose SHA-256 fingerprint is entered here. When the FTP server gets a new certificate, enter the new fingerprint.</p><div class="actions"><button type="button" id="ftpSaveBtn">Save FTP Settings</button><button type="button" class="secondary" id="ftpTestNow">Test Connection</button><button type="button" id="ftpBackupNow">Backup Now</button><button type="button" class="secondary" id="ftpRestoreNow">Restore Now</button><span id="ftpSaveStatus" style="align-self:center;font-size:0.85rem;color:var(--muted);"></span></div><div id="ftpTestStatus" style="display:none;margin-top:12px;padding:10px 14px;border-radius:6px;font-size:0.85rem;font-family:ui-monospace,Consolas,monospace;white-space:pre-wrap;line-height:1.5;"></div><h3>Viewer Device</h3><p style="color:var(--muted);font-size:0.85rem;margin-bottom:12px;">Enable periodic viewer summary publishing via Notecard. Only enable this if you have a Viewer Opta device set up and connected.</p><div class="toggle-group"><label class="toggle"><span>Enable Viewer Summary<span class="tooltip-icon" tabindex="0" data-tooltip="When enabled, the server publishes sensor summary data to a Viewer Opta device every 6 hours via Notecard.">?</span></span><input type="checkbox" id="viewerEnabled"></label></div><h4 style="margin-bottom:4px;">Viewer Network (pushed over Notehub)</h4><p style="color:var(--muted);font-size:0.85rem;margin-bottom:12px;">Sets the remote viewer's LAN addressing. The profile rides the next viewer summary over cellular and the viewer applies it immediately and after every reboot. On Starlink routers the DHCP pool is 192.168.1.20&ndash;254, so static addresses 192.168.1.2&ndash;19 are safe (the viewer's built-in fallback is 192.168.1.15). Leave fields blank to keep the viewer's own defaults.</p><div class="form-grid"><label class="field"><span>Address Mode</span><select id="viewerNetMode"><option value="0">DHCP (static fallback if no lease)</option><option value="1">Static IP</option></select></label><label class="field"><span>Viewer IP</span><input id="viewerNetIp" type="text" placeholder="192.168.1.15"></label><label class="field"><span>Gateway</span><input id="viewerNetGw" type="text" placeholder="192.168.1.1"></label><label class="field"><span>Subnet Mask</span><input id="viewerNetSn" type="text" placeholder="255.255.255.0"></label><label class="field"><span>DNS Server</span><input id="viewerNetDns" type="text" placeholder="1.1.1.1"></label></div><h3>Update Policy</h3><p style="color:var(--muted);font-size:0.85rem;margin-bottom:12px;">The server is updated over USB: see the <a href="https://github.com/SenaxInc/SenaxTankAlarm/blob/master/Tutorials/Tutorials-112025/FIRMWARE_UPDATE_GUIDE.md" target="_blank" rel="noopener noreferrer">Firmware Update Guide</a>. With the alert on, a banner on the dashboard tells you when a newer version waits for it in Notehub.</p><div class="form-grid"><label class="field" style="min-width:260px;"><span>Update Policy</span><select id="updatePolicy"><option value="0">Disabled</option><option value="1">Alert for DFU update available</option><option value="2" disabled>Alert for GitHub update available (off in this version)</option><option value="3" disabled>Update from GitHub automatically (off in this version)</option><option value="4" disabled>Update from DFU automatically (off in this version)</option></select></label></div><div class="toggle-group" style="margin-top:12px;"><label class="toggle"><span>Alert when connected clients report outdated firmware<span class="tooltip-icon" tabindex="0" data-tooltip="When enabled, a banner appears on the dashboard while a client runs an older firmware version than this server.">?</span></span><input type="checkbox" id="checkClientVersionAlerts" checked></label></div><div class="actions"><button type="submit">Save Settings</button></div></form></div><div class="card"><h2>Tools & System Info</h2><h3>System Status</h3><div class="form-grid"><div class="field"><span>Firmware Version</span><div id="fwVersionDisplay" style="padding:10px 12px;background:var(--chip);border:1px solid var(--card-border)">Loading...</div></div><div class="field"><span>Build Date</span><div id="fwBuildDisplay" style="padding:10px 12px;background:var(--chip);border:1px solid var(--card-border)">Loading...</div></div><div class="field"><span>Notecard Supply (V+ rail)</span><div id="serverVoltageDisplay" style="padding:10px 12px;background:var(--chip);border:1px solid var(--card-border)">Loading...</div></div><div class="field"><span>Server Time</span><div id="serverTimeDisplay" style="padding:10px 12px;background:var(--chip);border:1px solid var(--card-border)">Loading...</div></div></div><h3>Notecard Status</h3><div id="notecardStatusPanel" style="padding:16px;background:var(--chip);border:1px solid var(--card-border);border-radius:var(--radius);margin-bottom:16px;"><div style="display:flex;align-items:center;gap:10px;margin-bottom:8px;"><span id="notecardStatusDot" style="display:inline-block;width:12px;height:12px;border-radius:50%;background:#888;"></span><strong id="notecardStatusLabel">Checking...</strong></div><div class="form-grid" style="margin:0;"><div class="field"><span>Connection</span><div id="ncConnStatus" style="padding:6px 10px;background:var(--bg);border:1px solid var(--card-border);font-size:0.9rem;">--</div></div><div class="field"><span>Product UID</span><div id="ncProductUid" style="padding:6px 10px;background:var(--bg);border:1px solid var(--card-border);font-size:0.9rem;">--</div></div><div class="field"><span>Server UID</span><div id="ncServerUid" style="padding:6px 10px;background:var(--bg);border:1px solid var(--card-border);font-size:0.9rem;">--</div></div><div class="field"><span>Sync Mode</span><div id="ncSyncMode" style="padding:6px 10px;background:var(--bg);border:1px solid var(--card-border);font-size:0.9rem;">--</div></div></div><div class="actions" style="margin-top:12px;"><button type="button" class="secondary" id="ncRefreshBtn">Refresh Notecard Status</button></div></div><h3>Firmware Update</h3><div id="dfuStatus" style="padding:12px;background:var(--chip);border:1px solid var(--card-border);margin-bottom:12px"><span id="dfuStatusText">Checking for updates...</span></div><div class="actions"><button type="button" id="dfuCheckBtn" class="secondary">Check for Update</button><button type="button" id="dfuEnableBtn" style="display:none" disabled>Install Update</button></div><p id="dfuNote" style="color:var(--muted);font-size:0.85rem;margin-top:8px">Looks for a newer version of the server's own firmware. It is installed over USB: see the <a href="https://github.com/SenaxInc/SenaxTankAlarm/blob/master/Tutorials/Tutorials-112025/FIRMWARE_UPDATE_GUIDE.md" target="_blank" rel="noopener noreferrer">Firmware Update Guide</a>. Clients are updated through Notehub.</p><h3>Quick Access</h3><div class="actions"><button type="button" class="secondary" id="pauseBodyBtn">Pause Server</button><a class="pill" href="/serial-monitor">Open Serial Monitor</a><a class="pill" href="/transmission-log">Transmission Log</a><a class="pill secondary" href="https://github.com/SenaxInc/SenaxTankAlarm/blob/master/Tutorials/Tutorials-112025/SERVER_INSTALLATION_GUIDE.md" target="_blank" title="View Server Installation Guide">Help</a></div></div></main><div id="toast"></div><div id="contactSelectModal" class="modal hidden"><div class="modal-content"><div class="modal-header"><h2 id="contactSelectTitle">Add Recipient</h2><button class="modal-close" onclick="closeContactSelectModal()">&times;</button></div><form id="contactSelectForm"><div class="form-grid"><div class="form-field"><label>Select Contact</label><select id="contactSelectDropdown" required><option value="">Choose a contact...</option></select></div></div><div style="display: flex; gap: 12px; justify-content: flex-end; margin-top: 24px;"><button type="button" class="btn btn-secondary" onclick="closeContactSelectModal()">Cancel</button><button type="submit" class="btn btn-primary">Add</button></div></form></div></div><div id="pinModal" class="modal hidden"><div class="modal-card"><div class="modal-badge" id="pinSessionBadge">Session</div><h2 id="pinModalTitle">Set Admin PIN</h2><p id="pinModalDescription">Enter a 4-digit PIN to unlock configuration changes.</p><form id="pinForm"><label class="field hidden" id="pinCurrentGroup"><span>Current PIN</span><input type="password" id="pinCurrentInput" inputmode="numeric" pattern="\d*" maxlength="4" autocomplete="off"></label><label class="field" id="pinPrimaryGroup"><span id="pinPrimaryLabel">PIN</span><input type="password" id="pinInput" inputmode="numeric" pattern="\d*" maxlength="4" autocomplete="off" required placeholder="4 digits" aria-describedby="pinHint" title="Enter exactly four digits (0-9)"><small class="pin-hint" id="pinHint">Use exactly 4 digits (0-9).</small></label><label class="field hidden" id="pinConfirmGroup"><span>Confirm PIN</span><input type="password" id="pinConfirmInput" inputmode="numeric" pattern="\d*" maxlength="4" autocomplete="off"></label><div class="actions"><button type="submit" id="pinSubmit">Save PIN</button><button type="button" class="secondary" id="pinCancel">Cancel</button></div></form></div></div><script>document.addEventListener('DOMContentLoaded', async () => {try{const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);const state={pin:null,pinConfigured:false,pendingAction:null,contacts:[],serverSmsRecipients:[]};
+static const char SERVER_SETTINGS_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Server Settings - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Server Configuration</h2><form id="settingsForm"><h3>Blues Notehub</h3><div class="form-grid"><label class="field"><span>Product UID <span style="color:var(--danger);">*</span></span><input id="productUidInput" type="text" placeholder="com.company.product:project" required></label><label class="field"><span>GitHub Route Alias</span><input id="githubRouteAliasInput" type="text" placeholder="github-api"></label></div><p style="color:var(--muted);font-size:0.85rem;margin:-8px 0 16px;">Required. The Product UID from your Blues Notehub project (e.g. com.company.product:project). Changing this requires a device restart to fully apply.</p><h3>Server Event SMS Recipients</h3><p style="color:var(--muted);font-size:0.85rem;margin-bottom:12px;">Contacts who receive SMS for server events only (power loss/restore, OTA problems, stale clients, tests). Field alarm recipients are managed on the <a href="/contacts">Contacts</a> page. If this list is empty, server events fall back to the general SMS alert list.</p><div id="smsRecipientsList" class="recipient-list"><div class="empty-state">No SMS recipients configured.</div></div><div class="actions" style="margin-bottom:16px;"><button type="button" class="secondary" id="addSmsRecipientBtn">+ Add SMS Recipient</button> <button type="button" class="secondary" id="testSmsBtn">Send Test SMS</button> <button type="button" class="secondary" id="testEmailBtn">Send Test Email</button> <a class="pill secondary" href="/email-setup" style="text-decoration:none;">Email Setup Guide</a> <a class="pill secondary" href="/sms-setup" style="text-decoration:none;">SMS Setup Guide</a></div><div class="toggle-group" style="margin-top:-12px;"><label class="toggle"><span>Server down (power loss &gt; 24h)<span class="tooltip-icon" tabindex="0" data-tooltip="Sends an SMS if the server was offline for at least 24 hours before reboot.">?</span></span><input type="checkbox" id="serverDownSmsToggle" checked></label></div><h3>Admin Email Recipients</h3><p style="color:var(--muted);font-size:0.85rem;margin-bottom:12px;">Contacts who get an email when a client loses its power, and when it has it back. It needs the Notehub route PowerToServerRelay (Route #6 in NOTEHUB_ROUTES_SETUP.md). With nobody ticked no such email is sent.</p><div id="adminEmailList" class="toggle-group"></div><p style="color:var(--muted);font-size:0.85rem;margin:8px 0 16px;">Daily report recipients, send time, and time zone are managed on the <a href="/contacts">Contacts</a> page (master daily report section). <a href="/email-format">Daily Report Editor</a>.</p><h3>Security</h3><div class="actions" style="margin-bottom: 24px;"><button type="button" class="secondary" id="changePinBtn">Change Admin PIN</button><span id="pinBadge" class="pin-chip hidden">PIN SET</span><span id="pinStatus" style="margin-left:12px;font-size:0.9rem;color:var(--muted)"></span></div><h3>FTP Backup & Restore</h3><div class="form-grid"><label class="field"><span>FTP Host</span><input id="ftpHost" type="text" placeholder="192.168.1.50"></label><label class="field"><span>FTP Port</span><input id="ftpPort" type="number" min="1" max="65535" value="21"></label><label class="field"><span>FTP User</span><input id="ftpUser" type="text" placeholder="user"></label><label class="field"><span>FTP Password <small style="color:var(--muted);font-weight:400;">(leave blank to keep)</small></span><input id="ftpPass" type="password" autocomplete="off"></label><label class="field"><span>FTP Path</span><input id="ftpPath" type="text" placeholder="/tankalarm/server"></label><label class="field"><span>TLS Server Name (SNI)</span><input id="ftpsTlsServerName" type="text" placeholder="ftp.example.com"></label><label class="field"><span>SHA-256 Fingerprint</span><div style="display:flex;gap:6px;align-items:stretch;"><input id="ftpsFingerprint" type="text" placeholder="64 hex chars" style="flex:1;min-width:0;"><button type="button" class="secondary" id="ftpsDiscoverFingerprintBtn" style="white-space:nowrap;">Discover</button></div></label><label class="field"><span>FTPS Trust Mode</span><select id="ftpsTrustMode"><option value="0">Fingerprint</option><option value="1" disabled>Imported Certificate (not available)</option></select></label></div><div class="toggle-group"><label class="toggle"><span>Enable FTP</span><input type="checkbox" id="ftpEnabled"></label><label class="toggle"><span>Passive Mode</span><input type="checkbox" id="ftpPassive" checked></label><label class="toggle"><span>Enable FTPS (Explicit TLS)</span><input type="checkbox" id="ftpsEnabled"></label><label class="toggle"><span>Auto-backup on save</span><input type="checkbox" id="ftpBackupOnChange"></label><label class="toggle"><span>Restore on boot</span><input type="checkbox" id="ftpRestoreOnBoot"></label><label class="toggle"><span>Archive history to FTP<span class="tooltip-icon" tabindex="0" data-tooltip="Uploads monthly history archives to the FTP server so the Historical Data page can chart beyond on-device storage.">?</span></span><input type="checkbox" id="ftpArchiveEnabled" checked></label></div><p style="color:var(--muted);font-size:0.85rem;margin-top:8px;">FTPS trusts exactly the certificate whose SHA-256 fingerprint is entered here. When the FTP server gets a new certificate, enter the new fingerprint.</p><div class="actions"><button type="button" id="ftpSaveBtn">Save FTP Settings</button><button type="button" class="secondary" id="ftpTestNow">Test Connection</button><button type="button" id="ftpBackupNow">Backup Now</button><button type="button" class="secondary" id="ftpRestoreNow">Restore Now</button><span id="ftpSaveStatus" style="align-self:center;font-size:0.85rem;color:var(--muted);"></span></div><div id="ftpTestStatus" style="display:none;margin-top:12px;padding:10px 14px;border-radius:6px;font-size:0.85rem;font-family:ui-monospace,Consolas,monospace;white-space:pre-wrap;line-height:1.5;"></div><h3>Viewer Device</h3><p style="color:var(--muted);font-size:0.85rem;margin-bottom:12px;">Enable periodic viewer summary publishing via Notecard. Only enable this if you have a Viewer Opta device set up and connected.</p><div class="toggle-group"><label class="toggle"><span>Enable Viewer Summary<span class="tooltip-icon" tabindex="0" data-tooltip="When enabled, the server publishes sensor summary data to a Viewer Opta device every 6 hours via Notecard.">?</span></span><input type="checkbox" id="viewerEnabled"></label></div><h4 style="margin-bottom:4px;">Viewer Network (pushed over Notehub)</h4><p style="color:var(--muted);font-size:0.85rem;margin-bottom:12px;">Sets the remote viewer's LAN addressing. The profile rides the next viewer summary over cellular and the viewer applies it immediately and after every reboot. On Starlink routers the DHCP pool is 192.168.1.20&ndash;254, so static addresses 192.168.1.2&ndash;19 are safe (the viewer's built-in fallback is 192.168.1.15). Leave fields blank to keep the viewer's own defaults.</p><div class="form-grid"><label class="field"><span>Address Mode</span><select id="viewerNetMode"><option value="0">DHCP (static fallback if no lease)</option><option value="1">Static IP</option></select></label><label class="field"><span>Viewer IP</span><input id="viewerNetIp" type="text" placeholder="192.168.1.15"></label><label class="field"><span>Gateway</span><input id="viewerNetGw" type="text" placeholder="192.168.1.1"></label><label class="field"><span>Subnet Mask</span><input id="viewerNetSn" type="text" placeholder="255.255.255.0"></label><label class="field"><span>DNS Server</span><input id="viewerNetDns" type="text" placeholder="1.1.1.1"></label></div><h3>Update Policy</h3><p style="color:var(--muted);font-size:0.85rem;margin-bottom:12px;">The server is updated over USB: see the <a href="https://github.com/SenaxInc/SenaxTankAlarm/blob/master/Tutorials/Tutorials-112025/FIRMWARE_UPDATE_GUIDE.md" target="_blank" rel="noopener noreferrer">Firmware Update Guide</a>. With the alert on, a banner on the dashboard tells you when a newer version waits for it in Notehub.</p><div class="form-grid"><label class="field" style="min-width:260px;"><span>Update Policy</span><select id="updatePolicy"><option value="0">Disabled</option><option value="1">Alert for DFU update available</option><option value="2" disabled>Alert for GitHub update available (off in this version)</option><option value="3" disabled>Update from GitHub automatically (off in this version)</option><option value="4" disabled>Update from DFU automatically (off in this version)</option></select></label></div><div class="toggle-group" style="margin-top:12px;"><label class="toggle"><span>Alert when connected clients report outdated firmware<span class="tooltip-icon" tabindex="0" data-tooltip="When enabled, a banner appears on the dashboard while a client runs an older firmware version than this server.">?</span></span><input type="checkbox" id="checkClientVersionAlerts" checked></label></div><div class="actions"><button type="submit">Save Settings</button></div></form></div><div class="card"><h2>Tools & System Info</h2><h3>System Status</h3><div class="form-grid"><div class="field"><span>Firmware Version</span><div id="fwVersionDisplay" style="padding:10px 12px;background:var(--chip);border:1px solid var(--card-border)">Loading...</div></div><div class="field"><span>Build Date</span><div id="fwBuildDisplay" style="padding:10px 12px;background:var(--chip);border:1px solid var(--card-border)">Loading...</div></div><div class="field"><span>Notecard Supply (V+ rail)</span><div id="serverVoltageDisplay" style="padding:10px 12px;background:var(--chip);border:1px solid var(--card-border)">Loading...</div></div><div class="field"><span>Server Time</span><div id="serverTimeDisplay" style="padding:10px 12px;background:var(--chip);border:1px solid var(--card-border)">Loading...</div></div></div><h3>Notecard Status</h3><div id="notecardStatusPanel" style="padding:16px;background:var(--chip);border:1px solid var(--card-border);border-radius:var(--radius);margin-bottom:16px;"><div style="display:flex;align-items:center;gap:10px;margin-bottom:8px;"><span id="notecardStatusDot" style="display:inline-block;width:12px;height:12px;border-radius:50%;background:#888;"></span><strong id="notecardStatusLabel">Checking...</strong></div><div class="form-grid" style="margin:0;"><div class="field"><span>Connection</span><div id="ncConnStatus" style="padding:6px 10px;background:var(--bg);border:1px solid var(--card-border);font-size:0.9rem;">--</div></div><div class="field"><span>Product UID</span><div id="ncProductUid" style="padding:6px 10px;background:var(--bg);border:1px solid var(--card-border);font-size:0.9rem;">--</div></div><div class="field"><span>Server UID</span><div id="ncServerUid" style="padding:6px 10px;background:var(--bg);border:1px solid var(--card-border);font-size:0.9rem;">--</div></div><div class="field"><span>Sync Mode</span><div id="ncSyncMode" style="padding:6px 10px;background:var(--bg);border:1px solid var(--card-border);font-size:0.9rem;">--</div></div></div><div class="actions" style="margin-top:12px;"><button type="button" class="secondary" id="ncRefreshBtn">Refresh Notecard Status</button></div></div><h3>Firmware Update</h3><div id="dfuStatus" style="padding:12px;background:var(--chip);border:1px solid var(--card-border);margin-bottom:12px"><span id="dfuStatusText">Checking for updates...</span></div><div class="actions"><button type="button" id="dfuCheckBtn" class="secondary">Check for Update</button><button type="button" id="dfuEnableBtn" style="display:none" disabled>Install Update</button></div><p id="dfuNote" style="color:var(--muted);font-size:0.85rem;margin-top:8px">Looks for a newer version of the server's own firmware. It is installed over USB: see the <a href="https://github.com/SenaxInc/SenaxTankAlarm/blob/master/Tutorials/Tutorials-112025/FIRMWARE_UPDATE_GUIDE.md" target="_blank" rel="noopener noreferrer">Firmware Update Guide</a>. Clients are updated through Notehub.</p><h3>Quick Access</h3><div class="actions"><button type="button" class="secondary" id="pauseBodyBtn">Pause Server</button><a class="pill" href="/serial-monitor">Open Serial Monitor</a><a class="pill" href="/transmission-log">Transmission Log</a><a class="pill secondary" href="https://github.com/SenaxInc/SenaxTankAlarm/blob/master/Tutorials/Tutorials-112025/SERVER_INSTALLATION_GUIDE.md" target="_blank" title="View Server Installation Guide">Help</a></div></div></main><div id="toast"></div><div id="contactSelectModal" class="modal hidden"><div class="modal-content"><div class="modal-header"><h2 id="contactSelectTitle">Add Recipient</h2><button class="modal-close" onclick="closeContactSelectModal()">&times;</button></div><form id="contactSelectForm"><div class="form-grid"><div class="form-field"><label>Select Contact</label><select id="contactSelectDropdown" required><option value="">Choose a contact...</option></select></div></div><div style="display: flex; gap: 12px; justify-content: flex-end; margin-top: 24px;"><button type="button" class="btn btn-secondary" onclick="closeContactSelectModal()">Cancel</button><button type="submit" class="btn btn-primary">Add</button></div></form></div></div><div id="pinModal" class="modal hidden"><div class="modal-card"><div class="modal-badge" id="pinSessionBadge">Session</div><h2 id="pinModalTitle">Set Admin PIN</h2><p id="pinModalDescription">Enter a 4-digit PIN to unlock configuration changes.</p><form id="pinForm"><label class="field hidden" id="pinCurrentGroup"><span>Current PIN</span><input type="password" id="pinCurrentInput" inputmode="numeric" pattern="\d*" maxlength="4" autocomplete="off"></label><label class="field" id="pinPrimaryGroup"><span id="pinPrimaryLabel">PIN</span><input type="password" id="pinInput" inputmode="numeric" pattern="\d*" maxlength="4" autocomplete="off" required placeholder="4 digits" aria-describedby="pinHint" title="Enter exactly four digits (0-9)"><small class="pin-hint" id="pinHint">Use exactly 4 digits (0-9).</small></label><label class="field hidden" id="pinConfirmGroup"><span>Confirm PIN</span><input type="password" id="pinConfirmInput" inputmode="numeric" pattern="\d*" maxlength="4" autocomplete="off"></label><div class="actions"><button type="submit" id="pinSubmit">Save PIN</button><button type="button" class="secondary" id="pinCancel">Cancel</button></div></form></div></div><script>document.addEventListener('DOMContentLoaded', async () => {try{const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);const state={pin:null,pinConfigured:false,pendingAction:null,contacts:[],serverSmsRecipients:[]};
 const getEl=(id)=>document.getElementById(id);const els={pauseBtn:getEl('pauseBtn'),pauseBodyBtn:getEl('pauseBodyBtn'),toast:getEl('toast'),form:getEl('settingsForm'),productUid:getEl('productUidInput'),githubRouteAlias:getEl('githubRouteAliasInput'),serverDownSmsToggle:getEl('serverDownSmsToggle'),ftpEnabled:getEl('ftpEnabled'),ftpPassive:getEl('ftpPassive'),ftpsEnabled:getEl('ftpsEnabled'),ftpsTrustMode:getEl('ftpsTrustMode'),ftpsFingerprint:getEl('ftpsFingerprint'),ftpsTlsServerName:getEl('ftpsTlsServerName'),ftpBackupOnChange:getEl('ftpBackupOnChange'),ftpRestoreOnBoot:getEl('ftpRestoreOnBoot'),ftpArchiveEnabled:getEl('ftpArchiveEnabled'),ftpSaveBtn:getEl('ftpSaveBtn'),ftpSaveStatus:getEl('ftpSaveStatus'),viewerNetMode:getEl('viewerNetMode'),viewerNetIp:getEl('viewerNetIp'),viewerNetGw:getEl('viewerNetGw'),viewerNetSn:getEl('viewerNetSn'),viewerNetDns:getEl('viewerNetDns'),ftpHost:getEl('ftpHost'),ftpPort:getEl('ftpPort'),ftpUser:getEl('ftpUser'),ftpPass:getEl('ftpPass'),ftpPath:getEl('ftpPath'),ftpBackupNow:getEl('ftpBackupNow'),ftpRestoreNow:getEl('ftpRestoreNow'),ftpTestNow:getEl('ftpTestNow'),ftpTestStatus:getEl('ftpTestStatus'),ftpsDiscoverFingerprintBtn:getEl('ftpsDiscoverFingerprintBtn'),changePinBtn:getEl('changePinBtn'),pinStatus:getEl('pinStatus'),pinBadge:getEl('pinBadge'),smsRecipientsList:getEl('smsRecipientsList'),addSmsRecipientBtn:getEl('addSmsRecipientBtn'),contactSelectModal:getEl('contactSelectModal'),contactSelectTitle:getEl('contactSelectTitle'),contactSelectDropdown:getEl('contactSelectDropdown'),contactSelectForm:getEl('contactSelectForm'),viewerEnabled:getEl('viewerEnabled'),updatePolicy:getEl('updatePolicy'),checkClientVersionAlerts:getEl('checkClientVersionAlerts')};if(els.pauseBtn)els.pauseBtn.addEventListener('click',togglePause);if(els.pauseBodyBtn)els.pauseBodyBtn.addEventListener('click',togglePause);const pinEls={modal:getEl('pinModal'),title:getEl('pinModalTitle'),desc:getEl('pinModalDescription'),form:getEl('pinForm'),currentGroup:getEl('pinCurrentGroup'),currentInput:getEl('pinCurrentInput'),primaryGroup:getEl('pinPrimaryGroup'),primaryLabel:getEl('pinPrimaryLabel'),input:getEl('pinInput'),confirmGroup:getEl('pinConfirmGroup'),confirmInput:getEl('pinConfirmInput'),submit:getEl('pinSubmit'),cancel:getEl('pinCancel'),badge:getEl('pinSessionBadge')};)HTML"
 R"HTML(let pinMode='unlock';state.paused=false;funct)HTML" R"HTML(ion showToast(message, isError){const toast=els.toast;if(!toast)return;toast.textContent=message;toast.style.background=isError?'#dc2626':'#0284c7';toast.classList.add('show');clearTimeout(toast._t);toast._t=setTimeout(()=>toast.classList.remove('show'),Math.max(2500,String(message).split(/\s+/).length*300));})HTML"
 R"HTML(funct)HTML" R"HTML(ion escapeHtml(text){return String(text===null||text===undefined?'':text).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');})HTML"
@@ -2695,7 +2705,9 @@ R"HTML(funct)HTML" R"HTML(ion renderSmsRecipients(){const container=els.smsRecip
 funct)HTML" R"HTML(ion removeSmsRecipient(recipientId){state.serverSmsRecipients=state.serverSmsRecipients.filter(r=>r!==recipientId);renderSmsRecipients();saveContactsData();}
 funct)HTML" R"HTML(ion openContactSelectModal(){const dropdown=els.contactSelectDropdown;dropdown.innerHTML='<option value="">Choose a contact...</option>';state.contacts.forEach(contact=>{if(contact.phone&&!state.serverSmsRecipients.includes(contact.id)){const option=document.createElement('option');option.value=contact.id;option.textContent=`${contact.name} (${contact.phone})`;dropdown.appendChild(option);}});if(dropdown.options.length===1){showToast('No contacts with phone numbers available',true);return;}els.contactSelectTitle.textContent='Add SMS Recipient';els.contactSelectModal.classList.remove('hidden');}
 window.closeContactSelectModal=funct)HTML" R"HTML(ion(){els.contactSelectModal.classList.add('hidden');};els.contactSelectForm.addEventListener('submit',(e)=>{e.preventDefault();const contactId=els.contactSelectDropdown.value;if(!contactId){showToast('Please select a contact',true);return;}if(!state.serverSmsRecipients.includes(contactId)){state.serverSmsRecipients.push(contactId);renderSmsRecipients();saveContactsData();}closeContactSelectModal();});els.addSmsRecipientBtn.addEventListener('click',openContactSelectModal);const _tsb=document.getElementById('testSmsBtn');if(_tsb){_tsb.addEventListener('click',async()=>{_tsb.disabled=true;try{const r=await fetch('/api/sms/test',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});const d=await r.json();if(r.ok&&d.success){showToast('Test SMS queued to '+d.recipients+' recipient(s)');}else{showToast(d.message||'Test SMS failed',true);}}catch(e){showToast('Test SMS failed: '+e.message,true);}finally{_tsb.disabled=false;}});}const _teb=document.getElementById('testEmailBtn');if(_teb){_teb.addEventListener('click',async()=>{_teb.disabled=true;try{const r=await fetch('/api/email/test',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});const d=await r.json();if(r.ok&&d.success){showToast('Test email queued to '+d.recipients+' recipient(s)');}else{showToast(d.message||'Test email failed',true);}}catch(e){showToast('Test email failed: '+e.message,true);}finally{_teb.disabled=false;}});})HTML"
-R"HTML(async funct)HTML" R"HTML(ion loadContactsData(){try{const res=await fetch('/api/contacts');if(!res.ok){let m='Failed to load contacts';try{const e=await res.json();if(e&&e.error)m=e.error;}catch(_){}throw new Error(m);}const data=await res.json();state.contactsLoaded=true;state.contacts=data.contacts||[];state.serverSmsRecipients=data.serverSmsRecipients||[];renderSmsRecipients();}catch(err){console.error('Failed to load contacts:',err);showToast('Contacts not loaded: '+err.message,true);}}
+R"HTML(funct)HTML" R"HTML(ion renderAdminEmails(){const box=getEl('adminEmailList');if(!box)return;box.textContent='';const able=state.contacts.filter(c=>c.id&&c.email);if(!able.length){box.innerHTML='<div class="empty-state">No contact has an email address yet. Add one on the Contacts page.</div>';return;}able.forEach(c=>{const label=document.createElement('label');label.className='toggle';const who=document.createElement('span');who.textContent=c.name+' - '+c.email;const tick=document.createElement('input');tick.type='checkbox';tick.value=c.id;tick.checked=state.adminEmailRecipients.includes(c.id);tick.addEventListener('change',saveAdminEmails);label.append(who,tick);box.appendChild(label);});}
+async funct)HTML" R"HTML(ion saveAdminEmails(e){const before=state.adminEmailRecipients;const ticks=Array.from(document.querySelectorAll('#adminEmailList input'));state.adminEmailRecipients=ticks.filter(t=>t.checked).map(t=>t.value);ticks.forEach(t=>{t.disabled=true;});try{const res=await fetch('/api/contacts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({adminEmailRecipients:state.adminEmailRecipients})});let d=null;try{d=await res.json();}catch(_){}if(!res.ok)throw new Error((d&&d.error)||'Server returned '+res.status);if(d&&d.saved===false){showToast('Recipients updated in memory only: writing to flash failed, so they will be lost at the next reboot',true);}else{showToast('Recipients updated');}}catch(err){state.adminEmailRecipients=before;showToast('Failed to save: '+err.message,true);}ticks.forEach(t=>{t.checked=state.adminEmailRecipients.includes(t.value);t.disabled=false;});if(document.activeElement===document.body)e.target.focus();})HTML"
+R"HTML(async funct)HTML" R"HTML(ion loadContactsData(){try{const res=await fetch('/api/contacts');if(!res.ok){let m='Failed to load contacts';try{const e=await res.json();if(e&&e.error)m=e.error;}catch(_){}throw new Error(m);}const data=await res.json();state.contactsLoaded=true;state.contacts=data.contacts||[];state.serverSmsRecipients=data.serverSmsRecipients||[];state.adminEmailRecipients=data.adminEmailRecipients||[];renderSmsRecipients();renderAdminEmails();}catch(err){console.error('Failed to load contacts:',err);showToast('Contacts not loaded: '+err.message,true);}}
 async funct)HTML" R"HTML(ion saveContactsData(){if(!state.contactsLoaded){showToast('The contacts were not loaded, so nothing was saved. Reload the page and try again.',true);return;}try{const res=await fetch('/api/contacts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({serverSmsRecipients:state.serverSmsRecipients})});if(!res.ok){let m='Failed to save contacts';try{const e=await res.json();if(e&&e.error)m=e.error;}catch(_){}throw new Error(m);}let d=null;try{d=await res.json();}catch(_){}if(d&&d.saved===false){showToast('Recipients updated in memory only: writing to flash failed, so they will be lost at the next reboot',true);}else{showToast('Recipients updated');}}catch(err){showToast('Failed to save: '+err.message,true);}}
 async funct)HTML" R"HTML(ion loadSettings(){if(els.pinStatus){els.pinStatus.textContent='Loading...';els.pinStatus.style.color='var(--muted)';}try{const res=await fetch('/api/clients?summary=1');if(!res.ok)throw new Error('Server returned '+res.status);const data=await res.json();const s=(data&&data.srv)||{};state.pinConfigured=!!s.pc;state.paused=!!s.ps;updatePinButton();renderPauseButtons();if(els.productUid)els.productUid.value=s.pu||'';if(els.githubRouteAlias)els.githubRouteAlias.value=s.gra||'';if(els.serverDownSmsToggle)els.serverDownSmsToggle.checked=s.sds!==false;const ftp=s.ftp||{};if(els.ftpEnabled)els.ftpEnabled.checked=!!ftp.enabled;if(els.ftpPassive)els.ftpPassive.checked=ftp.passive!==false;if(els.ftpsEnabled)els.ftpsEnabled.checked=!!ftp.ftpsEnabled;if(els.ftpsTrustMode)els.ftpsTrustMode.value=String(typeof ftp.ftpsTrustMode==='number'?ftp.ftpsTrustMode:0);if(els.ftpsFingerprint)els.ftpsFingerprint.value=ftp.ftpsFingerprint||'';if(els.ftpsTlsServerName)els.ftpsTlsServerName.value=ftp.ftpsTlsServerName||'';if(els.ftpBackupOnChange)els.ftpBackupOnChange.checked=!!ftp.backupOnChange;if(els.ftpRestoreOnBoot)els.ftpRestoreOnBoot.checked=!!ftp.restoreOnBoot;if(els.ftpArchiveEnabled)els.ftpArchiveEnabled.checked=ftp.archiveHistory!==false;if(els.ftpHost)els.ftpHost.value=ftp.host||'';if(els.ftpPort)els.ftpPort.value=ftp.port||21;if(els.ftpUser)els.ftpUser.value=ftp.user||'';if(els.ftpPath)els.ftpPath.value=ftp.path||'/tankalarm/server';if(els.ftpPass)els.ftpPass.value='';if(els.viewerEnabled)els.viewerEnabled.checked=!!s.ve;const vn=s.vn||{};if(els.viewerNetMode)els.viewerNetMode.value=String(vn.m||0);if(els.viewerNetIp)els.viewerNetIp.value=vn.ip||'';if(els.viewerNetGw)els.viewerNetGw.value=vn.gw||'';if(els.viewerNetSn)els.viewerNetSn.value=vn.sn||'';if(els.viewerNetDns)els.viewerNetDns.value=vn.dns||'';if(els.updatePolicy)els.updatePolicy.value=String(typeof s.up==='number'?s.up:0);if(els.checkClientVersionAlerts)els.checkClientVersionAlerts.checked=s.ccva!==false;await loadContactsData();}catch(err){showToast(err.message||'Failed to load settings',true);if(els.pinStatus){els.pinStatus.textContent='Failed to load';els.pinStatus.style.color='#ef4444';}}})HTML"
 R"HTML(async funct)HTML" R"HTML(ion saveSettingsImpl(){if(!els.productUid.value.trim()){showToast('Product UID is required',true);els.productUid.focus();return false;}if(needsFingerprintWarning()&&!confirmMissingFingerprint('save these settings'))return false;const ftpSettings={enabled:!!els.ftpEnabled.checked,passive:!!els.ftpPassive.checked,ftpsEnabled:!!(els.ftpsEnabled&&els.ftpsEnabled.checked),ftpsTrustMode:parseInt((els.ftpsTrustMode&&els.ftpsTrustMode.value)||'0',10)||0,ftpsFingerprint:(els.ftpsFingerprint&&els.ftpsFingerprint.value?els.ftpsFingerprint.value.trim().toUpperCase():''),ftpsTlsServerName:els.ftpsTlsServerName&&els.ftpsTlsServerName.value?els.ftpsTlsServerName.value.trim():'',backupOnChange:!!els.ftpBackupOnChange.checked,restoreOnBoot:!!els.ftpRestoreOnBoot.checked,archiveHistory:!!(els.ftpArchiveEnabled&&els.ftpArchiveEnabled.checked),host:els.ftpHost.value.trim(),port:parseInt(els.ftpPort.value,10)||21,user:els.ftpUser.value.trim(),path:els.ftpPath.value.trim()||'/tankalarm/server'};const ftpPass=els.ftpPass.value.trim();if(ftpPass){ftpSettings.pass=ftpPass;}const payload={server:{productUid:els.productUid.value.trim(),githubRouteAlias:(els.githubRouteAlias&&els.githubRouteAlias.value?els.githubRouteAlias.value.trim():''),serverDownSmsEnabled:!!(els.serverDownSmsToggle&&els.serverDownSmsToggle.checked),viewerEnabled:!!(els.viewerEnabled&&els.viewerEnabled.checked),viewerNet:{m:parseInt((els.viewerNetMode&&els.viewerNetMode.value)||'0',10)||0,ip:els.viewerNetIp?els.viewerNetIp.value.trim():'',gw:els.viewerNetGw?els.viewerNetGw.value.trim():'',sn:els.viewerNetSn?els.viewerNetSn.value.trim():'',dns:els.viewerNetDns?els.viewerNetDns.value.trim():''},updatePolicy:parseInt((els.updatePolicy&&els.updatePolicy.value)||'0',10),checkClientVersionAlerts:!!(els.checkClientVersionAlerts&&els.checkClientVersionAlerts.checked),ftp:ftpSettings}};try{const res=await fetch('/api/server-settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});if(!res.ok){const text=await res.text();throw new Error(text||'Server rejected settings');}showToast('Settings saved successfully');await loadSettings();return true;}catch(err){showToast(err.message||'Failed to save settings',true);return false;}}if(els.form)els.form.addEventListener('submit',(e)=>{e.preventDefault();saveSettingsImpl();});async funct)HTML" R"HTML(ion performFtpAction(kind){const payload={};)HTML"
@@ -3453,7 +3465,7 @@ state.sparkData=map;state.sparkLoaded=true;state.sparkError=false;renderSparklin
 function renderSparklines(){
 document.querySelectorAll('.dc-sparkline[data-spark-key]').forEach(el=>{
 const key=el.dataset.sparkKey;const readings=state.sparkData[key];if(readings&&readings.length>=2){el.innerHTML='';drawSparkline(el,readings,el.dataset.sparkColor);}else if(state.sparkLoaded){const n=readings?readings.length:0;const msg=state.sparkError?'Trend unavailable':(n===0?'No trend data yet':(n===1?'1 reading recorded':'Need more readings'));el.innerHTML='<span class="spark-label">'+msg+'</span>';}});}
-function buildSiteModel(rawClients){const sites={};rawClients.forEach(c=>{const uid=c.c||'';const site=c.s||'Unknown Site';if(!sites[site])sites[site]={name:site,clients:{}};if(!sites[site].clients[uid])sites[site].clients[uid]={uid:uid,alarm:!!c.a,lastUpdate:c.u||0,vinVoltage:c.v,vinVoltageEpoch:c.ve,otaState:c.os||'',expectedFw:c.efv||'',otaDetail:c.od||'',sol:c.sol||null,solar:!!(c.sp||c.sol),updateRequestedEpoch:c.ureq||0,monitors:c.cm,heard:c.lh||0,sensors:[]};const cl=sites[site].clients[uid];if(c.a)cl.alarm=true;if(c.u>cl.lastUpdate)cl.lastUpdate=c.u;if(c.ureq&&c.ureq>cl.updateRequestedEpoch)cl.updateRequestedEpoch=c.ureq;const sensors=Array.isArray(c.ts)?c.ts:[];if(sensors.length){sensors.forEach((t,idx)=>{cl.sensors.push({label:t.n||c.n||'Sensor',sensorIndex:t.k||'',userNumber:t.un||0,currentValue:t.l,sensorMa:t.ma,sensorType:t.st||'',objectType:t.ot||'tank',measurementUnit:t.mu||'',contents:t.ct||'',alarm:!!t.a,alarmType:t.at||'',snoozeEpoch:t.sz||0,lastUpdate:t.u||0,change24h:t.d,sensorIdx:idx,fault:t.flt||'',_clientUid:uid});});}else if(c.u){cl.sensors.push({label:c.n||'Sensor',sensorIndex:c.k||'',userNumber:c.un||0,currentValue:c.l,sensorMa:c.ma,sensorType:'',objectType:'tank',measurementUnit:'',contents:'',alarm:!!c.a,alarmType:c.at||'',snoozeEpoch:0,lastUpdate:c.u||0,change24h:undefined,sensorIdx:0,fault:c.flt||'',_clientUid:uid});}});return sites;}
+function buildSiteModel(rawClients){const sites={};rawClients.forEach(c=>{const uid=c.c||'';const site=c.s||'Unknown Site';if(!sites[site])sites[site]={name:site,clients:{}};if(!sites[site].clients[uid])sites[site].clients[uid]={uid:uid,alarm:!!c.a,lastUpdate:c.u||0,vinVoltage:c.v,vinVoltageEpoch:c.ve,otaState:c.os||'',expectedFw:c.efv||'',otaDetail:c.od||'',sol:c.sol||null,sig:c.sig||null,solar:!!(c.sp||c.sol),updateRequestedEpoch:c.ureq||0,monitors:c.cm,heard:c.lh||0,sensors:[]};const cl=sites[site].clients[uid];if(c.a)cl.alarm=true;if(c.u>cl.lastUpdate)cl.lastUpdate=c.u;if(c.ureq&&c.ureq>cl.updateRequestedEpoch)cl.updateRequestedEpoch=c.ureq;const sensors=Array.isArray(c.ts)?c.ts:[];if(sensors.length){sensors.forEach((t,idx)=>{cl.sensors.push({label:t.n||c.n||'Sensor',sensorIndex:t.k||'',userNumber:t.un||0,currentValue:t.l,sensorMa:t.ma,sensorType:t.st||'',objectType:t.ot||'tank',measurementUnit:t.mu||'',contents:t.ct||'',alarm:!!t.a,alarmType:t.at||'',snoozeEpoch:t.sz||0,lastUpdate:t.u||0,change24h:t.d,sensorIdx:idx,fault:t.flt||'',_clientUid:uid});});}else if(c.u){cl.sensors.push({label:c.n||'Sensor',sensorIndex:c.k||'',userNumber:c.un||0,currentValue:c.l,sensorMa:c.ma,sensorType:'',objectType:'tank',measurementUnit:'',contents:'',alarm:!!c.a,alarmType:c.at||'',snoozeEpoch:0,lastUpdate:c.u||0,change24h:undefined,sensorIdx:0,fault:c.flt||'',_clientUid:uid});}});return sites;}
 )HTML" R"HTML(
 /* A client whose config gives it no monitors sends no readings: it goes by when it was last heard (lh). */
 function noMonitorsHeard(cl){return!cl.sensors.length&&cl.monitors===0&&cl.heard>0;}
@@ -3462,16 +3474,17 @@ function clientStatusColor(cl){if(cl.alarm)return'red';const seen=lastSeen(cl);i
 function solarHealthHtml(cl){if(!cl||!cl.sol)return'<span style="color:var(--muted);">--</span>';var s=cl.sol;var color,label,info='';if(!s.init){color='#dc2626';label='init FAIL';}else if(s.ok&&s.last){color='#10b981';label='OK';if(s.spv)info=' (setpoints verified)';}else if(s.ok&&!s.last){color='#f59e0b';label='last poll FAIL';if(s.err)info=' err='+s.err;}else{color='#dc2626';if(!s.ever){label='NEVER OK';}else{label='DOWN';if(s.lastOkS)label+=' '+s.lastOkS+'s';}if(s.err)info+=' err='+s.err;if(s.resMs)info+=' '+s.resMs+'ms';if(s.maddr)info+=' reg=0x'+s.maddr.toString(16);if(s.impl)info+=' [impl]';}return '<span style="color:'+color+';font-weight:500;" title="'+escapeHtml('RS-485 / SunSaver Modbus: '+label+info)+'">'+escapeHtml(label)+'</span>'+(info?'<span style="color:var(--muted);font-size:0.75rem;"> '+escapeHtml(info)+'</span>':'');}
 els.siteContainer.addEventListener('click',e=>{const b=e.target.closest('.dc-update,.dc-snooze,.dc-clear,.dc-remove');if(!b||b.disabled)return;const uid=b.dataset.uid||'';if(b.classList.contains('dc-update'))requestUpdate(uid);else if(b.classList.contains('dc-snooze'))snoozeAlarm(uid,parseInt(b.dataset.idx,10)||1,b.dataset.action);else if(b.classList.contains('dc-clear'))clearRelays(uid,parseInt(b.dataset.idx,10)||0);else deleteClient(uid);});
 function renderSites(){const container=els.siteContainer;container.innerHTML='';const siteNames=Object.keys(state.sites).sort();if(!siteNames.length){container.innerHTML='<div class="no-data">No telemetry available yet.</div>';return;}
-siteNames.forEach(siteName=>{const site=state.sites[siteName];const section=document.createElement('div');section.className='site-section';const clientList=Object.values(site.clients);const hasAlarm=clientList.some(c=>c.alarm);const head=document.createElement('div');head.className='site-head';if(hasAlarm)head.style.borderLeft='4px solid var(--danger)';const left=document.createElement('div');left.innerHTML=`<div class="site-name">${escapeHtml(siteName)}</div>`;const right=document.createElement('div');right.className='site-actions';const dots=document.createElement('div');dots.className='client-dots';dots.title='Client status indicators - click to expand';clientList.forEach(cl=>{const dot=document.createElement('span');dot.className='cdot '+clientStatusColor(cl);dot.title=cl.uid;dot.dataset.uid=cl.uid;dot.dataset.site=siteName;dot.addEventListener('click',()=>toggleDotInfo(section,cl,siteName));dots.appendChild(dot);});right.appendChild(dots);const manageBtn=document.createElement('a');manageBtn.className='pill secondary';manageBtn.style.cssText='font-size:0.75rem;padding:3px 10px;';manageBtn.href='/site-config?site='+encodeURIComponent(siteName);manageBtn.textContent='Manage';right.appendChild(manageBtn);head.appendChild(left);head.appendChild(right);section.appendChild(head);const infoSlot=document.createElement('div');infoSlot.className='cdot-info-slot';const shown=clientList.find(cl=>cl.uid===state.expandedDot);if(shown)infoSlot.innerHTML=dotInfoHtml(shown,siteName);section.appendChild(infoSlot);const grid=document.createElement('div');grid.className='data-grid';const allSensors=[];clientList.forEach(cl=>{cl.sensors.forEach(t=>{t._clientUid=cl.uid;t._vinVoltage=cl.vinVoltage;t._updateRequestedEpoch=cl.updateRequestedEpoch||0;t._isSolar=cl.solar;allSensors.push(t);});if(!cl.sensors.length){allSensors.push({label:'Configured Client',sensorIndex:'',objectType:'pending',lastUpdate:0,_clientUid:cl.uid,_vinVoltage:cl.vinVoltage,_updateRequestedEpoch:cl.updateRequestedEpoch||0,_isSolar:cl.solar,_noMonitors:noMonitorsHeard(cl),_heard:cl.heard||0,alarm:false});}});const grouped={};allSensors.forEach(t=>{const ot=t.objectType||'tank';if(!grouped[ot])grouped[ot]=[];grouped[ot].push(t);});const typeOrder=['tank','gas','rpm','flow','engine','pump','pending'];typeOrder.forEach(ot=>{if(!grouped[ot])return;grouped[ot].forEach(t=>{grid.appendChild(renderDataCard(t,siteName));});});Object.keys(grouped).filter(ot=>!typeOrder.includes(ot)).forEach(ot=>{grouped[ot].forEach(t=>{grid.appendChild(renderDataCard(t,siteName));});});section.appendChild(grid);container.appendChild(section);});}
+siteNames.forEach(siteName=>{const site=state.sites[siteName];const section=document.createElement('div');section.className='site-section';const clientList=Object.values(site.clients);const hasAlarm=clientList.some(c=>c.alarm);const head=document.createElement('div');head.className='site-head';if(hasAlarm)head.style.borderLeft='4px solid var(--danger)';const left=document.createElement('div');left.innerHTML=`<div class="site-name">${escapeHtml(siteName)}</div>`;const right=document.createElement('div');right.className='site-actions';const dots=document.createElement('div');dots.className='client-dots';dots.title='Client status indicators - click to expand';clientList.forEach(cl=>{const dot=document.createElement('span');dot.className='cdot '+clientStatusColor(cl);dot.title=cl.uid;dot.dataset.uid=cl.uid;dot.dataset.site=siteName;dot.addEventListener('click',()=>toggleDotInfo(section,cl,siteName));dots.appendChild(dot);});right.appendChild(dots);const manageBtn=document.createElement('a');manageBtn.className='pill secondary';manageBtn.style.cssText='font-size:0.75rem;padding:3px 10px;';manageBtn.href='/site-config?site='+encodeURIComponent(siteName);manageBtn.textContent='Manage';right.appendChild(manageBtn);head.appendChild(left);head.appendChild(right);section.appendChild(head);const infoSlot=document.createElement('div');infoSlot.className='cdot-info-slot';const shown=clientList.find(cl=>cl.uid===state.expandedDot);if(shown)infoSlot.innerHTML=dotInfoHtml(shown,siteName);section.appendChild(infoSlot);const grid=document.createElement('div');grid.className='data-grid';const allSensors=[];clientList.forEach(cl=>{cl.sensors.forEach(t=>{t._clientUid=cl.uid;t._vinVoltage=cl.vinVoltage;t._updateRequestedEpoch=cl.updateRequestedEpoch||0;t._isSolar=cl.solar;t._sig=cl.sig;allSensors.push(t);});if(!cl.sensors.length){allSensors.push({label:'Configured Client',sensorIndex:'',objectType:'pending',lastUpdate:0,_clientUid:cl.uid,_vinVoltage:cl.vinVoltage,_updateRequestedEpoch:cl.updateRequestedEpoch||0,_isSolar:cl.solar,_noMonitors:noMonitorsHeard(cl),_heard:cl.heard||0,_sig:cl.sig,alarm:false});}});const grouped={};allSensors.forEach(t=>{const ot=t.objectType||'tank';if(!grouped[ot])grouped[ot]=[];grouped[ot].push(t);});const typeOrder=['tank','gas','rpm','flow','engine','pump','pending'];typeOrder.forEach(ot=>{if(!grouped[ot])return;grouped[ot].forEach(t=>{grid.appendChild(renderDataCard(t,siteName));});});Object.keys(grouped).filter(ot=>!typeOrder.includes(ot)).forEach(ot=>{grouped[ot].forEach(t=>{grid.appendChild(renderDataCard(t,siteName));});});section.appendChild(grid);container.appendChild(section);});}
 )HTML" R"HTML(
-function renderDataCard(t,siteName){const card=document.createElement('div');card.className='data-card';if(t.alarm)card.classList.add('alarm-card');if(t.objectType==='pending'&&t._noMonitors){const stale=isStale(t._heard);card.innerHTML=`<div class="dc-type">NO MONITORS ${stale?'<span class="status-pill stale">Stale</span>':''}</div><div class="dc-name" style="font-size:0.9rem;">Configured Client</div><div style="font-size:0.85rem;color:var(--muted);margin-top:6px;"><code style="font-size:0.8rem;">${escapeHtml(t._clientUid)}</code></div><div class="dc-meta"><span>Last heard ${timeAgo(t._heard)}</span><a class="pill secondary" style="font-size:0.7rem;padding:2px 8px;" href="/config-generator?uid=${encodeURIComponent(t._clientUid)}">Edit Config</a></div>`;return card;}
+function weakSignalHtml(sig){return sig?'<div style="font-size:0.75rem;font-weight:600;color:var(--danger);margin-top:4px;" title="'+sig.bars+' of 4 bars">Weak signal'+(sig.rsrp?' ('+sig.rsrp+' dBm)':'')+'</div>':'';}
+function renderDataCard(t,siteName){const card=document.createElement('div');card.className='data-card';if(t.alarm)card.classList.add('alarm-card');if(t.objectType==='pending'&&t._noMonitors){const stale=isStale(t._heard);card.innerHTML=`<div class="dc-type">NO MONITORS ${stale?'<span class="status-pill stale">Stale</span>':''}</div><div class="dc-name" style="font-size:0.9rem;">Configured Client</div><div style="font-size:0.85rem;color:var(--muted);margin-top:6px;"><code style="font-size:0.8rem;">${escapeHtml(t._clientUid)}</code></div><div class="dc-meta"><span>Last heard ${timeAgo(t._heard)}</span><a class="pill secondary" style="font-size:0.7rem;padding:2px 8px;" href="/config-generator?uid=${encodeURIComponent(t._clientUid)}">Edit Config</a></div>${weakSignalHtml(t._sig)}`;return card;}
 if(t.objectType==='pending'){card.style.opacity='0.6';card.innerHTML=`<div class="dc-type">AWAITING DATA</div><div class="dc-name" style="font-size:0.9rem;">Configured Client</div><div style="font-size:0.85rem;color:var(--muted);margin-top:6px;"><code style="font-size:0.8rem;">${escapeHtml(t._clientUid)}</code></div><div class="dc-meta"><span>Awaiting first report</span><a class="pill secondary" style="font-size:0.7rem;padding:2px 8px;" href="/config-generator?uid=${encodeURIComponent(t._clientUid)}">Edit Config</a></div>`;return card;}
 const ot=t.objectType||'tank';const isDigital=t.sensorType==='digital';const mu=isDigital?'':unitLabel(t.measurementUnit,ot);const val=isDigital?formatSwitch(t.currentValue):formatValue(t.currentValue,t.measurementUnit,ot);const feetInches=!isDigital&&inFeet(t.measurementUnit,ot);const stale=isStale(t.lastUpdate);let changeHtml='';if(!isDigital&&typeof t.change24h==='number'){const cls=t.change24h>=0?'pos':'neg';const sign=t.change24h>=0?'+':'';changeHtml=`<span class="dc-change ${cls}">${sign}${t.change24h.toFixed(1)} ${mu}/24h</span>`;}
 let alarmHtml='';if(t.alarm)alarmHtml=`<div class="dc-alarm">ALARM: ${escapeHtml(t.alarmType)}${t.snoozeEpoch?' - reminders snoozed '+timeAgo(t.snoozeEpoch):''}</div>`;let snoozeHtml='';if(t.alarm)snoozeHtml=`<button class="secondary btn-small dc-snooze" data-uid="${escapeHtml(t._clientUid)}" data-idx="${Number(t.sensorIndex)||1}" data-action="${t.snoozeEpoch?'unsnooze':'snooze'}" ${state.refreshing?'disabled':''}>${t.snoozeEpoch?'Unsnooze':'Snooze Reminders'}</button>`;
 let contentsHtml='';if(t.contents)contentsHtml=`<div class="dc-contents">${escapeHtml(t.contents)}</div>`;
 const staleBadge=stale&&t.lastUpdate?`<span class="status-pill stale">Stale</span>`:'';
 let sparkHtml='';if(!isDigital&&SPARKLINE_TYPES.has(ot)){const sparkKey=escapeHtml(t._clientUid)+'|'+(t.sensorIndex==null?1:t.sensorIndex);const sparkColor=ot==='gas'?'#f59e0b':ot==='flow'?'#10b981':'#2563eb';sparkHtml=`<div class="dc-sparkline" data-spark-key="${sparkKey}" data-spark-color="${sparkColor}"><span class="spark-label">Loading trend...</span></div>`;}
-card.innerHTML=`<div class="dc-type">${isDigital?'Float Switch':objectTypeLabel(ot)} ${staleBadge}</div><div class="dc-name">${escapeHtml(t.label||'Sensor')}${t.userNumber?' #'+t.userNumber:''}</div>${contentsHtml}${t.fault?`<div class="dc-value" style="color:var(--danger);">FAULT <small style="color:var(--danger);">${escapeHtml(t.fault)}</small></div>`:`<div class="dc-value">${val} <small>${feetInches?'':escapeHtml(mu)}</small></div>${(typeof t.sensorMa==='number'&&t.sensorMa>0)?`<div style="font-size:0.75rem;color:var(--muted);margin-top:-2px;">${t.sensorMa.toFixed(2)} mA</div>`:''}`}${sparkHtml}${changeHtml}${alarmHtml}<div class="dc-meta"><span>${t.lastUpdate?'Updated '+timeAgo(t.lastUpdate):'No data yet'}</span>${t._vinVoltage&&t._vinVoltage>0?'<span>VIN: '+t._vinVoltage.toFixed(2)+'V</span>':''}</div><div class="dc-actions">${updateActionHtml(t)}${snoozeHtml}<button class="secondary btn-small dc-clear" data-uid="${escapeHtml(t._clientUid)}" data-idx="${t.sensorIdx||0}" ${state.refreshing?'disabled':''}>Clear Relay</button></div>`;return card;}
+card.innerHTML=`<div class="dc-type">${isDigital?'Float Switch':objectTypeLabel(ot)} ${staleBadge}</div><div class="dc-name">${escapeHtml(t.label||'Sensor')}${t.userNumber?' #'+t.userNumber:''}</div>${contentsHtml}${t.fault?`<div class="dc-value" style="color:var(--danger);">FAULT <small style="color:var(--danger);">${escapeHtml(t.fault)}</small></div>`:`<div class="dc-value">${val} <small>${feetInches?'':escapeHtml(mu)}</small></div>${(typeof t.sensorMa==='number'&&t.sensorMa>0)?`<div style="font-size:0.75rem;color:var(--muted);margin-top:-2px;">${t.sensorMa.toFixed(2)} mA</div>`:''}`}${sparkHtml}${changeHtml}${alarmHtml}<div class="dc-meta"><span>${t.lastUpdate?'Updated '+timeAgo(t.lastUpdate):'No data yet'}</span>${t._vinVoltage&&t._vinVoltage>0?'<span>VIN: '+t._vinVoltage.toFixed(2)+'V</span>':''}</div>${weakSignalHtml(t._sig)}<div class="dc-actions">${updateActionHtml(t)}${snoozeHtml}<button class="secondary btn-small dc-clear" data-uid="${escapeHtml(t._clientUid)}" data-idx="${t.sensorIdx||0}" ${state.refreshing?'disabled':''}>Clear Relay</button></div>`;return card;}
 )HTML" R"HTML(
 /* The details opened by a click on a client's dot: one client at a time, and renderSites() opens them again after a refresh. */function toggleDotInfo(section,cl,siteName){const open=state.expandedDot!==cl.uid;els.siteContainer.querySelectorAll('.cdot-info-slot').forEach(slot=>{slot.innerHTML='';});state.expandedDot=open?cl.uid:null;if(open)section.querySelector('.cdot-info-slot').innerHTML=dotInfoHtml(cl,siteName);}
 function dotInfoHtml(cl,siteName){const color=clientStatusColor(cl);const noMon=noMonitorsHeard(cl);const statusText=cl.alarm?'ALARM':isStale(lastSeen(cl))?'Stale / No Data':'Online';const sensorCount=cl.sensors.length;return `<div class="cdot-info open"><div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;"><div><strong>${escapeHtml(cl.uid)}</strong><span class="status-pill ${color==='red'?'alarm':color==='yellow'?'stale':'ok'}" style="margin-left:8px;">${statusText}</span>${cl.otaState&&cl.otaState!=='ok'?'<span style="margin-left:8px;background:'+(cl.otaState==='pending'?'#f59e0b':'#dc2626')+';color:#fff;padding:1px 6px;border-radius:3px;font-size:0.72rem;" title="'+escapeHtml(cl.otaDetail||'')+'">OTA '+escapeHtml(cl.otaState)+(cl.expectedFw?'&rarr;v'+escapeHtml(cl.expectedFw):'')+'</span>':''}</div><div style="display:flex;gap:6px;"><a class="pill secondary" style="font-size:0.75rem;padding:2px 10px;" href="/config-generator?uid=${encodeURIComponent(cl.uid)}">Edit Config</a><a class="pill secondary" style="font-size:0.75rem;padding:2px 10px;" href="/site-config?site=${encodeURIComponent(siteName)}">Site Config</a><button class="pill secondary dc-remove" data-uid="${escapeHtml(cl.uid)}" style="font-size:0.75rem;padding:2px 10px;color:var(--danger);border-color:var(--danger);">Remove Client</button></div></div><div style="margin-top:6px;color:var(--muted);font-size:0.85rem;">${noMon?'No monitors &middot; Last heard: '+formatEpoch(cl.heard):sensorCount+' sensor'+(sensorCount!==1?'s':'')+' &middot; Last update: '+formatEpoch(cl.lastUpdate)} &middot; VIN: ${formatVoltage(cl.vinVoltage)} &middot; RS-485: ${solarHealthHtml(cl)}</div></div>`;}
@@ -3516,7 +3529,7 @@ const els ={telemetryContainer:document.getElementById('telemetryContainer'),new
 function showToast(message,isError){const toast=els.toast;if(!toast)return;toast.textContent=message;toast.style.background=isError?'#dc2626':'#0284c7';toast.classList.add('show');clearTimeout(toast._t);toast._t=setTimeout(()=>toast.classList.remove('show'),Math.max(2500,String(message).split(/\s+/).length*300));}
 function formatNumber(value){return(typeof value === 'number' && isFinite(value))? value.toFixed(1):'--';}
 function formatEpoch(epoch){if(!epoch)return '--';const date = new Date(epoch * 1000);if(isNaN(date.getTime()))return '--';return date.toLocaleString(undefined,{year:'numeric',month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit',hour12:true});}
-function signalIcon(sig){if(!sig||sig.bars==null||sig.bars<0)return'';const b=sig.bars;const c=b<=1?'#dc2626':b<=2?'#f59e0b':'#10b981';const lbl=b<=1?'Weak':b<=2?'Fair':b<=3?'Good':'Strong';return' <span title="'+lbl+' signal: '+b+'/4 bars'+(sig.rsrp?', RSRP: '+sig.rsrp+'dBm':'')+'" style="color:'+c+';font-size:0.7rem;font-weight:600;">&#x25A0;'+b+'/4</span>';}
+function signalIcon(sig){return sig?' <span title="'+sig.bars+' of 4 bars'+(sig.rsrp?', RSRP '+sig.rsrp+' dBm':'')+'" style="color:#dc2626;font-size:0.7rem;font-weight:600;">Weak signal'+(sig.rsrp?' ('+sig.rsrp+' dBm)':'')+'</span>':'';}
 // A sensor's reading with its unit. (The dashboard shows a tank's level in feet and inches.)
 function unitLabel(mu,ot){const abr={inches:'in',psi:'psi',rpm:'rpm',gpm:'gpm'};if(mu){const k=mu.toLowerCase();return abr[k]||mu;}if(ot==='gas')return 'psi';if(ot==='rpm')return 'rpm';if(ot==='flow')return 'gpm';return 'in';}
 function readingParts(c){const own=c.sensors.find(s=>s.sensorIndex===c.sensorIndex);if(own&&own.sensorType==='digital'){const v=c.currentValue;return [(typeof v==='number'&&isFinite(v))?(v>0.5?'ON':'OFF'):'--',''];}return [formatNumber(c.currentValue),unitLabel(c.measurementUnit,c.objectType)];}
@@ -3525,7 +3538,7 @@ function readingParts(c){const own=c.sensors.find(s=>s.sensorIndex===c.sensorInd
 function isNewClient(c){const site=(c.site||'').trim();return !!c.lastUpdate&&(site===''||site==='Unknown Site'||site==='Opta Tank Site');}
 // What is in alarm at a client: with the sensor's name where the client has several.
 function alarmText(c){const list=c.sensors.filter(s=>s.alarm);if(!list.length)return c.alarmType;return list.map(s=>s.alarmType+(c.sensors.length>1?' ('+(s.label||'sensor '+s.sensorIndex)+')':'')).join(', ');}
-function renderTelemetry(){if(!els.telemetryContainer)return;els.telemetryContainer.innerHTML = '';if(!state.data || !state.data.clients)return;const sites ={};state.data.clients.forEach(client =>{if(isNewClient(client))return;const siteName = client.site || 'Unknown Site';if(!sites[siteName])sites[siteName]=[];sites[siteName].push(client);});Object.keys(sites).sort().forEach(siteName =>{const sensors = sites[siteName];const siteCard = document.createElement('div');siteCard.className = 'site-card';const header = document.createElement('div');header.className = 'site-header';header.innerHTML = `<span>${escapeHtml(siteName)}</span><span style="display:flex;align-items:center;gap:8px;"><span style="font-size:0.8rem;font-weight:400;color:var(--muted)">${sensors.length} device${sensors.length===1?'':'s'}</span><a class="pill secondary" href="/site-config?site=${encodeURIComponent(siteName)}" style="font-size:0.75rem;padding:3px 10px;">Manage Site</a></span>`;siteCard.appendChild(header);const grid = document.createElement('div');grid.className = 'site-sensors';sensors.forEach(tank =>{const tankDiv = document.createElement('div');tankDiv.className = 'site-tank';if(tank.alarm)tankDiv.classList.add('alarm');if(!tank.lastUpdate){const noMon=tank.monitors===0&&tank.heard>0;if(!noMon)tankDiv.style.opacity='0.7';tankDiv.innerHTML = `<div class="tank-meta"><strong>Configured Client</strong><code>${escapeHtml(tank.client)}</code></div><div class="tank-value" style="font-size:0.85rem;color:var(--muted);">${noMon?'No monitors':'Awaiting first report'}</div><div class="tank-footer"><button type="button" class="secondary cc-edit" data-uid="${escapeHtml(tank.client)}" style="padding:2px 10px;font-size:0.8rem;">Edit Config</button>${noMon?'<span style="float:right">Last heard '+formatEpoch(tank.heard)+'</span>':''}</div>`;}else{const ot=tank.objectType||'tank';const tlbl=tank.label||(ot==='tank'?'Tank':'Sensor');const [tValue,tUnit]=readingParts(tank);tankDiv.innerHTML = `<div class="tank-meta"><strong>${escapeHtml(tlbl)}${tank.userNumber?' #'+tank.userNumber:''}</strong><code>${escapeHtml(tank.client).substring(0,8)}...</code>${signalIcon(tank.signal)}</div><div class="tank-value">${tValue} <small style="font-size:0.7em;color:var(--muted)">${escapeHtml(tUnit)}</small></div><div class="tank-footer">${tank.alarm ? `<span style="color:var(--danger);font-weight:600">ALARM: ${escapeHtml(alarmText(tank))}</span>`:'Normal'}<span style="float:right">${formatEpoch(tank.lastUpdate)}</span></div>`;}grid.appendChild(tankDiv);});siteCard.appendChild(grid);els.telemetryContainer.appendChild(siteCard);});}
+function renderTelemetry(){if(!els.telemetryContainer)return;els.telemetryContainer.innerHTML = '';if(!state.data || !state.data.clients)return;const sites ={};state.data.clients.forEach(client =>{if(isNewClient(client))return;const siteName = client.site || 'Unknown Site';if(!sites[siteName])sites[siteName]=[];sites[siteName].push(client);});Object.keys(sites).sort().forEach(siteName =>{const sensors = sites[siteName];const siteCard = document.createElement('div');siteCard.className = 'site-card';const header = document.createElement('div');header.className = 'site-header';header.innerHTML = `<span>${escapeHtml(siteName)}</span><span style="display:flex;align-items:center;gap:8px;"><span style="font-size:0.8rem;font-weight:400;color:var(--muted)">${sensors.length} device${sensors.length===1?'':'s'}</span><a class="pill secondary" href="/site-config?site=${encodeURIComponent(siteName)}" style="font-size:0.75rem;padding:3px 10px;">Manage Site</a></span>`;siteCard.appendChild(header);const grid = document.createElement('div');grid.className = 'site-sensors';sensors.forEach(tank =>{const tankDiv = document.createElement('div');tankDiv.className = 'site-tank';if(tank.alarm)tankDiv.classList.add('alarm');if(!tank.lastUpdate){const noMon=tank.monitors===0&&tank.heard>0;if(!noMon)tankDiv.style.opacity='0.7';tankDiv.innerHTML = `<div class="tank-meta"><strong>Configured Client</strong><code>${escapeHtml(tank.client)}</code>${signalIcon(tank.signal)}</div><div class="tank-value" style="font-size:0.85rem;color:var(--muted);">${noMon?'No monitors':'Awaiting first report'}</div><div class="tank-footer"><button type="button" class="secondary cc-edit" data-uid="${escapeHtml(tank.client)}" style="padding:2px 10px;font-size:0.8rem;">Edit Config</button>${noMon?'<span style="float:right">Last heard '+formatEpoch(tank.heard)+'</span>':''}</div>`;}else{const ot=tank.objectType||'tank';const tlbl=tank.label||(ot==='tank'?'Tank':'Sensor');const [tValue,tUnit]=readingParts(tank);tankDiv.innerHTML = `<div class="tank-meta"><strong>${escapeHtml(tlbl)}${tank.userNumber?' #'+tank.userNumber:''}</strong><code>${escapeHtml(tank.client).substring(0,8)}...</code>${signalIcon(tank.signal)}</div><div class="tank-value">${tValue} <small style="font-size:0.7em;color:var(--muted)">${escapeHtml(tUnit)}</small></div><div class="tank-footer">${tank.alarm ? `<span style="color:var(--danger);font-weight:600">ALARM: ${escapeHtml(alarmText(tank))}</span>`:'Normal'}<span style="float:right">${formatEpoch(tank.lastUpdate)}</span></div>`;}grid.appendChild(tankDiv);});siteCard.appendChild(grid);els.telemetryContainer.appendChild(siteCard);});}
 function renderNewSites(){if(!els.newSitesContainer)return;els.newSitesContainer.innerHTML='';if(!state.data||!state.data.clients){els.newSitesContainer.innerHTML='<div class="empty-state">No clients detected yet.</div>';return;}const unconfigured=state.data.clients.filter(isNewClient);if(unconfigured.length===0){els.newSitesContainer.innerHTML='<div class="empty-state">No unconfigured clients detected.</div>';return;}unconfigured.forEach(client=>{const card=document.createElement('div');card.className='site-card';card.style.borderLeft='4px solid var(--warning)';const firmwareVersion=client.firmwareVersion||client.version||'unknown';const lastSeenEpoch=client.lastUpdate||0;const now=Date.now()/1000;const ageSeconds=now-lastSeenEpoch;let lastSeenDisplay='';if(ageSeconds<120){lastSeenDisplay='<span style="color:#10b981;">&#x2714; Active now</span>';}else if(ageSeconds<3600){const mins=Math.floor(ageSeconds/60);lastSeenDisplay=`Last seen ${mins} min${mins!==1?'s':''} ago`;}else if(ageSeconds<86400){const hours=Math.floor(ageSeconds/3600);lastSeenDisplay=`Last seen ${hours} hour${hours!==1?'s':''} ago`;}else{const days=Math.floor(ageSeconds/86400);lastSeenDisplay=`Last seen ${days} day${days!==1?'s':''} ago - ${formatEpoch(lastSeenEpoch)}`;}card.innerHTML=`<div style="display:flex;justify-content:space-between;align-items:center;"><div><strong style="color:var(--warning)">&#x26A0; Unconfigured Client</strong><div style="font-size:0.85rem;color:var(--muted);margin-top:4px;">UID: <code>${escapeHtml(client.client)}</code></div><div style="font-size:0.85rem;margin-top:4px;">${lastSeenDisplay}</div><div style="font-size:0.85rem;margin-top:4px;color:var(--muted);">Firmware: ${escapeHtml(firmwareVersion)}</div></div><button type="button" class="configure-btn" style="white-space:nowrap;">Configure &#x2192;</button></div>`;card.querySelector)HTML" R"HTML(('.configure-btn').addEventListener('click',()=>{window.location.href='/config-generator?uid='+encodeURIComponent(client.client);});els.newSitesContainer.appendChild(card);});}
 function populateClientList(){if(!els.clientList)return;els.clientList.innerHTML='';if(!state.data||!state.data.clients||!state.data.clients.length){els.clientList.innerHTML='<div style="padding:12px;color:var(--muted);text-align:center;">No clients available</div>';return;}const items=[];state.data.clients.forEach(c=>{items.push({uid:c.client,site:c.site||'Unknown Site',label:c.label||'',type:'telemetry',dp:c.dp});});if(state.data.configs){state.data.configs.forEach(entry=>{if(!items.find(i=>i.uid===entry.client)){items.push({uid:entry.client,site:entry.site||'Site',label:'Stored config',type:'config',dp:false});}});}if(!state.selected&&items.length){state.selected=items[0].uid;}items.forEach(item=>{const div=document.createElement('div');div.className='cl-item'+(state.selected===item.uid?' selected':'')+(item.dp?' stale-dp':'');div.dataset.uid=item.uid;const shortUid=item.uid.length>12?item.uid.substring(item.uid.length-8):item.uid;const warningBadge=item.dp?' <span style="color:#dc2626;font-weight:bold;font-size:0.75rem;">&#x26A0; STALE</span>':'';div.innerHTML='<div class="cl-site">'+escapeHtml(item.site)+warningBadge+'</div>'+(item.label&&item.type!=='config'?'<div class="cl-label">'+escapeHtml(item.label)+'</div>':'')+(item.type==='config'?'<div class="cl-label">Stored config</div>':'')+'<div class="cl-uid">'+escapeHtml(shortUid)+'</div>';div.addEventListener('click',()=>{state.selected=item.uid;els.clientList.querySelectorAll('.cl-item').forEach(el=>el.classList.remove('selected'));div.classList.add('selected');updateClientDetails(state.selected);fetchLocationInfo(state.selected);});els.clientList.appendChild(div);});updateClientDetails(state.selected);}
 function lookupClient(uid){if(!state.data || !state.data.clients)return null;return state.data.clients.find(c => c.client === uid)|| null;}
@@ -3658,6 +3671,12 @@ static void handleSerialLog(JsonDocument &doc, double epoch);
 static void handleSerialAck(JsonDocument &doc, double epoch);
 static void handleRelayForward(JsonDocument &doc, double epoch);
 static void handleLocationResponse(JsonDocument &doc, double epoch);
+static void handlePowerNote(JsonDocument &doc, double epoch);
+static void sendOwedPowerEmails();
+static void forgetClientPower(const char *clientUid);
+static uint32_t noteWrittenAt(const JsonDocument &doc, double epoch);
+static void noteClientSignal(const char *clientUid, JsonObjectConst sig, uint32_t at);
+static void logClientLinkGap(const char *clientUid, JsonObjectConst link);
 static bool sendLocationRequest(const char *clientUid);
 static void addServerSerialLog(const char *message, const char *level = "info", const char *source = "server");
 static ClientSerialBuffer *findOrCreateClientSerialBuffer(const char *clientUid);
@@ -3667,7 +3686,8 @@ static SensorRecord *upsertSensorRecord(const char *clientUid, uint8_t sensorInd
 static uint8_t sendSmsAlert(const char *message, const char *alarmId = nullptr, const char *listKey = "smsAlertRecipients");
 static uint8_t sendServerSmsAlert(const char *message);
 static uint8_t sendEmailAlert(const char *subject, const char *message, const char *alarmId = nullptr,
-                              bool *failed = nullptr, const char *messageId = nullptr);
+                              bool *failed = nullptr, const char *messageId = nullptr,
+                              const char *listKey = "emailAlertRecipients");
 static void checkAlarmReminders();
 static void sendDailyEmail();
 static void loadClientConfigSnapshots();
@@ -6130,6 +6150,9 @@ void loop() {
       }
     }
   }
+
+  // The emails to the admin about a client that lost its power, or has it back
+  sendOwedPowerEmails();
 
 #ifndef FTP_AUTO_TEST_ON_BOOT
 #define FTP_AUTO_TEST_ON_BOOT 0
@@ -11685,16 +11708,16 @@ static void printHardwareRequirements() {
 
 // The Notecard's device UID, which is the server's (gServerUid): from hub.get's "device", else from
 // card.version's. A UID already known stays where the Notecard gives none. True when the server
-// has a UID. initializeNotecard() asks at the start; sendOwedPanelAlerts() asks again while the
-// server has none (a Notecard that was slow to start, say), as the id of the email it sends has to
-// name the server the same way at every try, also after a restart. The Notecard library waits up
-// to 30 seconds a try for an answer: from loop() (`kickWatchdog`) the watchdog is kicked before
-// each request and after the last, as two requests answered that late would outlast its 30 seconds
-// and restart the server. (A Notecard that does not answer at all is tried up to six times within
-// one request: the watchdog then restarts the server inside it, whatever is kicked outside the
-// library.) initializeNotecard() kicks nothing, as at the start the watchdog is not yet started;
-// none of its requests kicks it either when a Product UID changed in the settings calls it again
-// from loop().
+// has a UID. initializeNotecard() asks at the start; sendOwedPanelAlerts() and sendOwedPowerEmails()
+// ask again while the server has none (a Notecard that was slow to start, say), as the id of the
+// email they send has to name the server the same way at every try, a panel's also after a restart.
+// The Notecard library waits up to 30 seconds a try for an answer: from loop() (`kickWatchdog`) the
+// watchdog is kicked before each request and after the last, as two requests answered that late
+// would outlast its 30 seconds and restart the server. (A Notecard that does not answer at all is
+// tried up to six times within one request: the watchdog then restarts the server inside it,
+// whatever is kicked outside the library.) initializeNotecard() kicks nothing, as at the start the
+// watchdog is not yet started; none of its requests kicks it either when a Product UID changed in
+// the settings calls it again from loop().
 static bool learnServerUid(bool kickWatchdog) {
   // Retrieve the Notecard device UID via hub.get (returns "device" field)
   if (kickWatchdog) {
@@ -13519,8 +13542,8 @@ static void addClientMetadataFields(JsonObject clientObj, const ClientMetadata *
   if (meta && meta->updateRequestedEpoch > 0.0) {
     clientObj["ureq"] = (uint32_t)meta->updateRequestedEpoch;
   }
-  // Add cellular signal strength from client metadata
-  if (meta && meta->signalBars >= 0) {
+  // The cellular signal, only while it is especially weak: the pages show it as a warning
+  if (meta && tankalarm_signalIsWeak(meta->signalBars)) {
     JsonObject sigObj = clientObj["sig"].to<JsonObject>();
     sigObj["bars"] = meta->signalBars;
     if (meta->signalRssi != 0) sigObj["rssi"] = meta->signalRssi;
@@ -14238,11 +14261,11 @@ static void handleSyncRequestPost(EthernetClient &client, const String &body) {
   Serial.println(clientUid);
   logTransmission(clientUid, "", "sync_request", "outbox", "Sync-on-demand request sent");
 
-  // Log signal strength for context
+  // Log a weak signal for context
   ClientMetadata *meta = findClientMetadata(clientUid);
-  if (meta && meta->signalBars >= 0) {
+  if (meta && tankalarm_signalIsWeak(meta->signalBars)) {
     char detail[48];
-    snprintf(detail, sizeof(detail), "Client signal: %d/4 bars", meta->signalBars);
+    snprintf(detail, sizeof(detail), "Client signal is weak: %d/4 bars", meta->signalBars);
     Serial.println(detail);
   }
 
@@ -15423,7 +15446,7 @@ static ConfigDispatchStatus dispatchClientConfig(const char *clientUid, JsonVari
 
   // Phase 2: Log signal strength warning for weak-signal clients
   ClientMetadata *meta = findClientMetadata(clientUid);
-  if (meta && meta->signalBars >= 0 && meta->signalBars <= 1) {
+  if (meta && tankalarm_signalIsWeak(meta->signalBars)) {
     Serial.print(F("WARNING: Client "));
     Serial.print(clientUid);
     Serial.print(F(" has weak signal ("));
@@ -15518,6 +15541,7 @@ static void pollNotecard() {
   processNotefile(RELAY_FORWARD_FILE, handleRelayForward);
   processNotefile(LOCATION_RESPONSE_FILE, handleLocationResponse);
   processNotefile(CONFIG_ACK_INBOX_FILE, handleConfigAck);
+  processNotefile(POWER_INBOX_FILE, handlePowerNote);  // delivered by PowerToServerRelay
   // v2.2.0: viewer-originated notes (auxiliary contact management + update requests)
   processNotefile(VIEWER_CONTACTS_INBOX_FILE, handleViewerContacts);
   processNotefile(VIEWER_REQUEST_INBOX_FILE, handleViewerRequest);
@@ -16705,40 +16729,11 @@ static void handleDaily(JsonDocument &doc, double epoch) {
     }
   }
 
-  // Extract cellular signal strength from daily report (part 0 only)
-  JsonObject sigObj = doc["sig"];
-  if (isFirstPart && !sigObj.isNull()) {
-    ClientMetadata *meta = findOrCreateClientMetadata(clientUid);
-    if (meta) {
-      int bars = sigObj["bars"] | -1;
-      if (bars >= 0 && bars <= 4) meta->signalBars = (int8_t)bars;
-      int rssi = sigObj["rssi"] | 0;
-      if (rssi != 0) meta->signalRssi = (int16_t)rssi;
-      int rsrp = sigObj["rsrp"] | 0;
-      if (rsrp != 0) meta->signalRsrp = (int16_t)rsrp;
-      int rsrq = sigObj["rsrq"] | 0;
-      if (rsrq != 0) meta->signalRsrq = (int16_t)rsrq;
-      const char *rat = sigObj["rat"] | "";
-      if (rat && rat[0] != '\0') strlcpy(meta->signalRat, rat, sizeof(meta->signalRat));
-      meta->signalEpoch = (epoch > 0.0) ? epoch : currentEpoch();
-      gClientMetadataDirty = true;
-
-      Serial.print(F("Signal strength from "));
-      Serial.print(clientUid);
-      Serial.print(F(": "));
-      Serial.print(bars);
-      Serial.print(F(" bars, RSRP="));
-      Serial.print(meta->signalRsrp);
-      Serial.println(F(" dBm"));
-
-      // Warn on weak signal
-      if (bars >= 0 && bars <= 1) {
-        Serial.print(F("WARNING: Weak cellular signal for "));
-        Serial.print(clientUid);
-        Serial.println(F(" — inbound note delivery may be unreliable"));
-        addServerSerialLog("Weak signal warning", "warn", "signal");
-      }
-    }
+  // What the client says of its Notecard's link, in part 0 alone: the cellular signal, which is not
+  // there while it is not weak, and the longest time out of contact since the last report.
+  if (part == 0) {
+    noteClientSignal(clientUid, doc["sig"], noteWrittenAt(doc, epoch));
+    logClientLinkGap(clientUid, doc["link"]);
   }
 
   // The solar panel's figures for the day this report ends: minutes with sun, highest voltage,
@@ -17864,6 +17859,186 @@ static void retryOwedPanelAlerts() {
     gPanelDaysDirty = true;
     savePanelDaysIfDirty(true);
   }
+}
+
+// The power of the client `clientUid`: its entry in gClientPower[], made when it has none. In a full
+// table the entry with the oldest note gives way, one that owes no email before one that does.
+static clientpower::Supply &clientPowerOf(const char *clientUid) {
+  ClientPower *entry = nullptr;
+  for (uint8_t i = 0; i < gClientPowerCount; ++i) {
+    ClientPower &held = gClientPower[i];
+    if (strcmp(held.clientUid, clientUid) == 0) {
+      return held.supply;
+    }
+    if (entry == nullptr || (entry->supply.owed() && !held.supply.owed()) ||
+        (entry->supply.owed() == held.supply.owed() && held.supply.newestAt() < entry->supply.newestAt())) {
+      entry = &held;
+    }
+  }
+  if (gClientPowerCount < MAX_CLIENT_METADATA) {
+    entry = &gClientPower[gClientPowerCount++];
+  }
+  strlcpy(entry->clientUid, clientUid, sizeof(entry->clientUid));
+  entry->supply = clientpower::Supply();
+  return entry->supply;
+}
+
+// For removeClientData(): what the Notecard of a removed client said of its power goes, and with it
+// an email that this still owes.
+static void forgetClientPower(const char *clientUid) {
+  for (uint8_t i = 0; i < gClientPowerCount; ++i) {
+    if (strcmp(gClientPower[i].clientUid, clientUid) == 0) {
+      gClientPower[i] = gClientPower[--gClientPowerCount];  // the order says nothing
+      return;
+    }
+  }
+}
+
+// When a client wrote a note, UTC seconds: its own time, else that at which it reached Notehub
+// (panelday::noteTime()), else the server's clock (0 while that is not set).
+static uint32_t noteWrittenAt(const JsonDocument &doc, double epoch) {
+  const uint32_t at = panelday::noteTime(doc["t"] | 0.0, epoch, currentEpoch());
+  return at != 0 ? at : (uint32_t)currentEpoch();
+}
+
+// A note that a client's Notecard wrote by itself: its _health.qo says when the 12 V supply of the
+// Notecard's expansion goes, and when it is back (TankAlarm_ClientPower.h). Notehub's route
+// PowerToServerRelay brings it here and makes its body:
+//   c: the Notecard's device UID
+//   t: when it wrote the note, UTC seconds, or when Notehub got it, if its clock was not set
+//   x: its text, "... {usb-disabled}" say
+//   v: the voltage that it ran on
+// What it says goes into the logs, and loop() sends the email that it owes (sendOwedPowerEmails()).
+// The Notecards of the server and of a viewer may write such notes too: only those of a client that
+// the server knows are taken.
+static void handlePowerNote(JsonDocument &doc, double epoch) {
+  const char *clientUid = doc["c"] | "";
+  const char *text = doc["x"] | "";
+  const clientpower::Said said = clientpower::saidIn(text);
+  const bool known = findClientMetadata(clientUid) != nullptr || findClientConfigSnapshot(clientUid) != nullptr;
+  char line[160];
+  if (!known || said == clientpower::SAID_NOTHING) {
+    snprintf(line, sizeof(line), "Power note left alone, %s: %s %s",
+             known ? "nothing of the power in it" : "not from a client of this server", clientUid, text);
+    Serial.println(line);
+    addServerSerialLog(line, "info", "power");
+    return;
+  }
+  const bool lost = (said == clientpower::SAID_LOST);
+  const bool news = clientPowerOf(clientUid).take(said, noteWrittenAt(doc, epoch), millis());
+  const char *site = panelSiteName(clientUid);
+  snprintf(line, sizeof(line), "Power %s at %s%s: %s (%.1f V)", lost ? "lost" : "back",
+           site[0] != '\0' ? site : clientUid, news ? "" : ", no news", text, (double)(doc["v"] | 0.0f));
+  Serial.println(line);
+  addServerSerialLog(line, lost ? "warn" : "info", "power");
+  if (news) {
+    logTransmission(clientUid, site, "power", lost ? "lost" : "back", text);
+  }
+}
+
+// From loop(), at every pass: the emails about a client's power that are due
+// (clientpower::Supply::due()), to the contacts ticked under "Admin Email Recipients" on the Server
+// Settings page, and to nobody else while it is not known how well this works. With none ticked no
+// email goes out, and the server log says so: the first one after somebody is ticked tells of that too.
+// One that fails is tried again after clientpower::RETRY_MS. Its message id goes by the second in which
+// the power went or came back, and by its text: the bridge skips it when the first did go out, unless
+// there is more to tell by then, and does not take an email about another outage in the same minute for
+// it, whose text can be the same. The id also names this server by its Notecard's device UID, and while
+// the server has none the email waits like one that failed, as a panel's does (sendOwedPanelAlerts()):
+// a try with the UID would not have the id of one without it.
+static void sendOwedPowerEmails() {
+  for (uint8_t i = 0; i < gClientPowerCount; ++i) {
+    ClientPower &client = gClientPower[i];
+    clientpower::Supply &supply = client.supply;
+    if (!supply.due(millis()) || gPaused || !gNotecardAvailable) {
+      continue;
+    }
+    bool failed = gServerUid[0] == '\0' && !learnServerUid(true);
+    uint8_t sent = 0;
+    if (!failed) {
+      const char *site = panelSiteName(client.clientUid);
+      char who[96];
+      snprintf(who, sizeof(who), site[0] != '\0' ? "%s (%s)" : "%s%s", site, client.clientUid);
+      char message[480];
+      supply.describe(who, panelOffsetMinutes(), message, sizeof(message));
+      char messageId[sizeof(gServerUid) + sizeof(client.clientUid) + 27];
+      snprintf(messageId, sizeof(messageId), "%s-power-%s-%lu-%08lx", gServerUid, client.clientUid,
+               (unsigned long)supply.changedAt(), (unsigned long)fnv1a32(message, strlen(message)));
+      sent = sendEmailAlert(supply.subject(), message, nullptr, &failed, messageId, "adminEmailRecipients");
+      dfuKickWatchdog();  // as after a panel's email (sendOwedPanelAlerts())
+    }
+    if (failed) {
+      supply.refused(millis());
+      Serial.print(F("Power email for "));
+      Serial.print(client.clientUid);
+      Serial.println(F(" not sent, to be tried again"));
+      return;  // the next would most often fare no better now
+    }
+    if (sent > 0) {
+      supply.told(millis());
+    } else {
+      supply.nobodyToTell();
+      addServerSerialLog("Power email not sent: no contact with an address is ticked as an admin email recipient",
+                         "warn", "power");
+    }
+  }
+}
+
+// The cellular signal of a client as its daily report of the time `at` gives it: `sig` is the report's
+// "sig", null when it has none. The client sends it only while it is especially weak, so none ends
+// what an earlier report said. An older client sends it whatever it is, a good one, or a 0 that is no
+// reading: neither is kept. A report that is older than the newest one so far says nothing of the
+// signal now: after a time without contact, or a note that the client had to keep, one may come
+// after the next day's. That has to hold after a restart as well, so each report that counts is
+// saved for its time, also one whose signal is not weak: a reading, which waits for the next save
+// of such (FLASH_METADATA_READINGS_SAVE_MS).
+static void noteClientSignal(const char *clientUid, JsonObjectConst sig, uint32_t at) {
+  ClientMetadata *meta = findOrCreateClientMetadata(clientUid);
+  if (meta == nullptr || (double)at < meta->signalEpoch) {
+    return;
+  }
+  const int bars = sig["bars"] | -1;
+  const bool weak = tankalarm_signalIsWeak(bars);
+  meta->signalBars = weak ? (int8_t)bars : (int8_t)-1;
+  meta->signalRssi = weak ? (int16_t)(sig["rssi"] | 0) : (int16_t)0;
+  meta->signalRsrp = weak ? (int16_t)(sig["rsrp"] | 0) : (int16_t)0;
+  meta->signalRsrq = weak ? (int16_t)(sig["rsrq"] | 0) : (int16_t)0;
+  strlcpy(meta->signalRat, weak ? (sig["rat"] | "") : "", sizeof(meta->signalRat));
+  meta->signalEpoch = at;
+  gClientMetadataDirty = true;
+  if (weak) {
+    const char *site = panelSiteName(clientUid);
+    char line[160];
+    snprintf(line, sizeof(line), "Weak cellular signal at %s: %d/4 bars, RSRP %d dBm", site[0] != '\0' ? site : clientUid,
+             bars, (int)(sig["rsrp"] | 0));
+    Serial.println(line);
+    addServerSerialLog(line, "warn", "signal");
+  }
+}
+
+// What a daily report says of the longest time since the one before in which the client's Notecard
+// did not get through to Notehub although it was due (the client's checkNotecardLink()): "gap" in
+// minutes, "rst" the restarts of the Notecard that it took, "why" the Notecard's own codes. It
+// comes once that is over, so it is for the logs only.
+static void logClientLinkGap(const char *clientUid, JsonObjectConst link) {
+  const unsigned int minutes = link["gap"] | 0U;
+  if (minutes == 0) {
+    return;
+  }
+  const unsigned int restarts = link["rst"] | 0U;
+  const char *why = link["why"] | "";
+  const char *site = panelSiteName(clientUid);
+  char detail[144];
+  int used = snprintf(detail, sizeof(detail), "%u h or more", minutes / 60U);
+  if (restarts > 0) {
+    used += snprintf(detail + used, sizeof(detail) - (size_t)used, ", %u restart%s", restarts, restarts == 1 ? "" : "s");
+  }
+  snprintf(detail + used, sizeof(detail) - (size_t)used, "%s%s", why[0] != '\0' ? " " : "", why);
+  logTransmission(clientUid, site, "out_of_contact", "over", detail);
+  char line[240];
+  snprintf(line, sizeof(line), "%s was out of contact with Notehub for %s", site[0] != '\0' ? site : clientUid, detail);
+  Serial.println(line);
+  addServerSerialLog(line, "warn", "link");
 }
 
 // A client's solar alarm about its panel: "panel_dark" (no steady sun for 26 hours of polls, and
@@ -19934,7 +20109,8 @@ static void buildEmailMessageId(char *out, size_t outLen) {
 }
 
 // Email alert channel (07082026): per-contact opt-in via the emailAlertRecipients list
-// (the "Email alerts" checkbox on the /contacts page). Resolves recipient addresses with
+// (the "Email alerts" checkbox on the /contacts page), or via the list that `listKey` names
+// (adminEmailRecipients: the Server Settings page). Resolves recipient addresses with
 // the same alarmAssociations filtering as SMS, joins them into ONE email.qo note
 // {to, subject, message, type:"alarm"} (email supports multi-recipient natively), and the
 // Notehub Route #5 (General HTTP → email API) delivers. No legacy fallback: alarm emails
@@ -19987,7 +20163,7 @@ static bool addToEmailList(String &list, const char *email) {
 }
 
 static uint8_t sendEmailAlert(const char *subject, const char *message, const char *alarmId, bool *failed,
-                              const char *messageId) {
+                              const char *messageId, const char *listKey) {
   if (failed) {
     *failed = false;
   }
@@ -20009,11 +20185,11 @@ static uint8_t sendEmailAlert(const char *subject, const char *message, const ch
     }
     return 0;
   }
-  if (!loaded || !contactsDoc["emailAlertRecipients"].is<JsonArray>()) {
+  if (!loaded || !contactsDoc[listKey].is<JsonArray>()) {
     return 0;  // nothing opted in
   }
 
-  JsonArray recipients = contactsDoc["emailAlertRecipients"].as<JsonArray>();
+  JsonArray recipients = contactsDoc[listKey].as<JsonArray>();
   JsonArray contacts = contactsDoc["contacts"].as<JsonArray>();
   String emailList = "";
   uint8_t emailCount = 0;
@@ -20120,7 +20296,7 @@ static uint8_t sendEmailAlert(const char *subject, const char *message, const ch
   }
 
   // Room for the longest message any caller gives, an alert of a solar panel or its battery of up
-  // to 751 characters (panelday::VERDICT_ALERT_TEXT_MAX; the others give 159 at the most), with
+  // to 751 characters (panelday::VERDICT_ALERT_TEXT_MAX; the others give 479 at the most), with
   // its id, which for such an alert is 113 characters at the most (sendOwedPanelAlerts(); one made
   // here has 79), and the most recipients there may be (MAX_EMAIL_ALERT_RECIPIENTS, ten) at up to
   // 120 characters each: 2,152 bytes with the names and quotes of the JSON, and 151 more for the
@@ -21035,8 +21211,8 @@ static void handleViewerContacts(JsonDocument &doc, double epoch) {
 
   // Prune recipient IDs that no longer reference an existing contact (removed viewer
   // contacts leave all lists), mirroring handleContactsPost's CONTACT-1 hygiene.
-  const char *recipientKeys[4] = { "dailyReportRecipients", "smsAlertRecipients", "emailAlertRecipients", "serverSmsRecipients" };
-  for (uint8_t a = 0; a < 4; ++a) {
+  const char *recipientKeys[5] = { "dailyReportRecipients", "smsAlertRecipients", "emailAlertRecipients", "serverSmsRecipients", "adminEmailRecipients" };
+  for (uint8_t a = 0; a < 5; ++a) {
     JsonArray list = contactsDoc[recipientKeys[a]].as<JsonArray>();
     for (size_t i = list.size(); i > 0; --i) {
       const char *rid = list[i - 1].as<const char *>();
@@ -21738,6 +21914,10 @@ static void saveClientMetadataCache() {
         obj["sp"] = meta.signalRsrp;
         obj["sq"] = meta.signalRsrq;
         if (meta.signalRat[0] != '\0') obj["sn"] = meta.signalRat;
+      }
+      // By itself, as a signal that is not weak is not kept: an older word of a weak one, in a late
+      // report or a backup, is then no news after a restart either.
+      if (meta.signalEpoch > 0.0) {
         obj["se"] = (uint32_t)meta.signalEpoch;  // integer epoch (see "u")
       }
       if (meta.lastSystemAlarmType[0] != '\0') {
@@ -22598,6 +22778,9 @@ static bool removeClientData(const char *clientUid) {
       break;
     }
   }
+
+  // What its Notecard said of its power, and the email to the admin that this may still owe
+  forgetClientPower(clientUid);
 
   // Remove client serial buffer
   for (uint8_t i = 0; i < gClientSerialBufferCount; ++i) {
@@ -24555,6 +24738,9 @@ static void handleContactsGet(EthernetClient &client) {
   if (!loaded || !doc["emailAlertRecipients"].is<JsonArray>()) {
     doc["emailAlertRecipients"].to<JsonArray>();
   }
+  if (!loaded || !doc["adminEmailRecipients"].is<JsonArray>()) {
+    doc["adminEmailRecipients"].to<JsonArray>();
+  }
   if (!loaded || !doc["smsOptOut"].is<JsonArray>()) {
     doc["smsOptOut"].to<JsonArray>();
   }
@@ -24661,6 +24847,12 @@ static void handleContactsPost(EthernetClient &client, const String &body) {
     return;
   }
 
+  // Validate admin email recipients array if present
+  if (doc["adminEmailRecipients"] && !doc["adminEmailRecipients"].is<JsonArray>()) {
+    respondStatus(client, 400, F("adminEmailRecipients must be an array"));
+    return;
+  }
+
   // CONTACT-1 fix (07062026): merge-on-save. The /contacts manager page POSTs only
   // {contacts, dailyReportRecipients} while the settings page POSTs all three arrays.
   // Previously any array missing from the request was replaced with an EMPTY one and the
@@ -24679,8 +24871,8 @@ static void handleContactsPost(EthernetClient &client, const String &body) {
   }
   bool haveStored = (storedState == TANKALARM_STORED_READ);
   {
-    const char *mergeKeys[5] = { "contacts", "dailyReportRecipients", "smsAlertRecipients", "emailAlertRecipients", "serverSmsRecipients" };
-    for (uint8_t i = 0; i < 5; ++i) {
+    const char *mergeKeys[6] = { "contacts", "dailyReportRecipients", "smsAlertRecipients", "emailAlertRecipients", "serverSmsRecipients", "adminEmailRecipients" };
+    for (uint8_t i = 0; i < 6; ++i) {
       const char *key = mergeKeys[i];
       if (!doc[key].is<JsonArray>()) {
         if (haveStored && stored[key].is<JsonArray>()) {
@@ -24697,8 +24889,8 @@ static void handleContactsPost(EthernetClient &client, const String &body) {
   // purged dailyReportRecipients, leaving dangling IDs in smsAlertRecipients.
   {
     JsonArray contactsArr = doc["contacts"].as<JsonArray>();
-    const char *recipientKeys[4] = { "dailyReportRecipients", "smsAlertRecipients", "emailAlertRecipients", "serverSmsRecipients" };
-    for (uint8_t a = 0; a < 4; ++a) {
+    const char *recipientKeys[5] = { "dailyReportRecipients", "smsAlertRecipients", "emailAlertRecipients", "serverSmsRecipients", "adminEmailRecipients" };
+    for (uint8_t a = 0; a < 5; ++a) {
       JsonArray list = doc[recipientKeys[a]].as<JsonArray>();
       for (size_t i = list.size(); i > 0; --i) {
         const char *id = list[i - 1].as<const char *>();
