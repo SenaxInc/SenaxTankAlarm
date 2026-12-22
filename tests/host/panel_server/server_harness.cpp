@@ -130,12 +130,13 @@ static bool gSmsRefused = false;
 static bool gSmsSketch = false;
 static int gSmsTries = 0;
 static std::vector<std::string> gSmsTo;  // of the sketch's own notes
-static uint8_t sketchSendSmsAlert(const char *message, const char *alarmId, const char *listKey, bool *failed);
+static uint8_t sketchSendSmsAlert(const char *message, const char *alarmId, const char *listKey, bool *failed,
+                                  charger::Texted *texted);
 static uint8_t sendSmsAlert(const char *message, const char *alarmId = nullptr, const char *listKey = "smsAlertRecipients",
-                            bool *failed = nullptr) {
+                            bool *failed = nullptr, charger::Texted *texted = nullptr) {
   ++gSmsTries;
   if (gSmsSketch) {
-    return sketchSendSmsAlert(message, alarmId, listKey, failed);
+    return sketchSendSmsAlert(message, alarmId, listKey, failed, texted);
   }
   if (failed != nullptr) {
     *failed = gSmsRefused;
@@ -13541,8 +13542,8 @@ static void testChargerAlarmPasses() {
   CHECK(gSmsTries == 0 && gEmailTries.empty());
 }
 
-// The sketch's own sendSmsAlert(): whether a text that nobody got is worth another try ("failed"), as
-// sendEmailAlert() says it of an email; and an alarm of the charger's through it.
+// The sketch's own sendSmsAlert(): whether a text that not everybody got is worth another try
+// ("failed"), as sendEmailAlert() says it of an email; and an alarm of the charger's through it.
 static void testTextFailed() {
   static const char *const kTwoNumbers =
       "{\"contacts\":[{\"id\":\"c1\",\"phone\":\"+15550000001\"},{\"id\":\"c2\",\"phone\":\"+15550000002\"}],"
@@ -13555,10 +13556,13 @@ static void testTextFailed() {
   CHECK(gSmsTo == (std::vector<std::string>{"+15550000001", "+15550000002"}));
   CHECK(sendSmsAlert("Message") == 2);
   // Not taken by the Notecard, at two tries each: for one of the two numbers, and for both.
-  gCardReplies = {CARD_ERR, CARD_SILENT};
-  failed = true;
-  CHECK(sendSmsAlert("Message", nullptr, "smsAlertRecipients", &failed) == 1 && !failed);
-  CHECK_TEXT(gSmsTo.back(), "+15550000002");
+  for (const char *refused : {"+15550000001", "+15550000002"}) {
+    gCardRefusing = refused;
+    failed = false;
+    CHECK(sendSmsAlert("Message", nullptr, "smsAlertRecipients", &failed) == 1 && failed);
+    CHECK(gSmsTo.back() != refused);
+  }
+  gCardRefusing.clear();
   gCardReplies = {CARD_ERR, CARD_SILENT, CARD_SILENT, CARD_ERR};
   failed = false;
   CHECK(sendSmsAlert("Message", nullptr, "smsAlertRecipients", &failed) == 0 && failed);
@@ -13570,6 +13574,17 @@ static void testTextFailed() {
                                         "{\"contacts\":[{\"id\":\"c1\",\"phone\":\"\"}],\"smsAlertRecipients\":[\"c1\"]}",
                                         "{\"contacts\":[{\"id\":\"c1\",\"phone\":\"+15550000001\"}],\"smsAlertRecipients\":[\"c1\"],"
                                         "\"smsOptOut\":[\"+15550000001\"]}"};
+  // Nor is a number that makes the note too large for its buffer, alone or beside one that gets it.
+  const std::string tooLong = "{\"contacts\":[{\"id\":\"c1\",\"phone\":\"+" + std::string(500, '1') +
+                              "\"},{\"id\":\"c2\",\"phone\":\"+15550000002\"}],\"smsAlertRecipients\":[\"c1\"";
+  for (const uint8_t others : {(uint8_t)0, (uint8_t)1}) {
+    setContacts((tooLong + (others == 1 ? ",\"c2\"]}" : "]}")).c_str());
+    gCardRequests = 0;
+    gSerial.clear();
+    failed = true;
+    CHECK(sendSmsAlert("Message", nullptr, "smsAlertRecipients", &failed) == others && !failed && gCardRequests == others);
+    CHECK(gSerial.find("SMS payload exceeds buffer") != std::string::npos);
+  }
   gCardRequests = 0;
   for (const char *message : {(const char *)nullptr, ""}) {
     failed = true;
@@ -13581,24 +13596,36 @@ static void testTextFailed() {
     CHECK(sendSmsAlert("Message", nullptr, "smsAlertRecipients", &failed) == 0 && !failed);
   }
   CHECK(gCardRequests == 0);
-  // Contacts that were not read, or do not parse: who gets the text is not known.
-  setContacts(kTwoNumbers);
-  for (int way = 0; way < 4; ++way) {
-    if (way == 0) gOpensToFail = 1;
-    if (way == 1) gReadsToFail = 1, gReadFailAfter = 5;
-    if (way == 2) gMallocsToFail = 1;
-    if (way == 3) setContacts("{\"contacts\":[{\"id\":\"c1\",");
-    failed = false;
-    CHECK(sendSmsAlert("Message", nullptr, "smsAlertRecipients", &failed) == 0 && failed);
-    CHECK(gCardRequests == 0 && gOpenFiles == 0);
-    noFaults();
+  // Contacts that were not read, or do not parse: who gets the text is not known. A number of the
+  // server's own settings gets it then, and once the contacts are read, so do theirs.
+  for (const char *own : {"", "+15550000003"}) {
+    strcpy(gConfig.smsPrimary, own);
+    const uint8_t atOnce = own[0] != '\0' ? 1 : 0;
+    for (int way = 0; way < 4; ++way) {
+      setContacts(kTwoNumbers);
+      if (way == 0) gOpensToFail = 1;
+      if (way == 1) gReadsToFail = 1, gReadFailAfter = 5;
+      if (way == 2) gMallocsToFail = 1;
+      if (way == 3) setContacts("{\"contacts\":[{\"id\":\"c1\",");
+      charger::Texted texted = {};
+      gSmsTo.clear();
+      gCardRequests = 0;
+      failed = false;
+      CHECK(sendSmsAlert("Message", nullptr, "smsAlertRecipients", &failed, &texted) == atOnce && failed);
+      CHECK(gCardRequests == atOnce && gOpenFiles == 0);
+      noFaults();
+      if (way == 3) {  // the same at every try, until they are saved again
+        failed = false;
+        CHECK(sendSmsAlert("Message", nullptr, "smsAlertRecipients", &failed, &texted) == 0 && failed);
+        CHECK(gCardRequests == atOnce);
+        setContacts(kTwoNumbers);
+      }
+      CHECK(sendSmsAlert("Message", nullptr, "smsAlertRecipients", &failed, &texted) == 2 && !failed);
+      std::vector<std::string> everybody = {"+15550000001", "+15550000002"};
+      if (atOnce != 0) everybody.insert(everybody.begin(), own);
+      CHECK(gSmsTo == everybody && texted.count == everybody.size() && gLiveJ == 0);
+    }
   }
-  // ... but for the numbers of the server's own settings, which get it then.
-  strcpy(gConfig.smsPrimary, "+15550000003");
-  failed = true;
-  CHECK(sendSmsAlert("Message", nullptr, "smsAlertRecipients", &failed) == 1 && !failed);
-  CHECK_TEXT(gSmsTo.back(), "+15550000003");
-  CHECK(gLiveJ == 0);
   // No memory for a part of the note: the Notecard is not asked with what there is of it, and the second
   // try is a whole one; without memory for that one either the text counts as not sent.
   setContacts("{\"contacts\":[{\"id\":\"c1\",\"phone\":\"+15550000001\"}],\"smsAlertRecipients\":[\"c1\"]}");
@@ -13654,6 +13681,165 @@ static void testTextFailed() {
   chargerAlarm(1000, "load_cut", ",\"lvd\":11.5");
   CHECK_TEXT(chargerOwed(), "");
   CHECK(gSms.size() == 2 && gEmails.empty() && gLiveJ == 0 && gOpenFiles == 0);
+}
+
+// A text that the Notecard takes for some of its numbers alone: the others are owed it, and each has it
+// once in the end.
+static void testChargerTextToSomeNumbers() {
+  static const char *const kNumbers[] = {"+15550000001", "+15550000002", "+15550000003"};
+  const auto contacts = [](std::initializer_list<const char *> listed) {
+    std::string json = "{\"contacts\":[{\"id\":\"m\",\"email\":\"ops@example.com\"}", ids;
+    for (const char *number : listed) {
+      json += std::string(",{\"id\":\"") + number + "\",\"phone\":\"" + number + "\"}";
+      ids += std::string(ids.empty() ? "\"" : ",\"") + number + "\"";
+    }
+    setContacts((json + "],\"smsAlertRecipients\":[" + ids + "],\"emailAlertRecipients\":[\"m\"]}").c_str());
+  };
+  const auto threeNumbers = [&]() {
+    freshServer();
+    siteKnown(kSilas, "Silas");
+    gSmsSketch = true;
+    contacts({kNumbers[0], kNumbers[1], kNumbers[2]});
+  };
+  // Every set of numbers that is refused at the first try, with every set of those left at the second.
+  for (unsigned first = 0; first < 8; ++first) {
+    for (unsigned second = 0; second < 8; ++second) {
+      threeNumbers();
+      unsigned missing = 7;
+      std::vector<std::string> has;
+      const auto refuse = [&](unsigned set) {
+        gCardReplies.clear();
+        for (unsigned n = 0; n < 3; ++n) {
+          if (((missing >> n) & 1u) == 0) continue;
+          if (((set >> n) & 1u) != 0) {
+            gCardReplies.insert(gCardReplies.end(), {CARD_ERR, CARD_SILENT});
+          } else {
+            gCardReplies.push_back(CARD_OK);
+            has.push_back(kNumbers[n]);
+          }
+        }
+      };
+      const auto tried = [&](unsigned set) {
+        const unsigned lack = missing & set;
+        const bool some = lack != 7;
+        CHECK(gSmsTo == has && gCardReplies.empty() && gEmails.size() == 1);
+        CHECK_TEXT(chargerOwed(), lack != 0 ? "load_cut_near:t" : "");
+        CHECK((gSerial.find("text not sent to all of its numbers, trying again in 5 minutes\n") != std::string::npos) ==
+              (lack != 0 && some));
+        CHECK((gSerial.find("text not sent, trying again in 5 minutes\n") != std::string::npos) == (lack != 0 && !some));
+        gSerial.clear();
+        missing = lack;
+      };
+      refuse(first);
+      chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
+      tried(first);
+      // The same from a client that restarted: told already, by the text or by the email.
+      chargerAlarm(120, "load_cut_near", ",\"lvd\":11.5");
+      CHECK(gSmsTo == has && gEmails.size() == 1 && gSerial.find(kNotToldLine) != std::string::npos);
+      gSerial.clear();
+      passAfter(299999);
+      CHECK(gSmsTo == has);
+      if (missing != 0) {
+        refuse(second);
+        passAfter(1);
+        tried(second);
+      }
+      if (missing != 0) {
+        passAfter(299999);
+        CHECK(gSmsTo == has);
+        refuse(0);
+        passAfter(1);
+        tried(0);
+      }
+      const int requests = gCardRequests;
+      passesAfter(600000);
+      CHECK(gCardRequests == requests && has.size() == 3 && gSms.size() == 3 && gLiveJ == 0 && gOpenFiles == 0);
+      for (const std::string &text : gSms) {
+        CHECK_TEXT(text + "\n", kNearText);
+      }
+    }
+  }
+
+  // The contacts change in between: one that is new on the list gets the text too, and nobody else ...
+  threeNumbers();
+  gCardRefusing = kNumbers[0];
+  chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
+  contacts({kNumbers[2], "+15550000004", kNumbers[0]});
+  gCardRefusing.clear();
+  passesAfter(300000);
+  CHECK(gSmsTo == (std::vector<std::string>{kNumbers[1], kNumbers[2], "+15550000004", kNumbers[0]}));
+  CHECK_TEXT(chargerOwed(), "");
+  // ... and once the one that lacks it is not on it any more, nothing is owed.
+  threeNumbers();
+  gCardRefusing = kNumbers[0];
+  chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
+  contacts({kNumbers[1], kNumbers[2]});
+  gCardRequests = 0;
+  passAfter(300000);
+  CHECK(gCardRequests == 0 && gSmsTo.size() == 2 && chargerOwed().empty());
+
+  // The next alarm of LOAD's is news to everybody, and takes the place of the one that is owed.
+  threeNumbers();
+  gCardRefusing = kNumbers[1];
+  chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
+  gSmsTo.clear();
+  chargerAlarm(200, "load_cut", ",\"lvd\":11.5");
+  CHECK(gSmsTo == (std::vector<std::string>{kNumbers[0], kNumbers[2]}));
+  CHECK_TEXT(chargerOwed(), "load_cut:t");
+  gCardRefusing.clear();
+  passesAfter(300000);
+  CHECK(gSmsTo.size() == 3 && gSmsTo[2] == kNumbers[1] && gSms.size() == 5 && gEmails.size() == 2);
+  CHECK(gSms[4] == gSms[2] && gSms[4].find("switched its LOAD output off") != std::string::npos);
+
+  // So is another fault: the text that joins the two goes to all.
+  threeNumbers();
+  gCardRefusing = kNumbers[2];
+  chargerAlarm(0, "charger_fault", ",\"flt\":[0,1,0]");
+  gSmsTo.clear();
+  chargerAlarm(200, "charger_fault", ",\"flt\":[0,2,0]");
+  gCardRefusing.clear();
+  passesAfter(300000);
+  CHECK(gSmsTo == (std::vector<std::string>{kNumbers[0], kNumbers[1], kNumbers[2]}));
+  CHECK(gSms.size() == 5 && gSms[4] == gSms[2]);
+  CHECK_TEXT(gSms.back(), "Silas: the solar charger reports: short circuit on LOAD, overload on LOAD (battery 11.7V).");
+  CHECK_TEXT(chargerOwed(), "");
+
+  // As many as a text goes to at most, of a longer list: the one that lacks it alone.
+  threeNumbers();
+  contacts({"+15550000010", "+15550000011", "+15550000012", "+15550000013", "+15550000014", "+15550000015", "+15550000016",
+            "+15550000017", "+15550000018", "+15550000019", "+15550000020", "+15550000021"});
+  gCardRefusing = "+15550000014";
+  chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
+  CHECK(gSmsTo.size() == 9 && gSmsTo.back() == "+15550000019");
+  passAfter(300000);
+  CHECK(gSmsTo.size() == 9);
+  gCardRefusing.clear();
+  passesAfter(300000);
+  CHECK(gSmsTo.size() == 10 && gSmsTo.back() == "+15550000014" && chargerOwed().empty());
+
+  // The most that a text can go to: the server's own two numbers while the contacts cannot be read, and
+  // ten contacts once they are. The one that is refused then does not bring it to any of them twice.
+  threeNumbers();
+  strcpy(gConfig.smsPrimary, kNumbers[0]);
+  strcpy(gConfig.smsSecondary, kNumbers[1]);
+  setContacts("{\"contacts\":[{\"id\":\"m\",");
+  chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
+  CHECK(gSmsTo == (std::vector<std::string>{kNumbers[0], kNumbers[1]}));
+  CHECK_TEXT(chargerOwed(), "load_cut_near:te");
+  CHECK(gSerial.find("text not sent to all of its numbers, trying again in 5 minutes\n") != std::string::npos);
+  passesAfter(300000);  // still not
+  CHECK(gSmsTo.size() == 2 && gCardRequests == 2);
+  contacts({"+15550000010", "+15550000011", "+15550000012", "+15550000013", "+15550000014", "+15550000015", "+15550000016",
+            "+15550000017", "+15550000018", "+15550000019"});
+  gCardRefusing = "+15550000010";
+  passesAfter(300000);
+  CHECK(gSmsTo.size() == 11 && gSmsTo.back() == "+15550000019" && gEmails.size() == 1);
+  passesAfter(300000);
+  CHECK(gSmsTo.size() == 11);
+  gCardRefusing.clear();
+  passesAfter(300000);
+  CHECK(gSmsTo.size() == 12 && gSmsTo.back() == "+15550000010" && chargerOwed().empty());
+  gConfig.smsPrimary[0] = gConfig.smsSecondary[0] = '\0';
 }
 
 static void testChargerInDailyReports() {
@@ -13773,6 +13959,10 @@ static void testChargerThatIsSilent() {
   CHECK_TEXT(chargerJson(), "");
   chargerDay(2, "", kLinkIsDown);
   CHECK_TEXT(chargerJson(), "");
+  // One from before that report, which was held up on its way, shows that there is a charger, and
+  // nothing of how it is: the report that said nothing of it is the newer word.
+  chargerReport(kDay0 + kDaySec + 3600, 2 * kDaySec + 600, day);
+  CHECK_TEXT(chargerJson(), "{\"at\":1796544000}");
   chargerDay(3, day);
   CHECK_TEXT(chargerJson(), "{\"at\":1796630400,\"ls\":1,\"lvd\":11.12,\"flt\":\"\",\"ai\":85,\"aih\":24,\"ao\":18,\"aoh\":24}");
   remove(hostPath(kMetadataFile).c_str());
@@ -13831,6 +14021,60 @@ static void testChargerLateNotes() {
   chargerAlarm(kDaySec + 6, "charger_fault", ",\"flt\":[0,1,0]");
   chargerDay(1, "{\"ls\":1,\"cut\":1,\"lvd\":11.4,\"flt\":[0,2,0],\"th\":23}");
   CHECK_TEXT(chargerJson(), "{\"at\":1796457606,\"ls\":3,\"cut\":2,\"lvd\":11.5,\"flt\":\"short circuit on LOAD, overload on LOAD\",\"al\":1,\"th\":23}");
+}
+
+// A report's `t` is cut to the minute, and "at" of its solar block has the second (after v2.3.1): so an
+// alarm of that minute is from before the report or after it.
+static void testChargerReportToTheSecond() {
+  const uint32_t minute = kDaySec, made = minute + 40;
+  const std::string on = "{\"ls\":1,\"lvd\":11.4,\"flt\":[0,0,0]}";
+  const auto report = [&](const std::string &chg, const std::string &at) {
+    chargerReport(kDay0 + minute, made + 5, chg, ("\"bv\":12.9,\"av\":0.3" + (at.empty() ? "" : ",\"at\":" + at)).c_str());
+  };
+  const std::string second = std::to_string(kDay0 + made);
+  // By the time that the report has: to the second, or (an older client's, or none that is a number) `t`.
+  for (const std::string &at : {second, std::string(), std::string("\"soon\""), std::string("null")}) {
+    const bool exact = at == second;
+    const std::string reported = "{\"at\":" + std::to_string(kDay0 + (exact ? made : minute));
+    const std::string fine = reported + ",\"ls\":1,\"lvd\":11.4,\"flt\":\"\"}";
+    for (const bool late : {false, true}) {  // which of the two notes comes first
+      // Half a minute before the report: it is what the report says that stands, and an alarm that
+      // comes after it is not told. By `t`, the alarm seems to be the newer one.
+      freshServer();
+      if (late) report(on, at);
+      chargerAlarm(minute + 10, "load_cut_near", ",\"lvd\":11.5", true, 60);
+      if (!late) report(on, at);
+      CHECK_TEXT(newTexts(), late && exact ? "" : kNearText);
+      CHECK_TEXT(chargerJson(), exact ? fine : "{\"at\":1796457610,\"ls\":1,\"cut\":1,\"lvd\":11.5,\"flt\":\"\"}");
+      freshServer();
+      if (late) report(on, at);
+      chargerAlarm(minute + 10, "charger_fault", ",\"flt\":[0,1,0]", true, 60);
+      if (!late) report(on, at);
+      CHECK_TEXT(newTexts(), late && exact ? "" : kChargerFault);
+      CHECK_TEXT(chargerJson(), exact ? fine : "{\"at\":1796457610,\"ls\":1,\"lvd\":11.4,\"flt\":\"short circuit on LOAD\",\"al\":1}");
+      // A report that says nothing of the charger, too: LOAD is not known from then on.
+      freshServer();
+      if (late) report("", at);
+      chargerAlarm(minute + 10, "load_cut_near", ",\"lvd\":11.5", true, 60);
+      if (!late) report("", at);
+      CHECK_TEXT(newTexts(), kNearText);
+      CHECK_TEXT(chargerJson(), exact ? reported + "}" : "{\"at\":1796457610,\"ls\":1,\"cut\":1,\"lvd\":11.5}");
+      // Ten seconds after the report: the alarm's word stands, by either time.
+      freshServer();
+      if (late) report(on, at);
+      chargerAlarm(minute + 50, "load_cut", ",\"lvd\":11.5", true, 60);
+      if (!late) report(on, at);
+      CHECK(gSms.size() == 1 && gEmails.size() == 1);
+      CHECK_TEXT(chargerJson(), "{\"at\":1796457650,\"ls\":3,\"cut\":2,\"lvd\":11.5,\"flt\":\"\"}");
+    }
+  }
+  // That time is the charger's alone: the panel's day goes by `t`, as before.
+  freshServer();
+  chargerReport(kDay0 + minute, made + 5, on,
+                ("\"bv\":12.9,\"av\":0.3,\"at\":" + second + ",\"panel\":{\"seen\":1440,\"sun\":400,\"vMax\":19.2,\"wMax\":54.9}").c_str());
+  CHECK_TEXT(chargerJson(), "{\"at\":1796457640,\"ls\":1,\"lvd\":11.4,\"flt\":\"\"}");
+  const std::string page = pageJson(kSilas);
+  CHECK(page.find("\"at\":1796457600,\"day\":1796457600,\"sun\":400") != std::string::npos);
 }
 
 // A daily report that reaches the server a second time, in a note with another time at Notehub
@@ -13993,9 +14237,11 @@ int main() {
   testChargerEmailWaitsForServerUid();
   testChargerAlarmPasses();
   testTextFailed();
+  testChargerTextToSomeNumbers();
   testChargerInDailyReports();
   testChargerThatIsSilent();
   testChargerLateNotes();
+  testChargerReportToTheSecond();
   testChargerReportTwice();
   CHECK(gOpenFiles == 0);
   remove(hostPath(kDaysFile).c_str());

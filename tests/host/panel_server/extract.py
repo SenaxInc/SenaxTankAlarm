@@ -133,16 +133,17 @@ parts.append(between('static uint8_t sendEmailAlert(const char *subject, const c
 parts.append(between('#ifndef MAX_EMAIL_ALERT_RECIPIENTS\n', '#endif\n', True))
 # The text of an alarm, whole, under a name of its own: the harness's sendSmsAlert() stands in for it,
 # but for the cases of a text that is not taken.
-parts.append(between('#ifndef MAX_SMS_RECIPIENTS_PER_ALERT\n', '#endif\n', True))
+parts.append(between('#ifndef MAX_SMS_RECIPIENTS_PER_ALERT\n', '"a text that is owed must know everybody who has it");\n', True))
 assert s.count('static uint8_t sendSmsAlert(const char *message, const char *alarmId = nullptr, '
                'const char *listKey = "smsAlertRecipients",\n'
-               '                            bool *failed = nullptr);\n') == 1, 'the prototype of sendSmsAlert()'
+               '                            bool *failed = nullptr, charger::Texted *texted = nullptr);\n') == 1, \
+    'the prototype of sendSmsAlert()'
 texts = function('sendSmsAlert')
 assert texts.startswith('static uint8_t sendSmsAlert(')
 # The kinds of alert email a panel can owe, in the order they are tried, with what each tells of.
 parts.append(between('static const uint8_t kPanelAlertOwed[PANEL_ALERT_KINDS] = {\n',
                      '"sendOwedPanelAlerts() writes both kinds of email into one buffer");\n', True))
-for name in ['isValidClientUid', 'findClientMetadata', 'findOrCreateClientMetadata', 'findPanelClient',
+for name in ['isValidClientUid', 'fnv1a32', 'findClientMetadata', 'findOrCreateClientMetadata', 'findPanelClient',
              'findOrCreatePanelClient', 'panelEstimateGone', 'notePanelEstimateGone', 'removePanelClient',
              'panelSiteName', 'panelSettingsFor',
              'panelOffsetMinutes', 'notePanelDay', 'holdPanelArrival',
@@ -160,7 +161,7 @@ for name in ['isValidClientUid', 'findClientMetadata', 'findOrCreateClientMetada
              # handleAlarm()'s system alarms call since that PR.
              'addClientMetadataFields', 'configuredMonitorCount', 'addConfigOnlyClientFields',
              'noteClientHeard',
-             # The clients' metadata as flash keeps it: the totals of the solar charger's amp hours.
+             # The clients' metadata as flash keeps it, for a restart of the server.
              'saveClientMetadataCache', 'loadClientMetadataCache',
              # The panel estimates (PR 348), whole.
              'unlinkPanelClient', 'foldPanelEstimates', 'notePanelEstimateInputs', 'notePanelEstimateInputsDue',

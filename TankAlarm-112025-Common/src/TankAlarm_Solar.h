@@ -90,22 +90,6 @@
 #define SS_REG_ALARM_DAILY_LO       0x0032
 
 // ============================================================================
-// Charge Setpoint Registers (used for chemistry verification vs. UI selection)
-// ============================================================================
-// SunSaver MPPT chemistry is selected via a 4-position DIP switch on the unit
-// (Sealed/Gel/Flooded/L16) and CANNOT be set over Modbus. However the active
-// setpoints derived from that DIP selection are exposed in RAM and reflect
-// whatever chemistry the controller booted with. We read them back to verify
-// the installer flipped the right switches against what was selected in the
-// web UI. Addresses per SunSaver MPPT MODBUS Specification:
-//   V_reg   = absorption / regulation voltage
-//   V_float = float voltage
-//   V_eq    = equalization voltage (zero for chemistries that don't equalize)
-#define SS_REG_V_REG                0x0033  // Regulation (absorption) setpoint
-#define SS_REG_V_FLOAT              0x0035  // Float setpoint
-#define SS_REG_V_EQ                 0x0036  // Equalization setpoint (0 = disabled)
-
-// ============================================================================
 // Scaling Factors for 12V System
 // Formula: Actual = (Raw * Scale) / 32768
 // ============================================================================
@@ -243,13 +227,6 @@ struct SolarData {
   bool lastPollOk;            // R6: most recent poll succeeded (NO smoothing); for realtime indicator
   uint32_t firstReadMillis;   // R2: millis() of the FIRST successful read since boot (0 = never)
 
-  // Charge setpoints read from controller (reflects DIP-switch chemistry).
-  // setpointsValid is false until we successfully read them at least once.
-  bool setpointsValid;
-  float vRegSetpoint;         // Absorption / regulation voltage (V)
-  float vFloatSetpoint;       // Float voltage (V)
-  float vEqSetpoint;          // Equalization voltage (V); 0 = disabled
-
   // v2.1.3: 12V vs 24V bank classification (LOCAL-ONLY — not transmitted; see header note
   // above the OPTA_SUPPLY_* constants). 0 = unknown (no successful poll yet), else 12 or 24.
   uint8_t systemNominalV;
@@ -283,9 +260,9 @@ enum SolarAlertType : uint8_t {
 // (`v`/`vs`, plus the solar block's `bv`), all emitted only when a voltage
 // source has data. No alert/SMS fires on this today (user decision
 // 2026-07-02), and firmware does not write charger setpoints over Modbus
-// (RAM setpoint regs are read-only copies; the EEPROM custom block is
-// unverified, wears, needs a controller reset, and temp compensation would
-// defeat a cap anyway). The constants below are retained for future logic.
+// (the EEPROM custom block is unverified, wears, needs a controller reset,
+// and temp compensation would defeat a cap anyway). The constants below are
+// retained for future logic.
 #ifndef OPTA_SUPPLY_ABS_MAX_V
 #define OPTA_SUPPLY_ABS_MAX_V  28.8f  // Opta datasheet: 12-24 VDC +/-20%
 #endif
@@ -330,9 +307,9 @@ struct SolarConfig {
 // Bounded retry for the VERIFIED realtime register block (0x0008..0x000C) only, for RS-485
 // noise immunity: a poll is tried up to SOLAR_REALTIME_MAX_ATTEMPTS times in all. After a poll that
 // failed it is tried once, until one succeeds (twice while it is not known which function code the
-// charger answers). The setpoint block is intentionally NOT retried. A try ends at its first request
-// without an answer, and the next one waits SOLAR_LATE_REPLY_MS, so on a dead bus a poll holds the
-// loop for one time-out at a time (SolarManager::poll()).
+// charger answers). A try ends at its first request without an answer, and the next one waits
+// SOLAR_LATE_REPLY_MS, so on a dead bus a poll holds the loop for one time-out at a time
+// (SolarManager::poll()).
 #ifndef SOLAR_REALTIME_MAX_ATTEMPTS
 #define SOLAR_REALTIME_MAX_ATTEMPTS     3
 #endif
@@ -404,9 +381,9 @@ public:
   // say which register it is of: one that comes after its request was given up answers the next
   // request of its kind, and every read after it is off by one. So nothing more is asked after a
   // request without an answer until SOLAR_LATE_REPLY_MS have passed: neither by the poll, which
-  // goes on then, nor beside it (readExtra() and probeSetpoints()), which is for after such a poll
-  // alone. Once they have, this says yes again. A poll that succeeds leaves nothing under way, so
-  // that what matters most can be read right after it.
+  // goes on then, nor beside it (readExtra()), which is for after such a poll alone. Once they have,
+  // this says yes again. A poll that succeeds leaves nothing under way, so that what matters most can
+  // be read right after it.
   bool lastPollClean() const;
 
   // Reads one register beside the poll's own, by the function code that the polls found. It
@@ -419,12 +396,6 @@ public:
     EXTRA_READ_OK      = 2
   };
   ExtraRead readExtra(uint16_t address, uint16_t *word);
-
-  // Reads the three charge setpoints (SolarData::setpointsValid), once, for verifyChemistry() and for
-  // the voltage that the no-charge alert goes by. For the client to call after each poll, when it has
-  // read what matters more. It asks only after a poll that succeeded (lastPollClean()), and rests for
-  // some calls, or gives up, where the controller does not give them.
-  void probeSetpoints();
 
   // R1 / R5 (v2.0.53): per-error-type classification. getLastModbusErrorTag() returns one
   // of "to" (Timeout), "crc" (CRC error), "ida" (Illegal data address), "ifu" (Illegal
@@ -443,31 +414,6 @@ public:
   // Force a poll execution on the next opportunity
   void forcePollSoon() { _lastPollMillis = 0; }
 
-  // Chemistry verification result vs. user-selected battery type.
-  enum ChemistryCheck : uint8_t {
-    CHEMISTRY_CHECK_OK             = 0,  // Setpoints match expected chemistry
-    CHEMISTRY_CHECK_PENDING        = 1,  // Setpoints not yet read
-    CHEMISTRY_CHECK_MISMATCH       = 2,  // Setpoints out of range for selected chemistry
-    CHEMISTRY_CHECK_VOLTAGE_MISMATCH = 3 // Setpoints suggest a different pack voltage
-  };
-
-  /**
-   * Compare the controller's read-back setpoints against the chemistry/voltage
-   * the user selected in the web UI. Returns CHEMISTRY_CHECK_PENDING until
-   * setpointsValid is true. The check is intentionally lenient: it only flags
-   * clear mismatches (e.g. AGM selected but V_eq is non-zero, or pack voltage
-   * is half of expected).
-   *
-   * @param expectedType    Chemistry the user picked in the web UI
-   * @param nominalVoltage  Pack voltage the user picked (12 or 24)
-   * @param outDescription  Optional buffer (>= 96 chars) for human-readable explanation
-   * @param descriptionLen  Length of outDescription buffer
-   */
-  ChemistryCheck verifyChemistry(uint8_t expectedType,
-                                 uint8_t nominalVoltage,
-                                 char* outDescription = nullptr,
-                                 size_t descriptionLen = 0) const;
-  
 private:
   SolarConfig _config;
   SolarData _data;

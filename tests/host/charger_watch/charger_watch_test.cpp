@@ -124,9 +124,6 @@ static const Register REGISTERS[] = {
     REGISTER(SS_REG_ALARM_DAILY_HI, "alarm_daily", 0),
     REGISTER(SS_REG_ALARM_DAILY_LO, "alarm_daily", 1),
 };
-// Not the specification's: it has vb_min at 0x0033 and nothing at the other two. The reader takes
-// what it finds there only where it looks like the setpoints of a charger.
-static const char *const NOT_IN_THE_PROFILE[] = {"SS_REG_V_REG", "SS_REG_V_FLOAT", "SS_REG_V_EQ"};
 
 struct Bit {
   uint32_t bit;
@@ -224,7 +221,8 @@ static void testRegistersAgainstTheProfile() {
     CHECK(r.word < count);
   }
 
-  // Each register that the header names is in the list above.
+  // Each register that the header names is in the list above: the client reads none that the
+  // specification does not have, or has as something else.
   std::ifstream header(SOLAR_HEADER);
   CHECK(header.good());
   size_t named = 0;
@@ -237,16 +235,13 @@ static void testRegistersAgainstTheProfile() {
     for (const Register &r : REGISTERS) {
       found = found || macro == r.macro;
     }
-    for (const char *other : NOT_IN_THE_PROFILE) {
-      found = found || macro == other;
-    }
     if (!found) {
       printf("%s is not held against the profile\n", macro.c_str());
     }
     CHECK(found);
     ++named;
   }
-  CHECK_NUM(named, COUNT_OF(REGISTERS) + COUNT_OF(NOT_IN_THE_PROFILE));
+  CHECK_NUM(named, COUNT_OF(REGISTERS));
 
   // The cut-off is on the same scale as the battery's voltage, whatever that scale is, and so are
   // the sweep's voltages. The power has a scale of its own.
@@ -1096,6 +1091,45 @@ static void testNearByVoltage() {
   CHECK_TEXT(edge.take(), "load_cut_clear ");
 }
 
+// Polls that come fast: a warning needs NEAR_SEC between the first and the last of those that show the
+// battery near, and all of them in between. So it does where one comes right after another, as a
+// change of the settings makes it.
+static void testNearByFastPolls() {
+  CHECK_NUM(NEAR_SEC, 30);
+  struct Case {
+    uint32_t stepMs;
+    int polls;  // as many that show it make a warning
+  };
+  for (const Case &c : {Case{5000, 7}, Case{7000, 6}, Case{15000, 3}, Case{29999, 3}, Case{30000, 2}, Case{60000, 2}, Case{3600000, 2}}) {
+    for (uint32_t start : {0ul, 0xFFFFFFFFul - 12000ul}) {  // also over the wrap of millis()
+      Bench b;
+      b.stepMs = c.stepMs;
+      b.ms = start - 3 * c.stepMs;
+      b.polls(3, 12.6f, ON, 11.5f);
+      for (int round = 0; round < 3; ++round) {
+        b.polls(c.polls - 1, 11.6f, ON, 11.5f);
+        CHECK_TEXT(b.take(), "");
+        b.poll(11.9f, ON, 11.5f);  // a pump stops, and the count starts over
+      }
+      b.polls(c.polls - 1, 11.6f, ON, 11.5f);
+      CHECK_TEXT(b.take(), "");
+      b.poll(11.6f, ON, 11.5f);
+      CHECK_TEXT(b.take(), "load_cut_near ");
+    }
+  }
+  // Two at the same moment.
+  Bench twice;
+  twice.poll(12.6f, ON, 11.5f);
+  twice.poll(11.6f, ON, 11.5f);
+  twice.stepMs = 0;
+  twice.polls(5, 11.6f, ON, 11.5f);
+  CHECK_TEXT(twice.take(), "");
+  CHECK_NUM(twice.watch.cut(), CUT_NONE);
+  twice.stepMs = 60000UL;
+  twice.poll(11.6f, ON, 11.5f);
+  CHECK_TEXT(twice.take(), "load_cut_near ");
+}
+
 // The controller's own warning counts at once, whatever the voltages say.
 static void testNearByState() {
   Bench b;
@@ -1289,17 +1323,34 @@ static void testCutoffTaken() {
     one.poll(c.battery, ON, c.cutoff);
     CHECK((one.watch.cutoffVolts() > 0.0f) == c.taken);
   }
-  // A value that is no battery's voltage takes the place of the one before: nothing is near a cut-off
-  // that the controller does not have.
-  for (float none : {3.0f, 40.0f}) {
-    b.poll(12.6f, ON, 11.5f);
-    CHECK(b.watch.cutoffVolts() > 0.0f);
-    b.poll(12.6f, ON, none);
-    CHECK(b.watch.cutoffVolts() == 0.0f);
-    b.polls(5, 11.6f, ON, none);
-    CHECK_TEXT(b.take(), "");
+  // Nor does it take the place of the one before. The warning still comes by that one, and is not over
+  // while the battery is as low as before, whatever the time.
+  for (uint16_t none : {(uint16_t)0, (uint16_t)1, rawVolts(3.0f), rawVolts(7.9f), rawVolts(32.1f), rawVolts(40.0f), (uint16_t)0xFFFF,
+                        rawVolts(23.0f)}) {
+    const auto polls = [none](Bench *k, int count, float battery) {
+      for (int i = 0; i < count; ++i) {
+        Reads r = nothingRead();
+        r.hasState = r.hasCutoff = true;
+        r.state = ON;
+        r.cutoff = none;
+        k->add(battery, r);
+        CHECK(fabsf(k->watch.cutoffVolts() - 11.5f) < 0.003f);
+      }
+    };
+    Bench kept;
+    kept.poll(12.6f, ON, 11.5f);
+    polls(&kept, 5, 12.6f);
+    polls(&kept, 2, 11.6f);
+    CHECK_TEXT(kept.take(), "load_cut_near ");
+    polls(&kept, 100, 11.9f);
+    CHECK_TEXT(kept.take(), "");
+    CHECK_NUM(kept.watch.cut(), CUT_NEAR);
+    polls(&kept, 30, 12.1f);
+    CHECK_TEXT(kept.take(), "");
+    polls(&kept, 1, 12.1f);
+    CHECK_TEXT(kept.take(), "load_cut_clear ");
   }
-  // One of the other bank does not: a battery of 24 V so far down that it reads as one of 12 V.
+  // A battery of 24 V so far down that it reads as one of 12 V.
   Bench low;
   low.poll(25.6f, ON, 23.0f);
   low.polls(5, 16.9f, ON, 23.5f);
@@ -1572,7 +1623,7 @@ static void testWarningBeforeItsCutoff() {
   static const Case CASES[] = {
       {0.0f, 2.0f, WITHOUT, 11.6f, NEW, false},   {0.0f, 2.0f, WITHOUT, 0.0f, WITHOUT, true},   {11.5f, 2.0f, OLD, 11.6f, NEW, false},
       {11.5f, 2.0f, OLD, 0.0f, OLD, true},        {11.5f, 5.0f, WITHOUT, 11.6f, NEW, false},    {11.5f, 5.0f, WITHOUT, 0.0f, WITHOUT, false},
-      {11.5f, 2.0f, OLD, 3.0f, WITHOUT, true},    {11.5f, 2.0f, OLD, 23.0f, OLD, true},
+      {11.5f, 2.0f, OLD, 3.0f, OLD, true},        {11.5f, 2.0f, OLD, 23.0f, OLD, true},
   };
   for (const Case &c : CASES) {
     Bench b;
@@ -2910,8 +2961,8 @@ static void testRecordOfAlarms() {
 
 static void testRecordOfDays() {
   Record r = newRecord();
-  CHECK(!dayOf(&r, T0, "{}"));
-  CHECK(!dayOf(&r, T0, "{\"chg\":7}"));
+  CHECK(dayOf(&r, T0 - 60, "{}"));
+  CHECK(dayOf(&r, T0 - 50, "{\"chg\":7}"));
   CHECK_TEXT(pageOf(r), "{}");
   const char *day = "{\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[0,0,1],\"ai\":66126,\"ao\":5016,\"pm\":49,\"vmp\":17.1,\"voc\":21.3,"
                     "\"ta\":[-10,4],\"th\":23,\"tb\":[2,9]}}";
@@ -3167,6 +3218,27 @@ static void testOwedAlarms() {
     }
     owed = Owed();
   }
+  // Who has its text already, until something else is owed, which nobody has.
+  for (const Alert *a : {&nearCut, &fault}) {
+    for (uint32_t at : {T0 + 60, T0 + 120}) {  // before the owed one, and after it
+      Owed owed = owedOf(*a, T0 + 90);
+      for (uint32_t n = 0; n < Texted::MAX; ++n) {
+        CHECK_NUM(owed.texted.count, n);
+        CHECK(!owed.texted.has(7 * n));
+        owed.texted.add(7 * n);
+        for (uint32_t number = 0; number < 80; ++number) {
+          CHECK(owed.texted.has(number) == (number % 7 == 0 && number / 7 <= n));
+        }
+      }
+      owed.texted.add(100);  // there is room for as many as a text goes to, the server's own two too
+      CHECK(!owed.texted.has(100) && owed.texted.has(0) && owed.texted.has(63));
+      CHECK_NUM(owed.texted.count, Texted::MAX);
+      CHECK_NUM(owed.triedMs, 0);
+      owe(a == &fault ? other : cut, at, &owed);
+      CHECK(!owed.texted.has(0) && !owed.texted.has(63));
+    }
+  }
+
   // One of LOAD's takes the place of the one before it.
   Owed load = owedOf(nearCut, T0 + 60);
   owe(cut, T0 + 60, &load);
@@ -3623,9 +3695,10 @@ static void testAmpHoursOfADay() {
 // a report that says nothing; what is owed stays owed.
 static void testDayWithoutAWord() {
   Record never = newRecord();
-  CHECK(!dayOf(&never, T0, "{}"));
-  CHECK_TEXT(pageOf(never), "{}");
-  CHECK(never.dayAt == 0 && never.cutoffAt == 0);
+  for (int day = 0; day < 3; ++day) {
+    CHECK(dayOf(&never, T0 + (uint32_t)day * DAY, "{}"));
+    CHECK_TEXT(pageOf(never), "{}");
+  }
 
   const Alert nearCut = alertOf(EVENT_NEAR, 11.6f, 11.5f), fault = alertOf(EVENT_FAULT, 12.6f, 0.0f, words(0, SS_LOAD_FAULT_OVERCURRENT, 0));
   const char *const FULL = "{\"chg\":{\"ls\":1,\"lvd\":11.5,\"flt\":[0,2,0],\"ai\":85,\"aih\":24,\"ao\":18,\"aoh\":24,\"pm\":49,\"vmp\":17.1,"
@@ -3656,6 +3729,23 @@ static void testDayWithoutAWord() {
       // And what comes after it is known.
       noteAlert(nearCut, T0 + DAY + 60, &r);
       CHECK_TEXT(pageOf(r), "{\"chg\":{\"at\":1798086460,\"ls\":1,\"cut\":1,\"lvd\":11.5}}");
+    }
+    // The first that a server hears after its restart: the same of a report, or an alarm, that comes
+    // after it and is of before it.
+    for (int late = 0; late < 3; ++late) {
+      Record r = newRecord();
+      CHECK(dayOf(&r, T0 + DAY, silent));
+      CHECK_TEXT(pageOf(r), strcmp(silent, "{\"chg\":{}}") == 0 ? "{\"chg\":{\"at\":1798086400}}" : "{}");
+      if (late == 0) {
+        CHECK(!dayOf(&r, T0, FULL));
+      } else {
+        const Alert &a = late == 1 ? nearCut : fault;
+        noteAlert(a, T0, &r);
+        CHECK(!overruled(a, T0, r) && wantsText(a, T0, T0 + DAY + 60, r));
+      }
+      CHECK_TEXT(pageOf(r), "{\"chg\":{\"at\":1798086400}}");
+      CHECK(dayOf(&r, T0 + 2 * DAY, "{\"chg\":{\"ls\":1,\"lvd\":11.4}}"));
+      CHECK_TEXT(pageOf(r), "{\"chg\":{\"at\":1798172800,\"ls\":1,\"lvd\":11.4}}");
     }
   }
 }
@@ -3752,6 +3842,7 @@ int main() {
   testRoundsLeaveTheCutoff();
   testRoundsHoldWhatBelongsTogether();
   testNearByVoltage();
+  testNearByFastPolls();
   testNearByState();
   testCutAndOnAgain();
   testLoadNotUsed();

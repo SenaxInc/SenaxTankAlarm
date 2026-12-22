@@ -107,7 +107,7 @@ Telemetry, alarms and the entries of the daily report describe a sensor in the s
 | `c`, `s` | Device UID and site name of the Client |
 | `r` | Why it was sent: `sample` or `ondemand`; `boot` and `heartbeat` in a registration (below) |
 | `v`, `vs` | Supply voltage, and where it was read: `mppt` (over the charger's RS-485 line) or `vin-divider`. Left out when the Client reads neither. |
-| `scInit`, `scOk`, `scLast`, `scSpv`, `scOkEver` | With a SunSaver set up, 1 or 0: the RS-485 port works, the charger answers, the last poll was answered, its settings were read, it has answered since the start |
+| `scInit`, `scOk`, `scLast`, `scSpv`, `scOkEver` | With a SunSaver set up, 1 or 0: the RS-485 port works, the charger answers, the last poll was answered, its settings were read (`scSpv` goes away after v2.3.1: they were read at wrong register numbers), it has answered since the start |
 | `scErr`, `scResMs`, `scMaddr`, `scLastOkS`, `scImpl` | Only while it does not answer: kind of error (`to` no answer, `crc`, `ida`, `ifu`, `?`), time of the last answer in ms, register, seconds since the last good poll, 1 when it answered with values that cannot be |
 
 **Registration.** A Client without any sensor sends a short note into the same file, at its start and every six hours: `c`, `s`, `r`, `t`, and `"mc": 0`. It has no `k`. The Server then lists the Client.
@@ -157,7 +157,7 @@ The last five of the solar alerts are the charger's own. Their `t` is to the sec
 | Field | Meaning |
 |-------|---------|
 | `p`, `m` | The part of the report, from 0, and whether more follow. A part is at most 960 bytes; the sensors that do not fit go into the next one. |
-| `solar` | The charger, with `panel`: the solar panel's day (its fields are described at the top of `TankAlarm_PanelDay.h`). While the charger does not answer it holds `"commOk": 0` and error counts. After v2.3.1 also `chg`: what the charger says of itself ([its fields](../../TankAlarm-112025-Client-BluesOpta/README.md#the-chargers-own-alarms-and-figures)). |
+| `solar` | The charger, with `panel`: the solar panel's day (its fields are described at the top of `TankAlarm_PanelDay.h`). While the charger does not answer it holds `"commOk": 0` and error counts. After v2.3.1 also `at`, the report's time to the second, and `chg`: what the charger says of itself ([its fields](../../TankAlarm-112025-Client-BluesOpta/README.md#the-chargers-own-alarms-and-figures)). |
 | `battery` | Voltage now, and the lowest and highest since the last report |
 | `power` | Only outside the state `NORMAL`: `state`, `v`, `sleepMs`, `stateDurSec` |
 | `sig` | The radio signal at the last look |

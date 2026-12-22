@@ -8,7 +8,6 @@
  */
 
 #include "TankAlarm_Solar.h"
-#include "TankAlarm_Battery.h"
 #include "TankAlarm_Common.h"
 
 #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
@@ -49,23 +48,6 @@ static uint32_t sSolarErrIllegalAddr  = 0;  // "Illegal data address"
 static uint32_t sSolarErrIllegalFunc  = 0;  // "Illegal function"
 static uint32_t sSolarErrOther        = 0;  // catch-all (unknown / library-init failure)
 static char     sSolarLastErrorTag[8]  = {0};  // short tag: "to"|"crc"|"ida"|"ifu"|"?"
-
-// v2.1.5: consecutive CRC-valid-but-implausible setpoint probe results. On some SunSaver
-// firmware revisions the coded setpoint addresses (SS_REG_V_REG/V_FLOAT/V_EQ) hold other
-// data, so the plausibility check rejects them on EVERY poll and the old code re-read all
-// three registers + printed a warning once per poll, forever (~4,300 wasted transactions
-// per day at the 60 s poll cadence, bench-observed 2026-07-03). The values are a property
-// of the controller firmware and cannot change at runtime, so after this many consecutive
-// plausibility rejections we stop probing until the next begin(). Transport failures do
-// NOT count toward the give-up — a flaky bus must not permanently disable chemistry
-// verification on units where the addresses are correct.
-static uint8_t  sSetpointPlausibilityRejects = 0;
-#define SOLAR_SETPOINT_PROBE_MAX_REJECTS 3
-// After a probe that got no value (no answer, or a refusal) so many polls go without one. A
-// controller that never answers at these addresses would otherwise cost every poll a time-out, and
-// the registers that are read after it (readExtra()) would never have their turn.
-static uint8_t  sSetpointProbeRest = 0;
-#define SOLAR_SETPOINT_PROBE_REST_POLLS 10
 
 // Classify the last ModbusRTUClient.lastError() string into one of five short tags.
 // Uses substring match because the library returns prose like "Illegal data address"
@@ -337,8 +319,6 @@ bool SolarManager::begin(const SolarConfig& config) {
   _initialized = true;
   _data.communicationOk = false;
   _data.consecutiveErrors = 0;
-  sSetpointPlausibilityRejects = 0;  // v2.1.5: re-arm the setpoint probe on re-init
-  sSetpointProbeRest = 0;
   
   // The first poll, here, as much hangs on the battery's voltage at the start. It finds the function
   // code that the charger answers. Its tries wait for the line in this place, the first one too: the
@@ -512,9 +492,6 @@ bool SolarManager::readRegisters() {
     // Dynamically calculate float charge target based on battery type multiplier
     float scale = _config.batteryLowVoltage / BATTERY_VOLTAGE_LOW;
     float floatThreshold = BATTERY_VOLTAGE_FLOAT * scale;
-    if (nextData.setpointsValid && nextData.vFloatSetpoint > 8.0f) {
-      floatThreshold = nextData.vFloatSetpoint;
-    }
 
     bool batteryNeedsCharge = (nextData.batteryVoltage < (floatThreshold - 0.2f));
     bool daylightDetected = (nextData.arrayVoltage > (nextData.batteryVoltage + 3.0f));
@@ -615,65 +592,6 @@ void SolarManager::resetModbusErrorStats() {
 }
 
 bool SolarManager::lastPollClean() const { return _data.lastPollOk && solarLineQuiet(); }
-
-// Charge setpoints — read once per session after a poll that succeeded, used by verifyChemistry()
-// to confirm the SunSaver DIP-switch chemistry matches what the user selected in the web UI. The
-// setpoints reflect the controller's active battery service (Sealed/Gel/Flooded/Custom) and only
-// change at boot or DIP-switch change. Best-effort, and not a part of the poll: a request of the
-// probe's that gets no answer keeps everything after it waiting (lastPollClean()), LOAD's state among
-// it. v2.1.5: gives up after SOLAR_SETPOINT_PROBE_MAX_REJECTS consecutive plausibility rejections
-// (see sSetpointPlausibilityRejects), and rests for SOLAR_SETPOINT_PROBE_REST_POLLS calls where a
-// request for one of them brought no value.
-void SolarManager::probeSetpoints() {
-  if (!lastPollClean() || _data.setpointsValid || sSetpointPlausibilityRejects >= SOLAR_SETPOINT_PROBE_MAX_REJECTS) {
-    return;
-  }
-  if (sSetpointProbeRest > 0) {
-    --sSetpointProbeRest;
-    return;
-  }
-
-  // Read the three setpoints we actually use at their exact addresses, SKIPPING the
-  // gap register 0x0034 (AH_DAILY) that sits between V_reg and V_float. A NACK on the
-  // gap must not abort the (best-effort) setpoint read nor perturb the FC cache.
-  uint16_t vRegRaw = 0, vFloatRaw = 0, vEqRaw = 0;
-  if (!readRegistersIndividually(_config.modbusSlaveId, SS_REG_V_REG, 1, &vRegRaw, _cachedHoldingFC) ||
-      !readRegistersIndividually(_config.modbusSlaveId, SS_REG_V_FLOAT, 1, &vFloatRaw, _cachedHoldingFC) ||
-      !readRegistersIndividually(_config.modbusSlaveId, SS_REG_V_EQ, 1, &vEqRaw, _cachedHoldingFC)) {
-    sSetpointProbeRest = SOLAR_SETPOINT_PROBE_REST_POLLS;
-    return;
-  }
-  const float vReg   = scaleVoltage(vRegRaw);
-  const float vFloat = scaleVoltage(vFloatRaw);
-  const float vEq    = scaleVoltage(vEqRaw);
-  // Sanity: setpoints must look like plausible battery voltages.
-  // Accept anything in 8..32V (covers 12V and 24V chargers, allows L16/equalize).
-  if (vReg >= 8.0f && vReg <= 32.0f && vFloat >= 8.0f && vFloat <= 32.0f) {
-    _data.vRegSetpoint   = vReg;
-    _data.vFloatSetpoint = vFloat;
-    _data.vEqSetpoint    = (vEq >= 8.0f && vEq <= 32.0f) ? vEq : 0.0f;
-    _data.setpointsValid = true;
-    sSetpointPlausibilityRejects = 0;
-    Serial.print(F("Solar: setpoints read V_reg="));
-    Serial.print(vReg, 2);
-    Serial.print(F(" V_float="));
-    Serial.print(vFloat, 2);
-    Serial.print(F(" V_eq="));
-    Serial.println(_data.vEqSetpoint, 2);
-  } else {
-    // CRC-valid read but the values are not battery setpoints — on this controller
-    // firmware revision the coded addresses hold other data. Count it; after the
-    // give-up threshold stop probing (and stop the once-per-poll warning spam).
-    ++sSetpointPlausibilityRejects;
-    Serial.print(F("Solar: setpoint read returned implausible values, skipping verify (V_reg="));
-    Serial.print(vReg, 2);
-    if (sSetpointPlausibilityRejects >= SOLAR_SETPOINT_PROBE_MAX_REJECTS) {
-      Serial.println(F(") - giving up until next re-init (addresses wrong for this firmware revision)"));
-    } else {
-      Serial.println(F(")"));
-    }
-  }
-}
 
 SolarManager::ExtraRead SolarManager::readExtra(uint16_t address, uint16_t *word) {
   if (!_initialized || sSolarUnanswered || (_cachedHoldingFC != 3 && _cachedHoldingFC != 4)) {
@@ -823,153 +741,6 @@ void SolarManager::resetDailyStats() {
   _data.dailyStatsSeeded = false;
 }
 
-SolarManager::ChemistryCheck SolarManager::verifyChemistry(uint8_t expectedType,
-                                                            uint8_t nominalVoltage,
-                                                            char* outDescription,
-                                                            size_t descriptionLen) const {
-  if (!_data.setpointsValid) {
-    if (outDescription && descriptionLen) {
-      strncpy(outDescription, "setpoints not yet read from controller", descriptionLen - 1);
-      outDescription[descriptionLen - 1] = '\0';
-    }
-    return CHEMISTRY_CHECK_PENDING;
-  }
-
-  if (nominalVoltage == 0) nominalVoltage = 12;
-  const float scale = (float)nominalVoltage / 12.0f;
-  const float vReg   = _data.vRegSetpoint;
-  const float vFloat = _data.vFloatSetpoint;
-  const float vEq    = _data.vEqSetpoint;
-
-  // Pack-voltage sanity: V_float should be within ~30% of nominal*1.13 (e.g. 13.6V on 12V).
-  // If it's roughly half or double, the user picked the wrong pack voltage.
-  const float expectedFloat = 13.6f * scale;
-  if (vFloat < expectedFloat * 0.6f || vFloat > expectedFloat * 1.4f) {
-    if (outDescription && descriptionLen) {
-      snprintf(outDescription, descriptionLen,
-               "V_float=%.1fV does not match %dV pack (expected ~%.1fV)",
-               vFloat, (int)nominalVoltage, expectedFloat);
-    }
-    return CHEMISTRY_CHECK_VOLTAGE_MISMATCH;
-  }
-
-  // Chemistry-specific checks.
-  // The SunSaver MPPT has only lead-acid DIP presets (Sealed/Gel/Flooded/L16).
-  // Lithium chemistries REQUIRE custom EEPROM setpoints loaded via Morningstar
-  // MSView (USB MeterBus) or Modbus EEPROM writes — there is no lithium DIP
-  // preset, so a lithium selection in our UI must be cross-checked against the
-  // actual setpoints to catch installers who forgot to load the custom profile.
-  //
-  // Reference setpoints at 12V (24V scales 2x):
-  //   Sealed/AGM:  V_reg ~14.15V, V_float ~13.4V,  V_eq = 0
-  //   Gel:         V_reg ~14.0V,  V_float ~13.4V,  V_eq = 0
-  //   Flooded:     V_reg ~14.4V,  V_float ~13.4V,  V_eq ~15.1V
-  //   LiFePO4:     V_reg ~14.2V,  V_float ~13.6V,  V_eq = 0  (typical MSView profile)
-  //   Li-ion 3S:   V_reg ~12.6V,  V_float ~12.4V,  V_eq = 0
-  const bool eqActive = (vEq > 1.0f);  // >1V counts as enabled
-
-  switch ((BatteryType)expectedType) {
-    case BATTERY_TYPE_FLOODED: {
-      if (!eqActive) {
-        if (outDescription && descriptionLen) {
-          snprintf(outDescription, descriptionLen,
-                   "Flooded selected but V_eq=%.1fV (expected non-zero); check DIP switches",
-                   vEq);
-        }
-        return CHEMISTRY_CHECK_MISMATCH;
-      }
-      break;
-    }
-
-    case BATTERY_TYPE_AGM:
-    case BATTERY_TYPE_SLA:
-    case BATTERY_TYPE_GEL: {
-      if (eqActive) {
-        if (outDescription && descriptionLen) {
-          snprintf(outDescription, descriptionLen,
-                   "%s selected but V_eq=%.1fV is enabled; check DIP switches",
-                   batteryTypeLabel((BatteryType)expectedType), vEq);
-        }
-        return CHEMISTRY_CHECK_MISMATCH;
-      }
-      break;
-    }
-
-    case BATTERY_TYPE_LIFEPO4: {
-      // LiFePO4 needs custom MSView profile. Catch the common failure mode:
-      // installer left DIP on Sealed/Gel/Flooded so V_float reads ~13.4V instead
-      // of ~13.6V, or V_eq is enabled (which would damage a LiFePO4 pack).
-      if (eqActive) {
-        if (outDescription && descriptionLen) {
-          snprintf(outDescription, descriptionLen,
-                   "LiFePO4 selected but V_eq=%.1fV is ENABLED — DANGER, load lithium profile via MSView",
-                   vEq);
-        }
-        return CHEMISTRY_CHECK_MISMATCH;
-      }
-      const float liFloatMin = 13.5f * scale;
-      const float liFloatMax = 13.9f * scale;
-      const float liRegMin   = 13.8f * scale;
-      const float liRegMax   = 14.6f * scale;
-      if (vFloat < liFloatMin || vFloat > liFloatMax ||
-          vReg   < liRegMin   || vReg   > liRegMax) {
-        if (outDescription && descriptionLen) {
-          snprintf(outDescription, descriptionLen,
-                   "LiFePO4 selected but setpoints look like a lead-acid DIP preset "
-                   "(V_reg=%.2f V_float=%.2f). Load lithium profile via MSView.",
-                   vReg, vFloat);
-        }
-        return CHEMISTRY_CHECK_MISMATCH;
-      }
-      break;
-    }
-
-    case BATTERY_TYPE_LI_ION: {
-      // Li-ion 3S full charge ~12.6V — very different from any lead preset
-      // (which sit in the 13.4–14.4V band), so a wrong DIP is easy to flag.
-      if (eqActive) {
-        if (outDescription && descriptionLen) {
-          snprintf(outDescription, descriptionLen,
-                   "Li-ion selected but V_eq=%.1fV is ENABLED — DANGER, load lithium profile via MSView",
-                   vEq);
-        }
-        return CHEMISTRY_CHECK_MISMATCH;
-      }
-      const float liFloatMin = 12.0f * scale;
-      const float liFloatMax = 12.8f * scale;
-      const float liRegMin   = 12.4f * scale;
-      const float liRegMax   = 12.9f * scale;
-      if (vFloat < liFloatMin || vFloat > liFloatMax ||
-          vReg   < liRegMin   || vReg   > liRegMax) {
-        if (outDescription && descriptionLen) {
-          snprintf(outDescription, descriptionLen,
-                   "Li-ion selected but setpoints look like a lead-acid DIP preset "
-                   "(V_reg=%.2f V_float=%.2f). Load lithium profile via MSView.",
-                   vReg, vFloat);
-        }
-        return CHEMISTRY_CHECK_MISMATCH;
-      }
-      break;
-    }
-
-    case BATTERY_TYPE_CUSTOM:
-    case BATTERY_TYPE_NONE:
-    case BATTERY_TYPE_LIPO:
-    default:
-      // Cannot meaningfully verify — accept anything.
-      if (outDescription && descriptionLen) outDescription[0] = '\0';
-      return CHEMISTRY_CHECK_OK;
-  }
-
-  if (outDescription && descriptionLen) {
-    snprintf(outDescription, descriptionLen,
-             "OK: V_reg=%.2f V_float=%.2f V_eq=%.2f matches %s/%dV",
-             vReg, vFloat, vEq,
-             batteryTypeLabel((BatteryType)expectedType), (int)nominalVoltage);
-  }
-  return CHEMISTRY_CHECK_OK;
-}
-
 #else // Platform not supported
 
 // Stub implementation for non-RS485 platforms
@@ -1002,7 +773,6 @@ uint16_t SolarManager::getLastModbusResponseMs() const { return 0; }
 bool SolarManager::wasLastReadImplausible() const { return false; }
 void SolarManager::resetModbusErrorStats() {}
 bool SolarManager::lastPollClean() const { return false; }
-void SolarManager::probeSetpoints() {}
 SolarManager::ExtraRead SolarManager::readExtra(uint16_t address, uint16_t *word) {
   (void)address; (void)word;
   return EXTRA_READ_MISSED;
@@ -1014,13 +784,5 @@ uint32_t SolarManager::getModbusErrCrc()          const { return 0; }
 uint32_t SolarManager::getModbusErrIllegalAddr()  const { return 0; }
 uint32_t SolarManager::getModbusErrIllegalFunc()  const { return 0; }
 uint32_t SolarManager::getModbusErrOther()        const { return 0; }
-SolarManager::ChemistryCheck SolarManager::verifyChemistry(uint8_t expectedType,
-                                                            uint8_t nominalVoltage,
-                                                            char* outDescription,
-                                                            size_t descriptionLen) const {
-  (void)expectedType; (void)nominalVoltage;
-  if (outDescription && descriptionLen) outDescription[0] = '\0';
-  return CHEMISTRY_CHECK_PENDING;
-}
 
 #endif // Platform check

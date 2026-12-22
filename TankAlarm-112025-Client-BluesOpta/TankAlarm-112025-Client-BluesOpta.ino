@@ -1203,7 +1203,6 @@ static char gPendingConfigAckMessage[48] = "Config applied and persisted";
 static unsigned long gPendingConfigAckRetryAt = 0;
 static unsigned long gPendingConfigAckRetryDelayMs = 5000UL;
 static bool gHardwareSummaryPrinted = false;
-static bool gChemistryChecked = false;
 
 // Network failure handling
 static unsigned long gLastSuccessfulNotecardComm = 0;
@@ -2627,26 +2626,6 @@ void loop() {
       // alarms: a note can hold the loop, and a client that runs from LOAD may have little time
       // left to say that it is about to go.
       noteChargerPoll();
-
-      // Chemistry verification: once setpoints are read, cross-check them
-      // against the user-selected battery type / pack voltage. This is a
-      // one-shot log so it doesn't spam the serial console.
-      if (!gChemistryChecked && gSolarManager.getData().setpointsValid) {
-        gChemistryChecked = true;
-        char chemMsg[160];
-        SolarManager::ChemistryCheck cc = gSolarManager.verifyChemistry(
-          (uint8_t)gConfig.batteryMonitor.batteryType,
-          gConfig.batteryMonitor.nominalVoltage,
-          chemMsg, sizeof(chemMsg));
-        Serial.print(F("Solar: chemistry check: "));
-        switch (cc) {
-          case SolarManager::CHEMISTRY_CHECK_OK:               Serial.print(F("OK — "));        break;
-          case SolarManager::CHEMISTRY_CHECK_MISMATCH:         Serial.print(F("MISMATCH — ")); break;
-          case SolarManager::CHEMISTRY_CHECK_VOLTAGE_MISMATCH: Serial.print(F("V_PACK MISMATCH — ")); break;
-          case SolarManager::CHEMISTRY_CHECK_PENDING:          Serial.print(F("pending — ")); break;
-        }
-        Serial.println(chemMsg);
-      }
 
       // A poll was attempted - check alerts using the refreshed communication state
       // (suppress alarm sending in CRITICAL to save power).
@@ -4740,11 +4719,13 @@ static bool lookUpDeviceUid() {
   return given;
 }
 
-// Whether gDeviceUID is a Notecard's UID, and not the device label, which stands in for it until the
-// Notecard has given it once (initializeNotecard()). The server takes no note under a label
-// (isValidClientUid()).
+// Whether gDeviceUID is a Notecard's UID, and not the device label, which stands in for it until a
+// Notecard has given one (initializeNotecard()). The config has it from then on, through a restart
+// too, and nothing else is ever written there. Not by how gDeviceUID begins: a label can begin with
+// "dev:" as well. The server takes no note under a label (isValidClientUid()), or files it as another
+// client's where it looks like a UID.
 static bool haveDeviceUid() {
-  return strncmp(gDeviceUID, "dev:", 4) == 0;
+  return gConfig.deviceUid[0] != '\0';
 }
 
 static bool checkNotecardHealth() {
@@ -5691,12 +5672,6 @@ static void applyConfigUpdate(const JsonDocument &doc) {
       Serial.print(nominalV);
       Serial.print(F(" enabled="));
       Serial.println(gConfig.batteryMonitor.enabled ? F("yes") : F("no"));
-      // Re-arm the chemistry cross-check so the next solar poll re-verifies
-      // against the new selection.
-      if (gSolarManager.isEnabled()) {
-        gChemistryChecked = false;
-        Serial.println(F("Solar: retrace chemistry verification on next poll"));
-      }
     }
   }
 
@@ -7320,7 +7295,6 @@ static void sendTelemetry(uint8_t idx, const char *reason, bool syncNow) {
       const SolarData &sd = gSolarManager.getData();
       doc["scOk"]     = sd.communicationOk ? 1 : 0;  // 5-poll smoothed (drives SMS escalation)
       doc["scLast"]   = sd.lastPollOk ? 1 : 0;       // R6: single-poll truth (no smoothing)
-      doc["scSpv"]    = sd.setpointsValid ? 1 : 0;   // R4: setpoint registers ever read OK
       doc["scOkEver"] = (sd.firstReadMillis > 0) ? 1 : 0;  // R2: link has succeeded since boot
       if (!sd.communicationOk) {
         // v2.0.45: when the link READS but the values are rejected by the plausibility clamp
@@ -8141,9 +8115,8 @@ static bool appendSolarDataToDaily(JsonDocument &doc) {
 // Called after every poll. After one that succeeded, a few more of the charger's registers are read
 // (SolarManager::lastPollClean()), LOAD's first, and what the watch owes the server is sent before
 // the others are read: any request can go without an answer for up to 4 seconds, and a client that
-// runs from LOAD may not have them. The setpoints, which are read once, come before the group whose
-// turn it is, so that a controller that does not answer at the groups' addresses gives them all the
-// same. The first request that gets no answer is the last one after its poll.
+// runs from LOAD may not have them. The first request that gets no answer is the last one after its
+// poll.
 static void noteChargerPoll() {
   const SolarData &data = gSolarManager.getData();
   gChargerReadMillis = data.lastReadMillis;
@@ -8157,11 +8130,7 @@ static void noteChargerPoll() {
   // Asked before the sending, which can take so long that the charger may be asked again.
   const bool readOn = gSolarManager.lastPollClean();
   const bool sent = sendOwedChargerAlarms();
-  if (!readOn) {
-    return;
-  }
-  gSolarManager.probeSetpoints();
-  if (gSolarManager.lastPollClean()) {
+  if (readOn) {
     gChargerWatch.addGroup(gChargerRounds.readGroup(gSolarManager));
     if (sent) {
       sendOwedChargerAlarms();
@@ -10012,9 +9981,9 @@ static void sendDailyReport() {
   const uint32_t reportEpoch = noteEpochMinute(currentEpoch());
   size_t monitorCursor = 0;
   uint8_t part = 0;
-  bool queuedAny = false;
-  bool firstPartSafe = false;    // the part with the solar block is with the Notecard, or buffered
-  bool lastPartSynced = false;   // the last part that went out asked the Notecard for a sync
+  bool queuedAny = false;        // a part is with the Notecard, or buffered
+  bool firstPartSafe = false;    // the one with the solar block is
+  bool lastPartSynced = false;   // the last one is, and asked the Notecard for a sync
   uint8_t leftOutForMemory = 0;  // monitors that were left out for lack of memory
 
   // Best available voltage for daily report:
@@ -10047,7 +10016,12 @@ static void sendDailyReport() {
     
     // Include solar charger data in the first part of the daily report
     if (part == 0) {
-      appendSolarDataToDaily(doc);
+      const uint32_t second = panelEpochAgo(0);
+      if (appendSolarDataToDaily(doc) && second > 0) {
+        // The server goes by it where one of the charger's alarms is of the same minute: they have
+        // their time to the second (sendChargerAlarm()), and `t` is cut to the minute.
+        doc["solar"]["at"] = second;
+      }
       // Fix 11: appendBatteryDataToDaily now sources from MPPT/Vin via
       // getEffectiveBatteryVoltage() and never touches the Notecard, so it is safe to run
       // on all platforms (the previous Fix 10 Opta compile guard is no longer needed).
@@ -10170,8 +10144,8 @@ static void sendDailyReport() {
     if (part == 0) {
       firstPartSafe = safe;
     }
-    queuedAny = true;
-    lastPartSynced = syncNow;
+    queuedAny = queuedAny || safe;
+    lastPartSynced = syncNow && safe;
     ++part;
   }
 
@@ -10185,11 +10159,11 @@ static void sendDailyReport() {
   }
   // The report's last part asks the Notecard for the sync that sends the report at once. A part
   // that expected more to follow did not ask, and when every monitor after it was then left
-  // out, it was the last all the same: the report would wait for the Notecard's next sync of
-  // its own, which can be 6 hours away on a solar client. So the sync is asked for here. (Not
-  // of a Notecard that takes no notes: the parts are then in the note buffer, and go to the
-  // Notecard later without that sync.)
-  if (!lastPartSynced && gNotecardAvailable) {
+  // out, or the last part was lost, it was the last all the same: the report would wait for the
+  // Notecard's next sync of its own, which can be 6 hours away on a solar client. So the sync is
+  // asked for here. (Not of a Notecard that takes no notes: the parts are then in the note
+  // buffer, and go to the Notecard later without that sync.)
+  if (queuedAny && !lastPartSynced && gNotecardAvailable) {
     // As before each note above: a request to the Notecard can hold the loop for up to 29
     // seconds (the Notecard library's time limit for a request) while the modem is busy. So the
     // watchdog is kicked after the request too, answered or not. Where no I2C alarm follows
