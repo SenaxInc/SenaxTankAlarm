@@ -82,7 +82,7 @@ The page refreshes itself every 60 seconds, and every 10 seconds while an update
 
 ## Site Page
 
-**Manage** beside a site opens it. For each client you see the firmware version, the UID, the supply voltage and every sensor with its last reading. Solar clients also have badges for the panel; hold the mouse over one, or press it, for details. What they mean is in the server README under [Solar panel and battery checks](../../TankAlarm-112025-Server-BluesOpta/README.md#solar-panel-and-battery-checks).
+**Manage** beside a site opens it. For each client you see the firmware version, the UID, the supply voltage and every sensor with its last reading. Solar clients also have badges for the panel and, after v2.3.1, for the charger; press one for its details. What they mean is in the server README under [Solar panel and battery checks](../../TankAlarm-112025-Server-BluesOpta/README.md#solar-panel-and-battery-checks) and [The solar charger](../../TankAlarm-112025-Server-BluesOpta/README.md#the-solar-charger).
 
 - **+ Add Client** opens the configuration page for a client of this site. You need its UID.
 - **Edit Config** opens the client's configuration.

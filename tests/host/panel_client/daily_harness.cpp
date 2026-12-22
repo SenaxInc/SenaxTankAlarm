@@ -44,6 +44,7 @@
 #define private public
 #include <TankAlarm_Solar.h>
 #undef private
+#include <TankAlarm_ChargerWatch.h>
 #include <TankAlarm_Battery.h>
 
 static unsigned long gChecks = 0;
@@ -227,12 +228,11 @@ static bool isSensorVoltageGateOpen() { return gVoltageGateOpen; }
 
 // The solar reader's diagnostics, as stand-ins that the tests set.
 static uint32_t sErrCount = 0, sErrTo = 0, sErrCrc = 0, sErrIda = 0, sErrIfu = 0, sErrOth = 0;
-// ... with the last error's text, address, time and plausibility, and the texts of the charger's
-// faults and alarms (testLargestFirstPartFits() sets them, and start() puts them back).
+// ... with the last error's text, address, time and plausibility (testLargestFirstPartFits() sets
+// them, and start() puts them back).
 static const char *sErrText = "Timeout";
 static uint16_t sErrAddress = 0, sErrMs = 0;
 static bool sErrImplausible = false;
-static const char *sFaultText = "fault", *sAlarmText = "alarm";
 static int gModbusResets = 0;
 SolarManager::SolarManager() : _initialized(false), _lastPollMillis(0), _noChargeConsecutivePolls(0), _cachedHoldingFC(0) {
   memset(&_config, 0, sizeof(_config));
@@ -248,8 +248,6 @@ uint32_t SolarManager::getModbusErrCrc() const { return sErrCrc; }
 uint32_t SolarManager::getModbusErrIllegalAddr() const { return sErrIda; }
 uint32_t SolarManager::getModbusErrIllegalFunc() const { return sErrIfu; }
 uint32_t SolarManager::getModbusErrOther() const { return sErrOth; }
-const char *SolarManager::getFaultDescription() const { return sFaultText; }
-const char *SolarManager::getAlarmDescription() const { return sAlarmText; }
 // As the reader's own (TankAlarm_Solar.cpp), which also empties the last error's text: it is not
 // given without a count here.
 void SolarManager::resetModbusErrorStats() {
@@ -384,6 +382,7 @@ static float gLoadAmps = NAN;
 // which is in the daily report or not.
 static void start(uint8_t monitors, bool dailyOn) {
   gLoadAmps = NAN;
+  gChargerWatch = charger::Watch();
   gPanelWatch = panelday::Watch();
   gPanelDaySavedMillis = 0;
   gPanelDayReady = false;
@@ -423,8 +422,6 @@ static void start(uint8_t monitors, bool dailyOn) {
   sErrText = "Timeout";
   sErrAddress = sErrMs = 0;
   sErrImplausible = false;
-  sFaultText = "fault";
-  sAlarmText = "alarm";
   gPowerState = POWER_STATE_NORMAL;
   gEffectiveBatteryVoltage = 0.0f;
   gEffectiveVoltageSource = nullptr;
@@ -2684,11 +2681,33 @@ static void testLargestEntryFits() {
 // monitors that do not fit beside its block go to the parts after it. So the part must fit both,
 // with every text at its full length (in quotes, written as two characters each, where the text
 // can hold any character), the numbers written long, all eight monitors with both alarms latched,
-// the charger's faults and alarms all on, and the panel's day (its use too) and profile at their
-// longest. Both
-// blocks that a charger can have are tried, the one of a link that answers and the one of a link
-// that is down, with the numbers of testLargestEntryFits() and the Vin divider's reading among
-// them.
+// the charger's other registers with all that they can say (fullChargerDay()), and the panel's day
+// (its use too) and profile at their longest. Both blocks that a charger can have are tried, the one
+// of a link that answers and the one of a link that is down, with the numbers of
+// testLargestEntryFits() and the Vin divider's reading among them.
+static const char *const kFullCharger =
+    "\"chg\":{\"ls\":3,\"cut\":2,\"lvd\":31.86,\"flt\":[511,127,262143],\"ai\":10000000,\"ao\":10000000,"
+    "\"pm\":989.5,\"vmp\":89.8,\"voc\":89.8,\"ta\":[-40,120],\"th\":120,\"tb\":[-40,120]}";
+static const char *const kFullChargerDay =
+    "\"chg\":{\"flt\":[511,127,262143],\"pm\":989.5,\"vmp\":89.8,\"voc\":89.8,\"ta\":[-40,120],\"th\":120,"
+    "\"tb\":[-40,120]}";
+static void fullChargerDay() {
+  charger::Reads r;
+  memset(&r, 0, sizeof(r));
+  r.hasState = r.hasCutoff = r.hasLive = r.hasDay = r.hasSweep = r.hasTemps = r.hasCharge = r.hasLoad = true;
+  r.state = LOAD_STATE_LVD;
+  r.cutoff = 10800;
+  r.live = r.day = charger::words(SS_ARRAY_FAULT_KNOWN, SS_LOAD_FAULT_KNOWN, SS_ALARM_BITS);
+  r.chargeTenths = r.loadTenths = charger::TOTAL_TENTHS_MAX;
+  r.vmp = r.voc = 30440;
+  r.pmax = 1;
+  r.heatsink = r.ambient = r.remote = (uint8_t)-40;
+  gChargerWatch.add(30.0f, 1.0f, r, 60000);
+  // Another sweep, so that it counts as one of this day, and the other end of the temperatures.
+  r.pmax = 65535;
+  r.heatsink = r.ambient = r.remote = 120;
+  gChargerWatch.add(30.0f, 1.0f, r, 120000);
+}
 static void testLargestFirstPartFits() {
   printf("== the longest first part of a daily report, with the panel's profile\n");
   char uidBefore[sizeof(gDeviceUID)];
@@ -2702,8 +2721,7 @@ static void testLargestFirstPartFits() {
   // The divider's reading goes into the report as it is read, without roundTo(), and is taken from
   // 0.5 V up (getEffectiveBatteryVoltage()).
   static const float kVin[] = {1234567.9f, 0.5123457f, 3.0e38f, 1.234568e30f, 16777215.0f};
-  size_t largest = 0;
-  std::string largestText;
+  std::string longest[2];  // of a link that is down, and of one that answers
   unsigned tried = 0;
   for (int up = 0; up <= 1; ++up) {
     for (const float value : kLong) {
@@ -2736,13 +2754,11 @@ static void testLargestFirstPartFits() {
         sErrText = errorText;
         sErrAddress = sErrMs = 0xFFFF;
         sErrImplausible = true;
-        sFaultText = SOLAR_ALL_FAULTS;
-        sAlarmText = SOLAR_ALL_ALARMS;
+        fullChargerDay();
         SolarData &d = gSolarManager._data;
         d.communicationOk = up != 0;
         d.batteryVoltage = d.arrayVoltage = d.chargeCurrent = value;
         d.batteryVoltageMinDaily = d.batteryVoltageMaxDaily = fabsf(value);
-        d.hasFault = d.hasAlarm = true;
         d.consecutiveErrors = 255;
         d.firstReadMillis = 1;
         // The panel's day and profile at their longest (the header's testSizes() and
@@ -2777,38 +2793,121 @@ static void testLargestFirstPartFits() {
                         std::string(47, '4') + "\"}},") != std::string::npos);
         CHECK(json.find("\"p\":0,\"m\":false,") != std::string::npos);
         CHECK(json.find("\"sensors\":[],\"_sv\"") != std::string::npos);
-        if (json.size() > largest) {
-          largest = json.size();
-          largestText = json;
+        if (json.size() > longest[up].size()) {
+          longest[up] = json;
         }
       }
     }
   }
   memcpy(gDeviceUID, uidBefore, sizeof(gDeviceUID));
-  const std::string line = std::string(DAILY_FILE) + "\t1\t" + largestText + "\n";
-  printf("  %u first parts tried; the longest has %u characters (%u without the profile), and its line in\n"
-         "  the note buffer %u:\n     %s\n",
-         tried, (unsigned)largest, (unsigned)withoutProfile(largestText).size(), (unsigned)line.size(),
-         largestText.c_str());
   CHECK_NUM(tried, 2 * 5 * 5);
-  // It is the block of a link that answers, with the faults' and the alarms' texts. Every text is
-  // there at its full length: 47 quotes of the device's id, 31 of the site's name and 7 of the
-  // radio's technology, two characters each.
-  CHECK(largestText.find(std::string("\"faults\":\"") + SOLAR_ALL_FAULTS + "\",\"alarms\":\"" + SOLAR_ALL_ALARMS +
-                         "\",\"panel\":{") != std::string::npos);
-  CHECK_NUM(countText(largestText, "\\\""), 47 + 31 + 7);
-  CHECK_NUM(countText(largestText, "{\"k\":"), MAX_MONITORS);
-  // The profile at its longest, after a comma: 84 characters (testProfileSizes()).
-  CHECK_NUM(largestText.size() - withoutProfile(largestText).size(), 1 + 84);
-  // The use adds 15 characters to the 1433 that the longest part had without it (",\"use\":" and
-  // 479999.9), beside the firmware's version in "fv" (6 characters in 2.2.16, which made it 1454).
-  CHECK_NUM(largest, 1448 + strlen(FIRMWARE_VERSION));
-  CHECK_NUM(line.size(), 1460 + strlen(FIRMWARE_VERSION));
+  for (int up = 0; up <= 1; ++up) {
+    const std::string &text = longest[up];
+    printf("  %s: the longest has %u characters (%u without the profile):\n     %s\n",
+           up ? "a link that answers" : "a link that is down", (unsigned)text.size(),
+           (unsigned)withoutProfile(text).size(), text.c_str());
+    // With the charger's other registers: all of them, or without a link the day's alone. Every text
+    // is there at its full length: 47 quotes of the device's id, 31 of the site's name, 7 of the
+    // radio's technology and, without a link, the last error's, two characters each.
+    CHECK(text.find(std::string(up ? kFullCharger : kFullChargerDay) + ",\"panel\":{") != std::string::npos);
+    CHECK_NUM(countText(text, "\\\""), 47 + 31 + 7 + (up ? 0 : SOLAR_ERROR_TEXT_ROOM - 1));
+    CHECK_NUM(countText(text, "{\"k\":"), MAX_MONITORS);
+    // The profile at its longest, after a comma: 84 characters (testProfileSizes()).
+    CHECK_NUM(text.size() - withoutProfile(text).size(), 1 + 84);
+    // Beside the firmware's version in "fv". (With the texts of the charger's faults and alarms,
+    // which no client up to 2.3.1 could send, a link that answers had 1448.)
+    CHECK_NUM(text.size(), (up ? 1370 : 1373) + strlen(FIRMWARE_VERSION));
+  }
+  const std::string &largestText = longest[0].size() > longest[1].size() ? longest[0] : longest[1];
+  const size_t largest = largestText.size();
+  const std::string line = std::string(DAILY_FILE) + "\t1\t" + largestText + "\n";
+  printf("  the longer one's line in the note buffer has %u characters\n", (unsigned)line.size());
+  CHECK_NUM(line.size(), largest + 12);
   // publishNote() takes memory from the heap for a note of PUBLISH_NOTE_BUFFER characters or more.
   CHECK(largest < PUBLISH_NOTE_BUFFER);
   // fgets() reads at most NOTE_REPLAY_LINE_MAX - 1 characters of a line, and a line that does not
   // end in them is skipped.
   CHECK(line.size() <= NOTE_REPLAY_LINE_MAX - 1);
+}
+
+// The charger's other registers in the report (solar.chg, TankAlarm_ChargerWatch.h): what the watch
+// has when the report is made. The day's part of it, the faults, the best sweep and the
+// temperatures, begins anew with a report that was sent, and with no other; of a link that is down
+// that part alone is told.
+static std::string chargerIn(const std::string &json) {
+  const size_t at = json.find("\"chg\":{");
+  return at == std::string::npos ? "" : json.substr(at, json.find('}', at) + 1 - at);
+}
+static void testChargerInTheReport() {
+  printf("== the charger's faults, cut-off, amp hours, sweep and temperatures in the report\n");
+  wipeFlash();
+  start(1, true);
+  // Nothing read: the report is what it was without them.
+  poll(kMin, kSunB, kSunP, kSunA);
+  sendDailyReport();
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK(gNotes.size() == 1 && gNotes[0].json.find("\"chg\"") == std::string::npos);
+
+  charger::Reads r;
+  memset(&r, 0, sizeof(r));
+  r.hasState = r.hasCutoff = r.hasLive = r.hasDay = r.hasSweep = r.hasTemps = r.hasCharge = r.hasLoad = true;
+  r.state = LOAD_STATE_ON;
+  r.cutoff = 3768;  // 11.5 V in the specification's scale, 11.12 V in the one the client goes by
+  r.chargeTenths = 41230;
+  r.loadTenths = 9120;
+  r.vmp = 5931;
+  r.pmax = 3643;
+  r.voc = 7254;
+  r.heatsink = 31;
+  r.ambient = 4;
+  r.remote = SS_REMOTE_TEMP_NONE;
+  gChargerWatch.add(kSunB, 0.07f, r, (uint32_t)(2 * kMin));
+  r.pmax = 3650;
+  r.ambient = 19;
+  r.live.load = SS_LOAD_FAULT_OVERCURRENT;
+  gChargerWatch.add(kSunB, 0.07f, r, (uint32_t)(3 * kMin));
+  r.live.load = 0;
+  gChargerWatch.add(kSunB, 0.07f, r, (uint32_t)(4 * kMin));
+  const std::string lasting = "\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[0,2,0],\"ai\":41230,\"ao\":9120,\"pm\":55.1,"
+                              "\"vmp\":17.5,\"voc\":21.4,\"ta\":[4,19],\"th\":31}";
+
+  // A report that cannot be made for lack of memory keeps the day, whole.
+  gNotes.clear();
+  heapLeft(0);
+  sendDailyReport();
+  heapLeft(-1);
+  CHECK(gDailyReportGivenUp);
+  CHECK_NUM(gNotes.size(), 0);
+
+  sendDailyReport();
+  CHECK_NUM(gNotes.size(), 1);
+  if (gNotes.size() == 1) {
+    CHECK_TEXT(chargerIn(gNotes[0].json), lasting);
+    // In the solar block, after the battery's figures.
+    CHECK(gNotes[0].json.find("\"bvMax\":13.2," + lasting + "},\"sig\":{") != std::string::npos);
+  }
+
+  // The report ended the day: the next has what is known of now alone. The faults were not read
+  // since, and so it says nothing of them.
+  gNotes.clear();
+  sendDailyReport();
+  CHECK_TEXT(gNotes.size() == 1 ? chargerIn(gNotes[0].json) : "",
+             "\"chg\":{\"ls\":1,\"lvd\":11.12,\"ai\":41230,\"ao\":9120}");
+
+  // The link goes down in the day: what the day brought before that is told, and nothing of now.
+  r.live.load = SS_LOAD_FAULT_OVERCURRENT;
+  r.pmax = 3660;
+  gChargerWatch.add(kSunB, 0.07f, r, (uint32_t)(5 * kMin));
+  gSolarManager._data.communicationOk = false;
+  gNotes.clear();
+  sendDailyReport();
+  CHECK_TEXT(gNotes.size() == 1 ? chargerIn(gNotes[0].json) : "",
+             "\"chg\":{\"flt\":[0,2,0],\"pm\":55.3,\"vmp\":17.5,\"voc\":21.4,\"ta\":[19,19],\"th\":31}");
+  CHECK(gNotes.size() == 1 && gNotes[0].json.find("\"commOk\":0") != std::string::npos);
+  // ... and a day on which it never came up has none.
+  gNotes.clear();
+  sendDailyReport();
+  CHECK(gNotes.size() == 1 && gNotes[0].json.find("\"chg\"") == std::string::npos);
 }
 
 // One minute of loop(): a poll, and the pass that looks whether a report is due (duePass(), which
@@ -3740,6 +3839,7 @@ int main() {
   testEntryWithoutASlot();
   testLargestEntryFits();
   testLargestFirstPartFits();
+  testChargerInTheReport();
   testReportTriedAgain();
   testReportGivenUpForTheDay();
   testChargerOnlyIsConfigured();

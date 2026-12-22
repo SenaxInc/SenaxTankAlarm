@@ -25,7 +25,7 @@ The unit at the site: an Arduino Opta with a Blues Notecard. It reads up to eigh
 | **Samples** | Every 30 minutes, or as set (1 minute to about 18 hours) |
 | **Alarms** | A high and a low limit for each sensor, after three readings in a row; also a failed or stuck sensor |
 | **Sends** | Each alarm at once, a daily report, a reading when somebody asks for one or when the level moved by a set amount. It does not send every sample. |
-| **On solar** | Reads a SunSaver MPPT charger over RS-485, watches the panel, and saves power when the battery runs low |
+| **On solar** | Reads a SunSaver MPPT charger over RS-485, watches the panel, passes on the charger's own faults, warns before the charger switches its LOAD output off, and saves power when the battery runs low |
 | **Updates** | Over the air through Notehub, with a return to the old firmware if the new one does not start |
 | **Keeps going** | A watchdog restarts it after 30 seconds without a sign of life. The Notecard library kicks it before and after each request, so a late answer of the Notecard does not restart the Client. Notes that the Notecard does not take are kept in flash. |
 
@@ -48,8 +48,8 @@ On the configuration page, choose **Voltage Monitor**: *RS485 (SunSaver Modbus)*
 | `batteryLowV` | 11.8 | Alert `battery_low`, without a text |
 | `batteryCriticalV` | 11.5 | Alert `battery_critical`, with a text and an email |
 | `batteryHighV` | 14.8 | Alert `battery_high`, without a text |
-| `alertOnLow` | true | Texts and emails for a critical battery and for a panel without sun |
-| `alertOnFault` | true | No effect: see below |
+| `alertOnLow` | true | Texts and emails for a critical battery, for a LOAD output that is about to go off, is off or is on again, and for a panel without sun |
+| `alertOnFault` | true | Texts and emails for the charger's own faults. No effect up to v2.3.1 |
 | `alertOnCommFail` | false | Alert when the charger does not answer five times in a row |
 | `includeInDaily` | true | The charger's figures in the daily report |
 
@@ -62,13 +62,56 @@ The three voltages are for a 12V battery and are not converted for a 24V one: en
 | `battery_critical`, `battery_low`, `battery_high` | The battery is outside the limits above |
 | `no_charge` | Three readings in a row with daylight on the panel (3V above the battery), a battery that is not full, and under 0.1A going in |
 | `comm_fail` | The charger does not answer |
-| `panel_dark`, `panel_ok` | The panel has had no steady sun for 26 hours, and its end (next section) |
+| `panel_dark`, `panel_ok` | The panel has had no steady sun for 26 hours, and its end ([Solar Panel Watch](#solar-panel-watch)) |
+| `load_cut_near`, `load_cut`, `load_cut_clear`, `load_on` | LOAD is about to go off at a low battery, went off, or that is over ([below](#the-chargers-own-alarms-and-figures)) |
+| `charger_fault` | The charger reports a fault of its own (below) |
 
-An alert is sent again after an hour at the earliest while it lasts.
+While one of the first three rows lasts, its alert is sent again after an hour at the earliest.
 
-<a id="known-gaps-in-fault-detection"></a>**Not reported:** the charger's own faults and alarms (a wrong DIP switch, the temperature sensor, the battery sense wires, overheating), its charge state and its temperatures. The firmware skips these registers, because the values read on the bench made no sense. The likely reason: the register numbers in `TankAlarm_Solar.h` for them do not match Morningstar's Modbus document (version 11). See [TankAlarm_Solar.cpp](../TankAlarm-112025-Common/src/TankAlarm_Solar.cpp) and [the review of June 25, 2026](../CODE%20REVIEW/CODE_REVIEW_06252026_RS485_SUNSAVER_COMMUNICATION.md). To look at the registers yourself, use [OptaView](../OptaView/README.md).
+**Not reported:** the charger's charge state (bulk, absorption, float).
 
 **Other chargers** (a SunKeeper-6 or any other without RS-485): choose *Solar (Passive Charger)* or *Solar + Non-Monitored MPPT* as the **Power Source**, and no Voltage Monitor. The Client then runs its solar schedule, but knows neither battery nor panel voltage, sends no alert for them and does not save power on a low battery.
+
+### The Charger's Own Alarms and Figures
+
+After a poll that the SunSaver answered without a miss, the Client reads a few more of its registers: each time the state of the LOAD output and the voltage at which LOAD is switched off (`V_lvd`, whatever the DIP switches or the stored settings make it), and in turn one of six groups: the faults and alarms that are on, those of the controller's day, the last sweep of the panel, the temperatures, and the two counters of amp hours. With the default poll interval each group is read every six minutes. None of these reads can fail a poll: the Client stops at the first request that gets no answer and goes on after a later poll, and it passes over what a controller refuses. The Client only reads. It writes nothing to the controller.
+
+Up to v2.3.1 the firmware skipped these registers, because the values read on the bench made no sense: the register numbers in `TankAlarm_Solar.h` had been guessed. They are now those of Morningstar's *SunSaver MPPT MODBUS Specification*, version 11, as in [OptaView](../OptaView/README.md)'s profile of the controller, and `tests/host/charger_watch` holds the two against each other.
+
+**Its alarms.** Each is sent once:
+
+| Alert | When | Text and email with |
+|---|---|---|
+| `load_cut_near` | LOAD is still on, and the battery is within 0.2V of the voltage at which it is switched off, at two polls in a row; or the controller itself says that LOAD goes off soon | `alertOnLow` |
+| `load_cut` | The controller switched LOAD off at the low battery | `alertOnLow` |
+| `load_cut_clear` | After `load_cut_near`, LOAD never went off, and the battery has been 0.5V or more above that voltage for 30 minutes | `alertOnLow` |
+| `load_on` | LOAD is on again after `load_cut` | `alertOnLow` |
+| `charger_fault` | The controller shows a fault or an alarm that was not on before | `alertOnFault` |
+
+```
+North Tank Farm: battery 11.7V; at 11.5V the solar charger switches its LOAD output off, and this TankAlarm with it if LOAD feeds it.
+North Tank Farm: the solar charger reports: overload on LOAD (battery 12.7V).
+```
+
+- **The first four** are sent only where something runs from LOAD: the Client has read 0.05A or more there at one poll since its start. A TankAlarm that runs from LOAD goes off with it, so `load_cut_near` can be the last that is heard of it. `load_cut` then goes out only where the TankAlarm has power from elsewhere, and a Client that was off itself does not send `load_on`. The two distances are for a 12V battery, and twice that for 24V. A lead-acid battery that nothing charges falls by about 0.1V a day down there, so the warning comes about two days ahead. Where the voltage is over 12.4V (24.8V), as one set for a lithium battery is, they are half as much, because such a battery's voltage hardly moves until it is nearly empty: the warning can then come very late, or not at all.
+- **`charger_fault`** tells of a short circuit or an overload on LOAD, a charger that overheated, a battery or panel voltage or a charge current that is too high, a transistor that is shorted or open, wrong wiring, a software fault, and a temperature sensor that failed or was lost (the charger's own, or the battery's remote one). The controller keeps each of them until its day ends, after dark, so one that lasted only a moment is told as well. It is told again when it comes back after that. After a short circuit or an overload the controller tries LOAD twice more and then leaves it off until it has been without power (its manual).
+- **In the daily report only:** the charger was hot, a stored setting was changed and awaits a restart of the controller, it is not calibrated, or its current reading is off. No remote temperature sensor, and a charge current at the controller's limit, are no trouble and are not told.
+
+**In the daily report** `solar.chg` has what was read since the report before. A part that was not read is left out:
+
+| Key | Meaning |
+|---|---|
+| `ls` | LOAD's state now: 0 the controller is starting, 1 on, 2 on and about to go off, 3 off at the low battery, 4 off after a fault, 5 off by a command |
+| `cut` | 1 while the battery is near the voltage at which LOAD is switched off, 2 while LOAD is off at it |
+| `lvd` | That voltage |
+| `flt` | The controller's three words of faults and alarms, `[array_fault, load_fault, alarm]`: every bit that was on in the day; `[0,0,0]` for none |
+| `ai`, `ao` | The controller's counters of what went into the battery and out of LOAD, in 0.1Ah. They run on through a restart of the Client, and the Server takes the day's amount from two reports |
+| `pm`, `vmp`, `voc` | The best sweep of the panel in the day: the most power it could give (W), the voltage of that power, and its voltage without load. The controller makes these sweeps by itself, to find the panel's best power. A day in which it made none has none of the three |
+| `ta` | The lowest and highest temperature inside the controller, °C |
+| `th` | The highest temperature of its heatsink, °C |
+| `tb` | The lowest and highest temperature at the battery, °C, where a remote sensor is connected |
+
+**Not confirmed on a controller yet.** Of all these registers only `0x0008` to `0x000C` were read on the bench so far; the rest go by the document. A word of faults that has a bit without a meaning in it is not taken. Two things are for the bench to show: whether the controller still sweeps the panel while the battery is full, when the charge current alone tells little of the panel; and in which of the two alarm words the bits 16 and up stand, until which the alarm of the controller's 12V supply (bit 16) is left out. Every voltage here is on the scale of the Client's other readings of the controller (96.667V full scale), where the document gives 100V for these registers. The warning does not depend on it, as it compares two voltages of one scale.
 
 ## Solar Panel Watch
 

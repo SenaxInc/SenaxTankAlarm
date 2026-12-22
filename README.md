@@ -64,7 +64,7 @@ The system consists of three components:
 - **Persistent Storage** - LittleFS on the Opta's QSPI flash (no SD card required)
 - **Watchdog Protection** - Automatic recovery from system hangs
 - **Low Power Design** - Power states for battery/solar sites: as the battery drops, the client samples less often and its Notecard checks in less often
-- **Solar Watch** - Reads a SunSaver MPPT charger over RS-485 and reports the battery, the panel and a panel that stops giving power
+- **Solar Watch** - Reads a SunSaver MPPT charger over RS-485 and reports the battery, the panel and a panel that stops giving power; after v2.3.1 also the charger's own faults, and a warning before it switches the site off at a low battery
 - **Over-the-Air Updates** - Firmware images through Notehub, checked for damage and rolled back when they do not start (MCUboot)
 
 ### Server (Central Hub)

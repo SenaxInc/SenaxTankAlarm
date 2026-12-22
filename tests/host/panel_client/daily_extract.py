@@ -88,8 +88,9 @@ for g in ['static SolarManager gSolarManager;', 'static BatteryData gBatteryData
 types.append(enum('ClFaultReason'))
 types.append(function('clFaultReasonString'))
 types.append(line('uint8_t  gLastClFaultReason = '))
-# The watch's globals.
+# The panel's watch's globals, and the charger's.
 types.append(between('#ifndef PANEL_DAY_FILE\n', 'static uint8_t gDailyReportTries = '))
+types.append(line('static charger::Watch gChargerWatch;'))
 
 code = []
 protos = ('static void timeSolarPoll();\nstatic void notePanelStartRead();\nstatic void dropPanelStartRead();\n'
@@ -143,23 +144,7 @@ assert flush.count("\n      if (len == sizeof(lineBuffer) - 1 && lineBuffer[len 
 put = function('bufferNoteForRetry')
 assert put.count('\n    fprintf(file, "%s\\t%c\\t%s\\n", fileName, syncNow ? \'1\' : \'0\', payload);\n') == 1
 
-# The longest texts of the charger's faults and of its alarms: all the words that
-# getFaultDescription() and getAlarmDescription() put together, in their order and with a space
-# between, as with every bit set. None of their characters is written as more than one.
-def words(name, buffer):
-    head = 'const char* SolarManager::' + name + '() const {\n'
-    assert solar.count(head) == 1, name
-    i = solar.index(head)
-    body = solar[i:body_end(solar, i)]
-    found = re.findall(r'strlcat\(' + buffer + r', "([A-Za-z-]+) ", sizeof\(' + buffer + r'\)\);', body)
-    assert found and len(found) == body.count('strlcat('), name
-    whole = ' '.join(found)
-    room = re.findall(r'\nstatic char ' + buffer + r'\[(\d+)\];\n', solar)
-    assert len(room) == 1 and len(whole) < int(room[0]), (name, len(whole))
-    return whole
-types.append('#define SOLAR_ALL_FAULTS "' + words('getFaultDescription', '_faultDescBuffer') + '"\n')
-types.append('#define SOLAR_ALL_ALARMS "' + words('getAlarmDescription', '_alarmDescBuffer') + '"\n')
-# ... and the room of the reader's last Modbus error, which it copies from the library's text.
+# The room of the reader's last Modbus error, which it copies from the library's text.
 room = re.findall(r'\nstatic char\s+sSolarLastModbusError\[(\d+)\] = \{0\};\n', solar)
 assert len(room) == 1, "the reader's last error"
 types.append('#define SOLAR_ERROR_TEXT_ROOM ' + room[0] + '\n')
@@ -225,19 +210,19 @@ i = solar.index(head)
 code.append(solar[i:body_end(solar, i)] + '\n')
 
 # The solar reader's lowest and highest battery voltage of the day, as a read that succeeded keeps
-# them (SolarManager::readRegisters(), its production branch): the harness's poll() runs it.
+# them (SolarManager::readRegisters()): the harness's poll() runs it.
 first = '  if (success) {\n    if (!nextData.dailyStatsSeeded) {\n'
 assert solar.count(first) == 1, 'the reader\'s daily range'
 i = solar.index(first)
-block = solar[i:solar.index('\n#endif\n', i) + 1]
+block = solar[i:solar.index('\n\n  // Track no-charge alert ', i) + 1]
 assert not any(l.startswith('#') for l in block.split('\n')), 'a directive in the reader\'s daily range'
 head = 'bool SolarManager::readRegisters() {\n'
 assert solar.count(head) == 1
 rr = solar.index(head)
 # In readRegisters(), on its copy of the data, before the copy is taken up for a poll that
-# succeeded, and in the branch without SOLAR_ENABLE_UNVERIFIED_REGISTERS.
+# succeeded, and under no #if of the function's.
 assert solar.index('  SolarData nextData = _data;\n', rr) < i < solar.index('  if (success) {\n    _data = nextData;\n', rr)
-assert solar.rindex('#else\n', rr, i) > solar.rindex('#ifdef SOLAR_ENABLE_UNVERIFIED_REGISTERS\n', rr, i)
+assert len(re.findall(r'\n\s*#if', solar[rr:i])) == len(re.findall(r'\n\s*#endif', solar[rr:i])), 'an #if around the reader\'s daily range'
 code.append('static void readerKeepsDailyRange(SolarData &nextData) {\n  const bool success = true;\n' + block + '}\n')
 # ... the one place that seeds it, and resetDailyStats(), which starts it over: nothing else sets it.
 assert solar.count('dailyStatsSeeded') == 3, solar.count('dailyStatsSeeded')

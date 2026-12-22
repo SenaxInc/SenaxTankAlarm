@@ -75,6 +75,9 @@
 // The solar panel's watch: the day's panel figures and the time without sun (host-tested in
 // tests/host/panel_day). It needs ArduinoJson, so the Common header does not include it.
 #include <TankAlarm_PanelDay.h>
+// The solar charger's own faults, the cut-off of its LOAD output and its counters (host-tested in
+// tests/host/charger_watch). It needs ArduinoJson too.
+#include <TankAlarm_ChargerWatch.h>
 
 // POSIX-compliant standard library headers
 #include <stdio.h>
@@ -949,6 +952,13 @@ static unsigned long gLastSolarAlarmMillis = 0;
 static SolarAlertType gLastSolarAlert = SOLAR_ALERT_NONE;
 #define SOLAR_ALARM_MIN_INTERVAL_MS 3600000UL  // Min 1 hour between same solar alarm
 
+// What the charger knows beside the four values of a poll (TankAlarm_ChargerWatch.h): which of its
+// registers are read next, and what they say of LOAD's cut-off, its faults, the amp hours, the
+// panel's sweep and its temperatures. In RAM only: the charger itself keeps the day's faults and
+// the totals through a restart of the client.
+static charger::Rounds gChargerRounds;
+static charger::Watch gChargerWatch;
+
 // Battery voltage monitoring via Notecard (when wired directly to battery)
 static BatteryData gBatteryData;
 static unsigned long gLastBatteryPollMillis = 0;
@@ -1782,6 +1792,8 @@ static bool savePanelDay();
 static void logSolarHardwareTestHeartbeat(unsigned long now);
 static void logSolarPollSnapshot(unsigned long now, SolarAlertType alertType);
 static bool appendSolarDataToDaily(JsonDocument &doc);
+static void noteChargerPoll();
+static bool sendChargerAlarm(charger::Event event);
 static void recoverI2CBus();
 static void logI2CRecoveryEvent(I2CRecoveryTrigger trigger);
 // Battery voltage monitoring (sourced from SunSaver MPPT or Vin divider via
@@ -2628,6 +2640,10 @@ void loop() {
         gLastSolarAlert = SOLAR_ALERT_NONE;  // Clear last alert state
       }
 
+      // The charger's other registers, a few after each poll, and the alarms that come of them:
+      // LOAD about to be switched off, and the charger's own faults.
+      noteChargerPoll();
+
       // The panel's watch times every try at a poll, takes every poll that succeeded, and
       // sends its own alarm.
       notePanelPoll();
@@ -3276,7 +3292,7 @@ static void createDefaultConfig(ClientConfig &cfg) {
   cfg.solarCharger.batteryCriticalVoltage = BATTERY_VOLTAGE_CRITICAL; // Default: 11.5V
   cfg.solarCharger.batteryHighVoltage = BATTERY_VOLTAGE_HIGH; // Default: 14.8V
   cfg.solarCharger.alertOnLowBattery = true;                 // Send alerts for low battery
-  cfg.solarCharger.alertOnFault = false;                     // Disabled until SunSaver fault register addresses are bench-verified (2026-04-22)
+  cfg.solarCharger.alertOnFault = true;                      // Send alerts for the charger's own faults
   cfg.solarCharger.alertOnCommFailure = false;               // Don't alert on comm failures (too noisy)
   cfg.solarCharger.includeInDailyReport = true;              // Include in daily report
   
@@ -3851,7 +3867,9 @@ static bool loadConfigFromFlash(ClientConfig &cfg, bool *unread) {
     cfg.solarCharger.batteryCriticalVoltage = solarCfg["batteryCriticalV"].is<float>() ? solarCfg["batteryCriticalV"].as<float>() : BATTERY_VOLTAGE_CRITICAL;
     cfg.solarCharger.batteryHighVoltage = solarCfg["batteryHighV"].is<float>() ? solarCfg["batteryHighV"].as<float>() : BATTERY_VOLTAGE_HIGH;
     cfg.solarCharger.alertOnLowBattery = solarCfg["alertOnLow"].is<bool>() ? solarCfg["alertOnLow"].as<bool>() : true;
-    cfg.solarCharger.alertOnFault = solarCfg["alertOnFault"].is<bool>() ? solarCfg["alertOnFault"].as<bool>() : false;
+    // Not "alertOnFault", as a config update calls it: under that name every client's file has the
+    // false that was the default up to 2.3.1, from when the faults' registers were not known.
+    cfg.solarCharger.alertOnFault = solarCfg["alertOnChargerFault"].is<bool>() ? solarCfg["alertOnChargerFault"].as<bool>() : true;
     cfg.solarCharger.alertOnCommFailure = solarCfg["alertOnCommFail"].is<bool>() ? solarCfg["alertOnCommFail"].as<bool>() : false;
     cfg.solarCharger.includeInDailyReport = solarCfg["includeInDaily"].is<bool>() ? solarCfg["includeInDaily"].as<bool>() : true;
   } else {
@@ -3865,7 +3883,7 @@ static bool loadConfigFromFlash(ClientConfig &cfg, bool *unread) {
     cfg.solarCharger.batteryCriticalVoltage = BATTERY_VOLTAGE_CRITICAL;
     cfg.solarCharger.batteryHighVoltage = BATTERY_VOLTAGE_HIGH;
     cfg.solarCharger.alertOnLowBattery = true;
-    cfg.solarCharger.alertOnFault = false;
+    cfg.solarCharger.alertOnFault = true;
     cfg.solarCharger.alertOnCommFailure = false;
     cfg.solarCharger.includeInDailyReport = true;
   }
@@ -4030,7 +4048,7 @@ static bool saveConfigToFlash(const ClientConfig &cfg) {
   solarCfg["batteryCriticalV"] = cfg.solarCharger.batteryCriticalVoltage;
   solarCfg["batteryHighV"] = cfg.solarCharger.batteryHighVoltage;
   solarCfg["alertOnLow"] = cfg.solarCharger.alertOnLowBattery;
-  solarCfg["alertOnFault"] = cfg.solarCharger.alertOnFault;
+  solarCfg["alertOnChargerFault"] = cfg.solarCharger.alertOnFault;  // see loadConfigFromFlash()
   solarCfg["alertOnCommFail"] = cfg.solarCharger.alertOnCommFailure;
   solarCfg["includeInDaily"] = cfg.solarCharger.includeInDailyReport;
 
@@ -7920,16 +7938,15 @@ static void logSolarPollSnapshot(unsigned long now, SolarAlertType alertType) {
   SOLAR_TEST_PRINT(roundTo(data.loadCurrent, 2));
   SOLAR_TEST_PRINT(F(" cs="));
   SOLAR_TEST_PRINT(gSolarManager.getChargeStateDescription());
-  SOLAR_TEST_PRINT(F(" faults=0x"));
-  if (data.faults < 0x1000) SOLAR_TEST_PRINT('0');
-  if (data.faults < 0x0100) SOLAR_TEST_PRINT('0');
-  if (data.faults < 0x0010) SOLAR_TEST_PRINT('0');
-  SOLAR_TEST_PRINT(data.faults);
-  SOLAR_TEST_PRINT(F(" alarms=0x"));
-  if (data.alarms < 0x1000) SOLAR_TEST_PRINT('0');
-  if (data.alarms < 0x0100) SOLAR_TEST_PRINT('0');
-  if (data.alarms < 0x0010) SOLAR_TEST_PRINT('0');
-  SOLAR_TEST_PRINT(data.alarms);
+  SOLAR_TEST_PRINT(F(" load="));
+  SOLAR_TEST_PRINT(gChargerWatch.stateKnown() ? (int)gChargerWatch.state() : -1);
+  SOLAR_TEST_PRINT(F(" cutoff="));
+  SOLAR_TEST_PRINT(roundTo(gChargerWatch.cutoffVolts(), 2));
+  char faults[48];
+  const charger::Words on = gChargerWatch.faultsNow();
+  snprintf(faults, sizeof(faults), " array=0x%04X load=0x%04X alarms=0x%08lX", (unsigned)on.array,
+           (unsigned)on.load, (unsigned long)on.alarms);
+  SOLAR_TEST_PRINT(faults);
 
   if (alertType != SOLAR_ALERT_NONE) {
     SOLAR_TEST_PRINT(F(" alert="));
@@ -7971,10 +7988,7 @@ static void sendSolarAlarm(SolarAlertType alertType) {
     case SOLAR_ALERT_BATTERY_LOW:     doc["alert"] = "battery_low"; break;
     case SOLAR_ALERT_BATTERY_CRITICAL: doc["alert"] = "battery_critical"; break;
     case SOLAR_ALERT_BATTERY_HIGH:    doc["alert"] = "battery_high"; break;
-    case SOLAR_ALERT_FAULT:           doc["alert"] = "fault"; break;
-    case SOLAR_ALERT_ALARM:           doc["alert"] = "alarm"; break;
     case SOLAR_ALERT_COMM_FAILURE:    doc["alert"] = "comm_fail"; break;
-    case SOLAR_ALERT_HEATSINK_TEMP:   doc["alert"] = "heatsink_temp"; break;
     case SOLAR_ALERT_NO_CHARGE:       doc["alert"] = "no_charge"; break;
     default:                          doc["alert"] = "unknown"; break;
   }
@@ -7984,20 +7998,10 @@ static void sendSolarAlarm(SolarAlertType alertType) {
   doc["av"] = roundTo(data.arrayVoltage, 2);         // Array (solar) voltage
   doc["ic"] = roundTo(data.chargeCurrent, 2);        // Charge current
   
-  // Include faults/alarms descriptions only if present
-  if (data.hasFault) {
-    doc["faults"] = gSolarManager.getFaultDescription();
-  }
-  if (data.hasAlarm) {
-    doc["alarms"] = gSolarManager.getAlarmDescription();
-  }
-  
   // SMS escalation follows the corresponding alert policy.
   bool escalateSms = false;
   if (alertType == SOLAR_ALERT_BATTERY_CRITICAL) {
     escalateSms = gConfig.solarCharger.alertOnLowBattery;
-  } else if (alertType == SOLAR_ALERT_FAULT || alertType == SOLAR_ALERT_ALARM) {
-    escalateSms = gConfig.solarCharger.alertOnFault;
   }
   if (escalateSms) {
     doc["se"] = true;
@@ -8056,6 +8060,8 @@ static bool appendSolarDataToDaily(JsonDocument &doc) {
     // distinguish "never worked since reboot" (likely wiring/baud/slave problem) from
     // "was working then degraded".
     solarFail["scOkEver"] = (data.firstReadMillis > 0) ? 1 : 0;
+    // What the charger's other registers brought today, before the link went down.
+    gChargerWatch.writeDay(solarFail, false);
     return true;
   }
   
@@ -8081,35 +8087,78 @@ static bool appendSolarDataToDaily(JsonDocument &doc) {
   solar["av"] = roundTo(data.arrayVoltage, 2);         // Array voltage
   solar["ic"] = roundTo(data.chargeCurrent, 2);        // Charge current
   
-  // Daily statistics (Task 1.2 & 2.1)
-#ifdef SOLAR_ENABLE_UNVERIFIED_REGISTERS
-  solar["bvMin"] = roundTo(data.batteryVoltageMinDaily, 2);
-  solar["bvMax"] = roundTo(data.batteryVoltageMaxDaily, 2);
-  if (data.ampHoursDaily > 0.0f) {
-    solar["ah"] = roundTo(data.ampHoursDaily, 1);      // Amp-hours today (only if non-zero)
-  }
-  solar["ht"] = data.heatsinkTemp;  // Heatsink temp °C
-#else
-  // Software daily min/max (omitted if unseeded)
+  // Daily statistics (Task 1.2 & 2.1): the day's min/max (omitted if unseeded)
   if (data.batteryVoltageMinDaily > 0.1f) {
     solar["bvMin"] = roundTo(data.batteryVoltageMinDaily, 2);
   }
   if (data.batteryVoltageMaxDaily > 0.1f) {
     solar["bvMax"] = roundTo(data.batteryVoltageMaxDaily, 2);
   }
-#endif
 
   // Omitted: healthy, battOk (derivable from bv thresholds); cs (charge state string)
   // commOk is implicit (if this data exists, comm is OK)
   
-  // Include any active faults/alarms (only when present)
-  if (data.hasFault) {
-    solar["faults"] = gSolarManager.getFaultDescription();
+  // The charger's other registers: LOAD's state and cut-off, the day's faults and alarms, the amp
+  // hours, the panel's best sweep and the temperatures, as "chg" (TankAlarm_ChargerWatch.h).
+  gChargerWatch.writeDay(solar, true);
+
+  return true;
+}
+
+// ============================================================================
+// The charger's other registers (TankAlarm_ChargerWatch.h)
+// ============================================================================
+
+// Called after every try at a poll. After one that was answered throughout, a few more of the
+// charger's registers are read; then what the watch owes the server is sent. An alarm whose note
+// could not be built stays owed, and is tried again after the next poll.
+static void noteChargerPoll() {
+  if (gSolarManager.lastPollClean()) {
+    const SolarData &data = gSolarManager.getData();
+    const charger::Reads reads = gChargerRounds.next(gSolarManager);
+    gChargerWatch.add(data.batteryVoltage, data.loadCurrentRead ? data.loadCurrent : NAN, reads, (uint32_t)millis());
+  } else {
+    gChargerWatch.missed();
   }
-  if (data.hasAlarm) {
-    solar["alarms"] = gSolarManager.getAlarmDescription();
+  for (charger::Event event = gChargerWatch.owed(); event != charger::EVENT_NONE && sendChargerAlarm(event);
+       event = gChargerWatch.owed()) {
+    gChargerWatch.told(event);
   }
-  
+}
+
+// An alarm of the charger's own, as a solar alarm note: the battery is close to LOAD's cut-off,
+// LOAD went off at it, or that is over; or the charger has a fault. The server sends a text and an
+// email for it when "se" is set, which follows the setting for a low battery, or the one for
+// faults. Each is sent once, so they go out in CRITICAL_HIBERNATE too: there the warning can be the
+// last that is heard of a client that runs from LOAD.
+// False when the note could not be built whole, for lack of memory.
+static bool sendChargerAlarm(charger::Event event) {
+  JsonDocument doc;
+  JsonObject note = doc.to<JsonObject>();
+  note["c"] = gDeviceUID;
+  note["s"] = gConfig.siteName;
+  note["y"] = "solar";
+  note["t"] = noteEpochMinute(currentEpoch());
+  charger::writeAlert(event, gChargerWatch, note);
+  note["bv"] = roundTo(gSolarManager.getData().batteryVoltage, 2);
+  if (event == charger::EVENT_FAULT ? gConfig.solarCharger.alertOnFault : gConfig.solarCharger.alertOnLowBattery) {
+    note["se"] = true;
+  }
+  if (doc.overflowed()) {
+    return false;  // a note that lacks a part would say something else
+  }
+
+  // The log has it in the server's words.
+  charger::Alert alert;
+  charger::readAlert(note, &alert);
+  char logMsg[160];
+  charger::describeAlert(alert, gConfig.siteName, logMsg, sizeof(logMsg));
+  Serial.println(logMsg);
+  addSerialLog(logMsg);
+
+  // publishNote() can hold the loop for most of the watchdog's time (see sendPanelAlarm()).
+  publishNote(ALARM_FILE, doc, true);
+  dfuKickWatchdog();
   return true;
 }
 
@@ -10086,6 +10135,8 @@ static void sendDailyReport() {
   // after the report, as those before it can be of an older reading (startBatteryDay()).
   gSolarManager.resetDailyStats();
   startBatteryDay();
+  // ... and what the charger's other registers brought.
+  gChargerWatch.finishDay();
 }
 
 static bool appendDailyMonitor(JsonDocument &doc, JsonArray &array, uint8_t monitorIndex, size_t payloadLimit) {

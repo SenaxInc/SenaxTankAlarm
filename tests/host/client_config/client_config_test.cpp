@@ -842,6 +842,52 @@ static void withoutAFileSystemNothingIsSavedOrLoaded() {
   CHECK(loaded->monitorCount == 3);
 }
 
+static std::string replaced(std::string text, const std::string &from, const std::string &to) {
+  const size_t at = text.find(from);
+  CHECK(at != std::string::npos && text.find(from, at + 1) == std::string::npos);
+  return at == std::string::npos ? text : text.replace(at, from.size(), to);
+}
+
+// Up to 2.3.1 every client saved "alertOnFault":false, a default from when its alarm of the solar
+// charger's faults could not go off. That false is nobody's choice: the setting has another name
+// in the file now, and is on where the file does not have it.
+static void theChargersFaultAlarmIsOnUnlessItWasSwitchedOff() {
+  std::unique_ptr<ClientConfig> cfg(new ClientConfig);
+  std::unique_ptr<ClientConfig> loaded(new ClientConfig);
+  siteConfig(*cfg, 1);
+  CHECK(cfg->solarCharger.alertOnFault);
+
+  freshClient();
+  CHECK(saveConfigToFlash(*cfg));
+  const std::string on = fileBytes(kConfigFile);
+  CHECK(loadConfig(*loaded));
+  CHECK(loaded->solarCharger.alertOnFault);
+  // Nothing is saved under the old name.
+  CHECK(on.find("\"alertOnFault\"") == std::string::npos);
+
+  cfg->solarCharger.alertOnFault = false;
+  CHECK(saveConfigToFlash(*cfg));
+  CHECK(fileBytes(kConfigFile) == replaced(on, "\"alertOnChargerFault\":true", "\"alertOnChargerFault\":false"));
+  CHECK(loadConfig(*loaded));
+  CHECK(!loaded->solarCharger.alertOnFault);
+
+  // 2.3.1's file, and one that has both.
+  putFile(kConfigFile, replaced(on, "\"alertOnChargerFault\":true", "\"alertOnFault\":false"));
+  CHECK(loadConfig(*loaded));
+  CHECK(loaded->solarCharger.enabled);
+  CHECK(loaded->solarCharger.alertOnFault);
+  putFile(kConfigFile, replaced(on, "\"alertOnChargerFault\":true", "\"alertOnFault\":true,\"alertOnChargerFault\":false"));
+  CHECK(loadConfig(*loaded));
+  CHECK(!loaded->solarCharger.alertOnFault);
+
+  // A file without the charger's settings.
+  loaded->solarCharger.alertOnFault = false;
+  putFile(kConfigFile, replaced(on, "\"solarCharger\":", "\"another\":"));
+  CHECK(loadConfig(*loaded));
+  CHECK(!loaded->solarCharger.enabled);
+  CHECK(loaded->solarCharger.alertOnFault);
+}
+
 int main(int argc, char **argv) {
   if (argc != 2) {
     fprintf(stderr, "usage: %s <folder for the test's files>\n", argv[0]);
@@ -860,6 +906,7 @@ int main(int argc, char **argv) {
   withoutMemoryForTheTextNothingIsWritten();
   aWriteThatFailsLeavesTheFile();
   withoutAFileSystemNothingIsSavedOrLoaded();
+  theChargersFaultAlarmIsOnUnlessItWasSwitchedOff();
 
   remove(inFolder(kConfigFile).c_str());
   remove(inFolder(kConfigTmp).c_str());

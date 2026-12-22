@@ -558,7 +558,14 @@ solar_code = '\n'.join(line for line in solar.split('\n') if not line.lstrip().s
 assert solar.count('  if (success) {\n    _data = nextData;\n    _data.communicationOk = true;\n'
                    '    _data.lastReadMillis = millis();\n') == 1, 'the time of a read that succeeded'
 assert solar_code.count('    _data.lastPollOk = true;\n') == 1 and solar_code.count('    _data.lastPollOk = false;') == 1, 'lastPollOk'
-assert solar_code.count('lastPollOk') == 2 and solar_code.count('lastReadMillis = ') == 1, 'who sets lastPollOk and lastReadMillis'
+assert solar_code.count('lastPollOk = ') == 2 and solar_code.count('lastReadMillis = ') == 1, 'who sets lastPollOk and lastReadMillis'
+# ... and lastPollClean() alone reads the mark there. noteChargerPoll(), which loop() calls between a
+# poll and the panel's watch, goes by it, and what it then reads (readExtra()) leaves the poll's
+# data as they are.
+once(solar_code, 'bool SolarManager::lastPollClean() const { return _data.lastPollOk && !sSolarPollMissed; }\n', 'the solar reader')
+assert solar_code.count('lastPollOk') == 3, solar_code.count('lastPollOk')
+extra_at = solar_code.index('SolarManager::ExtraRead SolarManager::readExtra(uint16_t address, uint16_t *word) {\n')
+assert '_data' not in solar_code[extra_at:solar_code.index('\n}\n', extra_at)], 'readExtra() touches the poll\'s data'
 assert solar_code.count('    _data.firstReadMillis = _data.lastReadMillis;\n') == 1
 assert solar_code.count('readRegisters()') == 4, solar_code.count('readRegisters()')  # two definitions (one a stub), two calls
 assert solar_code.count('  if (!readRegisters()) {\n') == 1 and solar_code.count('  readRegisters();\n') == 1

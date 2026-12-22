@@ -130,14 +130,15 @@ For the Client as a whole there is no `k`:
 
 | `y` | Other fields |
 |-----|--------------|
-| `solar` | `alert` (`battery_low`, `battery_critical`, `battery_high`, `no_charge`, `comm_fail`, `fault`, `alarm`, `heatsink_temp`, `panel_dark`, `panel_ok`), and the charger's voltages and current (`bv`, `av`, `ic`) |
+| `solar` | `alert` (`battery_low`, `battery_critical`, `battery_high`, `no_charge`, `comm_fail`, `panel_dark`, `panel_ok`), and the charger's voltages and current (`bv`, `av`, `ic`) |
+| `solar` (after v2.3.1) | `alert` (`load_cut_near`, `load_cut`, `load_cut_clear`, `load_on`, `charger_fault`), the battery's voltage `bv`, and `lvd`, the voltage at which the charger switches its LOAD output off, or for `charger_fault` its faults `flt` |
 | `battery` | `alert` (`low`, `critical`, `high`, `declining`, `recovered`), `v` |
 | `battery_failure` | The battery stays empty, and the Client goes on as one without a battery: `v`, `failCount` |
 | `power` | A new power state: `from`, `to` (`NORMAL`, `ECO`, `LOW_POWER`, `CRITICAL_HIBERNATE`), `v`, `dur` (seconds in the old state) |
 | `solar_sunset` | A Client that runs only by day goes to sleep |
 | `i2c-error-rate` | Many errors on the way to the expansion module: `errs`, `recs`, `ok`, `or` |
 
-`fault`, `alarm` and `heatsink_temp` do not occur with v2.3.1, which does not read the charger's status registers.
+The last five of the solar alerts are the charger's own. When each is sent, and the three numbers of `flt`, are in the [Client's README](../../TankAlarm-112025-Client-BluesOpta/README.md#the-chargers-own-alarms-and-figures). A solar alert with `"se": true` asks for a text and an email.
 
 ### daily.qo
 
@@ -156,7 +157,7 @@ For the Client as a whole there is no `k`:
 | Field | Meaning |
 |-------|---------|
 | `p`, `m` | The part of the report, from 0, and whether more follow. A part is at most 960 bytes; the sensors that do not fit go into the next one. |
-| `solar` | The charger, with `panel`: the solar panel's day (its fields are described at the top of `TankAlarm_PanelDay.h`). While the charger does not answer it holds `"commOk": 0` and error counts. |
+| `solar` | The charger, with `panel`: the solar panel's day (its fields are described at the top of `TankAlarm_PanelDay.h`). While the charger does not answer it holds `"commOk": 0` and error counts. After v2.3.1 also `chg`: what the charger says of itself ([its fields](../../TankAlarm-112025-Client-BluesOpta/README.md#the-chargers-own-alarms-and-figures)). |
 | `battery` | Voltage now, and the lowest and highest since the last report |
 | `power` | Only outside the state `NORMAL`: `state`, `v`, `sleepMs`, `stateDurSec` |
 | `sig` | The radio signal at the last look |

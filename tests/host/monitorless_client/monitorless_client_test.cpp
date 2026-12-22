@@ -33,6 +33,7 @@
 #include <vector>
 
 #include <ArduinoJson.h>
+#include <TankAlarm_ChargerWatch.h>  // charger::Record, and what a client's entry gets of it
 
 #include "Arduino.h"  // the suite's stub: F(), HEX, a Serial that keeps what is printed, millis()
 
@@ -113,6 +114,7 @@ struct ClientMetadata {
   uint16_t solarLastMaddr;
   uint32_t solarLastOkAgoS;
   double solarTelemetryEpoch;
+  charger::Record solarCharger;
 };
 
 #define CLIENT_CONFIG_SNAPSHOT_PAYLOAD_MAX 4096

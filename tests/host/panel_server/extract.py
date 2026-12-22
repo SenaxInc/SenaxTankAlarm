@@ -3,7 +3,8 @@
 
     extract.py <repo> <out file>
 
-Whole functions by name, the per-client record, the table of panels, and the parts of loop(),
+Whole functions by name, the per-client record (with the solar charger's), the table of panels, and
+the parts of loop(),
 enableDfuMode(), handleAlarm(), handleDaily(), removeClientData(), sendDailyEmail(), the site
 page's JSON and handleConfigPost() (its answer to settings too large to keep) that the panel work
 touches, each wrapped in a function of its own. Every marker must be found exactly once, so a
@@ -147,6 +148,8 @@ for name in ['isValidClientUid', 'findClientMetadata', 'findOrCreateClientMetada
              # handleAlarm()'s system alarms call since that PR.
              'addClientMetadataFields', 'configuredMonitorCount', 'addConfigOnlyClientFields',
              'noteClientHeard',
+             # The clients' metadata as flash keeps it: the totals of the solar charger's amp hours.
+             'saveClientMetadataCache', 'loadClientMetadataCache',
              # The panel estimates (PR 348), whole.
              'unlinkPanelClient', 'foldPanelEstimates', 'notePanelEstimateInputs', 'notePanelEstimateInputsDue',
              'notePanelEstimateConfig', 'addPanelEstimateStatus', 'savePanelEstimates', 'savePanelEstimatesIfDue',

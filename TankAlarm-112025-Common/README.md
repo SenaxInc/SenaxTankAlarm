@@ -120,18 +120,24 @@ The MCUboot part needs the build flag `TANKALARM_DFU_MCUBOOT`. Only the Client i
 SunSaver MPPT solar charger monitoring via Modbus RTU over RS-485:
 - `SolarConfig` - Configuration structure (slave ID, baud rate, thresholds)
 - `SolarData` - Data structure with all readings and status; `arrayVoltageRead`, `chargeCurrentRead` and `loadCurrentRead` say whether the array voltage and the two currents are the last poll's own readings (one out of range is not taken, and an earlier poll's value stays in its place)
-- `SolarManager` - Main class for polling and health assessment
-- Modbus register definitions for SunSaver MPPT
+- `SolarManager` - Main class for polling and health assessment. A poll reads four live values: battery and panel voltage, charge and LOAD current (registers 0x0008, 0x0009, 0x000B and 0x000C). `readExtra()` reads one register more, for `TankAlarm_ChargerWatch.h`, and only after a poll whose requests were all answered at the first try (`lastPollClean()`): a Modbus reply does not say which register it is of, so a late one would be taken for the next request's
+- Modbus register definitions for SunSaver MPPT, with the states of its LOAD output and its fault and alarm bits, by Morningstar's document (version 11). Up to v2.3.1 the numbers of all but the live values were wrong, and nothing read them
 - Battery voltage limits for the alerts: low 11.8V, critical 11.5V, high 14.8V by default, for a 12V battery
-- Texts for charge states, faults and alarms
-
-**Read today:** battery and panel voltage, charge and LOAD current (registers 0x0008, 0x0009, 0x000B and 0x000C). The registers for the charge state, faults, alarms, temperatures and daily figures are skipped, as their numbers in this header do not match Morningstar's document. So the texts above are never used ([details](../TankAlarm-112025-Client-BluesOpta/README.md#known-gaps-in-fault-detection)).
+- Texts for the charge state, which is worked out from the live values
 
 **Hardware Required:**
 - Arduino Opta RS485 (AFX00001) or Opta WiFi (AFX00002). The Opta Lite has no RS-485
 - Morningstar MRC-1 (MeterBus to EIA-485 Adapter) — **power switch must be ON** (LED is solid
   green either way; switch OFF = RS-485 side inert)
 - SunSaver MPPT solar charge controller
+
+### TankAlarm_ChargerWatch.h
+What the SunSaver MPPT knows beside a poll's four values: whether it is about to switch its LOAD output off, its faults and alarms, what the panel could give at its last sweep, the amp hours into the battery and out of LOAD, and its temperatures. Everything is read, and nothing is written to the controller. It needs ArduinoJson, so the client and the server include it themselves, and it has no Arduino dependency, so `tests/host/charger_watch` runs it on a PC. Its names are in the namespace `charger`. What comes of it is described in the [Client's](../TankAlarm-112025-Client-BluesOpta/README.md#the-chargers-own-alarms-and-figures) and the [Server's README](../TankAlarm-112025-Server-BluesOpta/README.md#the-solar-charger).
+- `Words`, `CONDITIONS`, `conditionsOf()`, `nameConditions()` - The controller's three words of faults and alarms, what their bits mean, which of them raise an alarm, and their names in a given room
+- `Rounds`, `Reads` - The client's reads after a poll: LOAD's state and the voltage at which it is switched off each time, and one of six groups in turn, up to the first request that gets no answer
+- `Watch` - The client's side: `add()` or `missed()` for every poll, `owed()` and `told()` for the alarms, `writeDay()` and `finishDay()` for the daily report's `solar.chg`
+- `Alert`, `writeAlert()`, `readAlert()`, `describeAlert()` - The alarm's note and its text, which fits into 160 characters
+- `Record`, `noteAlert()`, `noteDay()`, `noteTotals()`, `wantsText()`, `writePage()` - The server's side: what is known of a client's charger, the amp hours between two reports, which alarms get a text and an email, and the client's `chg` for the site page's badge
 
 ### TankAlarm_Battery.h
 Battery voltage monitoring sourced from the SunSaver MPPT (Modbus RS-485) or an external analog Vin voltage divider — auto-selected by the client's `getEffectiveBatteryVoltage()` with strict MPPT > Vin-divider priority. The Notecard `card.voltage` API is **not** used on the Blues "Wireless for Opta" carrier (the Notecard V+ is the regulated ~5V DC-DC rail, not the battery).
@@ -245,7 +251,7 @@ void loop() {
 - [Blues Wireless Notecard](https://github.com/blues/note-arduino) - Notecard Arduino library
 - [ArduinoRS485](https://github.com/arduino-libraries/ArduinoRS485) - RS-485 hardware interface (for solar monitoring)
 - [ArduinoModbus](https://github.com/arduino-libraries/ArduinoModbus) - Modbus protocol (for solar monitoring)
-- [ArduinoJson](https://arduinojson.org/) 7 - only for `TankAlarm_PanelDay.h`
+- [ArduinoJson](https://arduinojson.org/) 7 - only for `TankAlarm_PanelDay.h` and `TankAlarm_ChargerWatch.h`
 
 All of the first three are needed to compile the library, also where a sketch has no solar charger.
 

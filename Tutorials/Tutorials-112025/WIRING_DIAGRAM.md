@@ -64,7 +64,7 @@ Solar panel ──► Charge controller ──► Battery (12V)
                      └── LOAD output ──► fuse ──► Opta, A0602, Blues Wireless (+ / -)
 ```
 
-A 12V battery can feed the modules directly: no 24V converter is needed. Taking the supply from the controller's LOAD output lets the controller switch the site off before the battery is damaged.
+A 12V battery can feed the modules directly: no 24V converter is needed. Taking the supply from the controller's LOAD output lets the controller switch the site off before the battery is damaged. A Client that reads a SunSaver MPPT over RS-485 warns before that happens (after v2.3.1).
 
 ---
 

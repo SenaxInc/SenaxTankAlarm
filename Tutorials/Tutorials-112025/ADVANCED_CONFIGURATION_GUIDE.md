@@ -95,6 +95,8 @@ Some settings exist in the firmware and have no field on a page. You send them w
 | `powerEcoExitV`, `powerLowExitV`, `powerCriticalExitV` | 12.4, 12.3, 12.2 | Voltage at which it goes back. Must be higher than the first |
 | `solarCharger.pollIntervalSec` | 60 | Seconds between two questions to the SunSaver. 5 to 3600 |
 | `solarCharger.batteryLowV`, `.batteryCriticalV`, `.batteryHighV` | 11.8, 11.5, 14.8 | Limits of the battery alarms with a SunSaver |
+| `solarCharger.alertOnLow` | `true` | Texts and emails for a critical battery, for a LOAD output that is about to go off or went off, and for a panel without sun |
+| `solarCharger.alertOnFault` | `true` | Texts and emails for [the SunSaver's own faults](../../TankAlarm-112025-Client-BluesOpta/README.md#the-chargers-own-alarms-and-figures). No effect up to v2.3.1 |
 | `solarCharger.alertOnCommFail` | `false` | Alarm when the SunSaver does not answer |
 | `solarCharger.slaveId`, `.baudRate` | 1, 9600 | Address and speed of the SunSaver's Modbus connection |
 | `vinMonitor.pollIntervalSec` | 300 | Seconds between two readings of the voltage divider |

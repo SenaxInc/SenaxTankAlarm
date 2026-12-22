@@ -2,13 +2,14 @@
 
 The office side of TankAlarm: an Arduino Opta with a Blues Notecard and an Ethernet port. It takes in the Clients' readings and alarms through Blues Notehub, shows them on web pages, sends texts and emails, and sends the Clients their settings.
 
-**To set one up:** [Server Installation Guide](../Tutorials/Tutorials-112025/SERVER_INSTALLATION_GUIDE.md). **What each page does:** [Dashboard Guide](../Tutorials/Tutorials-112025/DASHBOARD_GUIDE.md). This file covers what those two leave out: the solar panel and battery checks, the web API, the stored files and the notes.
+**To set one up:** [Server Installation Guide](../Tutorials/Tutorials-112025/SERVER_INSTALLATION_GUIDE.md). **What each page does:** [Dashboard Guide](../Tutorials/Tutorials-112025/DASHBOARD_GUIDE.md). This file covers what those two leave out: the solar panel and battery checks, the solar charger, the web API, the stored files and the notes.
 
 *Checked against firmware v2.3.1, December 2026*
 
 ## Contents
 
 - [Solar Panel and Battery Checks](#solar-panel-and-battery-checks)
+- [The Solar Charger](#the-solar-charger)
 - [Web Pages and API](#web-pages-and-api)
 - [Stored Files](#stored-files)
 - [How Alarms and Reports Go Out](#how-alarms-and-reports-go-out)
@@ -49,6 +50,26 @@ The server says three things of the battery, read again with every day it takes:
 Each of the three shows on the site page as the client's badge (**Battery: too big for the panel**, **Panel: barely keeps up**, **Battery: only 2.8 days of backup**) with the server's words in its details; as a line in the daily email; and as one email when it begins ("TankAlarm Battery" for the battery, "TankAlarm Solar Panel" for the panel), which is tried again until it is sent, as the panel's emails are. These emails and the panel's, while still owed, wait when a person has changed a figure of the settings that their verdict reads (the rated power, or the battery's capacity, type or voltage) since the client's last daily report: the next one judges the days again with the new figures, and the email then goes out with them, or not at all where they no longer bear it out. The emails of a panel that drops out or is shaded read none of these figures, and never wait. An email of the panel or the battery that does not fit the server's buffer for email alerts (2,304 bytes with the recipients' addresses, whose length nothing limits) even without its message id is dropped, which the serial monitor and the Transmission Log ("Alert payload too large") show, and counts as told: it is not tried again, while the badge and the daily email still say what it would have told. The note of a battery on the big side shows only in the badge's details, under **Panel OK** too, and on the config page. The badge's details also give the site's use, or, where a capacity is entered for a battery that the server judges, say that it is not measured (but not beside a panel that barely keeps up, which a week that shows nothing of the use holds without one: below), and how many days of it the battery's usable charge lasts once the backup judges that use (with 3 measured days of the last week to begin, and 1 while its warning is said), so that under 3 days of backup never show without its warning.
 
 The site's use is what the charger's LOAD output gave on a typical day of the last week (the median of the days measured, once there are 3 of them; 1 keeps a warning said), with the SunSaver's own draw of 35 mA added (its datasheet's figure: 10 Wh a day at 12 V, 20 Wh at 24 V), which neither of its current readings sees. So the use is measured only where the TankAlarm takes its power from the LOAD output. Wired to the battery's posts, its draw does not pass that output, the use reads as nothing (a typical draw under 40 mA, reckoned at the pack's nominal 12 or 24 V, counts as none), and neither the panel's keeping up nor the days of backup is judged. On the LOAD output the TankAlarm is behind the charger's low voltage disconnect, which cuts its days short while the battery is flat. So once the margin or the backup is said, and no day of the last week that the server judges (20 hours of polls) has the use, days that polls covered for 6 hours or more hold it with any use over the 40 mA that they give, and end it where none of them has the figure, or theirs is under the 40 mA: otherwise it could end while the battery is flat, and begin again, with a second email, once it is back. They begin neither. A week in which polls covered no day for 6 hours shows nothing of the use, as a few hours could give any figure (as where the daily report comes a few hours after the disconnect lets the TankAlarm back on, and the disconnect cuts it off again before its next copy of the day to flash): it begins neither, and holds one said without a use, while what else ends it still does (too small or weak, or the days showing the panel keeping up, for the margin; the capacity taken out, for the backup; a change of the settings, below). While days cut short hold one alone, its figure is not given, as a figure from those days could say the opposite: the words say that the panel barely keeps up with the site's use, or that the battery holds few days of it, its email gives the rest without the figure (or, while a week that shows nothing of the use holds it, the site and those words alone), and the badge of such a backup reads **Battery: little backup**, without the use or the days. A change of the settings that could make it less true, a bigger battery say, has it judged on those days' use that day, and ends it where they show none. The client's README says what to check on the bench before the use is trusted. The capacity adds 16 bytes to the settings for 75 Ah, and the model 11 more than its length in UTF-8 (32 for "Optima YELLOWTOP D31T"). A save that would take the settings to 4,096 bytes or more is refused whole with "Config payload too large: the server keeps at most 4,095 bytes of a client's settings. Leave out what is not needed: the battery's model, the solar panel's model and its figures other than the rated power, or optional sensor settings." The page shows each of its messages for 300 ms a word, and never under 3 s, so that one as long as this can be read.
+
+## The Solar Charger
+
+*After firmware v2.3.1.* A Client that reads a SunSaver MPPT over RS-485 sends alarms of the charger's own (`load_cut_near`, `load_cut`, `load_cut_clear`, `load_on` and `charger_fault`), and in its daily report what the charger says of itself (`solar.chg`). Both are described in the [Client's README](../TankAlarm-112025-Client-BluesOpta/README.md#the-chargers-own-alarms-and-figures). The Server makes two things of them.
+
+**A badge on the site page**, beside the panel's. Press it for the details: the voltage at which LOAD is switched off, the faults and alarms by name, the amp hours in and out since the report before, the best sweep of the panel, and the temperatures.
+
+| Badge | What it says |
+|---|---|
+| **Charger OK** | LOAD is on. The details can still name something that raises no alarm, such as a charger that was hot |
+| **Charger: near LOAD cut-off** | The battery is close to the voltage at which LOAD is switched off |
+| **Charger: LOAD off, low battery** | LOAD was switched off at that voltage |
+| **Charger: LOAD off** | LOAD is off after a fault or by a command |
+| **Charger: fault** | The charger reports a fault or an alarm |
+| **Charger: LOAD not known** | The last report did not say whether LOAD is on |
+| **Charger: no recent report** | Nothing was heard of the charger for two days. The details give what the badge said before |
+
+**A text and an email** for each alarm that asks for one, in words. An alarm that says the same as the last text did gets none within 12 hours of it, as a Client that restarted finds the same again. Nor does one that comes late, after a newer note that says otherwise.
+
+The Server keeps all this in memory: after it restarts, a Client's badge is back with that Client's next alarm or daily report. Only the two counters of amp hours of the last report are saved, in `client_metadata.json`, so that a restart costs no day's figure. No amp hours are given where a counter went back (it was cleared, or the controller was replaced) or moved by more than 20A on average, and none for two reports less than an hour or more than 90 days apart.
 
 ## Web Pages and API
 
@@ -130,7 +151,7 @@ A new Server starts with the name "Tank Alarm Server", DHCP, texts for high and 
 
 - **An alarm** arrives as a note in `alarm.qi`. The Server shows it on the dashboard and queues one text (`sms.qo`) and one email (`email.qo`) for the contacts it belongs to. Limits: 2 texts per sensor and hour, 5 minutes apart. While it lasts, a reminder goes out every 6 hours unless it is snoozed.
 - **Sensor faults** (`sensor-fault`, `sensor-stuck`) are shown on the dashboard only.
-- **System alarms** of a solar site (battery, charger, panel) go to all recipients, at most one in 5 minutes per Client.
+- **System alarms** of a solar site (battery, charger, panel) go to all recipients, at most one in 5 minutes per Client. The alarms that the charger itself raises stand apart from that limit: see [The Solar Charger](#the-solar-charger).
 - **A Client that is silent for 49 hours** brings one text to the recipients of Server events. After 7 days it is marked for removal, which somebody has to approve on the **Client Console**.
 - **The daily email** lists every sensor with its last level and the change over 24 hours, and lines about solar panels and batteries that need attention. Its time, time zone and recipients are on the **Contacts** page.
 

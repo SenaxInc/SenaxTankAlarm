@@ -23,10 +23,6 @@ static RS485Class sSolarRS485(Serial2, PB_10, PB_14, PB_13);
 #define TANKALARM_SOLAR_RS485 RS485
 #endif
 
-// Static message buffers for descriptions (avoid dynamic allocation)
-static char _faultDescBuffer[128];
-static char _alarmDescBuffer[128];
-
 // --- Modbus diagnostics (field troubleshooting of scOk:0) ---
 // File-local because ModbusRTUClient lives in this translation unit. Exposed via the
 // SolarManager accessor methods defined below. These distinguish a transport failure
@@ -38,6 +34,8 @@ static char     sSolarLastModbusError[40] = {0};
 static uint16_t sSolarLastFailAddress = 0;
 static uint16_t sSolarLastResponseMs = 0;
 static bool     sSolarLastReadImplausible = false;
+// Whether a request of the poll got no answer (SolarManager::lastPollClean()).
+static bool     sSolarPollMissed = false;
 
 // R1 / R5 (v2.0.53): per-error-type buckets and the most recent classified tag. The tag is
 // set by classifyModbusErrorTag() inside captureSolarModbusError(); the buckets are
@@ -96,6 +94,13 @@ static void incrementSolarErrorBucket() {
   else                                          ++sSolarErrOther;
 }
 
+// Whether the library's text is that of a refusal: the controller answered, and does not give what
+// was asked for. The other errors are requests that got no answer, or none that could be read.
+static bool solarErrorIsRefusal(const char *errText) {
+  return errText && (!strcmp(errText, "Illegal function") || !strcmp(errText, "Illegal data address") ||
+                     !strcmp(errText, "Illegal data value") || !strcmp(errText, "Slave device or server failure"));
+}
+
 // Drain any stale bytes left in the RS-485 UART RX buffer before a new Modbus
 // transaction. ArduinoModbus enables MODBUS_ERROR_RECOVERY_PROTOCOL (flush on CRC/FC
 // error) but NOT _LINK (no flush on timeout), so a late/garbage reply can linger and
@@ -120,6 +125,9 @@ static void captureSolarModbusError(uint16_t address, uint16_t elapsedMs) {
     sSolarLastModbusError[i] = e[i];
   }
   sSolarLastModbusError[i] = '\0';
+  if (!solarErrorIsRefusal(sSolarLastModbusError)) {
+    sSolarPollMissed = true;
+  }
   // R1/R5: classify the error text into a short tag so the per-bucket counter
   // (incremented once per logical failure in readRegistersWithFallback) picks the
   // right bucket, and so the client can emit "scErr" without re-running the classifier.
@@ -266,11 +274,7 @@ SolarManager::SolarManager()
   _config.batteryCriticalVoltage = BATTERY_VOLTAGE_CRITICAL;
   _config.batteryHighVoltage = BATTERY_VOLTAGE_HIGH;
   _config.alertOnLowBattery = true;
-  // 2026-04-22: alertOnFault default flipped to FALSE because the status/fault
-  // register addresses on this firmware revision are not yet verified and
-  // returned implausible values during bench testing. Re-enable in user config
-  // (or per-build override) once SS_REG_FAULTS / SS_REG_ALARMS are confirmed.
-  _config.alertOnFault = false;
+  _config.alertOnFault = true;
   _config.alertOnCommFailure = false;
   _config.includeInDailyReport = true;
 }
@@ -397,36 +401,12 @@ bool SolarManager::poll(unsigned long nowMillis) {
 bool SolarManager::readRegisters() {
   bool success = true;
   SolarData nextData = _data;
+  sSolarPollMissed = false;
 
-  // ==========================================================================
-  // 2026-04-22 FIELD-READY POLICY:
-  // Only the live/filtered ADC block at 0x0008..0x000C has been bench-verified
-  // on this SunSaver MPPT firmware revision. The previously-coded addresses
-  // for temperature (0x001B/0x001C), status (0x002B/0x002C/0x002E/0x002F),
-  // daily Ah (0x0034) and daily V min/max (0x003D/0x003E) all returned either
-  // zeros or values that look like extra voltage snapshots, NOT the documented
-  // SunSaver semantics. Reading them and feeding the result into derived
-  // health flags (chargeState/faults/alarms/heatsinkTemp) caused false
-  // "FAULT" indications in the bench capture (e.g. faults=0x4235 with no
-  // physical fault). Until the addresses are confirmed against a Morningstar
-  // datasheet for this exact firmware, we skip those reads entirely.
-  //
-  // To re-enable for bench experimentation, define SOLAR_ENABLE_UNVERIFIED_REGISTERS.
-  //
-  // BENCH-VERIFICATION TODO (per /memories/repo/sunsaver-production-fix-2026-04-22.md):
-  //   1. Probe register addresses 0x0021, 0x0023, 0x002F, 0x0032 alongside the currently
-  //      coded 0x002B/0x002C/0x002E and look for sane values matching the SunSaver PDU
-  //      charge_state enum (range 0..8) and the documented fault/alarm bitfield widths.
-  //   2. Capture `faults` and `alarms` while inducing known conditions on the bench:
-  //      flip a DIP switch (expect SS_FAULT_DIP_SW_FAULT), disconnect the RTS sensor
-  //      (expect SS_FAULT_RTS_DISCONN / SS_ALARM_RTS_DISCONN), short the array briefly
-  //      (expect SS_FAULT_OVERCURRENT). Watch the bit positions actually change.
-  //   3. Once at least chargeState + faults + alarms verify against known conditions,
-  //      gate by SOLAR_ENABLE_UNVERIFIED_REGISTERS for a beta cohort first, observe a
-  //      fleet-wide passive capture (collect bits but suppress SMS) before baking into
-  //      production. See review CODE_REVIEW_06252026_RS485_SUNSAVER_COMMUNICATION.md
-  //      §2 Inconsistency E for the rationale.
-  // ==========================================================================
+  // A poll reads the four live values alone, and stands or falls with them. The controller's
+  // other registers (faults, LOAD's state and cut-off, sweep, counters, temperatures) are read
+  // after it, a few at a time, by the client (TankAlarm_ChargerWatch.h, readExtra()): none of
+  // them can fail a poll.
 
   // Real-time block. Read EXACTLY the four registers the bench-proven
   // firmware/sunsaver-modbus-test.ino reads: 0x0008 batt V, 0x0009 array V,
@@ -575,46 +555,8 @@ bool SolarManager::readRegisters() {
     }
   }
 
-  // Suspect register blocks: only read when explicitly enabled for bench work.
-  // In production these stay zeroed so derived health logic does not false-trip.
-#ifdef SOLAR_ENABLE_UNVERIFIED_REGISTERS
-  uint16_t temperatureRegs[2];
-  if (success && readRegistersWithFallback(_config.modbusSlaveId, SS_REG_HEATSINK_TEMP, 2, temperatureRegs, _cachedHoldingFC)) {
-    nextData.heatsinkTemp = (int8_t)((int16_t)temperatureRegs[0]);
-    nextData.batteryTemp = (int8_t)((int16_t)temperatureRegs[1]);
-  }
-
-  uint16_t statusRegs[5];
-  if (success && readRegistersWithFallback(_config.modbusSlaveId, SS_REG_CHARGE_STATE, 5, statusRegs, _cachedHoldingFC)) {
-    nextData.chargeState = (SolarChargeState)(statusRegs[0] & 0xFF);
-    nextData.faults = statusRegs[1];
-    nextData.alarms = statusRegs[3];
-    nextData.loadOn = (statusRegs[4] != 0);
-  }
-
-  uint16_t dailyChargeRegs[1];
-  if (success && readRegistersWithFallback(_config.modbusSlaveId, SS_REG_AH_DAILY, 1, dailyChargeRegs, _cachedHoldingFC)) {
-    nextData.ampHoursDaily = dailyChargeRegs[0] * 0.1f;  // Scale: 0.1 Ah per count
-  }
-
-  uint16_t dailyVoltageRegs[2];
-  if (success && readRegistersWithFallback(_config.modbusSlaveId, SS_REG_BATTERY_V_MIN_DAILY, 2, dailyVoltageRegs, _cachedHoldingFC)) {
-    nextData.batteryVoltageMinDaily = scaleVoltage(dailyVoltageRegs[0]);
-    nextData.batteryVoltageMaxDaily = scaleVoltage(dailyVoltageRegs[1]);
-  }
-#else
-  // Force unverified fields to safe defaults every poll so a stale value from
-  // a prior bench session can never leak into health logic or daily reports.
-  nextData.heatsinkTemp = 0;
-  nextData.batteryTemp = 0;
-  nextData.chargeState = CHARGE_STATE_START;
-  nextData.faults = 0;
-  nextData.alarms = 0;
-  nextData.loadOn = false;
-  nextData.ampHoursDaily = 0.0f;
-  nextData.wattHoursDaily = 0.0f;
-
-  // Track daily min/max in software for production builds (Task 2.1 & SR-5)
+  // Track the day's lowest and highest battery voltage from one daily report to the next (Task 2.1
+  // & SR-5). The controller's own (SS_REG_BATTERY_V_MIN_DAILY) start over after dark instead.
   if (success) {
     if (!nextData.dailyStatsSeeded) {
       nextData.batteryVoltageMinDaily = nextData.batteryVoltage;
@@ -629,7 +571,6 @@ bool SolarManager::readRegisters() {
       }
     }
   }
-#endif
 
   // Track no-charge alert (Task 2.2, R-1 & SR-2)
   if (success) {
@@ -738,34 +679,40 @@ void SolarManager::resetModbusErrorStats() {
   sSolarErrOther = 0;
 }
 
+bool SolarManager::lastPollClean() const { return _data.lastPollOk && !sSolarPollMissed; }
+
+SolarManager::ExtraRead SolarManager::readExtra(uint16_t address, uint16_t *word) {
+  if (!_initialized || (_cachedHoldingFC != 3 && _cachedHoldingFC != 4)) {
+    return EXTRA_READ_MISSED;  // no poll has found the function code that the charger answers
+  }
+  TANKALARM_WATCHDOG_KICK(Watchdog::get_instance());
+  drainRS485Rx();
+  if (!ModbusRTUClient.requestFrom(_config.modbusSlaveId, _cachedHoldingFC == 4 ? INPUT_REGISTERS : HOLDING_REGISTERS,
+                                   address, 1)) {
+    return solarErrorIsRefusal(ModbusRTUClient.lastError()) ? EXTRA_READ_REFUSED : EXTRA_READ_MISSED;
+  }
+  const long value = ModbusRTUClient.read();
+  if (value < 0) {
+    return EXTRA_READ_MISSED;
+  }
+  *word = (uint16_t)value;
+  return EXTRA_READ_OK;
+}
+
 void SolarManager::updateHealthStatus() {
-  // Update derived flags
-  _data.hasFault = (_data.faults != 0);
-  _data.hasAlarm = (_data.alarms != 0);
-  
-#ifdef SOLAR_ENABLE_UNVERIFIED_REGISTERS
-  // Charge state indicators
-  _data.isCharging = (_data.chargeState == CHARGE_STATE_BULK || 
-                      _data.chargeState == CHARGE_STATE_ABSORPTION ||
-                      _data.chargeState == CHARGE_STATE_EQUALIZE);
-  _data.isFullyCharged = (_data.chargeState == CHARGE_STATE_FLOAT);
-#else
   // Software-derived charge state indicators (Task 2.1)
   _data.isCharging = (_data.chargeCurrent >= 0.1f);
   _data.isFullyCharged = (!_data.isCharging && _data.batteryVoltage >= BATTERY_VOLTAGE_FLOAT);
 
   // Fix S4 (v2.0.49): derive a sensible chargeState from the verified electrical values
   // so getChargeStateDescription() no longer permanently reports "Starting" in production.
-  // The placeholder set in readRegisters() (#else branch -> CHARGE_STATE_START) is
-  // overwritten here every poll. Without verified status-register addresses we can only
-  // distinguish four useful states from the live ADC block:
+  // From the four live values we can only distinguish four useful states:
   //   FLOAT       = fully charged + not charging (battery at float voltage, no current in)
   //   BULK        = actively charging (any current flowing into the battery)
   //   NIGHT       = no panel input (array voltage at or below battery voltage)
   //   DISCONNECT  = panel present but no charging (likely fault / disconnect / regulating)
-  // ABSORPTION and EQUALIZE require status-register verification to distinguish; they
-  // both fall under BULK here. See SOLAR_ENABLE_UNVERIFIED_REGISTERS bench-verification
-  // TODO in readRegisters() for the path to richer state reporting.
+  // ABSORPTION and EQUALIZE both fall under BULK here: only the controller's own charge_state
+  // (SS_REG_CHARGE_STATE), which is not read, tells them apart.
   if (_data.isFullyCharged) {
     _data.chargeState = CHARGE_STATE_FLOAT;
   } else if (_data.isCharging) {
@@ -775,18 +722,14 @@ void SolarManager::updateHealthStatus() {
   } else {
     _data.chargeState = CHARGE_STATE_DISCONNECT;
   }
-#endif
   
   // Battery health assessment
   _data.batteryHealthy = (_data.batteryVoltage >= _config.batteryLowVoltage) &&
-                         (_data.batteryVoltage <= _config.batteryHighVoltage) &&
-                         !_data.hasFault;
+                         (_data.batteryVoltage <= _config.batteryHighVoltage);
   
   // Overall solar system health
   _data.solarHealthy = _data.batteryHealthy && 
                        _data.communicationOk && 
-                       !_data.hasFault && 
-                       !_data.hasAlarm &&
                        !_data.noChargeAlertActive;
 }
 
@@ -797,13 +740,11 @@ SolarAlertType SolarManager::checkAlerts() const {
 
   // Priority order: most critical first.
   //
-  // m-8 fix (v1.6.13): when the Modbus link is down, _data.batteryVoltage,
-  // _data.heatsinkTemp, _data.hasFault and _data.hasAlarm are stale (held
-  // from the last successful poll). Acting on stale data can fire a
-  // BATTERY_CRITICAL alert long after the battery is gone, or hide a real
-  // fault behind an old "OK" snapshot. Surface the comm failure first (if
-  // the operator opted in) and suppress the data-driven branches whenever
-  // communicationOk is false.
+  // m-8 fix (v1.6.13): when the Modbus link is down, _data.batteryVoltage is
+  // stale (held from the last successful poll). Acting on stale data can fire a
+  // BATTERY_CRITICAL alert long after the battery is gone. Surface the comm
+  // failure first (if the operator opted in) and suppress the data-driven
+  // branches whenever communicationOk is false.
   if (!_data.communicationOk) {
     if (_config.alertOnCommFailure) {
       return SOLAR_ALERT_COMM_FAILURE;
@@ -816,11 +757,6 @@ SolarAlertType SolarManager::checkAlerts() const {
     return SOLAR_ALERT_BATTERY_CRITICAL;
   }
   
-  // Hardware faults
-  if (_data.hasFault && _config.alertOnFault) {
-    return SOLAR_ALERT_FAULT;
-  }
-
   // No charging during daylight (panel or fuse issue, Task 2.2)
   if (_data.noChargeAlertActive) {
     return SOLAR_ALERT_NO_CHARGE;
@@ -836,16 +772,6 @@ SolarAlertType SolarManager::checkAlerts() const {
     return SOLAR_ALERT_BATTERY_HIGH;
   }
   
-  // Heatsink temperature warning
-  if (_data.heatsinkTemp > 60) {  // 60°C is typical warning threshold
-    return SOLAR_ALERT_HEATSINK_TEMP;
-  }
-  
-  // Alarm conditions
-  if (_data.hasAlarm && _config.alertOnFault) {
-    return SOLAR_ALERT_ALARM;
-  }
-  
   return SOLAR_ALERT_NONE;
 }
 
@@ -859,14 +785,8 @@ const char* SolarManager::getAlertDescription(SolarAlertType alert) const {
       return "Battery voltage CRITICAL";
     case SOLAR_ALERT_BATTERY_HIGH:
       return "Battery overvoltage";
-    case SOLAR_ALERT_FAULT:
-      return getFaultDescription();
-    case SOLAR_ALERT_ALARM:
-      return getAlarmDescription();
     case SOLAR_ALERT_COMM_FAILURE:
       return "Solar charger communication failure";
-    case SOLAR_ALERT_HEATSINK_TEMP:
-      return "Solar charger overheating";
     case SOLAR_ALERT_NO_CHARGE:
       return "No solar charging detected";
     default:
@@ -899,70 +819,11 @@ const char* SolarManager::getChargeStateDescription() const {
   }
 }
 
-const char* SolarManager::getFaultDescription() const {
-  if (_data.faults == 0) {
-    return "No faults";
-  }
-  
-  _faultDescBuffer[0] = '\0';
-  
-  if (_data.faults & SS_FAULT_OVERCURRENT)    strlcat(_faultDescBuffer, "Overcurrent ", sizeof(_faultDescBuffer));
-  if (_data.faults & SS_FAULT_FET_SHORT)      strlcat(_faultDescBuffer, "FET-Short ", sizeof(_faultDescBuffer));
-  if (_data.faults & SS_FAULT_SOFTWARE)       strlcat(_faultDescBuffer, "SW-Fault ", sizeof(_faultDescBuffer));
-  if (_data.faults & SS_FAULT_BATT_HVD)       strlcat(_faultDescBuffer, "Batt-HVD ", sizeof(_faultDescBuffer));
-  if (_data.faults & SS_FAULT_ARRAY_HVD)      strlcat(_faultDescBuffer, "Array-HVD ", sizeof(_faultDescBuffer));
-  if (_data.faults & SS_FAULT_DIP_SW_FAULT)   strlcat(_faultDescBuffer, "DIP-SW ", sizeof(_faultDescBuffer));
-  if (_data.faults & SS_FAULT_RESET_FAULT)    strlcat(_faultDescBuffer, "Reset ", sizeof(_faultDescBuffer));
-  if (_data.faults & SS_FAULT_RTS_DISCONN)    strlcat(_faultDescBuffer, "RTS-Disc ", sizeof(_faultDescBuffer));
-  if (_data.faults & SS_FAULT_RTS_SHORT)      strlcat(_faultDescBuffer, "RTS-Short ", sizeof(_faultDescBuffer));
-  if (_data.faults & SS_FAULT_HEATSINK_LIMIT) strlcat(_faultDescBuffer, "Heatsink-Limit ", sizeof(_faultDescBuffer));
-  
-  // Trim trailing space
-  size_t len = strlen(_faultDescBuffer);
-  if (len > 0 && _faultDescBuffer[len - 1] == ' ') {
-    _faultDescBuffer[len - 1] = '\0';
-  }
-  
-  return _faultDescBuffer;
-}
-
-const char* SolarManager::getAlarmDescription() const {
-  if (_data.alarms == 0) {
-    return "No alarms";
-  }
-  
-  _alarmDescBuffer[0] = '\0';
-  
-  if (_data.alarms & SS_ALARM_RTS_OPEN)        strlcat(_alarmDescBuffer, "RTS-Open ", sizeof(_alarmDescBuffer));
-  if (_data.alarms & SS_ALARM_RTS_SHORT)       strlcat(_alarmDescBuffer, "RTS-Short ", sizeof(_alarmDescBuffer));
-  if (_data.alarms & SS_ALARM_RTS_DISCONN)     strlcat(_alarmDescBuffer, "RTS-Disc ", sizeof(_alarmDescBuffer));
-  if (_data.alarms & SS_ALARM_HEATSINK_LIMIT)  strlcat(_alarmDescBuffer, "Heatsink ", sizeof(_alarmDescBuffer));
-  if (_data.alarms & SS_ALARM_CURRENT_LIMIT)   strlcat(_alarmDescBuffer, "I-Limit ", sizeof(_alarmDescBuffer));
-  if (_data.alarms & SS_ALARM_CURRENT_OFFSET)  strlcat(_alarmDescBuffer, "I-Offset ", sizeof(_alarmDescBuffer));
-  if (_data.alarms & SS_ALARM_BATT_SENSE)      strlcat(_alarmDescBuffer, "Batt-Sense ", sizeof(_alarmDescBuffer));
-  if (_data.alarms & SS_ALARM_BATT_SENSE_DISC) strlcat(_alarmDescBuffer, "Sense-Disc ", sizeof(_alarmDescBuffer));
-  if (_data.alarms & SS_ALARM_UNCALIBRATED)    strlcat(_alarmDescBuffer, "Uncal ", sizeof(_alarmDescBuffer));
-  if (_data.alarms & SS_ALARM_RTS_MISWIRE)     strlcat(_alarmDescBuffer, "RTS-Miswire ", sizeof(_alarmDescBuffer));
-  if (_data.alarms & SS_ALARM_HVD)             strlcat(_alarmDescBuffer, "HVD ", sizeof(_alarmDescBuffer));
-  if (_data.alarms & SS_ALARM_LOG_TIMEOUT)     strlcat(_alarmDescBuffer, "Log-Timeout ", sizeof(_alarmDescBuffer));
-  if (_data.alarms & SS_ALARM_EEPROM)          strlcat(_alarmDescBuffer, "EEPROM ", sizeof(_alarmDescBuffer));
-  
-  // Trim trailing space
-  size_t len = strlen(_alarmDescBuffer);
-  if (len > 0 && _alarmDescBuffer[len - 1] == ' ') {
-    _alarmDescBuffer[len - 1] = '\0';
-  }
-  
-  return _alarmDescBuffer;
-}
-
 void SolarManager::resetDailyStats() {
-  // Note: The SunSaver resets its own daily stats at midnight (based on its RTC)
-  // This just resets our local tracking
+  // The client's own day, from one daily report to the next. (The SunSaver starts its own over
+  // after dark.)
   _data.batteryVoltageMinDaily = _data.batteryVoltage;
   _data.batteryVoltageMaxDaily = _data.batteryVoltage;
-  _data.ampHoursDaily = 0.0f;
-  _data.wattHoursDaily = 0.0f;
   _data.dailyStatsSeeded = false;
 }
 
@@ -1133,8 +994,6 @@ bool SolarManager::poll(unsigned long nowMillis) { (void)nowMillis; return false
 SolarAlertType SolarManager::checkAlerts() const { return SOLAR_ALERT_NONE; }
 const char* SolarManager::getAlertDescription(SolarAlertType alert) const { (void)alert; return "N/A"; }
 const char* SolarManager::getChargeStateDescription() const { return "N/A"; }
-const char* SolarManager::getFaultDescription() const { return "N/A"; }
-const char* SolarManager::getAlarmDescription() const { return "N/A"; }
 void SolarManager::resetDailyStats() {}
 bool SolarManager::readRegisters() { return false; }
 float SolarManager::scaleVoltage(uint16_t raw) const { (void)raw; return 0.0f; }
@@ -1146,6 +1005,11 @@ uint16_t SolarManager::getLastModbusFailAddress() const { return 0; }
 uint16_t SolarManager::getLastModbusResponseMs() const { return 0; }
 bool SolarManager::wasLastReadImplausible() const { return false; }
 void SolarManager::resetModbusErrorStats() {}
+bool SolarManager::lastPollClean() const { return false; }
+SolarManager::ExtraRead SolarManager::readExtra(uint16_t address, uint16_t *word) {
+  (void)address; (void)word;
+  return EXTRA_READ_MISSED;
+}
 // R1/R5 (v2.0.53) no-op stubs for the non-Opta build branch.
 const char* SolarManager::getLastModbusErrorTag() const { return ""; }
 uint32_t SolarManager::getModbusErrTimeout()      const { return 0; }

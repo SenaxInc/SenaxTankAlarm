@@ -69,7 +69,7 @@ After 49 hours without a word the Server marks a Client as stale and sends one t
    - *Never:* it does not know its project, or has no coverage. If its serial output says `WARNING: No Product UID configured!`, the firmware was built without one: [Config Files Guide](CONFIG_FILES_GUIDE.md).
    - *Some time ago:* power, antenna or coverage. Go on with 2.
    - *Just now:* the fault is behind it. Look at Route #1 and at the Server.
-2. **Was the battery going down?** Look at the last `VIN` on its card and at its panel badge on the site page. At 11.5V the Client stops measuring, and near that voltage a SunSaver switches its LOAD output off. It comes back by itself when the battery recovers.
+2. **Was the battery going down?** Look at the last `VIN` on its card and at its panel badge on the site page. At 11.5V the Client stops measuring, and near that voltage a SunSaver switches its LOAD output off, and with it a Client that runs from LOAD. After v2.3.1 a text tells of that before it happens, and the charger's badge on the site page then says **near LOAD cut-off**. The Client comes back by itself when the battery recovers.
 3. **At the site:** measure the 12-24V at the Client's terminals, look at both antennas and their plugs, and press **RESET**. A Client reports right after its start.
 
 ---
