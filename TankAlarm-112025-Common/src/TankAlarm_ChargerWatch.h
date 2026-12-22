@@ -1142,6 +1142,51 @@ struct Record {
   Owed owed[KINDS][WAYS];
 };
 
+// The alarms that went by their notes' times, by the hashes of their notes' bodies and those times.
+// An alarm without a time of its own that the server takes (its client's clock is not set, or is too
+// far ahead) has the time at which its note reached Notehub, and Notehub's route can bring a note
+// twice, each time in a note of the server's own (panelday::ReportsTaken): the second would be a newer
+// alarm, and after what came between the two it would say once more how things stood before that, on
+// the site page and in a text. So a note with the body of one of these, that reached Notehub less than
+// REPEAT_SEC before it or after it, is that one again and brings nothing. Later than that it is
+// taken, as what a client says again is: one that starts without a clock every morning, when LOAD
+// comes back on, can say the same of a fault each time, down to the battery's voltage. In RAM, for the
+// last MAX of them. All zero: none came.
+struct Undated {
+  static const uint8_t MAX = 16;
+  uint32_t hashes[MAX], times[MAX];
+  uint8_t count, next;
+
+  // Whether a note with this hash, that reached Notehub at `at` (0: at no time that the server
+  // knows, and two such notes are one), is one that is kept here.
+  bool has(uint32_t hash, uint32_t at) const {
+    for (uint8_t i = 0; i < count; ++i) {
+      if (hashes[i] == hash) {
+        return (at > times[i] ? at - times[i] : times[i] - at) < REPEAT_SEC;
+      }
+    }
+    return false;
+  }
+
+  // Keeps a note that went by this time: with it where its hash is kept already, of a note that came
+  // too long before to be this one. Else in a place of its own, the one that was filled first where
+  // MAX are kept.
+  void keep(uint32_t hash, uint32_t at) {
+    for (uint8_t i = 0; i < count; ++i) {
+      if (hashes[i] == hash) {
+        times[i] = at;
+        return;
+      }
+    }
+    hashes[next] = hash;
+    times[next] = at;
+    next = (uint8_t)((next + 1) % MAX);
+    if (count < MAX) {
+      ++count;
+    }
+  }
+};
+
 inline Cut cutOf(Event event) { return event == EVENT_CUT ? CUT_OFF : event == EVENT_NEAR ? CUT_NEAR : CUT_NONE; }
 
 // The time of the newest note that says how LOAD stands, ...

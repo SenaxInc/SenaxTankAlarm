@@ -807,6 +807,7 @@ static void freshServer() {
   memset((void *)&gPanelWaiting, 0, sizeof(gPanelWaiting));  // nothing waits: as the sketch starts
   memset((void *)&gPanelReportsTaken, 0, sizeof(gPanelReportsTaken));  // no report taken yet
   memset((void *)&gChargerReportsTaken, 0, sizeof(gChargerReportsTaken));
+  memset(&gChargerAlarmsUndated, 0, sizeof(gChargerAlarmsUndated));
   gPanelDaysTaken = false;
   gPanelDaysLoadTries = 0;
   gPanelDaysLoadMillis = 0;
@@ -889,6 +890,7 @@ static void loseRam(const std::vector<std::string> &cachedClients) {
   memset((void *)&gPanelWaiting, 0, sizeof(gPanelWaiting));  // nothing waits: as the sketch starts
   memset((void *)&gPanelReportsTaken, 0, sizeof(gPanelReportsTaken));  // no report taken yet
   memset((void *)&gChargerReportsTaken, 0, sizeof(gChargerReportsTaken));
+  memset(&gChargerAlarmsUndated, 0, sizeof(gChargerAlarmsUndated));
   gPanelDaysTaken = false;
   gPanelDaysLoadTries = 0;
   gPanelDaysLoadMillis = 0;
@@ -13155,6 +13157,197 @@ static std::string chargerOwed(const char *uid = kSilas) {
   return all;
 }
 
+// An alarm of a client whose clock is not set has no time of its own, and goes by its note's. When
+// Notehub brings that note a second time (its route can), it is no newer alarm: what came between the
+// two stands on the site page, and nobody is told again. A note with the same body half a day later
+// is the client's own word again.
+static void testChargerAlarmsWithoutATimeTwice() {
+  static const char *const kOffText = "Silas: the solar charger switched its LOAD output off (battery 11.7V, cut-off 11.5V).\n";
+  static const char *const kAgainLine = "Solar charger alarm of dev:860000000000001 came a second time and is left out";
+  const std::string warning = chargerNote(0U - kDay0, "load_cut_near", ",\"lvd\":11.5");
+  CHECK(warning.find("\"t\":0,") != std::string::npos);
+  const auto comes = [](const std::string &note, uint32_t at) {
+    gNow = (double)kDay0 + at + 10.0;
+    alarmNote(note.c_str(), gNow - 10.0);
+  };
+  for (const bool cutHasATime : {true, false}) {
+    freshServer();
+    comes(warning, 100);
+    CHECK_TEXT(newTexts(), kNearText);
+    CHECK_TEXT(chargerJson(), "{\"at\":1796371300,\"ls\":1,\"cut\":1,\"lvd\":11.5}");
+    // LOAD goes off an hour later, ...
+    if (cutHasATime) {
+      chargerAlarm(3600, "load_cut", ",\"lvd\":11.5");
+    } else {
+      comes(chargerNote(0U - kDay0, "load_cut", ",\"lvd\":11.5"), 3630);
+    }
+    const std::string off =
+        std::string("{\"at\":") + (cutHasATime ? "1796374800" : "1796374830") + ",\"ls\":3,\"cut\":2,\"lvd\":11.5}";
+    CHECK_TEXT(newTexts(), kOffText);
+    CHECK_TEXT(chargerJson(), off);
+    // ... and after it the warning's note comes again: LOAD is still off, and no text says that it
+    // is about to be.
+    gSerial.clear();
+    comes(warning, 7300);
+    CHECK_TEXT(newTexts(), "");
+    CHECK_TEXT(chargerJson(), off);
+    CHECK_TEXT(chargerOwed(), "");
+    CHECK(gSerial.find(kAgainLine) != std::string::npos);
+    // So up to twelve hours after the first, by the notes' times. From then on it is a warning that
+    // the client gives again, and its own second note is known in turn.
+    comes(warning, 100 + 12 * 3600 - 1);
+    CHECK_TEXT(newTexts(), "");
+    CHECK_TEXT(chargerJson(), off);
+    gSerial.clear();
+    comes(warning, 100 + 12 * 3600);
+    CHECK_TEXT(newTexts(), kNearText);
+    CHECK_TEXT(chargerJson(), "{\"at\":1796414500,\"ls\":1,\"cut\":1,\"lvd\":11.5}");
+    CHECK(gSerial.find(kAgainLine) == std::string::npos);
+    comes(warning, 100 + 12 * 3600 + 300);
+    CHECK_TEXT(newTexts(), "");
+    CHECK_TEXT(chargerJson(), "{\"at\":1796414500,\"ls\":1,\"cut\":1,\"lvd\":11.5}");
+    CHECK(gSerial.find(kAgainLine) != std::string::npos);
+  }
+
+  // A fault that a daily report has as over is not back by the second note of its alarm: of one without
+  // a time, and of one with a time that the server did not take, as it was more than ten minutes ahead
+  // of its note's. That one is the first again also where its second note comes so much later that
+  // its own time is within the ten minutes, and would be taken.
+  struct Again { uint32_t t, at; };
+  for (const Again again : {Again{0U - kDay0, 7 * 3600}, Again{10 * 3600, 7 * 3600}, Again{7 * 3600 + 500, 7 * 3600}}) {
+    freshServer();
+    const std::string fault = chargerNote(again.t, "charger_fault", ",\"flt\":[0,1,0]");
+    comes(fault, 100);
+    CHECK_TEXT(newTexts(), "Silas: the solar charger reports: short circuit on LOAD (battery 11.7V).\n");
+    CHECK_TEXT(chargerJson(), "{\"at\":1796371300,\"flt\":\"short circuit on LOAD\",\"al\":1,\"fltp\":1}");
+    chargerReport(kDay0 + 6 * 3600, 6 * 3600, "{\"ls\":1,\"flt\":[0,0,0]}");
+    const std::string over = "{\"at\":1796392800,\"ls\":1,\"flt\":\"\"}";
+    CHECK_TEXT(chargerJson(), over);
+    gSerial.clear();
+    comes(fault, again.at);
+    CHECK_TEXT(newTexts(), "");
+    CHECK_TEXT(chargerJson(), over);
+    CHECK(gSerial.find(kAgainLine) != std::string::npos);
+  }
+
+  // An alarm with a time of its own is not held against these: it goes by that time, also the
+  // second time (testChargerAlarmsTwice()), and another client's note is another note.
+  freshServer();
+  comes(warning, 100);
+  newTexts();
+  gSerial.clear();
+  chargerAlarm(200, "load_cut_near", ",\"lvd\":11.5");
+  chargerAlarm(200, "load_cut_near", ",\"lvd\":11.5", true, 400);
+  std::string other = warning;
+  other.replace(other.find(kSilas), strlen(kSilas), kSecondClient);
+  comes(other, 500);
+  CHECK(gSerial.find("came a second time") == std::string::npos);
+  CHECK(gSms.size() == 1 && gSms[0].rfind("Silas: battery 11.7V;", 0) == 0);
+  CHECK_TEXT(chargerJson(kSecondClient), "{\"at\":1796371700,\"ls\":1,\"cut\":1,\"lvd\":11.5}");
+}
+
+// The same in 300 random histories of a client's alarms and daily reports. Where some of the alarms
+// that go by their notes' times reach the server a second or a third time, less than twelve hours
+// after the first, the site page and the texts are at every note those of a server that each note
+// reaches once.
+static void testChargerAlarmsWithoutATimeTwiceAtRandom() {
+  static const char *const kAlerts[] = {"load_cut_near", "load_cut", "load_cut_clear", "load_on", "charger_fault"};
+  static const char *const kFaults[] = {"[0,1,0]", "[16,0,0]", "[16,1,0]", "[0,2,0]", "[0,0,0]"};
+  uint32_t seed = 367;
+  const auto random = [&seed](uint32_t below) {
+    seed = seed * 1664525UL + 1013904223UL;
+    return (seed >> 8) % below;
+  };
+  struct Arrival {
+    std::string note;  // an alarm's note, or the charger's block of a daily report
+    uint32_t at;       // when it reaches Notehub, in seconds after kDay0
+    bool report;
+    bool byItsNote;    // an alarm that goes by that time, for want of one of its own that the server takes
+    bool again;
+  };
+  // The note reaches the server. What the site page and the texts are after it.
+  const auto comes = [](const Arrival &arrival) {
+    if (arrival.report) {
+      chargerReport(kDay0 + arrival.at - 20, arrival.at, arrival.note);
+    } else {
+      gNow = (double)kDay0 + arrival.at + 10.0;
+      alarmNote(arrival.note.c_str(), gNow - 10.0);
+    }
+    return chargerJson() + "\n" + newTexts() + chargerOwed();
+  };
+  unsigned long agains = 0, texts = 0, ownTimeTaken = 0;
+  for (int history = 0; history < 300; ++history) {
+    std::vector<Arrival> once;
+    uint32_t at = 100;
+    const uint32_t count = 4 + random(9);
+    for (uint32_t i = 0; i < count; ++i) {
+      at += 60 + random(3 * 3600);
+      const uint32_t kind = random(20);
+      if (kind < 5) {
+        const char *load = random(3) == 0 ? "3" : "1";
+        const std::string block = std::string("{\"ls\":") + load + ",\"lvd\":11.5,\"flt\":" + kFaults[random(5)] + "}";
+        once.push_back({block, at, true, false, false});
+        continue;
+      }
+      // An alarm's own time: none, one that is more than ten minutes ahead of its note's, which the
+      // server does not take, or that of its poll. No two alarms of a history have the same body.
+      const uint32_t t = kind < 10 ? 0 : kind < 13 ? kDay0 + at + 601 + random(2 * 3600) : kDay0 + at - 20;
+      const char *alert = kAlerts[random(5)];
+      const bool fault = strcmp(alert, "charger_fault") == 0;
+      char json[320];
+      snprintf(json, sizeof(json),
+               "{\"c\":\"%s\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":%lu,\"alert\":\"%s\",\"%s\":%s,\"bv\":11.%u,\"se\":true}", kSilas,
+               (unsigned long)t, alert, fault ? "flt" : "lvd", fault ? kFaults[random(4)] : "11.5", (unsigned)(40 + i));
+      once.push_back({json, at, false, kind < 13, false});
+    }
+    // Every second of the alarms that go by their notes' times comes again, and a third of these a
+    // third time.
+    std::vector<Arrival> twice = once;
+    for (const Arrival &arrival : once) {
+      uint32_t more = arrival.byItsNote ? random(2) : 0;
+      if (more != 0 && random(3) == 0) {
+        ++more;
+      }
+      for (; more > 0; --more) {
+        twice.push_back({arrival.note, arrival.at + 1 + random(12 * 3600 - 1), false, true, true});
+      }
+    }
+    std::stable_sort(twice.begin(), twice.end(), [](const Arrival &a, const Arrival &b) { return a.at < b.at; });
+
+    freshServer();
+    std::vector<std::string> want;
+    for (const Arrival &arrival : once) {
+      want.push_back(comes(arrival));
+      texts += want.back().find("\nSilas: ") != std::string::npos;
+    }
+    freshServer();
+    size_t taken = 0;
+    for (const Arrival &arrival : twice) {
+      if (!arrival.again) {
+        CHECK(taken < want.size());
+        if (taken < want.size()) {
+          CHECK_TEXT(comes(arrival), want[taken]);
+        }
+        ++taken;
+        continue;
+      }
+      ++agains;
+      JsonDocument doc;
+      deserializeJson(doc, arrival.note);
+      ownTimeTaken += (doc["t"] | 0.0) > 0.0 && (doc["t"] | 0.0) <= (double)kDay0 + arrival.at + 600.0;
+      gNow = (double)kDay0 + arrival.at + 10.0;
+      const std::string before = chargerJson() + "\n";
+      gSerial.clear();
+      CHECK_TEXT(comes(arrival), before);
+      CHECK(gSerial.find(" came a second time and is left out") != std::string::npos);
+    }
+    CHECK(taken == want.size());
+  }
+  // The histories have what they are about: notes that come again, some of them late enough for the
+  // server to take the time of their own, and texts.
+  CHECK(agains > 300 && ownTimeTaken > 100 && texts > 600);
+}
+
 // What the Notecard refuses of the charger's alarms is owed, and loop() tries it again
 // (retryOwedChargerAlarms()): the text, the email, or both; of LOAD's alarms and of the faults.
 static void testChargerAlarmsRefused() {
@@ -14855,6 +15048,8 @@ int main() {
   testChargerAlarms();
   testChargerAlarmOwnLimit();
   testChargerAlarmsTwice();
+  testChargerAlarmsWithoutATimeTwice();
+  testChargerAlarmsWithoutATimeTwiceAtRandom();
   testChargerAlarmsRefused();
   testChargerAlarmTwiceWhileOwed();
   testChargerAlarmsInAFullTable();

@@ -4646,6 +4646,75 @@ static void testLateNotes() {
   CHECK_TEXT(pageOf(unread), "{}");
 }
 
+// The alarms that went by their notes' times: a note with the body of one of them is that one again
+// while the two reached Notehub less than twelve hours apart, whichever came first.
+static void testNotesTwice() {
+  const uint32_t HALF_DAY = 12UL * 3600UL;
+  CHECK_NUM(REPEAT_SEC, HALF_DAY);
+  Undated notes;
+  memset(&notes, 0, sizeof(notes));
+  // None is kept: nothing came before, at any time or at none. Asking keeps nothing.
+  CHECK(!notes.has(0x1234, T0) && !notes.has(0, 0) && !notes.has(0, T0));
+  CHECK_NUM(notes.count, 0);
+  notes.keep(0x1234, T0);
+  CHECK_NUM(notes.count, 1);
+  CHECK(notes.has(0x1234, T0) && notes.has(0x1234, T0 + 1) && notes.has(0x1234, T0 + HALF_DAY - 1));
+  CHECK(!notes.has(0x1234, T0 + HALF_DAY) && !notes.has(0x1234, T0 + 3 * HALF_DAY));
+  CHECK(notes.has(0x1234, T0 - 1) && notes.has(0x1234, T0 - HALF_DAY + 1) && !notes.has(0x1234, T0 - HALF_DAY));
+  CHECK(!notes.has(0x1235, T0) && !notes.has(0, T0) && !notes.has(0, 0));
+  // A note that reached Notehub at no time the server knows is far from one that has a time, ...
+  CHECK(!notes.has(0x1234, 0));
+  // ... and is the same as another such note with its body.
+  notes.keep(0x77, 0);
+  CHECK(notes.has(0x77, 0) && !notes.has(0x77, T0));
+  CHECK_NUM(notes.count, 2);
+  // A hash of 0 is a hash like any other.
+  CHECK(!notes.has(0, T0));
+  notes.keep(0, T0);
+  CHECK(notes.has(0, T0 + 5) && !notes.has(0, 0));
+  CHECK_NUM(notes.count, 3);
+
+  // What the client says again, half a day later or more, is kept with its own time from then on, in
+  // the place of the first: the note that is known is the newer one.
+  notes.keep(0x1234, T0 + HALF_DAY);
+  CHECK_NUM(notes.count, 3);
+  CHECK(!notes.has(0x1234, T0) && notes.has(0x1234, T0 + 1) && notes.has(0x1234, T0 + 2 * HALF_DAY - 1));
+  CHECK(!notes.has(0x1234, T0 + 2 * HALF_DAY));
+  CHECK(notes.has(0x77, 0) && notes.has(0, T0));
+
+  // MAX are kept. One more takes the place of the one that was put in first, and so on in turn.
+  memset(&notes, 0, sizeof(notes));
+  for (uint32_t i = 0; i < Undated::MAX; ++i) {
+    notes.keep(100 + i, T0 + i);
+  }
+  CHECK_NUM(notes.count, Undated::MAX);
+  CHECK_NUM(Undated::MAX, 16);
+  for (uint32_t i = 0; i < Undated::MAX; ++i) {
+    CHECK(notes.has(100 + i, T0 + 60));
+  }
+  // The first gets a new time before that, and loses its place all the same: a place goes by when it
+  // was filled.
+  notes.keep(100, T0 + 30);
+  CHECK_NUM(notes.count, Undated::MAX);
+  notes.keep(900, T0 + 60);
+  CHECK_NUM(notes.count, Undated::MAX);
+  CHECK(!notes.has(100, T0 + 60) && notes.has(900, T0 + 60));
+  for (uint32_t i = 1; i < Undated::MAX; ++i) {
+    CHECK(notes.has(100 + i, T0 + 60));
+  }
+  notes.keep(901, T0 + 61);
+  CHECK(!notes.has(101, T0 + 60) && notes.has(102, T0 + 60) && notes.has(900, T0 + 60) && notes.has(901, T0 + 60));
+  // Twice round, and the last MAX are the ones kept.
+  for (uint32_t i = 0; i < 2U * Undated::MAX + 3U; ++i) {
+    notes.keep(2000 + i, T0 + 100 + i);
+    CHECK_NUM(notes.count, Undated::MAX);
+  }
+  for (uint32_t i = 0; i < 2U * Undated::MAX + 3U; ++i) {
+    CHECK(notes.has(2000 + i, T0 + 100) == (i >= Undated::MAX + 3U));
+  }
+  CHECK(!notes.has(900, T0 + 60) && !notes.has(901, T0 + 60));
+}
+
 // Clients' notes over a few days, by a watch on a battery that sinks and rises, with faults that come
 // and go, polls that miss and faults that are read in part; brought to the server in their order, and
 // in a random one. In the end its page is the same.
@@ -5026,6 +5095,7 @@ int main() {
   testOwedAlarms();
   testFaultAgain();
   testLateNotes();
+  testNotesTwice();
   testAnyOrder();
   testAmpHoursOfADay();
   testDayWithoutAWord();

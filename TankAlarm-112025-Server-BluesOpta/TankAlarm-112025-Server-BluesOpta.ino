@@ -823,6 +823,9 @@ static_assert(panelday::REPORTS_TAKEN_MAX >= MAX_CLIENT_METADATA,
               "the reports taken must hold a day of reports, one from each client the server keeps");
 // And those whose charger's readings were taken last (handleDaily()), in the same way.
 static panelday::ReportsTaken gChargerReportsTaken;
+// The solar chargers' alarms that went by their notes' times, for want of one of their own that the
+// server takes (noteChargerAlarm()), so that one whose note comes a second time is known. In RAM only.
+static charger::Undated gChargerAlarmsUndated;
 // The days and the alarms that arrive while the file of panel days is still to be taken up, in
 // the order they arrive. See holdPanelArrival() and settlePanelDays().
 static panelday::Arrivals gPanelWaiting;
@@ -16004,13 +16007,31 @@ static void handleTelemetry(JsonDocument &doc, double epoch) {
 // that came late, after a newer note that says otherwise, and what was told less than 12 hours ago, as
 // a client that restarted would say again (charger::wantsText(), and for each fault newsOf()). The
 // second kind is kept (charger::hold()): a late note can show that it was news (tellHeldChargerAlarms()).
+// An alarm goes by its own time, so one whose note comes twice says the same both times. One without
+// a time of its own that the server takes, of a client whose clock is not set yet or is too far ahead,
+// goes by its note's, and would be a newer alarm the second time: it is known by its body, and taken
+// once (charger::Undated).
 static bool noteChargerAlarm(ClientMetadata &meta, JsonDocument &doc, double epoch) {
   charger::Alert alert;
   if (!charger::readAlert(doc.as<JsonObjectConst>(), &alert)) {
     return false;
   }
   const double now = currentEpoch();
-  const uint32_t at = panelday::noteTime(doc["t"] | 0.0, epoch, now);
+  const double reported = doc["t"] | 0.0;
+  const uint32_t at = panelday::noteTime(reported, epoch, now);
+  // The same note again, of an alarm that went by its note's time? Then it was taken, also where the
+  // time of its own is one that the server takes by now.
+  const uint32_t reached = panelday::noteTime(0.0, epoch, now);
+  const uint32_t body = panelday::reportHash(doc.as<JsonVariantConst>());
+  if (gChargerAlarmsUndated.has(body, reached)) {
+    Serial.print(F("Solar charger alarm of "));
+    Serial.print(meta.clientUid);
+    Serial.println(F(" came a second time and is left out: it went by its note's time, not by one of its own"));
+    return true;
+  }
+  if (!panelday::isTime(reported) || at != (uint32_t)reported) {
+    gChargerAlarmsUndated.keep(body, reached);
+  }
   charger::noteAlert(alert, at, &meta.solarCharger);
   if (doc["se"] | false) {
     // Of an alarm that tells of two faults one can be news, and the other not.
