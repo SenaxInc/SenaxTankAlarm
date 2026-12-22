@@ -3692,7 +3692,8 @@ static std::map<std::string, std::string> recordsBackup() {
       "[{\"c\":\"dev:111\",\"v\":12.5,\"ve\":1765400000,\"lat\":41.5,\"lon\":-88.25,\"le\":1765000000,\"go\":\"LOT\",\"gx\":10,"
       "\"gy\":20,\"fv\":\"2.3.0\",\"sb\":3,\"sr\":-80,\"sp\":-100,\"sq\":-9,\"sn\":\"lte\",\"se\":1765400000},"
       "{\"c\":\"dev:222\",\"v\":11.5,\"ve\":1765400002,\"lat\":40.5,\"lon\":-89.75,\"le\":1765000002,\"go\":\"ILX\",\"gx\":30,"
-      "\"gy\":40,\"fv\":\"2.2.9\",\"sb\":1,\"se\":1765400002,\"sa\":\"solar\",\"sae\":1765300000}]";
+      "\"gy\":40,\"fv\":\"2.2.9\",\"sb\":1,\"sr\":-91,\"sp\":-114,\"sq\":-16,\"sn\":\"emtc\",\"se\":1765400002,"
+      "\"sa\":\"solar\",\"sae\":1765300000}]";
   files["contacts_config.json"] =
       "{\"contacts\":[{\"id\":\"c1\",\"name\":\"A\"}],\"smsOptOut\":[\"+15550100001\"],\"smsAlertRecipients\":[\"c1\"]}";
   files["history_settings.json"] =
@@ -4032,8 +4033,8 @@ static void testTakenUp() {
 // report's time alone. An older word of a weak signal in the backup is then no news, also when the
 // server has restarted since that report; a later one is, and one where no report has come here.
 static void testSignalBesideTheBackup() {
-  const std::map<std::string, std::string> backup = recordsBackup();  // dev:222 has 1 bar, no figures
-  const double THEN = 1765400002.0;                                   // ... of a report at this time
+  const std::map<std::string, std::string> backup = recordsBackup();
+  const double THEN = 1765400002.0;  // the time of the backup's word on dev:222, which is a weak signal
   struct { double at; int bars; bool taken; } const cases[] = {
     {0.0, -1, true}, {THEN - 1.0, -1, true}, {THEN, -1, false}, {THEN + 86400.0, -1, false}, {THEN + 86400.0, 1, false},
   };
@@ -4045,7 +4046,12 @@ static void testSignalBesideTheBackup() {
       putBackupOnServer(backup);
       ClientMetadata *meta = findOrCreateClientMetadata("dev:222");
       meta->signalBars = (int8_t)here.bars;
-      meta->signalRsrp = here.bars > 0 ? -113 : 0;
+      if (here.bars > 0) {
+        meta->signalRssi = -89;
+        meta->signalRsrp = -112;
+        meta->signalRsrq = -15;
+        strlcpy(meta->signalRat, "gsm", sizeof(meta->signalRat));
+      }
       meta->signalEpoch = here.at;
       saveClientMetadataCache();
       if (restarted) restartServer();
@@ -4055,7 +4061,11 @@ static void testSignalBesideTheBackup() {
         meta = findClientMetadata("dev:222");
         CHECK(meta && meta->signalBars == (here.taken ? 1 : here.bars));
         CHECK(meta && meta->signalEpoch == (here.taken ? THEN : here.at));
-        CHECK(meta && meta->signalRsrp == (here.taken || here.bars < 0 ? 0 : -113));
+        const bool figures = here.taken || here.bars > 0;
+        CHECK(meta && meta->signalRssi == (figures ? (here.taken ? -91 : -89) : 0));
+        CHECK(meta && meta->signalRsrp == (figures ? (here.taken ? -114 : -112) : 0));
+        CHECK(meta && meta->signalRsrq == (figures ? (here.taken ? -16 : -15) : 0));
+        CHECK(meta && std::string(meta->signalRat) == (figures ? (here.taken ? "emtc" : "gsm") : ""));
       }
     }
   }
