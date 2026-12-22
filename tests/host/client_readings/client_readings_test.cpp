@@ -79,11 +79,20 @@ static float gLastBatteryAlertVoltage;
 static unsigned long gLastBatteryAlarmMillis;
 static std::vector<BatteryAlertType> gBatteryAlarms;
 static void sendBatteryAlarm(BatteryAlertType alert, float) { gBatteryAlarms.push_back(alert); }
+// Its voltage, where that comes from, and which reading of the charger or the divider it is.
 static float gBatteryVolts;
 static float getEffectiveBatteryVoltage() { return gBatteryVolts; }
+static const char *gEffectiveVoltageSource;
+static uint32_t gVinReadCount;
+struct ChargerReader {
+  SolarData data;
+  const SolarData &getData() const { return data; }
+};
+static ChargerReader gSolarManager;
 static PowerState gPowerState, gPreviousPowerState;
 static float gEffectiveBatteryVoltage;
-static uint8_t gPowerStateDebounce;
+static uint8_t gPowerStateDebounce, gBattery24VReads;
+static uint32_t gBattery24VLastRead;
 static unsigned long gPowerStateChangeMillis, gLastPowerStateLogMillis, gLastPowerStateTransitionLogMillis;
 static std::vector<PowerState> gPowerStatesSent;
 static void sendPowerStateChange(PowerState, PowerState to, float) { gPowerStatesSent.push_back(to); }
@@ -609,9 +618,25 @@ static void theBatterysStateInAWord() {
   }
 }
 
-// The state that the client is in once the battery has had this voltage for a while.
+// A client that starts, with a battery of `nominal` volts chosen (0: none), read by `source`.
+static void startClient(int nominal, const char *source) {
+  memset(&gConfig, 0, sizeof(gConfig));
+  gConfig.batteryMonitor.nominalVoltage = (uint8_t)nominal;
+  gEffectiveVoltageSource = source;
+  gPowerState = POWER_STATE_NORMAL;
+  gPowerStateDebounce = 0;
+  gBattery24VReads = 0;
+  gPowerStatesSent.clear();
+}
+
+// The state that the client is in after a reading of this voltage, which loop() sees in many passes.
 static PowerState stateAt(float volts) {
   gBatteryVolts = volts;
+  if (strcmp(gEffectiveVoltageSource, "mppt") == 0) {
+    gSolarManager.data.lastReadMillis = gMillis;
+  } else {
+    ++gVinReadCount;
+  }
   for (int i = 0; i < 4 * POWER_STATE_DEBOUNCE_COUNT; ++i) {
     gMillis += 100;
     updatePowerState();
@@ -620,13 +645,10 @@ static PowerState stateAt(float volts) {
 }
 
 static void theClientSavesPowerOn12And24Volts() {
-  memset(&gConfig, 0, sizeof(gConfig));
   // No battery is chosen (0), a 12 V one, a 24 V one.
   for (int nominal : {0, 12, 24}) {
-    gConfig.batteryMonitor.nominalVoltage = (uint8_t)nominal;
+    startClient(nominal, "mppt");
     const float times = nominal == 24 ? 2.0f : 1.0f;
-    gPowerState = POWER_STATE_NORMAL;
-    gPowerStatesSent.clear();
     CHECK(stateAt(12.05f * times) == POWER_STATE_NORMAL);
     CHECK(stateAt(11.95f * times) == POWER_STATE_ECO);
     CHECK(stateAt(12.35f * times) == POWER_STATE_ECO);
@@ -641,21 +663,79 @@ static void theClientSavesPowerOn12And24Volts() {
     CHECK(gPowerStatesSent.size() == 7);
   }
 
-  // 24 V chosen for a 12 V battery: awake, to take the configuration that puts it right.
-  for (float volts : {10.0f, 12.6f, 14.8f}) {
-    gPowerState = POWER_STATE_NORMAL;
-    CHECK((stateAt(volts) == POWER_STATE_NORMAL) == (volts > 12.0f));
-  }
-
   // Limits of the configuration's own are taken as they are.
   gConfig.powerEcoEnterV = 25.0f;
   gConfig.powerEcoExitV = 25.5f;
-  gPowerState = POWER_STATE_NORMAL;
   CHECK(stateAt(25.1f) == POWER_STATE_NORMAL);
   CHECK(stateAt(24.9f) == POWER_STATE_ECO);
 
   // Without a voltage there is no state to save power by.
   CHECK(stateAt(0.0f) == POWER_STATE_NORMAL);
+}
+
+// By a 12 V battery's limits the client would wake up while a 24 V battery gets worse.
+static void a24VoltBatteryIsOneHoweverFarItSinks() {
+  for (const char *source : {"mppt", "vin-divider"}) {
+    startClient(24, source);
+    CHECK(stateAt(25.2f) == POWER_STATE_NORMAL);
+    CHECK(stateAt(23.9f) == POWER_STATE_ECO);
+    CHECK(stateAt(23.5f) == POWER_STATE_LOW_POWER);
+    for (float volts : {22.9f, 20.0f, 17.1f, 17.0f, 16.9f, 14.5f, 12.6f, 12.1f, 9.0f}) {
+      CHECK(stateAt(volts) == POWER_STATE_CRITICAL_HIBERNATE);
+    }
+    // No voltage for a while: the charger does not answer.
+    CHECK(stateAt(0.0f) == POWER_STATE_NORMAL);
+    CHECK(stateAt(13.0f) == POWER_STATE_CRITICAL_HIBERNATE);
+    // Charged again.
+    CHECK(stateAt(17.5f) == POWER_STATE_CRITICAL_HIBERNATE);
+    CHECK(stateAt(24.3f) == POWER_STATE_CRITICAL_HIBERNATE);
+    CHECK(stateAt(24.5f) == POWER_STATE_LOW_POWER);
+    CHECK(stateAt(24.7f) == POWER_STATE_ECO);
+    CHECK(stateAt(24.9f) == POWER_STATE_NORMAL);
+  }
+}
+
+// 24 V chosen for a 12 V battery by mistake: the client stays awake, to take the configuration
+// that puts it right, also after a wrong reading or two.
+static void a12VoltBatteryIsNotTakenForA24VoltOne() {
+  for (const char *source : {"mppt", "vin-divider"}) {
+    startClient(24, source);
+    CHECK(stateAt(14.8f) == POWER_STATE_NORMAL);
+    CHECK(stateAt(17.0f) == POWER_STATE_NORMAL);
+    CHECK(stateAt(12.6f) == POWER_STATE_NORMAL);
+    CHECK(stateAt(11.9f) == POWER_STATE_ECO);
+    CHECK(stateAt(10.0f) == POWER_STATE_CRITICAL_HIBERNATE);
+    CHECK(stateAt(12.6f) == POWER_STATE_NORMAL);
+    // Two readings like those of a 24 V battery do not make it one, twice over ...
+    for (int i = 0; i < 2; ++i) {
+      CHECK(stateAt(18.5f) == POWER_STATE_CRITICAL_HIBERNATE);
+      CHECK(stateAt(18.6f) == POWER_STATE_CRITICAL_HIBERNATE);
+      CHECK(stateAt(12.6f) == POWER_STATE_NORMAL);
+    }
+    // ... three do, until a configuration comes (applyConfigUpdate(), see the lifter): the divider
+    // was described wrong, say. A state that the client is in ends by the new readings.
+    CHECK(stateAt(25.0f) == POWER_STATE_NORMAL);
+    CHECK(stateAt(25.1f) == POWER_STATE_NORMAL);
+    CHECK(stateAt(25.2f) == POWER_STATE_NORMAL);
+    CHECK(stateAt(12.6f) == POWER_STATE_CRITICAL_HIBERNATE);
+    gBattery24VReads = 0;
+    CHECK(stateAt(12.6f) == POWER_STATE_NORMAL);
+  }
+
+  // Another voltage chosen: its limits count at once.
+  startClient(24, "mppt");
+  CHECK(stateAt(25.0f) == POWER_STATE_NORMAL);
+  CHECK(stateAt(25.1f) == POWER_STATE_NORMAL);
+  CHECK(stateAt(25.2f) == POWER_STATE_NORMAL);
+  gConfig.batteryMonitor.nominalVoltage = 12;
+  CHECK(stateAt(12.6f) == POWER_STATE_NORMAL);
+  CHECK(stateAt(11.9f) == POWER_STATE_ECO);
+
+  // A client that starts on a 24 V battery at 16 V cannot tell either: it is awake until the
+  // battery is charged a little.
+  startClient(24, "mppt");
+  CHECK(stateAt(16.0f) == POWER_STATE_NORMAL);
+  CHECK(stateAt(17.1f) == POWER_STATE_CRITICAL_HIBERNATE);
 }
 
 int main() {
@@ -675,6 +755,8 @@ int main() {
   aCriticalBatteryAlarmsAtOnceAndThenOnceAnHour();
   theBatterysStateInAWord();
   theClientSavesPowerOn12And24Volts();
+  a24VoltBatteryIsOneHoweverFarItSinks();
+  a12VoltBatteryIsNotTakenForA24VoltOne();
 
   if (failures != 0) {
     printf("client_readings: %d of %d checks FAILED\n", failures, checks);

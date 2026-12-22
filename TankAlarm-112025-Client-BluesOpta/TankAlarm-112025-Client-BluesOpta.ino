@@ -1112,6 +1112,8 @@ static PowerState gPreviousPowerState = POWER_STATE_NORMAL;
 static float gEffectiveBatteryVoltage = 0.0f;  // Best voltage from either source
 static const char *gEffectiveVoltageSource = nullptr;  // Fix 7: source of the last effective voltage ("mppt" | "vin-divider"); nullptr when none
 static uint8_t gPowerStateDebounce = 0;        // Consecutive readings at proposed new state
+static uint8_t gBattery24VReads = 0;           // Readings in a row like those of a 24 V battery (batteryIs24V())
+static uint32_t gBattery24VLastRead = 0;       // ... and which reading was the last one of them
 static unsigned long gPowerStateChangeMillis = 0; // When the current power state was entered
 static unsigned long gLastPowerStateLogMillis = 0; // Rate-limit power state log messages
 static unsigned long gLastPowerStateTransitionLogMillis = 0; // Rate-limit transition log spam
@@ -5935,6 +5937,10 @@ static void applyConfigUpdate(const JsonDocument &doc) {
     }
   }
 
+  // What was read under the old settings says nothing about the battery now: another voltage can
+  // be chosen, or a divider be described anew (batteryIs24V()).
+  gBattery24VReads = 0;
+
   // A configuration from the server is saved, also over a saved one that could not be read (only a
   // whole one comes here then: pollForConfigUpdates()).
   gConfigUnread = false;
@@ -9642,13 +9648,36 @@ static float getEffectiveBatteryVoltage() {
   return hasVoltage ? voltage : 0.0f;
 }
 
+// Whether the power states take the battery for a 24 V one: 24 V is chosen, and the battery has
+// read like it (above SOLAR_24V_SYSTEM_MIN_V). With a 12 V battery and 24 V chosen by mistake the
+// client would go to sleep, and asleep it takes no configuration that puts it right.
+// Each reading decides for itself until POWER_STATE_DEBOUNCE_COUNT of them in a row were those of
+// a 24 V battery. From then on it is one however far it sinks: by the limits of a 12 V battery the
+// client would wake up while the battery gets worse. A configuration starts the count over
+// (applyConfigUpdate()), and so does a restart: a client that starts at SOLAR_24V_SYSTEM_MIN_V or
+// less cannot tell the two batteries apart, and stays awake.
+static bool batteryIs24V(float voltage) {
+  if (gConfig.batteryMonitor.nominalVoltage != 24) return false;
+  if (gBattery24VReads >= POWER_STATE_DEBOUNCE_COUNT) return true;
+  if (voltage <= SOLAR_24V_SYSTEM_MIN_V) {
+    gBattery24VReads = 0;
+    return false;
+  }
+  // loop() comes here more often than the battery is read: the charger's reading is told by its
+  // time, the divider's by its number (as in batteryReadSinceDayStart()).
+  const bool fromCharger = gEffectiveVoltageSource != nullptr && strcmp(gEffectiveVoltageSource, "mppt") == 0;
+  const uint32_t reading = fromCharger ? gSolarManager.getData().lastReadMillis : gVinReadCount;
+  if (reading != gBattery24VLastRead) {
+    gBattery24VLastRead = reading;
+    ++gBattery24VReads;
+  }
+  return true;
+}
+
 // A limit of the power states: the configuration's own, or the default, which is for a 12 V
-// battery and counts twice for a 24 V one. The battery has to read like one, too: with a 12 V
-// battery and 24 V chosen by mistake the client would go to sleep, and asleep it takes no
-// configuration that puts it right.
-static float powerStateLimit(float configured, float for12V, float voltage) {
+// battery and counts twice for a 24 V one.
+static float powerStateLimit(float configured, float for12V, bool is24V) {
   if (configured > 0.0f) return configured;
-  const bool is24V = (gConfig.batteryMonitor.nominalVoltage == 24) && (voltage > SOLAR_24V_SYSTEM_MIN_V);
   return is24V ? 2.0f * for12V : for12V;
 }
 
@@ -9673,12 +9702,13 @@ static void updatePowerState() {
   gEffectiveBatteryVoltage = voltage;
   
   // Use remote-tunable thresholds if configured, otherwise compile-time defaults
-  const float ecoEnter      = powerStateLimit(gConfig.powerEcoEnterV, POWER_ECO_ENTER_VOLTAGE, voltage);
-  const float lowEnter      = powerStateLimit(gConfig.powerLowEnterV, POWER_LOW_ENTER_VOLTAGE, voltage);
-  const float criticalEnter = powerStateLimit(gConfig.powerCriticalEnterV, POWER_CRITICAL_ENTER_VOLTAGE, voltage);
-  const float ecoExit       = powerStateLimit(gConfig.powerEcoExitV, POWER_ECO_EXIT_VOLTAGE, voltage);
-  const float lowExit       = powerStateLimit(gConfig.powerLowExitV, POWER_LOW_EXIT_VOLTAGE, voltage);
-  const float criticalExit  = powerStateLimit(gConfig.powerCriticalExitV, POWER_CRITICAL_EXIT_VOLTAGE, voltage);
+  const bool is24V          = batteryIs24V(voltage);
+  const float ecoEnter      = powerStateLimit(gConfig.powerEcoEnterV, POWER_ECO_ENTER_VOLTAGE, is24V);
+  const float lowEnter      = powerStateLimit(gConfig.powerLowEnterV, POWER_LOW_ENTER_VOLTAGE, is24V);
+  const float criticalEnter = powerStateLimit(gConfig.powerCriticalEnterV, POWER_CRITICAL_ENTER_VOLTAGE, is24V);
+  const float ecoExit       = powerStateLimit(gConfig.powerEcoExitV, POWER_ECO_EXIT_VOLTAGE, is24V);
+  const float lowExit       = powerStateLimit(gConfig.powerLowExitV, POWER_LOW_EXIT_VOLTAGE, is24V);
+  const float criticalExit  = powerStateLimit(gConfig.powerCriticalExitV, POWER_CRITICAL_EXIT_VOLTAGE, is24V);
   
   // Determine the proposed state based on current voltage and hysteresis direction
   PowerState proposed;

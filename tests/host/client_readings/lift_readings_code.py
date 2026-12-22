@@ -8,6 +8,7 @@ The client_config suite's lifter copies the pieces; the lists below say which. S
 ../client_config/lift_config_code.py for how a piece is found and what a build error means.
 """
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, 'client_config'))
@@ -72,6 +73,7 @@ READING_FUNCTIONS = [
     'evaluateUnload',
     'roundTo',
     'checkBatteryAlerts',
+    'batteryIs24V',
     'powerStateLimit',
     'updatePowerState',
     'clFaultReasonString',
@@ -83,11 +85,21 @@ READING_FUNCTIONS = [
 ]
 
 
+def check_a_configuration_starts_over(sketch):
+    """The test does not run applyConfigUpdate(), which sets up the hardware, and starts the count of
+    a 24 V battery's readings over in its place: here is looked up that every configuration does."""
+    start = lifter.one(r'^static void applyConfigUpdate\(const JsonDocument &doc\) \{', sketch,
+                       'applyConfigUpdate()').start()
+    body = sketch[start:lifter.block_end(sketch, start)]
+    lifter.one(r'^  gBattery24VReads = 0;$', body, 'applyConfigUpdate(): "gBattery24VReads = 0;", under no condition')
+
+
 def main():
     if len(sys.argv) != 3:
         lifter.fail('usage: lift_readings_code.py <client sketch .ino> <out file>')
     with open(sys.argv[1], encoding='utf-8') as source:
         sketch = source.read()
+    check_a_configuration_starts_over(sketch)
     types = lifter.lift(sketch)
     lifter.DEFINES = lifter.ENUMS = lifter.STRUCTS = []
     lifter.FUNCTIONS = READING_FUNCTIONS
