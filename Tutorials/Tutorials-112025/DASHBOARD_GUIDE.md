@@ -91,7 +91,7 @@ A yellow banner at the top says when a newer version for the server waits in Not
 - **+ Add Client** opens the configuration page for a client of this site. You need its UID.
 - **Edit Config** opens the client's configuration.
 - **Expect Update** tells the server which firmware version the client should report soon. Leave the field empty for the server's own version. Until the client reports it, the page shows "OTA pending", and after 26 hours "stalled". It installs nothing: updates are started in Notehub, see the [Firmware Update Guide](FIRMWARE_UPDATE_GUIDE.md).
-- **Remove Client** deletes the client's readings, configuration and calibration from the server after a question. With FTP archiving on, the server first writes a client that is older than 30 days to the FTP server. This cannot be undone. A client that still runs comes back with its next report.
+- **Remove Client** deletes the client's readings, configuration and calibration from the server after a question. With FTP on, the server first writes the records of a client that was heard for 30 days or more to the FTP server. When that fails, the message says so and the Serial Monitor page says why (firmware up to v2.3.1 does not tell it). The removal cannot be undone. A client that still runs comes back with its next report.
 
 **Client UID Quick Reference** lists the UIDs. Click one to copy it.
 

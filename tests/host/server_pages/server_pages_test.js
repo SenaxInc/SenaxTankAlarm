@@ -173,6 +173,87 @@ test('dashboard: the update banner', async () => {
 });
 
 // ---------------------------------------------------------------------------
+// Removing a client, on the three pages that offer it, and how long a message stays
+// ---------------------------------------------------------------------------
+
+test('removing a client: the message tells of an archive that failed, and stays long enough to be read', async () => {
+  const removed = 'Client removed';
+  const notArchived = 'Client removed. Its history was not archived to the FTP server: the Serial Monitor page says why';
+  const pages = [
+    ['DASHBOARD_HTML', '/', '.dc-remove'],
+    ['CLIENT_CONSOLE_HTML', '/client-console', '.cc-approve'],
+    ['SITE_CONFIG_HTML', '/site-config?site=North', '.sc-remove'],
+  ];
+  for (const [name, url, button] of pages) {
+    let answer = { status: 200, text: removed };
+    const page = await openPage(name, url, {
+      // Nothing heard for nine days: the console offers the removal as well.
+      'GET /api/clients': () => fleet([tankClient(NORTH, 'North', { u: NOW - 9 * 24 * HOUR, dp: true }, { u: NOW - 9 * 24 * HOUR })])(),
+      'DELETE /api/client': () => answer,
+    });
+    const toast = page.$('#toast');
+    const remove = async () => {
+      // On the dashboard the button is among the details that a click on the client's dot opens.
+      if (name === 'DASHBOARD_HTML' && !page.$$(button).length) await page.click('.cdot');
+      await page.click(button);
+    };
+    await remove();
+    checkEq(name + ': sent', page.sent('DELETE', '/api/client').map((r) => r.body), [{ client: NORTH }]);
+    checkEq(name + ': removed', toast.textContent, removed);
+    checkHasNot(name + ': no warning', toast.style.background, '#dc2626');
+    await page.run(2600);
+    check(name + ': a short message goes', !toast.classList.contains('show'));
+
+    await remove();
+    await page.run(1000);
+    answer = { status: 200, text: notArchived };
+    await remove();  // the time of the message before must not end this one
+    checkEq(name + ': its archive is missing', toast.textContent, notArchived);
+    checkHas(name + ': as a warning', toast.style.background, '#dc2626');
+    await page.run(5000);
+    check(name + ': a long message is still there', toast.classList.contains('show'));
+    await page.run(1000);
+    check(name + ': and goes too', !toast.classList.contains('show'));
+
+    answer = { status: 503, text: 'Not now' };
+    await remove();
+    checkEq(name + ': not removed', toast.textContent, 'Not now');
+    checkEq(name + ': no script errors', page.errors, []);
+    page.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// History
+// ---------------------------------------------------------------------------
+
+test('history: readings that do not come are told, and those shown before stay', async () => {
+  let answer = { status: 500, text: 'Response too large' };
+  const page = await openPage('HISTORICAL_DATA_HTML', '/historical', {
+    'GET /api/history': (request) => answer || sample.answersAt(NOW).server.reads['/api/history'](request.query),
+  });
+  const banner = () => (shown(page, '#dataSourceBanner').length ? page.$('#dataSourceBanner').textContent : '');
+  const sensors = () => page.$('#statTotalTanks').textContent;
+  checkEq('told at the first load', banner(), 'The readings could not be loaded: the server answered 500.');
+  checkEq('nothing to show', sensors(), '0');
+
+  answer = null;
+  await page.click('[onclick="refreshData()"]');
+  const all = sensors();
+  check('they come with Refresh', Number(all) > 0, all);
+  checkHas('the usual line again', banner(), 'Shown here: the last');
+  checkEq('and it says so', page.$('#toast').textContent, 'Data refreshed');
+
+  answer = { lost: true };
+  await page.click('[onclick="refreshData()"]');
+  checkEq('a refresh that fails', page.$('#toast').textContent, 'Refresh failed');
+  checkEq('keeps what stands there', sensors(), all);
+  checkHas('and says that it is older', banner(), 'Those shown here came before.');
+  checkEq('no script errors', page.errors, []);
+  page.close();
+});
+
+// ---------------------------------------------------------------------------
 // Transmission Log
 // ---------------------------------------------------------------------------
 
@@ -238,6 +319,48 @@ test('configuration page: what became of the configuration', async () => {
   const asked = page.sent('GET', '/api/client').length;
   await page.run(10 * MINUTE * 1000);
   checkEq('and then no more', page.sent('GET', '/api/client').length, asked);
+  checkEq('no script errors', page.errors, []);
+  page.close();
+});
+
+test('configuration page: a loaded configuration is saved with all that it had, and with nothing of another client', async () => {
+  const stored = {
+    [NORTH]: { site: 'North', deviceUid: NORTH, deviceLabel: 'A', serverFleet: 'fleet-east', clearButtonPin: 3, clearButtonActiveHigh: true,
+      sensors: [{ id: 'A', number: 1, name: 'Tank A', monitorType: 'tank', sensor: 'current', loopChannel: 0 }] },
+    [SOUTH]: { site: 'South', deviceUid: SOUTH, deviceLabel: 'B', clearButtonPin: -1,
+      sensors: [{ id: 'A', number: 1, name: 'Tank B', monitorType: 'tank', sensor: 'current', loopChannel: 0 }] },
+  };
+  const page = await openPage('CONFIG_GENERATOR_HTML', '/config-generator?uid=' + encodeURIComponent(NORTH), {
+    'GET /api/client': (request) => ({ config: stored[request.query.get('uid')] }),
+  });
+  const saved = async () => {
+    await page.click('#sendConfigBtn');
+    return (page.sent('POST', '/api/config').pop() || { body: {} }).body.config || {};
+  };
+  let cfg = await saved();
+  checkEq('the clear button', [cfg.clearButtonPin, cfg.clearButtonActiveHigh], [3, true]);
+  checkEq('the server fleet', cfg.serverFleet, 'fleet-east');
+
+  page.window.loadConfig(stored[SOUTH]);
+  cfg = await saved();
+  checkEq('the other client', cfg.deviceLabel, 'B');
+  checkEq('has no clear button', [cfg.clearButtonPin, page.$$('#inputsContainer .sensor-card').length], [-1, 0]);
+  checkEq("nor the first one's fleet", cfg.serverFleet, 'tankalarm-server');
+  checkEq('no script errors', page.errors, []);
+  page.close();
+});
+
+test('configuration page: a relay control without a target is not dropped without a word', async () => {
+  const page = await openPage('CONFIG_GENERATOR_HTML', '/config-generator?uid=' + encodeURIComponent(NORTH));
+  await page.click('.add-relay-btn');
+  await page.tick('.relay-2', true);
+  await page.click('#sendConfigBtn');
+  checkHas('told', page.$('#toast').textContent, 'needs a Target Client UID');
+  checkEq('and not saved', page.sent('POST', '/api/config').length, 0);
+  await page.type('.relay-target', SOUTH);
+  await page.click('#sendConfigBtn');
+  const sent = page.sent('POST', '/api/config');
+  checkEq('saved with the target', sent.map((r) => [r.body.config.sensors[0].relayTargetClient, r.body.config.sensors[0].relayMask]), [[SOUTH, 2]]);
   checkEq('no script errors', page.errors, []);
   page.close();
 });
