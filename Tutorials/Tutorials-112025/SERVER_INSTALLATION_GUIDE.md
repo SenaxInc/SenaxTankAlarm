@@ -139,7 +139,7 @@ Everything the Server knows is in its own flash memory. Set up a backup before y
 2. For FTPS (encrypted), tick **Enable FTPS (Explicit TLS)**, press **Save FTP Settings**, then **Discover** to read the server's certificate fingerprint. Compare it with the one on your FTP server, and save again.
 3. Press **Test Connection**, then **Backup Now**.
 
-**Auto-backup on save** makes a backup after every change of the settings. The pages do not answer while a backup runs: some seconds with plain FTP, about 10 minutes with FTPS. With v2.3.1, untick the box while you use **Test Connection**, because the test and the backup get in each other's way.
+**Auto-backup on save** makes a backup after each save of **Server Settings**. Changed contacts, Client configurations and calibrations do not start one: press **Backup Now** after them. The pages do not answer while a backup runs: some seconds with plain FTP, about 10 minutes with FTPS. With v2.3.1, untick the box while you use **Test Connection**, because the test and the backup get in each other's way.
 
 What a backup holds and how to restore it: [Backup and Recovery Guide](BACKUP_RECOVERY_GUIDE.md).
 
