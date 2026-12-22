@@ -15852,13 +15852,15 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
         int written = 0;
         if (isPanelAlarm) {
           // What was forecast for the site in the time without sun, from the record that
-          // servicePanelWeather() keeps: nothing where there is none. The daily reports tell when
-          // the panel last had sun, which can be longer ago than the alarm's hours: those leave out
-          // the time that the client's polls missed.
+          // servicePanelWeather() keeps: nothing where there is none, and none is looked at in a
+          // build that asks for no weather (the file can have one from a build that did). The
+          // daily reports tell how long ago the panel can have had its last steady sun, which can
+          // be longer than the alarm's hours: those leave out the time that the client's polls
+          // missed.
           panelday::AlertWeather weather;
           const PanelClient *panel = findPanelClient(clientUid);
-          panelweather::weatherOf(meta ? meta->weather : "", at, panelAlert.hours,
-                                  panel ? panelweather::lastSunOf(panel->panel.strip, at) : 0,
+          panelweather::weatherOf(PANEL_WEATHER_ENABLED && meta ? meta->weather : "", at, panelAlert.hours,
+                                  panel ? panelweather::lastSunOf(panel->panel.strip, at, panelAlert.hours) : 0,
                                   meta ? meta->longitude : 0.0f, &weather);
           // In words, with what the panel's input read and where to look, and no cause that
           // nobody has checked (TankAlarm_PanelDay.h); an alarm whose note has no highest

@@ -13,8 +13,8 @@
 // of days when it is repeated, which that forecast no longer has. So the server asks for each solar
 // site's forecast a few times a day (servicePanelWeather() in the sketch) and keeps what it said,
 // period by period, in a short record (takeForecast()). An alarm is judged by the record and by the
-// sun in the client's daily reports (weatherOf()): it waits for no network, and where the record says
-// nothing, neither does the text.
+// client's daily reports (weatherOf()): it waits for no network, and where the record says nothing,
+// neither does the text.
 //
 // The record is a line of text, in memory as in the file of the clients' metadata: the number of
 // its first period, a colon, and two characters for each period. Periods are the six hours from
@@ -405,23 +405,64 @@ inline void writeDays(uint32_t firstPeriod, uint32_t lastPeriod, float longitude
   }
 }
 
-// When a panel last had sun before the time `at`, as far as the server knows: the start of the last
-// half hour with sun in the profiles of the client's days, in UTC seconds. 0 where they have none.
-inline uint32_t lastSunOf(const panelday::Strip &days, uint32_t at) {
-  uint32_t last = 0;
+// Whether the profile of one of a client's days shows a half hour (UTC seconds / SLOT_SEC) without sun.
+inline bool hadNoSun(const panelday::Strip &days, uint32_t half) {
+  const uint8_t slot = (uint8_t)(half % panelday::SLOTS);
   for (uint8_t i = 0; i < days.size(); ++i) {
-    for (uint8_t slot = 0; slot < panelday::SLOTS; ++slot) {
-      const uint32_t start = panelday::heldHalf(days.at(i).end, slot) * panelday::SLOT_SEC;
-      if (start > last && start < at && panelday::levelAt(days.at(i), slot) >= 0) {
-        last = start;
-      }
+    if (panelday::heldHalf(days.at(i).end, slot) == half &&
+        panelday::levelAt(days.at(i), slot) == panelday::LEVEL_NO_SUN) {
+      return true;
     }
   }
-  return last;
+  return false;
+}
+
+// The earliest that a panel can have had its last steady sun, for an alarm at the time `at` that tells
+// of `hours` without it: in UTC seconds, 0 where the client's daily reports do not tell.
+//
+// The hours are the time since that sun that the client's polls covered, rounded down. What they
+// missed comes on top (the client was off, or its line to the charger was down). A report tells how
+// much of its day they covered, but of the time since the last report nobody knows it yet. So the
+// hours are counted back from that report, through the covered time of one day after the other. In
+// the day that they end in, the rest of the covered time was before that sun, which so came at least
+// that long after the day began.
+//
+// From there on, the half hours that a report shows without sun are passed over. The first that
+// has sun ends this, also when it was a burst too short to be steady: five minutes of sun are enough
+// for a half hour to show it, and steady sun takes ten in a row (SUN_BACK_SEC).
+inline uint32_t lastSunOf(const panelday::Strip &days, uint32_t at, uint32_t hours) {
+  uint32_t left = (hours + 1UL) * 3600UL;
+  for (uint8_t i = days.size(); i-- > 1;) {
+    const panelday::DayMark &day = days.at(i);
+    const panelday::DayMark &before = days.at(i - 1);
+    if (day.end > at) {
+      continue;  // from after the alarm
+    }
+    if (!panelday::hasProfile(day) || !panelday::hasProfile(before)) {
+      return 0;  // its end can be when its note arrived, later than its report was made
+    }
+    const uint32_t length = day.end - before.end;
+    const uint32_t covered = day.seenMin * 60UL < length ? day.seenMin * 60UL : length;
+    if (covered < left) {
+      left -= covered;
+      continue;
+    }
+    const uint32_t earliest = before.end + (covered - left);
+    // Of the ten minutes of steady sun, five or more were in the half hour that it ended in, or in
+    // the one before.
+    for (uint32_t half = earliest / panelday::SLOT_SEC - 1UL; half <= (at - hours * 3600UL) / panelday::SLOT_SEC;
+         ++half) {
+      if (!hadNoSun(days, half)) {
+        return half * panelday::SLOT_SEC;
+      }
+    }
+    return earliest;
+  }
+  return 0;
 }
 
 // What a record says of an alarm at the time `at` of `hours` without steady sun, for its text.
-// `sunAt` is the last sun that the server knows of (lastSunOf()).
+// `sunAt` is the earliest that the last steady sun can have been (lastSunOf()).
 //
 // Snow that covers the panel fell after the last steady sun. So the periods from the one of that
 // sun on count, up to the one before the alarm's own: snow of the last few hours is not why there
@@ -432,8 +473,8 @@ inline uint32_t lastSunOf(const panelday::Strip &days, uint32_t at) {
 // `hours` is what the client's polls covered, and does not have the time that they missed (the
 // client was off, or its line to the charger was down): then the last steady sun was longer ago.
 // Snow of the last `hours` is snow since that sun all the same. But that there was none is said
-// only of all the time since `sunAt`. Where the server knows of no sun, that is 0, which no record
-// reaches back to.
+// only of all the time since `sunAt`. Where that is not known it is 0, which no record reaches back
+// to.
 inline void weatherOf(const char *record, uint32_t at, uint32_t hours, uint32_t sunAt, float longitude,
                       panelday::AlertWeather *weather) {
   memset(weather, 0, sizeof(*weather));  // WEATHER_NOT_KNOWN

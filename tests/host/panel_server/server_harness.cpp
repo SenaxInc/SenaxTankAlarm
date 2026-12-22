@@ -103,6 +103,9 @@ static size_t harnessStrlcpy(char *dst, const char *src, size_t size) {
 #define MAX_EMAIL_BUFFER 700
 #define FILESYSTEM_AVAILABLE
 #define ARDUINO_OPTA
+// The build's switch for the weather in a panel alarm, which a test turns off.
+static bool gWeatherEnabled = true;
+#define PANEL_WEATHER_ENABLED gWeatherEnabled
 
 struct LogLine {
   std::string message, level, source;
@@ -1106,17 +1109,23 @@ static void testDarkAlarm() {
 // day with none about)
 // ---------------------------------------------------------------------------------------------
 // The text of an alarm of 2026-12-04 08:00 UTC, on a server with the record `weather` for the site.
-// The panel last had sun at 06:00 UTC (as the client's hours have it) of the day whose daily report
-// went out `reportDay` days after that of the alarm's own hour; 0 for no report of any sun.
+// The daily reports came at that hour too, the last of them on that day. Of each day the client's
+// polls covered as many hours as `covered` has for it. The sun was last steady at 06:00 UTC of the
+// second one, and with `burst` there were some minutes of it at 20:00 UTC in the last.
 static std::string darkText(const char *weather, float longitude, const char *note = kDarkNote,
-                            double noteEpoch = 1796371260.0, int reportDay = -1) {
+                            double noteEpoch = 1796371260.0, const std::vector<unsigned> &covered = {24, 24, 24},
+                            bool burst = false) {
   freshServer();
-  if (reportDay != 0) {
-    char more[100];
-    snprintf(more, sizeof(more), ",\"pk\":0,\"wh\":0,\"prof\":\"............0...................................\"");
-    dailyReport(kSilas, "Silas", 1796371200UL + (uint32_t)(reportDay * 86400), 30, 1440, more);
-    CHECK(gSms.empty() && gEmails.empty());
+  for (size_t day = 0; day < covered.size(); ++day) {
+    const unsigned sunMin = day == 1 ? 30 : (burst && day + 1 == covered.size() ? 6 : 0);
+    std::string profile(48, '.');
+    if (sunMin > 0) {
+      profile[day == 1 ? 12 : 40] = '9';
+    }
+    dailyReport(kSilas, "Silas", 1796371200UL - 86400UL * (uint32_t)(covered.size() - 1 - day), sunMin,
+                covered[day] * 60, (",\"pk\":0,\"wh\":0,\"prof\":\"" + profile + "\"").c_str());
   }
+  CHECK(gSms.empty() && gEmails.empty());
   gNow = 1796371290.0;
   ClientMetadata *meta = findOrCreateClientMetadata(kSilas);
   CHECK(meta != nullptr);
@@ -1148,19 +1157,42 @@ static void testAlarmWeather() {
   CHECK_TEXT(darkText("83100:.0.T.T.0.0", tulsa), dark + " Check its fuse, breaker and cable.");
   CHECK_TEXT(darkText("83161:.0-----.0.0", tulsa), dark + " Check its fuse, breaker and cable.");
 
-  // The daily reports tell when the panel last had sun. Where that was three days before the alarm
-  // that tells of 26 hours, the client's polls missed the rest: that there was no snow is said only
-  // of all of that time (from the period 83153 on), and of its snow the text says nothing. Where no
-  // report told of sun, that there was none is not said at all.
-  CHECK_TEXT(darkText("83153:.0.T.T.0.0.T.T.0.0.T.T.0.0", tulsa, kDarkNote, 1796371260.0, -3),
-             dark + " Forecast there: mostly cloudy, no snow. Check its fuse, breaker and cable.");
-  for (const char *weather : {"83153:.0.TKT.0.0.T.T.0.0.T.T.0.0", "83154:.T.T.0.0.T.T.0.0.T.T.0.0"}) {
-    CHECK_TEXT(darkText(weather, tulsa, kDarkNote, 1796371260.0, -3), dark + " Check its fuse, breaker and cable.");
+  // The daily reports tell how much of each day the client's polls covered. Where that was 10, 8 and 6
+  // hours of the last three, the 26 hours of the alarm reach back to the sun of the day before those:
+  // that there was no snow is said only of all of that time (from the period 83153 on), and of its
+  // snow the text says nothing. A few minutes of sun in the last night change nothing of that.
+  const std::vector<unsigned> missed = {24, 24, 10, 8, 6};
+  for (bool burst : {false, true}) {
+    CHECK_TEXT(darkText("83153:.0.T.T.0.0.T.T.0.0.T.T.0.0", tulsa, kDarkNote, 1796371260.0, missed, burst),
+               dark + " Forecast there: mostly cloudy, no snow. Check its fuse, breaker and cable.");
+    for (const char *weather : {"83153:.0.TKT.0.0.T.T.0.0.T.T.0.0", "83154:.T.T.0.0.T.T.0.0.T.T.0.0"}) {
+      CHECK_TEXT(darkText(weather, tulsa, kDarkNote, 1796371260.0, missed, burst),
+                 dark + " Check its fuse, breaker and cable.");
+    }
   }
-  CHECK_TEXT(darkText("83161:.0.T.T.0.0", tulsa, kDarkNote, 1796371260.0, 0),
-             dark + " Check its fuse, breaker and cable.");
-  CHECK_TEXT(darkText("83161:.0ATAT.0.0", tulsa, kDarkNote, 1796371260.0, 0),
-             dark + " 2 in of snow was forecast there for Dec 3: check for snow first.");
+  // Where the reports do not reach back that far, that there was none is not said at all.
+  for (const std::vector<unsigned> &covered : {std::vector<unsigned>{}, {24}, {24, 24}, {24, 10, 8, 6}}) {
+    CHECK_TEXT(darkText("83153:.0.T.T.0.0.T.T.0.0.T.T.0.0", tulsa, kDarkNote, 1796371260.0, covered),
+               dark + " Check its fuse, breaker and cable.");
+    CHECK_TEXT(darkText("83161:.0ATAT.0.0", tulsa, kDarkNote, 1796371260.0, covered),
+               dark + " 2 in of snow was forecast there for Dec 3: check for snow first.");
+  }
+
+  // Nor while the server has yet to read the file with the client's days, after a restart.
+  darkText("83161:.0.T.T.0.0", tulsa);
+  loseRam({kSilas});
+  strlcpy(findClientMetadata(kSilas)->weather, "83161:.0.T.T.0.0", sizeof(gClientMetadata[0].weather));
+  gSms.clear();
+  alarmNote(kDarkNote, 1796371260.0);
+  CHECK(findPanelClient(kSilas) == nullptr);
+  CHECK_TEXT(gSms.empty() ? "" : gSms.back(), dark + " Check its fuse, breaker and cable.");
+
+  // A build that asks for no weather speaks of none, also with what one that did has left in the file.
+  gWeatherEnabled = false;
+  for (const char *weather : {"83161:.0.T.T.0.0", "83161:.0ATAT.0.0"}) {
+    CHECK_TEXT(darkText(weather, tulsa), dark + " Check its fuse, breaker and cable.");
+  }
+  gWeatherEnabled = true;
 
   // A note without a time of its own goes by when it reached Notehub; one that has none at all has
   // no days to look up.

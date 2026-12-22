@@ -679,63 +679,101 @@ static void testEachByItself() {
   CHECK_TEXT(told(record, "2026-12-22T07:00:00Z", 26), "2 on Dec 21");
 }
 
-// A day whose report went out at `end`, with sun in the half hours of the UTC day that `sun` names, and
-// none, or not known, in the others.
-static void addDay(panelday::Strip *days, const char *end, const std::vector<int> &sun, char others = '.') {
+// A day whose report went out at `end`, with sun in the half hours of the UTC day from `from` to `to`, as
+// many as they are, and none, or not known, in the others. The client's polls covered `hours` of it.
+static void addDay(panelday::Strip *days, const char *end, int from, int to, double hours = 24, char others = '.') {
   std::string prof(panelday::SLOTS, others);
-  for (int slot : sun) {
-    prof[(size_t)slot] = '0';
+  for (int slot = from; slot <= to; ++slot) {
+    prof[slot] = '9';
   }
   panelday::DayMark day;
   memset(&day, 0, sizeof(day));
   day.end = utc(end);
-  CHECK(panelday::setProfile(&day, prof.c_str(), 0, 0) == (others != '-' || !sun.empty()));
+  day.seenMin = (uint16_t)(hours * 60);
+  panelday::setProfile(&day, prof.c_str(), 0, 0);
   CHECK(days->add(day));
 }
 
 static void testLastSun() {
-  static const char kAt[] = "2026-12-21T16:12:00Z";
+  static const int kNone = 1;  // sun from the half hour 1 to 0 is none
   panelday::Strip days{};
-  CHECK(lastSunOf(days, utc(kAt)) == 0);
-  // The report of 2 in the morning in Tulsa has the 24 hours before it: its last half hour is that of
-  // 07:30 UTC, and its first that of 08:00 the day before.
-  addDay(&days, "2026-12-21T08:00:00Z", {});
-  CHECK(lastSunOf(days, utc(kAt)) == 0);
-  addDay(&days, "2026-12-21T08:00:00Z", {}, '-');
-  CHECK(lastSunOf(days, utc(kAt)) == 0);
-  addDay(&days, "2026-12-21T08:00:00Z", {28}, '-');
-  CHECK_TEXT(iso(lastSunOf(days, utc(kAt))), "2026-12-20T14:00:00+00:00");
-  addDay(&days, "2026-12-21T08:00:00Z", {16, 28, 43});
-  CHECK_TEXT(iso(lastSunOf(days, utc(kAt))), "2026-12-20T21:30:00+00:00");
-  addDay(&days, "2026-12-21T08:00:00Z", {16});
-  CHECK_TEXT(iso(lastSunOf(days, utc(kAt))), "2026-12-20T08:00:00+00:00");
-  addDay(&days, "2026-12-21T08:00:00Z", {15, 16, 28});
-  CHECK_TEXT(iso(lastSunOf(days, utc(kAt))), "2026-12-21T07:30:00+00:00");
-  addDay(&days, "2026-12-21T08:00:00Z", {28, 47});
-  CHECK_TEXT(iso(lastSunOf(days, utc(kAt))), "2026-12-20T23:30:00+00:00");
-  addDay(&days, "2026-12-21T08:00:00Z", {0, 28, 47});
-  CHECK_TEXT(iso(lastSunOf(days, utc(kAt))), "2026-12-21T00:00:00+00:00");
-  // The last of all the days', with days without sun after it; days without a profile say nothing.
-  addDay(&days, "2026-12-21T08:00:00Z", {});
-  addDay(&days, "2026-12-18T08:00:00Z", {30, 40});
-  addDay(&days, "2026-12-19T08:00:00Z", {31, 35});
-  addDay(&days, "2026-12-20T08:00:00Z", {}, '-');
+  const auto lastSun = [&](unsigned hours, const char *at = "2026-12-21T16:12:00Z") {
+    const uint32_t sun = lastSunOf(days, utc(at), hours);
+    return sun == 0 ? std::string("not known") : iso(sun).substr(5, 11);
+  };
+  CHECK_TEXT(lastSun(26), "not known");
+  // The report of 2 in the morning in Tulsa has the 24 hours before it. Of the first one nobody knows when
+  // its day began. The hours count from the last report back, with an hour for the minutes that they leave
+  // out: 27 hours from the 21st at 08:00 UTC are the 20th at 05:00, and the half hours after that had no sun
+  // up to 14:00.
+  addDay(&days, "2026-12-21T08:00:00Z", 28, 28);
+  CHECK_TEXT(lastSun(26), "not known");
+  addDay(&days, "2026-12-20T08:00:00Z", 28, 43);
+  CHECK_TEXT(lastSun(23), "12-20T14:00");
+  CHECK_TEXT(lastSun(26), "not known");
+  addDay(&days, "2026-12-19T08:00:00Z", 28, 43);
+  CHECK_TEXT(lastSun(26), "12-20T14:00");
+  // Further back: the 19th, with sun from 14:00 to 22:00. A sun that the hours can still reach is as good
+  // as any before it.
+  CHECK_TEXT(lastSun(41), "12-19T14:00");  // from 14:00
+  CHECK_TEXT(lastSun(37), "12-19T17:30");  // from 18:00, and what the half hour before it had counts
+  CHECK_TEXT(lastSun(33), "12-19T21:30");
+  CHECK_TEXT(lastSun(47), "12-19T14:00");  // from 08:00, where the first report ended
+  CHECK_TEXT(lastSun(48), "not known");    // from before it
+  // A sun in a night that the profiles show without any: then the hours count alone.
+  CHECK_TEXT(lastSun(32), "12-19T23:00");
+  // Polls that missed 14 hours of the day before the alarm: the sun can have gone that much earlier.
+  addDay(&days, "2026-12-21T08:00:00Z", 28, 28, 10);
+  CHECK_TEXT(lastSun(26), "12-19T14:30");  // from 15:00
+  // The review's case. The client was off from 22:30 on the 19th to 18:30 on the 20th, and saw six minutes of
+  // sun at 20:00 then. Its alarm of 26 hours comes on the 21st at 20:00, and a day later its repeat.
+  addDay(&days, "2026-12-20T08:00:00Z", 28, 43, 14.5);
+  addDay(&days, "2026-12-21T08:00:00Z", 40, 40, 13.5);
+  CHECK_TEXT(lastSun(26, "2026-12-21T20:00:00Z"), "12-19T14:00");
+  addDay(&days, "2026-12-22T08:00:00Z", kNone, 0);
+  CHECK_TEXT(lastSun(50, "2026-12-22T20:00:00Z"), "12-19T14:00");
+  // A report from after the alarm, which reached the server first, is not counted back from; one of the
+  // alarm's own time is.
+  CHECK_TEXT(lastSun(26, "2026-12-21T20:00:00Z"), "12-19T14:00");
+  CHECK_TEXT(lastSun(38, "2026-12-22T08:00:00Z"), "12-19T20:30");
+  CHECK_TEXT(lastSun(38, "2026-12-22T07:59:59Z"), "not known");
+
+  // A lost report makes the day of the next one longer than the time that its polls covered.
+  days.clear();
+  addDay(&days, "2026-12-18T08:00:00Z", 28, 43);
+  addDay(&days, "2026-12-19T08:00:00Z", 28, 43);
+  addDay(&days, "2026-12-21T08:00:00Z", 28, 28);
+  CHECK_TEXT(lastSun(26), "12-19T08:00");  // from 05:00, and what no profile has is not passed over
+  // Nor is a half hour that is not known.
+  addDay(&days, "2026-12-20T08:00:00Z", 28, 43, 24, '-');
+  CHECK_TEXT(lastSun(26), "12-20T04:30");
+  // The same where no profile has the sun.
+  addDay(&days, "2026-12-20T08:00:00Z", 28, 43);
+  addDay(&days, "2026-12-21T08:00:00Z", kNone, 0);
+  CHECK_TEXT(lastSun(26), "12-20T05:00");
+  // A day that covers more than its own time, as one that a restart brought back can, counts as that time.
+  addDay(&days, "2026-12-21T08:00:00Z", 28, 28, 40);
+  CHECK_TEXT(lastSun(26), "12-20T14:00");
+  // A day without a profile, with the hours in it or with it as the one before.
   panelday::DayMark bare;
   memset(&bare, 0, sizeof(bare));
-  bare.end = utc("2026-12-20T20:00:00Z");
-  bare.sunMin = 400;
+  bare.end = utc("2026-12-19T08:00:00Z");
+  bare.seenMin = 1440;
   CHECK(days.add(bare));
-  CHECK_TEXT(iso(lastSunOf(days, utc(kAt))), "2026-12-18T17:30:00+00:00");
-  // Sun from after the alarm is none that it can be told of: an alarm that comes late.
-  CHECK_TEXT(iso(lastSunOf(days, utc("2026-12-18T17:30:00Z"))), "2026-12-18T15:30:00+00:00");
-  CHECK_TEXT(iso(lastSunOf(days, utc("2026-12-18T17:30:01Z"))), "2026-12-18T17:30:00+00:00");
-  CHECK_TEXT(iso(lastSunOf(days, utc("2026-12-18T10:00:00Z"))), "2026-12-17T20:00:00+00:00");
-  CHECK(lastSunOf(days, utc("2026-12-17T10:00:00Z")) == 0);
+  CHECK_TEXT(lastSun(26), "not known");
+  CHECK_TEXT(lastSun(22), "12-20T14:00");
+  bare.end = utc("2026-12-21T08:00:00Z");
+  CHECK(days.add(bare));
+  CHECK_TEXT(lastSun(22), "not known");
+  // Hours from before 1970, and an alarm from before the reports.
+  CHECK(lastSunOf(days, 0, 26) == 0 && lastSunOf(days, 26 * 3600, 26) == 0);
+  CHECK(lastSunOf(days, 65535 * 3600u, 65535) == 0 && lastSunOf(days, utc("2026-12-21T16:12:00Z"), 65535) == 0);
+  CHECK_TEXT(lastSun(1, "2026-12-17T16:12:00Z"), "not known");
 }
 
 static void testMissedHours() {
   // The client counts 26 hours without sun and was off for 24 more: the sun went 50 hours before the
-  // alarm, at 14:12 UTC on the 19th, as the daily report of the 20th has it.
+  // alarm, at 14:12 UTC on the 19th.
   static const char kAt[] = "2026-12-21T16:12:00Z";
   static const char kFrom[] = "2026-12-19T06:00:00Z";
   const uint32_t sun = utc("2026-12-19T14:00:00Z");
@@ -755,10 +793,10 @@ static void testMissedHours() {
   // Snow of the counted hours is told, and only that; the sky is theirs too.
   CHECK_TEXT(told(recordFrom(kFrom, ".0.T.T.0K0.T2T.0.0.T"), kAt, 26, kWest, sun), "2 on Dec 20");
   CHECK_TEXT(told(recordFrom(kFrom, ".0.A.A.0.0.T.T.0.0.T"), kAt, 26, kWest, sun), "no snow, mostly cloudy");
-  // Where the server knows of no sun, of snow alone.
+  // Where the server cannot tell since when, of snow alone.
   CHECK_TEXT(told(recordFrom(kFrom, ".0.T.T.0.0.T.T.0.0.T"), kAt, 26, kWest, 0), "nothing");
   CHECK_TEXT(told(recordFrom(kFrom, ".0.T.T.0.0.T2T.0.0.T"), kAt, 26, kWest, 0), "2 on Dec 20");
-  // Sun later than that, in bursts too short to be steady, changes nothing.
+  // A time within the counted hours takes nothing from them.
   CHECK_TEXT(told(recordFrom(kFrom, ".0.T.T.0.0.T.T.0.0.T"), kAt, 26, kWest, utc("2026-12-21T14:30:00Z")),
              "no snow, mostly cloudy");
   CHECK_TEXT(told(recordFrom(kFrom, ".0.T.T.0.0KT.T.0.0.T"), kAt, 26, kWest, utc("2026-12-21T14:30:00Z")),
@@ -936,6 +974,102 @@ static std::vector<int> makeLayer(uint32_t from, double unit, bool amount, int (
     at += lasts;
   }
   return hours;
+}
+
+// Clients over some weeks each, with the watch that they run (panelday::Watch): polls that miss hours, a
+// clock that is not set for a while after a start, sun in long runs and in bursts, restarts that go
+// back to a flash copy, a report each day, some of which are lost. At each alarm of the watch, the
+// earliest that the server takes the last steady sun for is held against when it was.
+static void testLastSunOfClients() {
+  unsigned long told = 0, whole = 0, near = 0, bursts = 0;
+  for (int client = 0; client < 300; ++client) {
+    const bool steady = client % 3 == 0;  // one that is always on, with every report delivered
+    const uint32_t spacing = 60 * (1 + roll(client % 2 == 0 ? 5 : 40));
+    panelday::Watch watch;
+    watch.setPollInterval(spacing * 1000);
+    panelday::State copy = watch.state();
+    panelday::Strip days{};
+    const uint32_t start = utc("2026-12-01T00:00:00Z") + roll(86400);
+    uint32_t now = start, clockFrom = start, report = (start / 86400 + 1) * 86400 + 8 * 3600, copied = start;
+    uint32_t sun = 0;       // the last poll with steady sun
+    uint32_t burst = 0;     // the last half hour with five minutes of sun that were not steady
+    uint32_t lit = 0;       // the time of sun in a row that is on
+    uint32_t litUntil = 0;  // and when it ends
+    while (now < start + 21 * 86400) {
+      uint32_t step = spacing + roll(20);
+      if (!steady && roll(86400 / spacing) == 0) {
+        step += roll(3) == 0 ? roll(40 * 3600) : roll(3 * 3600);  // the client is off, or its line is down
+        if (roll(2) == 0) {
+          watch.restore(copy);
+          clockFrom = now + step + (roll(3) == 0 ? roll(5 * 3600) : 0);
+        }
+      }
+      now += step;
+      const uint32_t ms = (uint32_t)((uint64_t)now * 1000);
+      const bool clock = now >= clockFrom;
+
+      // Daylight from 14:00 to 22:00. A run of sun begins in it at times, most often a burst.
+      if (now >= litUntil && now % 86400 >= 14 * 3600 && now % 86400 < 22 * 3600 && roll(24 * 3600 / spacing) == 0) {
+        litUntil = now + (roll(12) == 0 ? 600 + roll(4 * 3600) : roll(900));
+      }
+      const bool sunny = now < litUntil;
+      lit = sunny ? lit + step : 0;
+      const panelday::Sample sample = {12.5f, sunny ? 17.5f : 2.5f, sunny ? 1.5f : 0.0f};
+      const uint32_t before = watch.darkSec();
+      const panelday::Change change = watch.addPoll(ms, sample, clock ? now : 0);
+      if (watch.darkSec() == 0 && sunny) {
+        sun = now;
+      } else if (lit >= 300) {
+        burst = now;
+      }
+
+      if (change.event == panelday::EVENT_DARK || change.event == panelday::EVENT_STILL_DARK) {
+        const uint32_t hours = change.darkSec / 3600;
+        const uint32_t earliest = lastSunOf(days, now, hours);
+        // Never later than it was, nor than the client's first poll where it saw no steady sun.
+        CHECK(earliest <= (sun != 0 ? sun : start));
+        if (clock && earliest != 0) {
+          ++told;
+          bursts += burst > sun ? 1 : 0;
+          if (steady) {
+            // With nothing missed it is no more than the time since the last report earlier.
+            ++whole;
+            CHECK(sun == 0 || earliest + 26 * 3600 > sun);
+            near += sun / 86400 == earliest / 86400 ? 1 : 0;
+          }
+        }
+        watch.said();
+      }
+      // The client writes its copy every 6 hours, after an event, and when a long time without sun ends.
+      if (now - copied >= 6 * 3600 || change.event != panelday::EVENT_NONE || (before > 3 * 3600 && sun == now)) {
+        copy = watch.state();
+        copied = now;
+      }
+      if (now >= report) {
+        JsonDocument doc;
+        panelday::writeDay(watch.today(), watch.alert(), watch.darkSec(), doc.to<JsonObject>());
+        if (clock && watch.turnTo(now)) {
+          panelday::writeProfile(watch.slots(), doc.as<JsonObject>());
+        }
+        // Without a clock the day ends when its note arrives, which can be hours later.
+        const uint32_t end = clock ? now : now + roll(4 * 3600);
+        panelday::DayMark day;
+        uint16_t dark = 0;
+        CHECK(panelday::readDay(doc.as<JsonObjectConst>(), end, &day, &dark));
+        panelday::readProfile(doc.as<JsonObjectConst>(), &day);
+        if (watch.today().seenSec != 0 && (steady || roll(12) != 0)) {
+          days.add(day);
+        }
+        watch.finishDay(ms);
+        copy = watch.state();
+        report += 86400;
+        while (report <= now) {
+          report += 86400;
+        }
+      }
+    }
+  }
+  CHECK(told > 1000 && whole > 300 && bursts > 300 && near * 10 > whole * 7);
 }
 
 // Answers with holes, each on a record of any marks: every period after it, by the hours that the
@@ -1213,6 +1347,7 @@ int main() {
   testLastSun();
   testMissedHours();
   testWholeAnswer();
+  testLastSunOfClients();
   testHoles();
   testWalk();
 
