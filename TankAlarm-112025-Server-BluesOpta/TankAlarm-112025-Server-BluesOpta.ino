@@ -7604,7 +7604,6 @@ static bool ftpsSessionLikelyDead(FtpsError error) {
 
 // Persistent ring buffer of recent FTPS trace phases so we can read them over
 // HTTP after a failure (USB CDC sometimes detaches during FTPS work).
-// NOTE: Kept small (64 bytes) to stay within the available stack/heap budget.
 // The ring-buffer drop-oldest-half logic below handles overflow safely.
 static char gFtpsTraceBuf[1024] = {0};
 static size_t gFtpsTraceLen = 0;
@@ -10217,10 +10216,13 @@ static void pruneHotTierIfNeeded() {
 // readings in the hot tier (WarmMonthSummary in WarmTierStore.h). Returns how many there are.
 // status: how the month's daily summaries read (warmScanMonth()).
 static uint8_t addMonthSensors(JsonArray sensorsArray, uint16_t year, uint8_t month, WarmStatus &status) {
+  // Every sensor of the hot tier has a place, also one without a reading in the month. As many
+  // places are left for sensors that only the month's daily summaries know.
+  constexpr uint8_t kPlaces = 2 * MAX_HISTORY_SENSORS;
   WarmSeries series[MAX_HISTORY_SENSORS];
-  WarmMonthSensor sensors[MAX_HISTORY_SENSORS];
+  WarmMonthSensor sensors[kPlaces];
   WarmMonthSummary sum;
-  warmMonthSummaryInit(sum, sensors, MAX_HISTORY_SENSORS, series, warmBuildSeries(series));
+  warmMonthSummaryInit(sum, sensors, kPlaces, series, warmBuildSeries(series));
   status = warmScanMonth(year, month, warmMonthSummaryVisitor, &sum, nullptr);
   warmMonthSummaryAddRing(sum, year, month);
 

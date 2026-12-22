@@ -3902,6 +3902,29 @@ static void testMonthArchive() {
     CHECK(month["sensorSummaries"][0]["readings"] == MAX_HOURLY_HISTORY_PER_SENSOR - 3);
     CHECK(month["sensorSummaries"][0]["dataSource"].isNull());
 
+    // Every sensor in memory is newer than the month, and those that the month had were replaced:
+    // all of them are in the archive.
+    october(useFtps, lastDayWaits);
+    memset(gSensorHistory, 0, sizeof(gSensorHistory));
+    gSensorHistoryCount = 0;
+    warmMonthText = "[";
+    for (int sensor = 0; sensor < MAX_HISTORY_SENSORS; ++sensor) {
+      const std::string number = std::to_string(100 + sensor);
+      addReading(addHistory(("dev:new" + number).c_str(), 1, "New", 0.0f), kOctober + 60.0, 7.0f, 0.0f);
+      warmMonthText += std::string(sensor ? "," : "") + "{\"d\":20260905,\"c\":\"dev:old" + number +
+                       "\",\"k\":1,\"mn\":3,\"mx\":5,\"av\":4,\"n\":6}";
+    }
+    warmMonthText += "]";
+    CHECK(archiveMonthToFtp(2026, 9));
+    month.clear();
+    CHECK(!deserializeJson(month, server.files[kMonth]) && month["sensors"] == MAX_HISTORY_SENSORS);
+    CHECK(month["sensorSummaries"].size() == MAX_HISTORY_SENSORS);
+    for (int sensor = 0; sensor < MAX_HISTORY_SENSORS; ++sensor) {
+      const JsonObjectConst old = month["sensorSummaries"][sensor];
+      CHECK(("dev:old" + std::to_string(100 + sensor)) == (old["clientUid"] | ""));
+      CHECK(old["readings"] == 6 && old["avgLevel"] == 4.0f && old["site"].isNull());
+    }
+
     // Daily summaries that do not read to their end: the archive waits for them, for a week.
     october(useFtps, lastDayWaits);
     warmMonthStatus = WARM_IO_ERROR;
