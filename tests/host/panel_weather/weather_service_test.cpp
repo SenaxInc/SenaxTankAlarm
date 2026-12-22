@@ -826,6 +826,9 @@ static void testSchedule() {
   gClientMetadataDirty = false;
   runFor(kMinute);
   CHECK(gRequests.size() == 2 && gClientMetadataDirty);
+  // The log has a line for each, and the record that the forecast left.
+  CHECK(gLog.size() == 3 && silas->weather[0] != '\0');
+  CHECK(logged("info", (std::string("record of ") + kSilas + ": " + silas->weather).c_str()));
   runFor(29 * kHour);
   CHECK_TEXT(requestsText(),
              "0:03 /points/36.15,-95.99, 0:04 /gridpoints/TSA/47,98, 6:04 /gridpoints/TSA/47,98, "
@@ -1140,6 +1143,7 @@ static void testAnswersOfNoUse() {
   runFor(kHour);
   const std::string before = silas->weather;
   CHECK(gRequests.size() == 4 && !before.empty());
+  gLog.clear();
   const char *const kBodies[] = {"{\"properties\":{}}", "{\"properties\":{\"snowfallAmount\":{\"values\":[]}}}", "[1]",
                                  "{\"title\":\"Unexpected Problem\"}"};
   for (int trouble = 0; trouble < 7; ++trouble) {
@@ -1153,6 +1157,7 @@ static void testAnswersOfNoUse() {
     CHECK_TEXT(silas->weather, before);
     CHECK(silas->nwsGridValid && gPanelWeatherRetryMs == 0);
   }
+  CHECK(gLog.size() == 14 && !logged("info", "record of "));
 
   // The service has redrawn its grid: the cell is looked up again.
   gServe = [](const std::string &path) {

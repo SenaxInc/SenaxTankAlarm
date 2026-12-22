@@ -18658,6 +18658,7 @@ static bool askPanelWeather(ClientMetadata &meta, uint32_t now) {
       panelweather::takeForecast(meta.weather, forecast);
       gPanelWeatherRetryMs = 0;
       gClientMetadataDirty = true;
+      nwsLog("info", "record of %.47s: %s", meta.clientUid, meta.weather);
     }
   } else if (status == 404) {
     meta.nwsGridValid = false;  // the service has no such cell any more: look for the location's again
