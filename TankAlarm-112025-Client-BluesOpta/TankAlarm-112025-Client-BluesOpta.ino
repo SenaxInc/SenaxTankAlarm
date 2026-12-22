@@ -180,15 +180,17 @@ static inline bool isStorageAvailable() {
 // Wrapper for shared library roundTo function
 static inline float roundTo(float val, int decimals) { return tankalarm_roundTo(val, decimals); }
 
-// Optional: Create a "ClientConfig.h" file in this sketch folder to set
-// compile-time defaults (e.g. #define DEFAULT_PRODUCT_UID "com.company.product:project").
-// If the file does not exist, the product UID must be set via the Config Generator on the server.
+// A "ClientConfig.h" file in this sketch folder sets compile-time defaults
+// (e.g. #define DEFAULT_PRODUCT_UID "com.company.product:project").
+// A new client needs the product UID from here: without one its Notecard belongs to no Notehub
+// project, so the client reaches no server that could send it one. A configuration from the
+// server's page can name another later.
 #if __has_include("ClientConfig.h")
   #include "ClientConfig.h"
 #endif
 
 #ifndef DEFAULT_PRODUCT_UID
-#define DEFAULT_PRODUCT_UID ""  // Set via ClientConfig.h or Config Generator
+#define DEFAULT_PRODUCT_UID ""  // Set in ClientConfig.h
 #endif
 
 // SOLAR_OUTBOUND_INTERVAL_MINUTES and SOLAR_INBOUND_INTERVAL_MINUTES
@@ -837,6 +839,7 @@ struct MonitorConfig {
   float expectedPulseRate; // Expected RPM for engines, GPM for flow, etc. (0 = not configured)
   // Stuck sensor detection
   bool stuckDetectionEnabled; // true = flag sensor as failed after 10 identical readings
+                              // (without effect for a digital sensor)
   // Tank unload tracking configuration
   bool trackUnloads;          // true = this tank is regularly emptied, track unload events
   float unloadEmptyHeight;    // Default empty height when level drops to/below sensor height (inches)
@@ -1215,7 +1218,9 @@ static bool gNoteFlushRetrySoonPaused = true;
 static uint8_t gNotecardFailureCount = 0;
 static bool gNotecardAvailable = true;
 #define NOTECARD_RETRY_INTERVAL 60000UL  // Retry after 60 seconds
-#define NOTECARD_MODEM_STALL_MS (4UL * 60UL * 60UL * 1000UL)  // 4 hours without note send = modem stall
+// This long without a note sent stands for a stalled modem. A client without alarms sends no note
+// between two daily reports (change-based telemetry is off by default), so it is longer than a day.
+#define NOTECARD_MODEM_STALL_MS (26UL * 60UL * 60UL * 1000UL)
 
 // Cellular signal strength cache (updated by checkNotecardHealth via card.wireless)
 static int8_t gSignalBars = -1;     // 0-4 bars, -1 = unknown
@@ -3282,8 +3287,8 @@ static void createDefaultConfig(ClientConfig &cfg) {
   cfg.solarCharger.alertOnCommFailure = false;               // Don't alert on comm failures (too noisy)
   cfg.solarCharger.includeInDailyReport = true;              // Include in daily report
   
-  // Battery voltage monitoring defaults (Notecard direct to battery)
-  // Requires: Notecard VIN wired directly to 12V battery (not through 5V regulator)
+  // Battery voltage monitoring defaults
+  // Requires: the SunSaver MPPT over RS-485, or a Vin divider (the Notecard cannot measure it)
   initBatteryConfig(&cfg.batteryMonitor, BATTERY_TYPE_AGM, 12);
   cfg.batteryMonitor.enabled = false;                        // Disabled by default
   
@@ -4374,9 +4379,8 @@ static void printHardwareRequirements(const ClientConfig &cfg) {
     Serial.println(F("  - Use batteryMonitor and/or vinMonitor for voltage health"));
   }
   if (cfg.batteryMonitor.enabled) {
-    Serial.println(F("Battery Voltage Monitoring (Notecard direct):"));
-    Serial.println(F("  - Notecard VIN wired directly to 12V battery"));
-    Serial.println(F("  - Optional: Schottky diode for reverse polarity protection"));
+    Serial.println(F("Battery Voltage Monitoring:"));
+    Serial.println(F("  - Read from the SunSaver MPPT over RS-485, or over a Vin divider"));
     Serial.print(F("  - Battery type: "));
     Serial.print(batteryTypeLabel(cfg.batteryMonitor.batteryType));
     Serial.print(F(" / "));
@@ -4463,12 +4467,11 @@ static void configureNotecardHubMode(bool kickWatchdog) {
     const char *productUid = (gConfig.productUid[0] != '\0') ? gConfig.productUid : DEFAULT_PRODUCT_UID;
     if (productUid[0] == '\0') {
       Serial.println(F("WARNING: No Product UID configured!"));
-      Serial.println(F("  Create ClientConfig.h or push config from server Config Generator."));
+      Serial.println(F("  Set DEFAULT_PRODUCT_UID in ClientConfig.h and build again."));
       addSerialLog("No Product UID - Notecard will not sync");
-    }
-    JAddStringToObject(req, "product", productUid);
-    if (gConfig.clientFleet[0] != '\0') {
-      JAddStringToObject(req, "fleet", gConfig.clientFleet);
+    } else {
+      // No fleet beside it: hub.set takes none. A device's fleet is set in Notehub.
+      JAddStringToObject(req, "product", productUid);
     }
     Serial.print(F("Product UID: "));
     Serial.println(productUid);
@@ -4815,12 +4818,13 @@ static bool checkNotecardHealth() {
   gLastSuccessfulNotecardComm = millis();
 
   // Modem stall detection: card.wireless responds (I2C OK) but no note has
-  // been successfully sent in 4+ hours. This indicates the modem may be stuck
+  // been successfully sent for longer than the daily report allows
+  // (NOTECARD_MODEM_STALL_MS). This indicates the modem may be stuck
   // internally (e.g., locked in a bad cellular state). Issue card.restart to
   // reset the modem and re-establish the cellular connection.
   if (gLastSuccessfulNoteSend > 0 &&
       (millis() - gLastSuccessfulNoteSend) > NOTECARD_MODEM_STALL_MS) {
-    Serial.println(F("WARNING: Modem stall detected — card.wireless OK but no notes sent in 4+ hours"));
+    Serial.println(F("WARNING: Modem stall detected — card.wireless OK but no notes sent in 26+ hours"));
     Serial.println(F("Issuing card.restart to reset modem..."));
     addSerialLog("Modem stall: card.restart issued");
     J *restartReq = notecard.newRequest("card.restart");
@@ -6110,7 +6114,7 @@ static void logI2CRecoveryEvent(I2CRecoveryTrigger trigger) {
   doc["cl_ok"] = gCurrentLoopReadsOk;
   doc["cl_fault"] = gLastClFaultReason;
   doc["cl_dur_us"] = gLastClBurstMicros;
-  double epoch = currentEpoch();
+  const uint32_t epoch = noteEpochMinute(currentEpoch());
   if (epoch > 0) {
     doc["t"] = epoch;
   }
@@ -6154,6 +6158,7 @@ static bool validateSensorReading(uint8_t idx, float reading) {
   // returning NAN, or a degenerate linearMap) would slip through as "valid".
   if (!isfinite(reading)) {
     MonitorRuntime &nfState = gMonitorState[idx];
+    nfState.recoveryCount = 0;  // the good readings of a recovery have to be in a row
     nfState.consecutiveFailures++;
     if (nfState.consecutiveFailures >= SENSOR_FAILURE_THRESHOLD && !nfState.sensorFailed) {
       nfState.sensorFailed = true;
@@ -6206,12 +6211,14 @@ static bool validateSensorReading(uint8_t idx, float reading) {
     minValid = -0.5f;
     maxValid = 1.5f;
   } else {
-    // For RPM and other sensors without native range, use alarm thresholds as reference
-    maxValid = cfg.highAlarmThreshold * 2.0f; // Allow up to 2x high alarm as valid
-    minValid = -maxValid * 0.1f;
+    // RPM and other sensors without native range: nothing says how high they can go. A reading
+    // far above the high limit is what the alarm is for, not a failed sensor.
+    minValid = -0.5f;
+    maxValid = 1e9f;
   }
   
   if (reading < minValid || reading > maxValid) {
+    state.recoveryCount = 0;
     state.consecutiveFailures++;
     if (state.consecutiveFailures >= SENSOR_FAILURE_THRESHOLD) {
       if (!state.sensorFailed) {
@@ -6238,7 +6245,9 @@ static bool validateSensorReading(uint8_t idx, float reading) {
   // BugFix v1.6.2 (M-12): Exempt monitors actively tracking an unload — a slowly
   // emptying tank legitimately produces near-identical readings that would
   // otherwise trip the stuck detector.
-  bool exemptFromStuck = cfg.trackUnloads && state.unloadTracking;
+  // And a switch: it reads 0 or 1 and stays there for months. Taken for stuck, it would raise a
+  // false alarm, and its own alarm would come only after the "recovery".
+  bool exemptFromStuck = (cfg.trackUnloads && state.unloadTracking) || cfg.sensorInterface == SENSOR_DIGITAL;
   if (cfg.stuckDetectionEnabled && !exemptFromStuck && state.hasLastValidReading && fabs(reading - state.lastValidReading) < 0.05f) {
     state.stuckReadingCount++;
     if (state.stuckReadingCount >= SENSOR_STUCK_THRESHOLD) {
@@ -6679,13 +6688,11 @@ static float readCurrentLoopSensor(const MonitorConfig &cfg, uint8_t idx) {
     if (s < numSamples - 1) {
       delay(cfg.loopPowerSampleDelay);
 #ifdef TANKALARM_WATCHDOG_AVAILABLE
-      if (cfg.loopPowerEnabled) {
 #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-        mbedWatchdog.kick();
+      mbedWatchdog.kick();
 #else
-        IWatchdog.reload();
+      IWatchdog.reload();
 #endif
-      }
 #endif
     }
   }
@@ -6767,7 +6774,7 @@ static float readCurrentLoopSensor(const MonitorConfig &cfg, uint8_t idx) {
     // Live-zero threshold breach. This is a real, valid A0602 read (framed + CRC-validated)
     // that came back below 4mA — which conventionally means the current loop is open, the
     // sensor is unpowered, or the sensor is genuinely reporting a below-live-zero fault.
-    // Preserve the raw reading in currentSensorMa (already set at line ~5709) so telemetry
+    // Preserve the raw reading in currentSensorMa (already set above) so telemetry
     // can surface it for diagnosis, and flag the fault explicitly instead of returning NAN
     // with a stale fault reason.
     gLastClFaultReason = CL_FAULT_UNDER_RANGE;
@@ -7797,7 +7804,7 @@ static void evaluateUnload(uint8_t idx) {
   float dropThreshold = state.unloadPeakInches * (dropPercent / 100.0f);
   float unloadTriggerLevel = state.unloadPeakInches - dropThreshold;
   
-  // Use configured absolute threshold if set and lower than percentage-based
+  // A configured absolute threshold counts where it asks for a larger drop than the percentage
   if (cfg.unloadDropThreshold > 0.0f) {
     float absoluteTrigger = state.unloadPeakInches - cfg.unloadDropThreshold;
     if (absoluteTrigger < unloadTriggerLevel) {
@@ -7814,8 +7821,12 @@ static void evaluateUnload(uint8_t idx) {
       // Determine the "empty" level to report
       float emptyHeight = currentValue;
       
-      // If level is at or below sensor mount height, use default empty height
-      if (currentValue <= cfg.sensorMountHeight) {
+      // A sensor at the bottom sees nothing below its own height: at or under it, the configured
+      // empty height is reported. An ultrasonic sensor hangs above the tank and measures the rest:
+      // its mount height is the distance to the bottom, above every level.
+      const bool looksDown = cfg.sensorInterface == SENSOR_CURRENT_LOOP &&
+                             cfg.currentLoopType == CURRENT_LOOP_ULTRASONIC;
+      if (!looksDown && currentValue <= cfg.sensorMountHeight) {
         emptyHeight = (cfg.unloadEmptyHeight > 0.0f) ? cfg.unloadEmptyHeight : UNLOAD_DEFAULT_EMPTY_HEIGHT;
       }
       

@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""Lifts what the client makes of a sensor's reading out of its sketch, for
+client_readings_test.cpp.
+
+    lift_readings_code.py <client sketch .ino> <out file>
+
+The client_config suite's lifter copies the pieces; the lists below say which. See
+../client_config/lift_config_code.py for how a piece is found and what a build error means.
+"""
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, 'client_config'))
+import lift_config_code as lifter  # noqa: E402  (found through the line above)
+
+lifter.DEFINES = [
+    'MAX_MONITORS',
+    'MAX_ALARMS_PER_HOUR',
+    'SENSOR_STUCK_THRESHOLD',
+    'SENSOR_FAILURE_THRESHOLD',
+    'UNLOAD_DEFAULT_DROP_PERCENT',
+    'UNLOAD_DEFAULT_EMPTY_HEIGHT',
+    'UNLOAD_MIN_PEAK_HEIGHT',
+    'UNLOAD_DEBOUNCE_COUNT',
+    'DIGITAL_SWITCH_THRESHOLD',
+    'DIGITAL_SENSOR_ACTIVATED_VALUE',
+    'DIGITAL_SENSOR_NOT_ACTIVATED_VALUE',
+    'ALARM_PENDING_NONE',
+    'ALARM_PENDING_HIGH',
+    'ALARM_PENDING_LOW',
+    'ALARM_PENDING_TRIGGERED',
+    'ALARM_PENDING_NOT_TRIGGERED',
+]
+lifter.ADJUSTABLE = []
+lifter.ENUMS = [
+    'ObjectType',
+    'FluidType',
+    'SensorInterface',
+    'CurrentLoopSensorType',
+    'HallEffectSensorType',
+    'HallEffectDetectionMethod',
+    'RelayTrigger',
+    'RelayMode',
+]
+lifter.STRUCTS = ['MonitorConfig', 'ClientConfig', 'MonitorRuntime']
+lifter.FUNCTIONS = []
+
+# The functions use the config and the monitors' states, which the test defines between the two.
+READING_FUNCTIONS = [
+    'getPressureConversionFactorByName',
+    'getPresetSpecificGravity',
+    'getEffectiveSpecificGravity',
+    'digitalAlarmCondition',
+    'linearMap',
+    'validateSensorReading',
+    'readAnalogSensor',
+    'measureVinDividerVoltage',
+    'evaluateUnload',
+]
+
+
+def main():
+    if len(sys.argv) != 3:
+        lifter.fail('usage: lift_readings_code.py <client sketch .ino> <out file>')
+    with open(sys.argv[1], encoding='utf-8') as source:
+        sketch = source.read()
+    types = lifter.lift(sketch)
+    lifter.DEFINES = lifter.ENUMS = lifter.STRUCTS = []
+    lifter.FUNCTIONS = READING_FUNCTIONS
+    functions = lifter.lift(sketch)
+    with open(sys.argv[2], 'w', encoding='utf-8') as out:
+        out.write('// Lifted from the client sketch by lift_readings_code.py. Do not edit.\n')
+        out.write('#ifdef LIFTED_TYPES\n' + types + '#endif\n')
+        out.write('#ifdef LIFTED_FUNCTIONS\n' + functions + '#endif\n')
+
+
+if __name__ == '__main__':
+    main()
