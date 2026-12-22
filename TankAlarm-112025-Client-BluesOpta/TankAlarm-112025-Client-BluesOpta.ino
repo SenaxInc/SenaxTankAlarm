@@ -6095,20 +6095,6 @@ static void logI2CRecoveryEvent(I2CRecoveryTrigger trigger) {
   Serial.println(F(")"));
 }
 
-/**
- * Read a 4-20mA current loop value from the A0602 expansion module.
- * Thin wrapper around tankalarm_readCurrentLoopMilliamps() from TankAlarm_I2C.h,
- * using the runtime-configurable I2C address from gConfig.
- */
-static float readCurrentLoopMilliamps(int16_t channel) {
-  // Use runtime-configurable I2C address (falls back to compile-time default)
-  uint8_t i2cAddr = gConfig.currentLoopI2cAddress;
-  if (i2cAddr < 0x08 || i2cAddr > 0x77 || i2cAddr == NOTECARD_I2C_ADDRESS) {
-    i2cAddr = CURRENT_LOOP_I2C_ADDRESS;
-  }
-  return tankalarm_readCurrentLoopMilliamps(channel, i2cAddr);
-}
-
 static float linearMap(float value, float inMin, float inMax, float outMin, float outMax) {
   if (fabs(inMax - inMin) < 0.0001f) {
     return outMin;

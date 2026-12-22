@@ -48,7 +48,8 @@
 // Default Daily Report Configuration
 // ============================================================================
 
-// Default daily report time (5:00 AM local time)
+// Default daily report time (5:00 UTC, which is midnight or 11 PM the evening before in the US
+// Central time zone)
 #ifndef DEFAULT_REPORT_HOUR
 #define DEFAULT_REPORT_HOUR 5
 #endif
@@ -98,11 +99,6 @@
 // Number of consecutive current-loop-only failures (all sensors) before bus recovery
 #ifndef I2C_SENSOR_ONLY_RECOVERY_THRESHOLD
 #define I2C_SENSOR_ONLY_RECOVERY_THRESHOLD 10
-#endif
-
-// Maximum number of I2C read retries per channel in readCurrentLoopMilliamps()
-#ifndef I2C_CURRENT_LOOP_MAX_RETRIES
-#define I2C_CURRENT_LOOP_MAX_RETRIES 3
 #endif
 
 // Number of startup I2C bus scan attempts when expected devices are missing

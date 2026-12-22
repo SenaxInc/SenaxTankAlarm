@@ -173,7 +173,7 @@ struct BatteryData {
 struct BatteryConfig {
   bool enabled;               // true = battery monitoring enabled
   BatteryType batteryType;    // Battery chemistry for automatic thresholds
-  uint8_t nominalVoltage;     // Nominal pack voltage: 12 or 24 (0 = legacy/auto)
+  uint8_t nominalVoltage;     // Nominal pack voltage: 12 or 24 (0 for a single LiPo cell)
   
   // Voltage thresholds (set automatically from batteryType+nominalVoltage, or custom)
   float highVoltage;          // High voltage warning (overcharge)
@@ -351,17 +351,15 @@ inline void initSolarOnlyConfig(SolarOnlyConfig* config) {
  *
  * @param config Pointer to BatteryConfig to initialize
  * @param type Battery chemistry to configure for
- * @param nominalVoltage Nominal pack voltage (12 or 24). Pass 0 for legacy/auto
- *                      (legacy types LEAD_ACID_12V/LIFEPO4_12V imply 12V).
+ * @param nominalVoltage Nominal pack voltage (12 or 24). 0 is taken as 12.
  *
  * Threshold scaling: for non-LiPo chemistries, the 12V baseline thresholds are
- * multiplied by (nominalVoltage/12). A 24V AGM bank therefore inherits 25.4V/23.6V
- * from the 12.7V/11.8V 12V values.
+ * multiplied by (nominalVoltage/12). A 24V AGM bank is low below 24.0V and critical
+ * below 23.6V, where a 12V one is below 12.0V and 11.8V.
  */
 inline void initBatteryConfig(BatteryConfig* config, BatteryType type, uint8_t nominalVoltage = 0) {
   if (!config) return;
 
-  // Resolve nominal voltage. Legacy *_12V enums force 12V; explicit 0 also defaults to 12V.
   if (nominalVoltage == 0) {
     nominalVoltage = 12;
   }

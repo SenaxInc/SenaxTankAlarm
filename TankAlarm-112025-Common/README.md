@@ -106,7 +106,6 @@ The I2C bus, which the Notecard and the A0602 expansion share:
 - `tankalarm_scanI2CBus()` - Looks for the expected devices at the start
 - `tankalarm_configureDacLoopPowered()`, `tankalarm_configureCurrentAdcChannel()`, `tankalarm_readLoopPoweredCurrentAdcFramed()`, `tankalarm_readCurrentAdcFramed()` - Set an A0602 channel up for a 4-20mA sensor and read it, with the frames and checksums of the expansion's own protocol
 - `tankalarm_setPwm()`, `tankalarm_rampUpPwm()`, `tankalarm_rampDownPwm()` - The A0602's PWM outputs, which can switch a sensor's supply
-- `tankalarm_readCurrentLoopMilliamps()` - The old way to read a channel. A standard A0602 answers it with a value that does not change: do not use it in new code
 
 A sketch that uses these functions defines the two counters `gCurrentLoopI2cErrors` and `gI2cBusRecoveryCount`.
 
