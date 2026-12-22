@@ -17623,10 +17623,12 @@ static void handlePowerNote(JsonDocument &doc, double epoch) {
 // (clientpower::Supply::due()), to the contacts ticked under "Admin Email Recipients" on the Server
 // Settings page, and to nobody else while it is not known how well this works. With none ticked no
 // email goes out, and the server log says so. One that was not sent is tried again after
-// clientpower::RETRY_MS. Its message id goes by its text: the bridge skips it when the first did go
-// out, unless there is more to tell by then. The id also names this server by its Notecard's device
-// UID, and while the server has none the email waits like one that was not sent, as a panel's does
-// (sendOwedPanelAlerts()): a try with the UID would not have the id of one without it.
+// clientpower::RETRY_MS. Its message id goes by the second in which the power went or came back, and by
+// its text: the bridge skips it when the first did go out, unless there is more to tell by then, and
+// does not take an email about another outage in the same minute for it, whose text can be the same.
+// The id also names this server by its Notecard's device UID, and while the server has none the email
+// waits like one that was not sent, as a panel's does (sendOwedPanelAlerts()): a try with the UID would
+// not have the id of one without it.
 static void sendOwedPowerEmails() {
   for (uint8_t i = 0; i < gClientPowerCount; ++i) {
     ClientPower &client = gClientPower[i];
@@ -17642,9 +17644,9 @@ static void sendOwedPowerEmails() {
       snprintf(who, sizeof(who), site[0] != '\0' ? "%s (%s)" : "%s%s", site, client.clientUid);
       char message[480];
       supply.describe(who, panelOffsetMinutes(), message, sizeof(message));
-      char messageId[sizeof(gServerUid) + sizeof(client.clientUid) + 16];
-      snprintf(messageId, sizeof(messageId), "%s-power-%s-%08lx", gServerUid, client.clientUid,
-               (unsigned long)fnv1a32(message, strlen(message)));
+      char messageId[sizeof(gServerUid) + sizeof(client.clientUid) + 27];
+      snprintf(messageId, sizeof(messageId), "%s-power-%s-%lu-%08lx", gServerUid, client.clientUid,
+               (unsigned long)supply.changedAt(), (unsigned long)fnv1a32(message, strlen(message)));
       sent = sendEmailAlert(supply.subject(), message, nullptr, &failed, messageId, "adminEmailRecipients");
       dfuKickWatchdog();  // as after a panel's email (sendOwedPanelAlerts())
     }

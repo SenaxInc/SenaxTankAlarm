@@ -25,8 +25,9 @@ else. This suite tests what the server makes of them:
 - **The server** (`handlePowerNote()`, `clientPowerOf()`, `sendOwedPowerEmails()`): only the notes of a
   client that the server knows count, as its own Notecard and a viewer's write such notes too. The time
   that a note stands for, the logs, the list of contacts that the email goes to, its id (the same for
-  the same text, so that the email bridge skips a second try of one that did go out), the wait while the
-  server does not know its own device UID, which the id begins with, and after an email that was not
+  each try, so that the email bridge skips a second one when the first did go out, and never that of an
+  email about another outage, also one in the same minute, whose text can be the same), the wait while
+  the server does not know its own device UID, which the id begins with, and after an email that was not
   taken, nobody ticked, a full table of clients, and the longest texts. A client that is removed takes
   the email that still waits with it (`forgetClientPower()`).
 - **The daily report** (`noteClientSignal()`, `logClientLinkGap()`): a weak signal is kept and logged,

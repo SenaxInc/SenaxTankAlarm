@@ -100,6 +100,9 @@ class Supply {
   bool lost() const { return state_.lost; }
   // When the newest note was written; 0: there is none.
   uint32_t newestAt() const { return held_ > 0 ? notes_[held_ - 1].at : 0; }
+  // When the power went that the email tells of, or came back: the second, of which the text gives the
+  // minute. No two emails about a loss have the same one, nor two about a return.
+  uint32_t changedAt() const { return state_.lost ? state_.lostAt : state_.backAt; }
 
   // Whether there is something to tell: an outage since the last email, or the end of the one that it
   // told of.
@@ -126,7 +129,7 @@ class Supply {
     told_ = true;
     refused_ = false;
     toldLost_ = state_.lost;
-    toldThrough_ = state_.lost ? state_.lostAt : state_.backAt;
+    toldThrough_ = changedAt();
     before_.outages = 0;
     readAll();
   }

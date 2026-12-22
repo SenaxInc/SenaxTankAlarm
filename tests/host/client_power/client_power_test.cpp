@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <map>
 #include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -1002,6 +1003,54 @@ static void testAnyOrder() {
   CHECK(named > 19000);
 }
 
+// No two emails about a loss tell of the same second, nor two about a return: by it the id of an email
+// differs from that of every other one, while two texts can be the same, as they give the minute. Random
+// notes of a supply that comes and goes within minutes, some of them hours late and some twice.
+static void testTheSecondOfAnEmail() {
+  gCase = "the second that an email tells of";
+  std::mt19937 random(1002);
+  const auto upTo = [&random](uint32_t most) { return (uint32_t)(random() % (most + 1)); };
+  const Said kinds[] = {SAID_LOST, SAID_BACK, SAID_STARTED};
+  struct Arrival {
+    uint32_t when;  // seconds after TEN_02
+    Said said;
+    uint32_t at;
+  };
+  unsigned long emails = 0, sameText = 0;
+  for (int history = 0; history < 20000; ++history) {
+    std::vector<Arrival> arrivals;
+    uint32_t t = 0;
+    for (uint32_t notes = 2 + upTo(8); notes > 0; --notes) {
+      t += 1 + upTo(upTo(2) == 0 ? 600 : 30);
+      const Said said = kinds[upTo(2)];
+      for (uint32_t copies = upTo(4) == 0 ? 2 : 1; copies > 0; --copies) {
+        arrivals.push_back({t + upTo(upTo(1) == 0 ? 20 : 12 * 3600), said, TEN_02 + t});
+      }
+    }
+    std::stable_sort(arrivals.begin(), arrivals.end(),
+                     [](const Arrival &a, const Arrival &b) { return a.when < b.when; });
+    Supply s;
+    std::set<std::pair<bool, uint32_t>> seconds;
+    std::set<std::string> texts;
+    const uint32_t start = upTo(0xFFFFFFFEu);
+    size_t next = 0;
+    for (uint32_t second = 0; second <= arrivals.back().when + 4 * 3600; second += 20) {
+      const uint32_t now = start + second * 1000u;
+      for (; next < arrivals.size() && arrivals[next].when <= second; ++next) {
+        s.take(arrivals[next].said, arrivals[next].at, now);
+      }
+      if (s.due(now)) {
+        CHECK(seconds.insert({s.lost(), s.changedAt()}).second);
+        sameText += texts.insert(told(s)).second ? 0 : 1;
+        ++emails;
+        s.told(now);
+      }
+    }
+  }
+  std::printf("  the second of an email: %lu emails, %lu of them with the text of an earlier one\n", emails, sameText);
+  CHECK(sameText > 500);
+}
+
 // ---- The sketch's functions ----
 
 static void reset(const char *name) {
@@ -1049,13 +1098,14 @@ static void note(const std::string &body, double epoch = TEN_02 + 5.0) {
 static std::string noteOf(const char *clientUid, const char *text, uint32_t at) {
   return std::string("{\"c\":\"") + clientUid + "\",\"t\":" + std::to_string(at) + ",\"x\":\"" + text + "\",\"v\":4.93}";
 }
-// The id of an email: the server, the client, and the 32-bit FNV-1a hash of the text.
-static std::string idOf(const char *clientUid, const std::string &text) {
+// The id of an email: the server, the client, the second of the loss or the return that it tells of, and
+// the 32-bit FNV-1a hash of the text.
+static std::string idOf(const char *clientUid, uint32_t at, const std::string &text) {
   uint32_t hash = 2166136261u;
   for (const char c : text) hash = (hash ^ (uint8_t)c) * 16777619u;
   char hex[9];
   snprintf(hex, sizeof(hex), "%08x", (unsigned)hash);
-  return std::string(gServerUid) + "-power-" + clientUid + "-" + hex;
+  return std::string(gServerUid) + "-power-" + clientUid + "-" + std::to_string(at) + "-" + hex;
 }
 // loop() for `ms`, a pass a second.
 static void passes(uint32_t ms) {
@@ -1090,7 +1140,7 @@ static void testPowerNoteToEmail() {
                               "capacitor. No readings or alarms come from this client until its power is back.");
     // To the admin's list alone, not that of the alarms, and told apart from every other email.
     CHECK_TEXT(email.list, "adminEmailRecipients");
-    CHECK_TEXT(email.id, idOf("dev:1", email.message));
+    CHECK_TEXT(email.id, idOf("dev:1", TEN_02, email.message));
     CHECK(!email.alarmId && email.asksWhetherFailed);
   }
   // The note again, as the route sends it when it tries again.
@@ -1108,7 +1158,7 @@ static void testPowerNoteToEmail() {
   CHECK_TEXT(gEmails.back().subject, "TankAlarm Client Power Back");
   CHECK_TEXT(gEmails.back().message,
              "Ridge (dev:1) has power again since 11:03 AM on Dec 22. It was out for 1 h 1 min, from 10:02 AM on Dec 22.");
-  CHECK_TEXT(gEmails.back().id, idOf("dev:1", gEmails.back().message));
+  CHECK_TEXT(gEmails.back().id, idOf("dev:1", back, gEmails.back().message));
   CHECK(gEmails.back().id != gEmails.front().id);
   CHECK_NUM(gLog.size(), 3);
 }
@@ -1133,6 +1183,43 @@ static void testSecondStartInLoop() {
   CHECK_TEXT(gEmails.back().message, "Ridge (dev:1) has power again since 10:07 AM on Dec 22. When it was lost is not known.");
   passes(HOUR_MS);
   CHECK_NUM(gEmails.size(), 2);
+}
+
+// Two outages in one minute. An email gives its times to the minute, so that about the second outage can
+// have the text of that about the first. It has an id of its own all the same: the email bridge skips an
+// id that it had within the last six hours, for a second try of the same email.
+static void testOutagesOfOneMinute() {
+  reset("two starts in one minute, the second one's note after the email about the first");
+  know("dev:1", "Ridge");
+  note(noteOf("dev:1", STARTED_TEXT, TEN_02 + 5));
+  passes(SETTLE_MS);
+  note(noteOf("dev:1", STARTED_TEXT, TEN_02 + 50));
+  passes(SETTLE_MS);
+  CHECK_NUM(gEmails.size(), 2);
+  if (gEmails.size() == 2) {
+    CHECK_TEXT(gEmails[0].message, "Ridge (dev:1) has power again since 10:02 AM on Dec 22. When it was lost is not known.");
+    CHECK_TEXT(gEmails[1].message, gEmails[0].message);
+    CHECK_TEXT(gEmails[0].id, idOf("dev:1", TEN_02 + 5, gEmails[0].message));
+    CHECK_TEXT(gEmails[1].id, idOf("dev:1", TEN_02 + 50, gEmails[1].message));
+    CHECK(gEmails[1].id != gEmails[0].id);
+  }
+
+  reset("two losses in one minute, each note after the email about the one before");
+  know("dev:1", "Ridge");
+  note(noteOf("dev:1", LOST_TEXT, TEN_02 + 5));
+  passes(SETTLE_MS);
+  note(noteOf("dev:1", BACK_TEXT, TEN_02 + 20));
+  passes(SETTLE_MS);
+  note(noteOf("dev:1", LOST_TEXT, TEN_02 + 50));
+  passes(TWO_EMAILS_MS);
+  CHECK_NUM(gEmails.size(), 3);
+  if (gEmails.size() == 3) {
+    CHECK(gEmails[2].when - gEmails[0].when < 6 * HOUR_MS);
+    CHECK_TEXT(gEmails[1].subject, "TankAlarm Client Power Back");
+    CHECK_TEXT(gEmails[2].subject, "TankAlarm Client Power Lost");
+    CHECK_TEXT(gEmails[2].message, gEmails[0].message);
+    CHECK(gEmails[2].id != gEmails[0].id && gEmails[2].id != gEmails[1].id);
+  }
 }
 
 // Only the notes of a client that the server knows, by its settings or its metadata, and that say
@@ -1218,7 +1305,8 @@ static void testEmailsNotSent() {
   CHECK(Serial.printed.find("Power email for dev:1 not sent, to be tried again\n") != std::string::npos);
   passes(1000);
   CHECK_NUM(gEmails.size(), 2);
-  CHECK_TEXT(gEmails.back().id, idOf("dev:2", gEmails.back().message));
+  CHECK_TEXT(gEmails.back().id, idOf("dev:2", TEN_02 + 1, gEmails.back().message));
+  note(noteOf("dev:1", LOST_TEXT, TEN_02));  // again, as Notehub's route may send it
   passes(RETRY_MS - 2000);
   CHECK_NUM(gEmails.size(), 2);
   passes(1000);
@@ -1231,10 +1319,22 @@ static void testEmailsNotSent() {
   passes(RETRY_MS);
   CHECK_NUM(gEmails.size(), 4);
   CHECK_TEXT(gEmails.back().subject, "TankAlarm Client Power Back");
-  CHECK_TEXT(gEmails.back().id, idOf("dev:1", gEmails.back().message));
+  CHECK_TEXT(gEmails.back().id, idOf("dev:1", TEN_02 + 480, gEmails.back().message));
   passes(HOUR_MS);
   CHECK_NUM(gEmails.size(), 4);
   for (const std::string &line : gLog) CHECK(line.find("not sent") == std::string::npos);
+
+  // A note that is no news comes between the two tries, here of the Notecard's start at the same return.
+  reset("a note between two tries of an email");
+  know("dev:1", "Ridge");
+  note(noteOf("dev:1", BACK_TEXT, TEN_02));
+  gEmailRefused = true;
+  passes(SETTLE_MS);
+  note(noteOf("dev:1", STARTED_TEXT, TEN_02 + 5));
+  gEmailRefused = false;
+  passes(HOUR_MS);
+  CHECK_NUM(gEmails.size(), 2);
+  if (gEmails.size() == 2) CHECK_TEXT(gEmails[1].id, gEmails[0].id);
 
   reset("nobody ticked");
   know("dev:1", "Ridge");
@@ -1285,7 +1385,7 @@ static void testServerWithoutItsUid() {
   passes(HOUR_MS);
   CHECK_NUM(gEmails.size(), 2);
   CHECK_TEXT(gServerUid, "dev:server");
-  for (const Email &email : gEmails) CHECK_TEXT(email.id, idOf("dev:1", email.message));
+  for (const Email &email : gEmails) CHECK_TEXT(email.id, idOf("dev:1", TEN_02, email.message));
   // Not asked again once it is known. The watchdog was kicked around each of the two questions.
   CHECK(gUidAsked == std::vector<bool>({true, true}));
 }
@@ -1452,7 +1552,7 @@ static void testLongestTexts() {
                who + " lost power at 1:15 PM UTC on Dec 24. Its modem sent this on its backup capacitor. No readings or "
                      "alarms come from this client until its power is back. It lost power 65535 times since the last "
                      "email about it.");
-    CHECK_TEXT(gEmails[1].id, idOf(uid.c_str(), gEmails[1].message));
+    CHECK_TEXT(gEmails[1].id, idOf(uid.c_str(), at + 140000, gEmails[1].message));
   }
 }
 
@@ -1615,8 +1715,10 @@ int main() {
   testEmailOfTheDayBefore();
   testWords();
   testAnyOrder();
+  testTheSecondOfAnEmail();
   testPowerNoteToEmail();
   testSecondStartInLoop();
+  testOutagesOfOneMinute();
   testNotesLeftAlone();
   testTheNotesTime();
   testEmailsNotSent();
