@@ -555,7 +555,7 @@ daily `sensors` array):
 
 ```jsonata
 {
-  "personalizations": [{ "to": $map($split(body.to, ","), function($e) {{ "email": $trim($e) }}) }],
+  "personalizations": [{ "to": $map($split(body.to, ","), function($e) { { "email": $trim($e) } }) }],
   "from": { "email": "alerts@yourdomain.com", "name": "TankAlarm" },
   "subject": body.subject,
   "content": [{
@@ -699,13 +699,9 @@ If `telemetry.qo` (and other client `.qo` files) appear in the Notehub event log
 
 **Symptom:** Route logs show errors (4xx/5xx) for every client-originated event.
 
-**Cause:** An earlier version of this guide incorrectly used `{{notefile_base}}` as the URL placeholder. That syntax is **not** recognized by Notehub. Notehub uses square-bracket placeholders (`[filebase]`), and any unrecognized `{{...}}` string is left as a literal in the URL, causing every route call to target a malformed endpoint.
+**Cause:** An earlier version of this guide used `notefile_base` in double curly braces as the URL placeholder. Notehub does **not** know that form: it uses square brackets (`[filebase]`). Text in curly braces stays in the URL as it is, so every route call goes to an address that does not exist.
 
-**Fix:** Edit the ClientToServerRelay route URL and replace `{{notefile_base}}` with `[filebase]`:
-
-| Wrong (causes failure) | Correct |
-|------------------------|---------|
-| `.../notes/{{notefile_base}}.qi` | `.../notes/[filebase].qi` |
+**Fix:** Edit the ClientToServerRelay route URL so that it ends in `.../notes/[filebase].qi`.
 
 Save the route and re-route a failed event from Route Logs to confirm the fix.
 
@@ -718,7 +714,7 @@ Save the route and re-route a failed event from Route Logs to confirm the fix.
 | Error Code | Meaning | Fix |
 |-----------|---------|-----|
 | 401 | Unauthorized | Check your Personal Access Token is correct and not expired. Create PATs from your profile menu → API Access. Do **not** use OAuth tokens from Programmatic API Access (they expire every 30 minutes). For `X-SESSION-TOKEN`, paste the raw PAT only — **do not prefix with `Bearer `**. Also check that the header value has no extra whitespace. |
-| 404 | Device not found | Verify the device UID is correct and the device exists in the project. Device UIDs are **case-sensitive** — `Dev:` ≠ `dev:` (must be lowercase). Also check that the URL placeholder is `[filebase]` (not `{{notefile_base}}`). |
+| 404 | Device not found | Verify the device UID is correct and the device exists in the project. Device UIDs are **case-sensitive** — `Dev:` ≠ `dev:` (must be lowercase). Also check that the URL placeholder is `[filebase]`, in square brackets. |
 | 400 | Bad request | Check the request body format — must be valid JSON with a `body` field |
 
 ### "The same email arrives two or three times"

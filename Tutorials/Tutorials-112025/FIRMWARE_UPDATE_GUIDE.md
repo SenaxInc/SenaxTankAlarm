@@ -190,7 +190,7 @@ This is for developers. The [Arduino Compilation Guide](../../CODE%20REVIEW/ARDU
      TankAlarm-112025-Client-BluesOpta/TankAlarm-112025-Client-BluesOpta.ino
    ```
 
-   Upload the `.slot.bin` file from the output folder to Notehub under a name of the form `TankAlarm-Client-secure-v2.3.1.slot.bin`.
+   The signed file is `build/client/TankAlarm-112025-Client-BluesOpta.ino.bin`. Give it a name of the form `TankAlarm-Client-secure-v2.3.1.slot.bin`, and upload it to Notehub.
 
 3. Build the Server and the Viewer as plain images. The Server also needs the [FTPSclientOPTA](https://github.com/dorkmo/FTPSclientOPTA) library.
 

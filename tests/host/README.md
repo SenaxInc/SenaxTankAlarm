@@ -4,7 +4,7 @@ These tests compile hardware-free firmware logic with the PC's C++ compiler and 
 
 Where that logic is in a sketch and in no header, a suite builds it from the sketch's own text: `tools/lift_from_sketch.py` (python3) copies the functions, `#define`s and variables that the suite's `Makefile` names out of the `.ino` file when the suite is built, and stops the build when one of them is no longer found there. `note_buffer`, `config_start`, `notecard_kick`, `notecard_sync`, `ftp_transfer` and `ethernet_link` are built that way (each says in its `README.md` what it lifts; `notecard_sync` also checks a call in the client's `loop()` with a script of its own, `loop_pins.py`), and `file_in_tmp` for the FTP backup's reader and the clearing of its marker. The script has checks of its own, `tools/lift_from_sketch_test.py`, which `tools/Makefile` runs like a suite (python3 alone): they lift from small sketches made for each case, with braces in comments and in literals, line splices, and old copies of a definition left in a comment, a literal or an `#if 0` branch, among them. (The paragraph below that begins "Most C++ suites" is about the suites that test headers. `client_config` lifts with a script of its own: see the last paragraph.)
 
-Each suite lives in its own folder, `tests/host/<suite>/`, with a `Makefile` that has a `test` target. The `host-tests` job in `.github/workflows/arduino-ci-112025.yml` runs `make -C tests/host/<suite> test` for every suite and fails the workflow if any test fails. `build-firmware` waits for this job.
+Each suite lives in its own folder, `tests/host/<suite>/`, with a `Makefile` that has a `test` target. The `host-tests` job in `.github/workflows/arduino-ci-112025.yml` runs `make -C tests/host/<suite> test` for every suite and fails the workflow if any test fails. `build-firmware` waits for this job. All of them are listed [at the end](#all-suites).
 
 Suites that need ArduinoJson receive its `src` folder as `ARDUINOJSON_DIR`. The host tests pin ArduinoJson v7.4.3, which CI clones; the firmware jobs install the latest release. `panel_server` also needs ArduinoCore-API (the Arduino API that the Opta's core is built on), which it receives in a folder as `ARDUINO_HOST_DIR` (see below).
 
@@ -45,3 +45,33 @@ Most C++ suites test headers with no Arduino or mbed dependencies: the code unde
 `ftp_transfer` tests the server's FTP and FTPS transfers: an upload that goes to `<name>.part` and takes the file's name once the server holds all of it (`ftpUploadFile()`), a download that is compared with the size the server tells (`ftpDownloadFile()`), the restore's look at a file before it replaces the local one, folders made level by level, the plain FTP session that ends where a reply is lost, the backup and the restore as a whole, the watchdog's guard and the listener's pause while an FTP job runs, and the wait before the backup that a save asks for. The code is lifted out of the server sketch with `tools/lift_from_sketch.py` (above), and its structs and its table of the backup's files with the suite's `lift_blocks.py`, and runs against one FTP server in memory, reached by a stand-in for `EthernetClient` and by a stand-in for the FTPS library, on a clock that only the test moves: every reply is lost in four ways and every transfer is cut, against 32 kinds of server and what earlier uploads left on them. It builds twice, with the sanitizers and plain with `-Werror`. See the suite's `README.md`.
 
 `history_units` tests the units on the server's History page, which showed every sensor as a tank's level in feet and inches (a wellhead's 32.9 psi as `2' 8.9"`). Its C++ test lifts `addHistorySensorDisplay()`, which gives each sensor's entry of `/api/history` its object type and measurement unit (the operator's configuration first, then what the client reported, as the dashboard resolves them), with the lookups it calls, out of the server sketch with `tools/lift_from_sketch.py` (above), and builds twice, with the sanitizers and plain with `-Werror`. Then `history_page_test.js` runs the History page's whole script under node (18 or later), read out of the sketch, in a stand-in for the browser and on answers made up for it: the cards of "Sites & Sensors", the level chart's axis and lines, the CSV export and the chart of an archived client, for tanks (which show as before), other units, and both together; `make -C tests/host/history_units page` runs it alone. See the suite's `README.md`.
+
+## All suites
+
+| Suite | What it checks |
+|---|---|
+| `alarm_debounce` | When a level or float switch alarm starts and ends: samples in a row, hysteresis (`TankAlarm_AlarmDebounce.h`, client) |
+| `calibration_log` | The server's log of calibration readings: one entry per line, notes cut to fit, the time of a reading (`TankAlarm_CalibrationLog.h`) |
+| `client_config` | The client's configuration file: saved, read back, too large, cut off |
+| `config_start` | What the client and the server do with their saved configuration at a start. Defaults never replace one that could not be read |
+| `config_time` | The time that a configuration is sent with, and which confirmation from a client counts |
+| `daily_parts` | Which note is the first part of a daily report (`TankAlarm_DailyParts.h`, server) |
+| `day_change` | A sensor's change in 24 hours, on the cards, in the viewer's summary and on the History page |
+| `email_bridge` | The Google Apps Script of the server's `/email-setup` page |
+| `ethernet_link` | The server's Ethernet start and link watch, and the hardware address that the server and the viewer print |
+| `file_in_tmp` | A stored file that is left only in its `.tmp`: read, put in place, recovered (`TankAlarm_Platform.h`) |
+| `flash_save` | Server files saved with fewer flash erases (`TankAlarm_FlashSave.h`), and the lists of saved fields |
+| `ftp_transfer` | FTP and FTPS upload, download, backup, restore, and the wait before an automatic backup |
+| `history_units` | The units on the History page |
+| `monitorless_client` | A client without sensors: its check-in, its own alarms, and how the pages show it |
+| `note_buffer` | The client's notes that wait on the flash until the Notecard takes them |
+| `notecard_kick` | The watchdog while the Notecard is slow to answer |
+| `notecard_sync` | How often a solar client's Notecard checks in, by power state |
+| `optaview` | The bench tool OptaView, against a simulated solar charger. `make browser-test` uses its page in Chromium |
+| `panel_badge`, `panel_client`, `panel_day`, `panel_label`, `panel_server` | The watch on the solar panel: the badge on the site page, the client's part, the shared rules (`TankAlarm_PanelDay.h`), the panel's label on the configuration page, the server's part |
+| `solar_state` | The client's saved solar state and the sunset report |
+| `stored_file` | A stored file that is there but cannot be read is never written over, and only a flash without a file system is formatted (`TankAlarm_StoredFile.h`) |
+| `tools` | `lift_from_sketch.py`, which the other suites use to copy code out of the sketches |
+| `viewer_dashboard` | The viewer's dashboard page |
+| `viewer_print` | The viewer's printed page, and that it states a reading as the dashboard does (`TankAlarm_ViewerPrint.h`) |
+| `warm_store` | The server's daily history files and its list of archived clients (`WarmTierStore.h`) |
