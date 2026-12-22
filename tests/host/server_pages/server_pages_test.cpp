@@ -241,7 +241,8 @@ static std::string currentOf(const SensorRecord &rec) {
   answer.clear();
   sendSensorJson(client);
   JsonDocument told;
-  for (JsonPairConst field : answer["sensors"][0].as<JsonObjectConst>()) {
+  const JsonObjectConst sensor = answer["sensors"][0];
+  for (JsonPairConst field : sensor) {
     const std::string name = field.key().c_str();
     if (name == "ma" || name == "mt" || name == "flt" || name == "u") told[name] = field.value();
   }

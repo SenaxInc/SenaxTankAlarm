@@ -16526,9 +16526,6 @@ static void handleDaily(JsonDocument &doc, double epoch) {
     double now = (sensorEpoch > 0.0)
                  ? sensorEpoch
                  : ((epoch > 0.0) ? epoch : currentEpoch());
-    if (mA != 0.0f) {
-      rec->sensorMaEpoch = warmAcquisitionEpoch(sensorEpoch, currentEpoch());  // as the level's, below
-    }
     
     // Fix 8: a current-loop daily "lvl" that the client flagged faulted (sf) or reused (ru) with
     // no valid raw mA is stale/fabricated (e.g. a reused lvl:0 after an I2C read failure). Do not
@@ -16541,6 +16538,9 @@ static void handleDaily(JsonDocument &doc, double epoch) {
       rec->currentValue = newLevel;
       // The level's own time: the entry's `t`, with no fallback to the report's (0 without it)
       rec->readingEpoch = warmAcquisitionEpoch(sensorEpoch, currentEpoch());
+    }
+    if (mA != 0.0f) {
+      rec->sensorMaEpoch = warmAcquisitionEpoch(sensorEpoch, currentEpoch());  // the current's, likewise
     }
     rec->lastUpdateEpoch = now;
     gSensorRegistryDirty = true;
