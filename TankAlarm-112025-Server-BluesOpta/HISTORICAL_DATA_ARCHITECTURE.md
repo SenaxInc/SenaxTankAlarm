@@ -12,7 +12,7 @@ How the Server stores past readings, how long it keeps them, and how they can be
 | **Warm** | `/fs/history/daily_YYYYMM.json` | One row per sensor and day: the current month and the 3 before it | `/api/history/compare` and `/api/history/yoy`, and the monthly archive |
 | **Archive** | FTP server, `<path>/history/YYYYMM_history.json` | One summary per sensor and month (lowest, highest, average, number of readings) and the month's alarms, if FTP is set up | The same two addresses |
 
-**What this means for the History page:** it draws the hot tier only. Its range list goes up to two years, but a chart never holds more than the last 90 readings of a sensor. A Client that reports once a day fills that in three months, one that reports every half hour in two days. The daily summaries and the archives are there for longer looks, but no page shows them yet.
+**What this means for the History page:** it draws the hot tier only. Its range list goes up to two years, but a chart never holds more than the last 90 readings of a sensor (`dataInfo.readingsPerSensor`), and the page says so above the charts. A Client that reports once a day fills that in three months, one that reports every half hour in two days. The daily summaries and the archives are there for longer looks, but no page shows them yet.
 
 A Client does not send every sample. It reports at its start, after a configuration, on an alarm, on a change (if **Report on Change** is set), on request and once a day, and only what it reports can enter the history.
 
@@ -91,9 +91,9 @@ How it is maintained (S-D03, `WarmTierStore.h`; host tests in `tests/host/warm_s
   (`MAX_DAILY_SUMMARY_MONTHS`). The hourly prune removes older month files with their
   `.tmp`/`.bad` files, handles a retained month's leftover `.tmp` as above, and sets
   `warmTierAvailable` (also checked at boot).
-- **Readers** (`/api/history/compare`, `/api/history/yoy`, and the monthly FTP archive
-  when the hot tier has no data for the month) stream the file and use a month only if
-  it reads completely; otherwise they fall back as if it were missing.
+- **Readers** (`/api/history/compare`, `/api/history/yoy`, and the monthly FTP archive)
+  stream the file and use a month only if it reads completely; otherwise they fall back
+  as if it were missing.
 - **Diagnostics**: `/api/system-status` has a `warmTier` block (last rollup, next day,
   writes, unchanged batches, I/O and memory errors, quarantined files, late-data marks,
   tick time). Failures are logged to the server serial log (source `history`). A bench
@@ -241,9 +241,15 @@ second axis (**Show outdoor temperature**). The server looks it up from the Nati
 - **Not used for calibration** yet (S-D05): calibration still records no temperature.
 
 ### Archived Clients Manifest
-When a client is removed and archived to FTP, an entry (client UID, site, display label,
+When a client is removed, its records are stored as
+`<path>/<server UID>/archived_clients/<site>_<first month>-<last month>_<end of UID>.json`, in the
+folder of the server's backups (`_` for the `:` of the UID; firmware up to v2.3.1 kept the `:`,
+which a Windows FTP server refuses). An entry (client UID, site, display label,
 first/last seen, archive time, FTP path, sensor count) is added to
 `/fs/archived_clients.json`, which the History page lists (`/api/history/archived`).
+- A removal whose archive could not be stored still removes the client: the answer to
+  `DELETE /api/client` says so, which the page shows, and the reason is in the server's log
+  (source `archive`).
 - The manifest is read without a size-limited buffer and rewritten through `.tmp` +
   rename. A re-archive of the same FTP path replaces its entry.
 - It keeps at most 48 entries and stays under 32 KB; the oldest entries are dropped
@@ -267,7 +273,9 @@ With FTP set up and **Archive history to FTP** on, each month's summary goes to 
   (`FTP_MAX_FILE_BYTES`) is loaded back for the History pages, whole or not at all. A
   larger one is stored as the month's record and cannot be loaded back, which the server
   logs (source `archive`) when it stores it.
-- The summary is made from the hot tier if that holds any reading of the month, and from the daily summaries otherwise. For a fleet that reports often, the hot tier holds only the month's last days, and the summary then covers only those.
+- Each sensor's summary is added up day by day, from the day's summary or from the readings in the hot tier, whichever has more of that day. So a last day that is not summarized yet is in it. `"dataSource":"warm"` marks a sensor of which at least one day comes from the daily summaries.
+- While the month's daily summaries cannot be read, the month is not archived: the Server tries again each day. After a week it stores the days that it can read. The Serial Monitor page says so (source `archive`).
+- Firmware up to v2.3.1 took the hot tier alone as soon as it held one reading of the month. Of a sensor that reports often that is the month's last days only: an archive that it made covers no more of such a sensor, as its `readings` show.
 - Two Servers that use the same FTP path write to the same month files. Give each Server its own path.
 
 The Server itself keeps about 4 months of daily values. To keep every reading for longer, add a Notehub route that also sends `telemetry.qo` and `daily.qo` to a database of your own.
@@ -289,7 +297,7 @@ The answer holds:
 - `alarms[]`: `timestamp`, `site`, `clientUid`, `sensorIndex`, `type` (`HIGH` or `LOW`), `level`, `cleared`, `clearedAt`. The Server keeps the last 50 alarms in RAM, and they are gone after a restart
 - `voltage[]`: `timestamp`, `voltage`, `client`
 - `temperature[]`: the outdoor temperature for the VIN chart, per client (see Outdoor Temperature above)
-- `settings` and `dataInfo`: retention, last archive, which tiers hold data
+- `settings` and `dataInfo`: retention, last archive, which tiers hold data, how many readings of each sensor there can be
 
 ### GET /api/history/compare
 

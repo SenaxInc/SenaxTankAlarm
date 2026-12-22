@@ -145,7 +145,7 @@ for name in ['isValidClientUid', 'findClientMetadata', 'findOrCreateClientMetada
              # (master's, since the PR on clients without monitors): its metadata, its
              # number of monitors, when it was heard; and noteClientHeard(), which
              # handleAlarm()'s system alarms call since that PR.
-             'addClientMetadataFields', 'configuredMonitorCount', 'addConfigOnlyClientFields',
+             'addClientMetadataFields', 'configuredMonitorCount', 'configuredOnSolar', 'addConfigOnlyClientFields',
              'noteClientHeard',
              # The panel estimates (PR 348), whole.
              'unlinkPanelClient', 'foldPanelEstimates', 'notePanelEstimateInputs', 'notePanelEstimateInputsDue',

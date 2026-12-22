@@ -24,7 +24,7 @@ The sketches have no version of their own: their header comments say "see FIRMWA
 
 1. `auto-tag-on-version-bump.yml` sees that `TankAlarm_Common.h` has changed. If `v<FIRMWARE_VERSION>` is not a tag yet, it creates the tag and starts the release workflow on it.
 2. `release-firmware-112025.yml` builds the firmware and publishes the GitHub release "TankAlarm Beta v<version>" with four files: `TankAlarm-Client-v<version>.bin`, `TankAlarm-Client-secure-v<version>.slot.bin` (the client's update image for Notehub), `TankAlarm-Server-v<version>.bin` and `TankAlarm-Viewer-v<version>.bin`.
-3. `arduino-ci-112025.yml` builds the binaries again and commits the client's, the server's and the FTPS test's to `firmware/112025/`.
+3. `arduino-ci-112025.yml` builds the binaries again and commits the client's, the server's, the viewer's and the FTPS test's to `firmware/112025/`.
 
 So **merging a pull request that changes `FIRMWARE_VERSION` publishes a release.** Pushing a tag by hand is not needed.
 

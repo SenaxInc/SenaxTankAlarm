@@ -317,92 +317,11 @@ static inline void tankalarm_rampDownPwm(uint8_t ch, uint8_t i2cAddr) {
 }
 
 // ============================================================================
-// Current Loop Reading (A0602 Expansion)
-// ============================================================================
-
-/**
- * Read a 4-20mA current loop value from the A0602 expansion module over I2C.
- *
- * Retries up to I2C_CURRENT_LOOP_MAX_RETRIES on failure with detailed
- * error logging on the final attempt.  Increments gCurrentLoopI2cErrors
- * on terminal failure.
- *
- * @param channel   A0602 channel number (0-7)
- * @param i2cAddr   I2C address of the A0602 (default CURRENT_LOOP_I2C_ADDRESS)
- * @return Current in milliamps (4.0–20.0), or -1.0f on failure
- */
-static inline float tankalarm_readCurrentLoopMilliamps(
-    int16_t channel,
-    uint8_t i2cAddr
-) {
-  if (channel < 0) {
-    return -1.0f;
-  }
-
-  const uint8_t MAX_I2C_RETRIES = I2C_CURRENT_LOOP_MAX_RETRIES;
-  for (uint8_t attempt = 0; attempt < MAX_I2C_RETRIES; attempt++) {
-    if (attempt > 0) {
-      delay(2);  // Brief delay between retries
-    }
-
-    Wire.beginTransmission(i2cAddr);
-    Wire.write((uint8_t)channel);
-    uint8_t err = Wire.endTransmission();
-    if (err != 0) {
-      if (attempt == MAX_I2C_RETRIES - 1) {
-        // Log specific I2C error code on final attempt:
-        // 1=data too long, 2=NACK address, 3=NACK data, 4=other, 5=timeout
-        Serial.print(F("I2C NACK from 0x"));
-        Serial.print(i2cAddr, HEX);
-        Serial.print(F(" ch="));
-        Serial.print(channel);
-        Serial.print(F(" err="));
-        Serial.println(err);
-        gCurrentLoopI2cErrors++;
-      }
-      continue;
-    }
-
-    delay(1); // Give A0602 time to process the channel change
-
-    if (Wire.requestFrom(i2cAddr, (uint8_t)2) != 2) {
-      if (attempt == MAX_I2C_RETRIES - 1) {
-        Serial.print(F("I2C short read from 0x"));
-        Serial.print(i2cAddr, HEX);
-        Serial.print(F(" ch="));
-        Serial.println(channel);
-        gCurrentLoopI2cErrors++;
-      }
-      // Drain any partial data from the Wire buffer
-      while (Wire.available()) { Wire.read(); }
-      continue;
-    }
-
-    // Guard Wire.read() with Wire.available() check
-    if (Wire.available() < 2) {
-      if (attempt == MAX_I2C_RETRIES - 1) {
-        Serial.println(F("I2C buffer underrun"));
-        gCurrentLoopI2cErrors++;
-      }
-      while (Wire.available()) { Wire.read(); }
-      continue;
-    }
-
-    uint16_t raw = ((uint16_t)Wire.read() << 8) | Wire.read();
-    return 4.0f + (raw / 65535.0f) * 16.0f;
-  }
-
-  return -1.0f;  // All retries exhausted
-}
-
-// ============================================================================
 // Current Loop Reading — Official Blueprint Framed Protocol (A0602)  [v1.9.23]
 // ============================================================================
-// The legacy tankalarm_readCurrentLoopMilliamps() above does a bare
-// `write(channel) / requestFrom(2)` shortcut that NEVER configures the A0602 input
-// channel into 4-20mA current-ADC mode and does not use a real Blueprint GET frame.
-// On standard A0602 firmware that returns a stale/default register (the constant ~18mA
-// / 43.8psi symptom). The functions below speak the SAME framed protocol the official
+// A bare `write(channel) / requestFrom(2)`, as older versions did it, does not set the
+// channel up as a 4-20mA input: a standard A0602 answers it with the same value for ever
+// (~18mA). The functions below speak the SAME framed protocol the official
 // Arduino_Opta_Blueprint library uses (and that the proven Blueprint_CH0_Test relies on):
 //   - configure the channel:  SET ARG_OA_CH_ADC (0x09), 7-byte payload, CRC8
 //   - read the value:         GET ARG_OA_GET_ADC (0x0A), CRC8, answer parsed + CRC-verified
@@ -451,7 +370,7 @@ static inline bool tankalarm_setExpansionLeds(uint8_t bitmask, uint8_t i2cAddr) 
 }
 
 /**
- * Bypasses blew high-side PWM transistors (P1-P4) entirely on long/damaged cables.
+ * Powers the sensor without the high-side PWM transistors (P1-P4), which can be blown.
  * Configures the analog input channel as an internally powered 11.0V DAC current loop.
  *
  * 1. Initializes the channel as a Voltage DAC with limit_current disabled (allows up to 25mA loop power).
@@ -818,26 +737,6 @@ static inline bool tankalarm_getAnalogChannelFunction(uint8_t channel, uint8_t i
   }
   funOut = a[4];
   return true;
-}
-
-/**
- * Poll tankalarm_getAnalogChannelFunction() until the channel reports current-ADC mode
- * (CH_FUNC_CURRENT_INPUT_EXT_POWER) or timeoutMs elapses. Convenience wrapper; callers that
- * need to distinguish "unreadable" from "wrong function" should call the getter directly.
- */
-static inline bool tankalarm_waitCurrentAdcFunction(uint8_t channel, uint8_t i2cAddr, uint16_t timeoutMs = 100) {
-  const unsigned long start = millis();
-  for (;;) {
-    uint8_t fun = 0xFF;
-    if (tankalarm_getAnalogChannelFunction(channel, i2cAddr, fun) &&
-        fun == TANKALARM_OA_FUNC_CURRENT_INPUT_EXT_POWER) {
-      return true;
-    }
-    if ((millis() - start) >= timeoutMs) {
-      return false;
-    }
-    delay(5);
-  }
 }
 
 #endif // TANKALARM_I2C_H

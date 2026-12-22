@@ -140,10 +140,13 @@ function labelLines(start, isLast, standIn) {
   return found === 1 && last >= 0 ? LINES.slice(first, last + 1).join('\n') : standIn;
 }
 
-// The script that the test runs: the page's elements object, the power section's two functions,
-// the label's code, the battery's, and loadConfig() and collectConfig() with what they call.
+// The script that the test runs: the page's elements object, the power section's two functions with
+// the voltage divider's ratio that they work out, the label's code, the battery's, and loadConfig()
+// and collectConfig() with what they call.
 const SCRIPT = [
   line('const els={'),
+  line('const OPTA_INPUT_V='),
+  line('function dividerRatio('),
   windowFunction('validatePowerCombination'),
   windowFunction('updatePowerConfigInfo'),
   // The label's fields and limits, and its two functions, each closed by a line that is "}" alone.
@@ -2072,10 +2075,12 @@ const WARNING_50 = 'Warning: this battery is too big for the panel. At a clear n
   divider.updatePowerConfigInfo();
   check('(s) 12 V on the Vin divider: no word of 24 V', !String(divider.el('powerCombinationWarning').innerHTML)
         .includes('24V pack'));
+  // The default resistors read up to 42.9 V; these no 24 V pack that is being charged.
+  divider.el('vinR1').value = '10';
   divider.el('batteryVoltage').value = '24';
   divider.fire('batteryVoltage', 'change');
   check('(s) 24 V chosen on the Vin divider: the warning', String(divider.el('powerCombinationWarning').innerHTML)
-        .includes('24V pack with R1=22k, R2=47k caps at'));
+        .includes('24V pack with R1=10k, R2=47k caps at 25.4V'));
   // The note is text, not markup, and stops no save: the warning shown, the config is saved.
   const warned = batteryPage({ ah: '150' }, { watts: '70' });
   check('(s) the warning shown', noteOf(warned).startsWith('Warning: this battery is too big'));

@@ -36,7 +36,7 @@
 //   clientUid      47  isValidClientUid() allows at most 47 characters
 //   sensorIndex     3  1 to 255
 //   timestamp      10  %.0f of at most CALIBRATION_TIMESTAMP_MAX
-//   sensorReading   5  0.00, or 4.00 to 20.00
+//   sensorReading   5  0.00, or 3.60 to 21.00
 //   verifiedLevel  42  %.2f of a finite float of 0 or more: 39 digits, the point and 2 decimals
 //   temperatureF   42  %.1f of a float: a sign, 39 digits, the point and 1 decimal
 //   6 tabs and the newline: 7

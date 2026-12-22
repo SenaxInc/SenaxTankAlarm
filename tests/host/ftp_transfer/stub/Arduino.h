@@ -37,10 +37,22 @@ struct HostSerial {
 
 static HostSerial Serial;
 
-// As much of Arduino's String as the client config restore uses.
+// As much of Arduino's String as the client config restore and the contacts' copy in memory use.
+// The iterators and write() are for ArduinoJson, which then reads and writes it as any text.
 class String {
  public:
+  typedef std::string::const_iterator const_iterator;
   String() {}
+  const_iterator begin() const { return text_.begin(); }
+  const_iterator end() const { return text_.end(); }
+  size_t write(uint8_t c) {
+    text_ += (char)c;
+    return 1;
+  }
+  size_t write(const uint8_t *data, size_t length) {
+    text_.append((const char *)data, length);
+    return length;
+  }
   void reserve(size_t bytes) { text_.reserve(bytes); }
   String &operator+=(const char *more) {
     text_ += more;
