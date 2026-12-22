@@ -47,6 +47,7 @@ FUNCTIONS = [
     'fluidTypeName',
     'createDefaultConfig',
     'initMonitorDefaults',
+    'resetMonitorForUpdate',
     'parseMonitorFromJson',
     'sanitizeSolarConfig',
     'loadConfigFromFlash',

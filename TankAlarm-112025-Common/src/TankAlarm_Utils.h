@@ -66,6 +66,31 @@ static inline float getDistanceConversionFactor(DistanceUnit unit) {
   }
 }
 
+// The same factors by the name that a configuration gives a sensor's range. The client works its
+// levels out with them, and the server works them out again from the current: both call these.
+
+// Inches of water for a pressure range. A length stands for that height of water, as the range of
+// a submersible level probe is given (0-10 m). An unknown unit counts as PSI.
+static inline float getPressureConversionFactorByName(const char *unit) {
+  if (strcmp(unit, "bar") == 0)   return getPressureConversionFactor(PressureUnit::BAR);
+  if (strcmp(unit, "kPa") == 0)   return getPressureConversionFactor(PressureUnit::KPA);
+  if (strcmp(unit, "mbar") == 0)  return getPressureConversionFactor(PressureUnit::MBAR);
+  if (strcmp(unit, "inH2O") == 0) return getPressureConversionFactor(PressureUnit::IN_H2O);
+  if (strcmp(unit, "m") == 0)     return getDistanceConversionFactor(DistanceUnit::METER);
+  if (strcmp(unit, "cm") == 0)    return getDistanceConversionFactor(DistanceUnit::CENTIMETER);
+  if (strcmp(unit, "ft") == 0)    return getDistanceConversionFactor(DistanceUnit::FOOT);
+  if (strcmp(unit, "in") == 0)    return getDistanceConversionFactor(DistanceUnit::INCH);
+  return getPressureConversionFactor(PressureUnit::PSI);
+}
+
+// Inches for a distance range (ultrasonic sensors). An unknown unit counts as inches.
+static inline float getDistanceConversionFactorByName(const char *unit) {
+  if (strcmp(unit, "m") == 0)  return getDistanceConversionFactor(DistanceUnit::METER);
+  if (strcmp(unit, "cm") == 0) return getDistanceConversionFactor(DistanceUnit::CENTIMETER);
+  if (strcmp(unit, "ft") == 0) return getDistanceConversionFactor(DistanceUnit::FOOT);
+  return getDistanceConversionFactor(DistanceUnit::INCH);
+}
+
 // ============================================================================
 // strlcpy - Safe String Copy
 // Provided for non-Mbed platforms that don't have it
@@ -103,6 +128,21 @@ static inline size_t strlcpy(char *dst, const char *src, size_t size) {
 static inline float tankalarm_roundTo(float val, int decimals) {
   float multiplier = pow(10, decimals);
   return round(val * multiplier) / multiplier;
+}
+
+// ============================================================================
+// Cellular Signal
+// ============================================================================
+
+/**
+ * Whether a signal is especially weak. The client sends its signal only then, and the server shows
+ * it only then.
+ * @param bars The bars that the Notecard gives the signal (card.wireless "net"), or -1 for none
+ * @return true for one bar, the fewest a signal gets: on LTE that is an RSRP below -100 dBm, a
+ *         SINR of 0 dB or less, or an RSRQ below -20 dB. 0 bars is no reading, in Blues' words.
+ */
+static inline bool tankalarm_signalIsWeak(int bars) {
+  return bars == 1;
 }
 
 // ============================================================================

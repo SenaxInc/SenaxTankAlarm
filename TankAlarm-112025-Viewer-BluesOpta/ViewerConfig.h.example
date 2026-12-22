@@ -4,9 +4,10 @@
  * Copy this file to "ViewerConfig.h" in the same folder and edit the values
  * below.  The file is automatically picked up at compile time via __has_include.
  *
- * Any value defined here takes effect as the *initial default* when no saved
- * configuration exists yet (first boot / factory reset).  Values can still be
- * changed at runtime through the viewer's config JSON.
+ * The Viewer has no settings page: what is defined here is what it uses.  The
+ * exception is its network address, which the Server can also set (Server
+ * Settings, "Viewer Device"); the Viewer stores that, and it then replaces the
+ * values below.
  *
  * NOTE: ViewerConfig.h is listed in .gitignore so your credentials are never
  *       committed to version control.
@@ -19,6 +20,45 @@
 // Must match the server's Product UID for viewer summary routing to work.
 // Format: com.company.product:project
 #define DEFAULT_VIEWER_PRODUCT_UID "com.your-company.your-product:your-project"
+
+// Name on the printed page
+//#define VIEWER_NAME "Tank Alarm Viewer"
+
+// ============================================================================
+// Network (optional)
+// ============================================================================
+// By default the Viewer asks the router for an address (DHCP) and takes the
+// fixed one below when there is none after five minutes.  It goes back to the
+// router's when there is one.  Uncomment the lines to change the fixed address.
+// Always set all four numbers of an address.
+// ============================================================================
+
+// true = always use the fixed address, never ask the router
+//#define VIEWER_USE_STATIC_IP false
+
+// Fixed address: 192.168.1.15
+//#define VIEWER_STATIC_IP_1 192
+//#define VIEWER_STATIC_IP_2 168
+//#define VIEWER_STATIC_IP_3 1
+//#define VIEWER_STATIC_IP_4 15
+
+// Router (gateway): 192.168.1.1
+//#define VIEWER_GATEWAY_1 192
+//#define VIEWER_GATEWAY_2 168
+//#define VIEWER_GATEWAY_3 1
+//#define VIEWER_GATEWAY_4 1
+
+// Network mask: 255.255.255.0
+//#define VIEWER_SUBNET_1 255
+//#define VIEWER_SUBNET_2 255
+//#define VIEWER_SUBNET_3 255
+//#define VIEWER_SUBNET_4 0
+
+// Name server: 1.1.1.1
+//#define VIEWER_DNS_1 1
+//#define VIEWER_DNS_2 1
+//#define VIEWER_DNS_3 1
+//#define VIEWER_DNS_4 1
 
 // ============================================================================
 // Network Printer Configuration (optional)
@@ -76,6 +116,7 @@
 //   US Pacific Standard Time  (UTC-8): 8 AM − (−8) = 16 → set 16
 //   Central European Time     (UTC+1): 8 AM − (+1) =  7 → set  7
 //   Example near midnight: 11 PM NZST (UTC+12) → 23 − 12 = 11 → set 11
+// Without this line the hour is 8.
 #define PRINT_DAILY_HOUR 13
 
 #endif // VIEWER_CONFIG_H

@@ -1,11 +1,12 @@
 // The little of Arduino.h that the client's config code and TankAlarm_Platform.h use, for the
 // host test: F(), a Serial that keeps what is printed, min(), max() and constrain() as the
-// Arduino core has them, and strlcpy().
+// Arduino core has them, and strlcpy(). The client_readings suite uses it too.
 #ifndef CLIENT_CONFIG_TEST_ARDUINO_H
 #define CLIENT_CONFIG_TEST_ARDUINO_H
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 #include <string>
@@ -24,6 +25,11 @@ struct HostSerial {
   void print(unsigned int value) { printed += std::to_string(value); }
   void print(long value) { printed += std::to_string(value); }
   void print(unsigned long value) { printed += std::to_string(value); }
+  void print(double value, int digits = 2) {
+    char text[64];
+    snprintf(text, sizeof(text), "%.*f", digits, value);
+    printed += text;
+  }
   void println() { printed += '\n'; }
   template <typename T>
   void println(T value) {

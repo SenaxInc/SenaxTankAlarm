@@ -301,6 +301,10 @@ struct TankAlarmDfuStatus {
 };
 struct Notecard {};
 static Notecard notecard;
+// What the client keeps of the Notecard's intervals (followPowerStateWithNotecard()): a failed
+// staging forgets them.
+static int gNotecardInboundMinutes = 0;
+static int gNotecardOutboundMinutes = 0;
 static bool gDfuUpdateAvailable = false;
 static char gDfuVersion[32] = {0};
 static bool gDfuInProgress = false;
@@ -3689,9 +3693,14 @@ static void testFirmwareUpdate() {
   CHECK_TEXT(flashDay(), "{\"ver\":1,\"seen\":21540,\"sun\":21540,\"vMax\":18.4,\"wMax\":39.6,\"dark\":0,\"al\":0,\"rep\":0,\"dSun\":0}");
   const std::string now = watchText();
   CHECK_TEXT(dayOf(now), "{\"ver\":1,\"seen\":42000,\"sun\":36000,\"vMax\":18.4,\"wMax\":39.6,\"dark\":6000,\"al\":0,\"rep\":0,\"dSun\":0}");
-  // An update is ready. Its staging fails this time, so the function runs to its end.
+  // An update is ready. Its staging fails this time, so the function runs to its end. The
+  // Notecard's intervals that the client kept (ECO's) are not known after it.
   updateReady();
+  gNotecardInboundMinutes = 240;
+  gNotecardOutboundMinutes = 720;
   enableDfuMode();
+  CHECK_NUM(gNotecardInboundMinutes, 0);
+  CHECK_NUM(gNotecardOutboundMinutes, 0);
   CHECK_NUM(gDfuCalls.size(), 1);
   if (gDfuCalls.size() == 1) {
     CHECK_TEXT(gDfuCalls[0].flash, now);  // the copy was written before the update was staged
@@ -3729,7 +3738,11 @@ static void testFirmwareUpdate() {
   updateReady();
   gConfigDirty = true;
   gDfuResult = true;
+  gNotecardInboundMinutes = 240;
+  gNotecardOutboundMinutes = 720;
   enableDfuMode();
+  CHECK_NUM(gNotecardInboundMinutes, 240);
+  CHECK_NUM(gNotecardOutboundMinutes, 720);
   CHECK_NUM(gDfuCalls.size(), 1);
   if (gDfuCalls.size() == 1) {
     CHECK_TEXT(gDfuCalls[0].flash, hour);

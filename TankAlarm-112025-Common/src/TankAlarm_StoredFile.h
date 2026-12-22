@@ -143,20 +143,31 @@ static inline FILE *tankalarm_posix_fopen_stored(const char *path, const char *m
  *                  malloc(): the caller free()s it. nullptr unless the answer
  *                  is TANKALARM_STORED_READ.
  * @param outLen    Set to the number of bytes, without the '\0'
+ * @param noMemory  If given, set to true when the file was not read for want
+ *                  of memory alone, and to false in every other case. Nothing is
+ *                  wrong with such a file, as far as this call saw: it can read
+ *                  the next time.
  * @return TANKALARM_STORED_NONE, TANKALARM_STORED_READ or
  *         TANKALARM_STORED_UNREAD. (Whether the bytes can be used is the
  *         caller's to tell: it answers TANKALARM_STORED_DAMAGED for bytes that
  *         were read whole and do not parse.)
  */
 static inline TankAlarmStored tankalarm_posix_read_saved(const char *path, size_t maxBytes,
-                                                          char **outText, size_t *outLen) {
+                                                          char **outText, size_t *outLen,
+                                                          bool *noMemory = nullptr) {
   *outText = nullptr;
   *outLen = 0;
+  if (noMemory != nullptr) {
+    *noMemory = false;
+  }
 
   FILE *fp = tankalarm_posix_fopen_stored(path, "rb");
   if (fp == nullptr) {
     if (errno == ENOENT) {
       return TANKALARM_STORED_NONE;  // neither the file nor its .tmp is there
+    }
+    if (noMemory != nullptr) {
+      *noMemory = (errno == ENOMEM);  // for the open file itself, which has a buffer of its own
     }
     tankalarm_posix_log_error("read_saved:fopen", path);
     Serial.print(F("Stored file did not open, or could not be looked for; left as it is: "));
@@ -187,6 +198,9 @@ static inline TankAlarmStored tankalarm_posix_read_saved(const char *path, size_
     text = (char *)malloc((size_t)size + 1);
     if (text == nullptr) {
       why = "no memory to read it";
+      if (noMemory != nullptr) {
+        *noMemory = true;
+      }
     } else {
       const size_t got = fread(text, 1, (size_t)size, fp);
       if (got != (size_t)size || ferror(fp)) {

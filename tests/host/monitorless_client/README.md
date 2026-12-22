@@ -38,7 +38,8 @@ This suite tests the code that now takes that note and shows such a client:
   monitors and that has been heard has a card "No monitors" with when it was last heard, and a
   green dot while that is within 49 hours (the dashboard's stale limit), a yellow one and a
   "Stale" mark after. Its details say "No monitors" and when it was last heard. The client console
-  says "No monitors" and when. The site page makes up no sensor for a client known only from its
+  says "No monitors" and when, and lists as new only a client that still reports the firmware's
+  own site name or none. The site page makes up no sensor for a client known only from its
   config: its card, and its row of the table of ids (0 sensors), say "No monitors" and when it was
   last heard, or "Awaiting first report". A client whose config gives it monitors, one never
   heard, and one an older server lists without `"cm"` still await their first report. Clients

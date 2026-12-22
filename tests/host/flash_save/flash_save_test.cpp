@@ -2190,10 +2190,10 @@ static void report() {
   // What a server saves in a day. "Quiet" is the server in the field today: one client
   // that reports once a day. "Busy" is 20 clients that report all day long.
   const DayPlan plans[] = {
-      {"master, quiet", 24, 3, 3, 2, 0, 2, 2, false},
-      {"this change, quiet", 4, 3, 3, 2, 0, 2, 2, true},
-      {"master, busy", 24, 288, 288, 2, 0, 24, 3, false},
-      {"this change, busy", 4, 24, 4, 2, 0, 24, 3, true},
+      {"up to v2.2.16, quiet", 24, 3, 3, 2, 0, 2, 2, false},
+      {"since v2.3.0, quiet", 4, 3, 3, 2, 0, 2, 2, true},
+      {"up to v2.2.16, busy", 24, 288, 288, 2, 0, 24, 3, false},
+      {"since v2.3.0, busy", 4, 24, 4, 2, 0, 24, 3, true},
   };
   printf("Erases on a folder's two blocks, counted on the chip in RAM (%d days each):\n\n", DAYS);
   printf("| A day of saves | Updates of /fs a day | Erases a day on each of its two blocks | Years to 100,000 | "
@@ -2219,10 +2219,10 @@ static void report() {
            (double)rootWorst / DAYS, yearsTo(rootWorst, DAYS), (double)historyErases / DAYS, yearsTo(historyWorst, DAYS));
   }
 
-  // One FTPS backup of 11 files. Master saves the marker at every step the FTPS library
-  // reports (counted in its source: 12 for the connection, 34 for each file, 14 for the
-  // end) and at 5 stages of its own; this change saves it at the stages, the connection
-  // and the start and end of each file.
+  // One FTPS backup of 11 files. Up to v2.2.16 the server saved the marker at every step the
+  // FTPS library reports (counted in its source: 12 for the connection, 34 for each file, 14
+  // for the end) and at 5 stages of its own. Since v2.3.0 it saves it at the stages, the
+  // connection and the start and end of each file.
   printf("\n| One FTPS backup of 11 files | Saves of the marker | Erases on each of /fs's two blocks |\n|---|---|---|\n");
   for (int now = 0; now < 2; ++now) {
     newServerChip();
@@ -2242,7 +2242,7 @@ static void report() {
       }
     }
     CHECK(lfs_remove(&chip::gLfs, "ftp_backup_marker.txt") == 0);
-    printf("| %s | %d | %.1f |\n", now ? "this change" : "master", saves, (double)erasesOf(root) / 2.0);
+    printf("| %s | %d | %.1f |\n", now ? "since v2.3.0" : "up to v2.2.16", saves, (double)erasesOf(root) / 2.0);
   }
 
   // A save that cannot work, tried again and again

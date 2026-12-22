@@ -22,7 +22,7 @@
 
   <!-- Title -->
   <text x="550" y="32" text-anchor="middle" font-size="20" font-weight="bold" fill="#222">TankAlarm 112025 Hardware — Board Lineup</text>
-  <text x="550" y="52" text-anchor="middle" font-size="12" fill="#666">Arduino Opta Lite + Opta Ext A0602 + Blues Wireless for Opta — all snap together on DIN rail</text>
+  <text x="550" y="52" text-anchor="middle" font-size="12" fill="#666">Arduino Opta + Opta Ext A0602 + Blues Wireless for Opta — side by side on the DIN rail</text>
 
   <!-- DIN Rail -->
   <rect x="40" y="588" width="1020" height="20" rx="4" fill="#b8b8b8" stroke="#999" stroke-width="1"/>
@@ -159,7 +159,7 @@
     </g>
 
     <!-- Digital input label -->
-    <text x="160" y="140" text-anchor="middle" font-size="8" fill="#999">DIGITAL INPUTS (8x) — INPUT_PULLUP</text>
+    <text x="160" y="140" text-anchor="middle" font-size="8" fill="#999">INPUTS I1-I8 — 0-10V SENSORS</text>
 
     <!-- Power input terminals -->
     <rect x="10" y="148" width="300" height="28" rx="3" fill="#222" stroke="#444" stroke-width="1"/>
@@ -197,8 +197,8 @@
     <text x="240" y="279" text-anchor="middle" font-size="7" fill="#aaa">RESET</text>
 
     <!-- Board model -->
-    <text x="160" y="310" text-anchor="middle" font-size="11" font-weight="bold" fill="#aaa">OPTA LITE</text>
-    <text x="160" y="325" text-anchor="middle" font-size="8" fill="#777">AFX00003</text>
+    <text x="160" y="310" text-anchor="middle" font-size="11" font-weight="bold" fill="#aaa">OPTA</text>
+    <text x="160" y="325" text-anchor="middle" font-size="8" fill="#777">RS485, WiFi or Lite</text>
     <text x="160" y="340" text-anchor="middle" font-size="8" fill="#666">STM32H747XI Dual-Core</text>
 
     <!-- Ethernet + USB-C -->
@@ -256,10 +256,10 @@
     <text x="210" y="35" text-anchor="middle" font-size="5" fill="#999">−</text>
 
     <!-- Channel labels row 1 -->
-    <text x="42" y="52" text-anchor="middle" font-size="6" font-weight="bold" fill="#d4a017">CH0</text>
-    <text x="92" y="52" text-anchor="middle" font-size="6" font-weight="bold" fill="#d4a017">CH1</text>
-    <text x="142" y="52" text-anchor="middle" font-size="6" font-weight="bold" fill="#d4a017">CH2</text>
-    <text x="192" y="52" text-anchor="middle" font-size="6" font-weight="bold" fill="#d4a017">CH3</text>
+    <text x="42" y="52" text-anchor="middle" font-size="6" font-weight="bold" fill="#d4a017">I1</text>
+    <text x="92" y="52" text-anchor="middle" font-size="6" font-weight="bold" fill="#d4a017">I2</text>
+    <text x="142" y="52" text-anchor="middle" font-size="6" font-weight="bold" fill="#d4a017">I3</text>
+    <text x="192" y="52" text-anchor="middle" font-size="6" font-weight="bold" fill="#d4a017">I4</text>
 
     <!-- Second row of channel terminals (CH4-CH7) -->
     <rect x="10" y="62" width="250" height="28" rx="3" fill="#222" stroke="#444" stroke-width="1"/>
@@ -280,12 +280,12 @@
     <rect x="200" y="66" width="20" height="20" rx="2" fill="#555" stroke="#666" stroke-width="0.5"/>
     <circle cx="210" cy="69" r="3" fill="#888"/>
 
-    <text x="42" y="102" text-anchor="middle" font-size="6" font-weight="bold" fill="#d4a017">CH4</text>
-    <text x="92" y="102" text-anchor="middle" font-size="6" font-weight="bold" fill="#d4a017">CH5</text>
-    <text x="142" y="102" text-anchor="middle" font-size="6" font-weight="bold" fill="#d4a017">CH6</text>
-    <text x="192" y="102" text-anchor="middle" font-size="6" font-weight="bold" fill="#d4a017">CH7</text>
+    <text x="42" y="102" text-anchor="middle" font-size="6" font-weight="bold" fill="#d4a017">I5</text>
+    <text x="92" y="102" text-anchor="middle" font-size="6" font-weight="bold" fill="#d4a017">I6</text>
+    <text x="142" y="102" text-anchor="middle" font-size="6" font-weight="bold" fill="#d4a017">O1</text>
+    <text x="192" y="102" text-anchor="middle" font-size="6" font-weight="bold" fill="#d4a017">O2</text>
 
-    <text x="135" y="118" text-anchor="middle" font-size="7" fill="#999">ANALOG INPUTS (8x) — 0-10V / 4-20mA</text>
+    <text x="135" y="118" text-anchor="middle" font-size="7" fill="#999">CURRENT LOOP CHANNELS — 4-20mA</text>
 
     <!-- Main face -->
     <rect x="10" y="128" width="250" height="280" rx="4" fill="#222"/>
@@ -302,42 +302,42 @@
     <g transform="translate(30, 290)">
       <circle cx="0" cy="0" r="4" fill="#333" stroke="#555" stroke-width="0.5"/>
       <circle cx="0" cy="0" r="2" fill="#2ecc71" opacity="0.4"/>
-      <text x="0" y="14" text-anchor="middle" font-size="5" fill="#777">CH0</text>
+      <text x="0" y="14" text-anchor="middle" font-size="5" fill="#777">I1</text>
 
       <circle cx="25" cy="0" r="4" fill="#333" stroke="#555" stroke-width="0.5"/>
       <circle cx="25" cy="0" r="2" fill="#2ecc71" opacity="0.4"/>
-      <text x="25" y="14" text-anchor="middle" font-size="5" fill="#777">CH1</text>
+      <text x="25" y="14" text-anchor="middle" font-size="5" fill="#777">I2</text>
 
       <circle cx="50" cy="0" r="4" fill="#333" stroke="#555" stroke-width="0.5"/>
       <circle cx="50" cy="0" r="2" fill="#2ecc71" opacity="0.4"/>
-      <text x="50" y="14" text-anchor="middle" font-size="5" fill="#777">CH2</text>
+      <text x="50" y="14" text-anchor="middle" font-size="5" fill="#777">I3</text>
 
       <circle cx="75" cy="0" r="4" fill="#333" stroke="#555" stroke-width="0.5"/>
       <circle cx="75" cy="0" r="2" fill="#2ecc71" opacity="0.4"/>
-      <text x="75" y="14" text-anchor="middle" font-size="5" fill="#777">CH3</text>
+      <text x="75" y="14" text-anchor="middle" font-size="5" fill="#777">I4</text>
 
       <circle cx="100" cy="0" r="4" fill="#333" stroke="#555" stroke-width="0.5"/>
       <circle cx="100" cy="0" r="2" fill="#f39c12" opacity="0.4"/>
-      <text x="100" y="14" text-anchor="middle" font-size="5" fill="#777">CH4</text>
+      <text x="100" y="14" text-anchor="middle" font-size="5" fill="#777">I5</text>
 
       <circle cx="125" cy="0" r="4" fill="#333" stroke="#555" stroke-width="0.5"/>
       <circle cx="125" cy="0" r="2" fill="#f39c12" opacity="0.4"/>
-      <text x="125" y="14" text-anchor="middle" font-size="5" fill="#777">CH5</text>
+      <text x="125" y="14" text-anchor="middle" font-size="5" fill="#777">I6</text>
 
       <circle cx="150" cy="0" r="4" fill="#333" stroke="#555" stroke-width="0.5"/>
       <circle cx="150" cy="0" r="2" fill="#f39c12" opacity="0.4"/>
-      <text x="150" y="14" text-anchor="middle" font-size="5" fill="#777">CH6</text>
+      <text x="150" y="14" text-anchor="middle" font-size="5" fill="#777">O1</text>
 
       <circle cx="175" cy="0" r="4" fill="#333" stroke="#555" stroke-width="0.5"/>
       <circle cx="175" cy="0" r="2" fill="#f39c12" opacity="0.4"/>
-      <text x="175" y="14" text-anchor="middle" font-size="5" fill="#777">CH7</text>
+      <text x="175" y="14" text-anchor="middle" font-size="5" fill="#777">O2</text>
     </g>
 
     <!-- Board specs -->
     <text x="135" y="340" text-anchor="middle" font-size="8" fill="#777">Analog Expansion Module</text>
-    <text x="135" y="355" text-anchor="middle" font-size="8" fill="#666">I2C: 0x64 | 12-bit ADC</text>
-    <text x="135" y="370" text-anchor="middle" font-size="8" fill="#666">Per-channel: voltage or current</text>
-    <text x="135" y="385" text-anchor="middle" font-size="7" fill="#555">Powered via expansion bus</text>
+    <text x="135" y="355" text-anchor="middle" font-size="8" fill="#666">For 4-20mA sensors</text>
+    <text x="135" y="370" text-anchor="middle" font-size="8" fill="#666">Channels I1-I6 (O1, O2 not used)</text>
+    <text x="135" y="385" text-anchor="middle" font-size="7" fill="#555">Own 12-24V supply terminals</text>
 
     <!-- Expansion connector (left edge) -->
     <rect x="-8" y="200" width="15" height="160" rx="2" fill="#00979D" stroke="#007a7e" stroke-width="1"/>
@@ -406,7 +406,7 @@
 
     <!-- Notecard module -->
     <rect x="40" y="280" width="120" height="60" rx="4" fill="#14324a" stroke="#2a5575" stroke-width="1"/>
-    <text x="100" y="300" text-anchor="middle" font-size="8" font-weight="bold" fill="#7aabcc">NOTE-NBGL</text>
+    <text x="100" y="300" text-anchor="middle" font-size="8" font-weight="bold" fill="#7aabcc">Built-in</text>
     <text x="100" y="314" text-anchor="middle" font-size="7" fill="#5a8aaa">Notecard</text>
     <text x="100" y="328" text-anchor="middle" font-size="7" fill="#5a8aaa">I2C: 0x17</text>
 
@@ -424,7 +424,7 @@
     <text x="170" y="456" text-anchor="middle" font-size="7" font-weight="bold" fill="#7aabcc">SIM</text>
 
     <!-- Board info -->
-    <text x="135" y="480" text-anchor="middle" font-size="8" fill="#5a8aaa">LTE-M / NB-IoT Cellular</text>
+    <text x="135" y="480" text-anchor="middle" font-size="8" fill="#5a8aaa">LTE Cat 1 Cellular</text>
     <text x="135" y="493" text-anchor="middle" font-size="7" fill="#4a7a9a">Plugs into Opta expansion port</text>
 
     <!-- Expansion connector (left edge) -->
@@ -441,22 +441,22 @@
   
   <!-- Opta Lite label -->
   <rect x="115" y="608" width="220" height="52" rx="5" fill="white" stroke="#00979D" stroke-width="1.5"/>
-  <text x="225" y="626" text-anchor="middle" font-size="11" font-weight="bold" fill="#00979D">Arduino Opta Lite</text>
-  <text x="225" y="640" text-anchor="middle" font-size="8" fill="#666">Main controller | 4 relays | 8 digital in</text>
+  <text x="225" y="626" text-anchor="middle" font-size="11" font-weight="bold" fill="#00979D">Arduino Opta</text>
+  <text x="225" y="640" text-anchor="middle" font-size="8" fill="#666">Main controller | 4 relays | 8 inputs</text>
   <text x="225" y="652" text-anchor="middle" font-size="8" fill="#666">STM32H747 | Ethernet | USB-C</text>
 
   <!-- A0602 label (center) -->
   <rect x="470" y="608" width="200" height="52" rx="5" fill="white" stroke="#d4a017" stroke-width="1.5"/>
   <text x="570" y="626" text-anchor="middle" font-size="11" font-weight="bold" fill="#d4a017">Opta Ext A0602</text>
   <text x="570" y="640" text-anchor="middle" font-size="8" fill="#666">8-ch analog expansion</text>
-  <text x="570" y="652" text-anchor="middle" font-size="8" fill="#666">0-10V or 4-20mA per channel</text>
+  <text x="570" y="652" text-anchor="middle" font-size="8" fill="#666">4-20mA sensors</text>
 
   <!-- Blues label (right) -->
   <rect x="790" y="608" width="200" height="52" rx="5" fill="white" stroke="#2a5075" stroke-width="1.5"/>
   <text x="890" y="626" text-anchor="middle" font-size="11" font-weight="bold" fill="#2a5075">Blues Wireless for Opta</text>
   <text x="890" y="640" text-anchor="middle" font-size="8" fill="#666">Cellular modem | Notecard</text>
-  <text x="890" y="652" text-anchor="middle" font-size="8" fill="#666">LTE-M / NB-IoT | SIM + USB</text>
+  <text x="890" y="652" text-anchor="middle" font-size="8" fill="#666">LTE Cat 1 | SIM + USB</text>
 
   <!-- Footer -->
-  <text x="550" y="675" text-anchor="middle" font-size="8" fill="#888">TankAlarm 112025 Hardware Lineup | All boards snap together via expansion port | DIN rail mount | Rev 1.0 Feb 2026</text>
+  <text x="550" y="675" text-anchor="middle" font-size="8" fill="#888">TankAlarm 112025 Hardware Lineup | All boards snap together via expansion port | DIN rail mount | Rev 1.1 Dec 2026</text>
 </svg>

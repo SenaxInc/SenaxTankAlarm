@@ -52,7 +52,7 @@ VARIABLES := gLastWebRequestMs gFtpGuardDepth gPanelWeatherMarkSought gPanelWeat
              gPanelWeatherWaitMs gPanelWeatherRetryMs gPanelWeatherFirst gPanelWeatherDueMs \
              gPanelWeatherAskFailedMs NWS_GET_NETWORK NWS_GET_BAD_RESPONSE
 FUNCTIONS := transferGuardBegin transferGuardEnd findClientMetadata handleLocationResponse \
-             saveClientMetadataCache loadClientMetadataCache \
+             saveClientMetadataCache fillClientMetadata loadClientMetadataCache \
              nwsLog nwsTimeLeft nwsTlsRead nwsHttpsRequest nwsHttpsGetJson panelWeatherMarkRead \
              panelWeatherMarkWrite askPanelWeather servicePanelWeather
 STRUCTS   := ClientMetadata PanelClient NwsConnection NwsTlsRead

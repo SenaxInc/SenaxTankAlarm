@@ -254,7 +254,6 @@ static const SavedWith kMetadataSavedWith[] = {
   {"signalRsrp", {"signalBars"}},
   {"signalRsrq", {"signalBars"}},
   {"signalRat", {"signalBars"}},
-  {"signalEpoch", {"signalBars"}},
   {"lastSystemAlarmEpoch", {"lastSystemAlarmType"}},  // the last system alarm's time
 };
 
@@ -294,8 +293,9 @@ static const SetTest kMetadataSetTests[] = {
   {"otaState", "[0]!='\\0'", "an empty text"},
   {"otaDetail", "[0]!='\\0'", "an empty text"},
   {"otaAttempts", ">0", "0: no try failed"},
-  {"signalBars", ">=0", "-1: no signal report yet. 0 bars is a report"},
+  {"signalBars", ">=0", "-1: no report of a weak signal. An older server also kept 0 to 4 bars"},
   {"signalRat", "[0]!='\\0'", "an empty text"},
+  {"signalEpoch", ">0.0", "0: no daily report has said anything of the signal"},
   {"lastSystemAlarmType", "[0]!='\\0'", "an empty text"},
   {"weather", "[0]!='\\0'", "an empty text"},
   {"locationAskedEpoch", ">0.0", "0: the client was not asked for its place"},
@@ -307,7 +307,8 @@ static const SetTest kMetadataSetTests[] = {
 // comes back minutes off. The cast is for these alone: of any other field it would drop a
 // part of the value (and none of these may be read by a hash).
 static const char *const kRegistryInSeconds[] = {"lastUpdateEpoch", "readingEpoch"};
-static const char *const kMetadataInSeconds[] = {"locationEpoch", "locationAskedEpoch"};
+static const char *const kMetadataInSeconds[] = {"locationEpoch", "locationAskedEpoch", "signalEpoch",
+                                                  "vinVoltageEpoch"};
 
 // One saved file: its two functions, how both walk the records, and what this test knows
 // of its fields

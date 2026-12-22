@@ -66,6 +66,28 @@ This suite tests the code that now does it:
   came and not up to the first 0), or is longer than a snapshot holds does not take a line of the
   cache. What the server itself writes for a configuration has none of them, whatever a text in
   it holds, and is taken.
+- **`ftpSafeUid()`, `clientConfigRemotePath()`**: a client's configuration is stored under its UID
+  with `_` for the `:`, which a Windows server refuses. A backup of older firmware has the `:`: such
+  a file is taken where the server has none of the new name, and not where that one is there and did
+  not come.
+- **`takeRestoredFile()`, `restoreContacts()`, `restoreHistorySettings()`,
+  `restoreSensorRegistry()`, `restoreClientMetadata()`**: what memory holds of a restored file is
+  brought up to it, where the next save used to write the old copy back over the file. The sketch's
+  own loaders and savers run here on files in memory: a server on a new board that has heard one
+  client, a server that has gone on for days since its backup (its later readings, opt-outs, last
+  archive), lists of opt-outs that are full, a file that does not come, one of another kind, own
+  contacts that do not read, own sensors and clients that do not read, and more sensors than the
+  registry holds. What was forecast for a client's site goes with its place: the server's own
+  forecasts stay for a place that it keeps, the backup's come with a later place more than a quarter
+  of a degree away, or where the server has none. Each file is written once, with what the server
+  knows better already in it, so a restart right after the restore finds what memory had. A file is
+  taken whole or not at all: the restore runs once for each request for memory that it makes, with
+  that one refused, and once more with all those after it refused too, and once for each file that
+  cannot be written. A file that is named as failed has then left the server's own file and what
+  memory holds as they were.
+- **`noteClientSignal()`** beside it: a weak signal in the backup, or in a daily report that comes
+  late, is no news to a server that has a later report of the client, whatever that one said, and
+  also when the server has restarted since.
 - **`ftpJobBegin()`, `ftpJobEnd()`, `serviceTransferWatchdog()`, `ftpGuardTick()`** and the rest of
   the guard: while an FTP job runs the web server's listener is closed and a ticker kicks the
   watchdog, `FTP_GUARD_KICKS` times at most after the sketch's own last kick. A connect that is
@@ -140,6 +162,16 @@ that holds the backup before, one that does not rename onto a file, one that tak
 another and holds what cut backups left, one that loses the connection in the middle, and one that
 is off.
 
+`archiveMonthToFtp()` and `archiveClientToFtp()` run whole too, with a month's readings and a
+client's records of the test's own. A sensor whose readings of the month are no longer all in
+memory is summed up from its daily summaries, and so are those of sensors that were replaced in the
+month, up to the 255 that have a place. An archive that is due and cannot be stored is told, with
+the reason in the server's log; one that is not due (FTP off, a client heard for less than 30 days)
+is no failure.
+
+The last sensor or client that is removed leaves an empty registry behind: its file is written
+with no records, so that a restart does not bring the removed ones back.
+
 The server's own files (`readFileToBuffer()`, `writeBufferToFile()`, `serverWriteFileAtomic()`)
 are a map in the test, which can refuse a write or a read.
 
@@ -152,7 +184,7 @@ to run the suite on another branch's code.
 Not covered: a real FTP server, a real network and an Opta (the suite shows what the sketch asks
 for and how it takes each answer, not how a given server answers). The FTPS library itself: its
 stand-in keeps the rule the library gives, which library 0.3.0 breaks in places (a reply that
-comes late is read by the next command). `archiveMonthToFtp()`, `loadArchivedMonth()`,
-`archiveClientToFtp()`, the handlers of the web pages and `loop()` are not lifted, as they need
-much of the sketch around them; they call the functions tested here. The 65 s wait between the files of an
-FTPS backup is unchanged and only passes on the test's clock.
+comes late is read by the next command) and 0.4.0 keeps. `loadArchivedMonth()`, the handlers of the
+web pages and `loop()` are not lifted, as they need much of the sketch around them; they call the
+functions tested here. The 65 s wait between the files of an FTPS backup only passes on the test's
+clock.
