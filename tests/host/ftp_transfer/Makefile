@@ -24,6 +24,7 @@ SERVER    ?= $(REPO_ROOT)/TankAlarm-112025-Server-BluesOpta/TankAlarm-112025-Ser
 WARM_DIR  ?= $(REPO_ROOT)/TankAlarm-112025-Server-BluesOpta
 # TankAlarm_ChargerWatch.h: a client's record has what is known of its solar charger.
 COMMON_DIR := $(REPO_ROOT)/TankAlarm-112025-Common/src
+UTILS_H   ?= $(COMMON_DIR)/TankAlarm_Utils.h
 BUILD_DIR ?= $(SUITE_DIR)/build
 
 ARDUINOJSON_DIR ?=
@@ -94,10 +95,12 @@ FUNCTIONS := safeSleep \
              restoreSensorRegistry \
              findClientMetadata findOrCreateClientMetadata saveClientMetadataCache fillClientMetadata \
              loadClientMetadataCache \
-             takeLaterClientMetadata restoreClientMetadata \
+             takeLaterClientMetadata restoreClientMetadata panelSiteName noteClientSignal \
              ftpRestoreClientConfigs performFtpBackupDetailed performFtpRestoreDetailed \
              performFtpBackup armFtpAutoBackup ftpAutoBackupDue runFtpAutoBackupIfDue \
              warmBuildSeries addMonthSensors archiveMonthToFtp archiveClientToFtp
+# ... and out of the Common library's TankAlarm_Utils.h, which itself needs Arduino.
+UTILS_FUNCTIONS := tankalarm_signalIsWeak
 
 STRUCTS   := ClientConfigSnapshot FtpSession FtpResult BackupFileEntry SensorRecord ClientMetadata HistorySettings \
              AlarmLogEntry SensorHourlyHistory
@@ -110,8 +113,9 @@ LIFT_BLOCKS := $(SUITE_DIR)/lift_blocks.py
 DEFINED := $(BUILD_DIR)/ftp_transfer_defines.inc
 BLOCKS  := $(BUILD_DIR)/ftp_transfer_blocks.inc
 LIFTED  := $(BUILD_DIR)/ftp_transfer_lifted.inc
+UTILS   := $(BUILD_DIR)/ftp_transfer_utils.inc
 SRC     := $(SUITE_DIR)/ftp_transfer_test.cpp
-DEPS    := $(SRC) $(DEFINED) $(BLOCKS) $(LIFTED) $(SUITE_DIR)/stub/Arduino.h $(SUITE_DIR)/stub/FtpsErrors.h \
+DEPS    := $(SRC) $(DEFINED) $(BLOCKS) $(LIFTED) $(UTILS) $(SUITE_DIR)/stub/Arduino.h $(SUITE_DIR)/stub/FtpsErrors.h \
            $(WARM_DIR)/WarmTierStore.h $(COMMON_DIR)/TankAlarm_ChargerWatch.h $(COMMON_DIR)/TankAlarm_Solar.h
 
 TEST_SAN := $(BUILD_DIR)/ftp_transfer_test_san
@@ -141,6 +145,11 @@ $(LIFTED): $(SERVER) $(LIFT) $(SUITE_DIR)/Makefile
 	@mkdir -p $(BUILD_DIR)
 	$(PYTHON) $(LIFT) $(SERVER) $@.part $(addprefix --variable ,$(VARIABLES)) \
 	  $(addprefix --function ,$(FUNCTIONS))
+	mv $@.part $@
+
+$(UTILS): $(UTILS_H) $(LIFT) $(SUITE_DIR)/Makefile
+	@mkdir -p $(BUILD_DIR)
+	$(PYTHON) $(LIFT) $(UTILS_H) $@.part $(addprefix --function ,$(UTILS_FUNCTIONS))
 	mv $@.part $@
 
 $(TEST_SAN): $(DEPS)

@@ -22,6 +22,7 @@
 SUITE_DIR := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
 REPO_ROOT := $(abspath $(SUITE_DIR)/../../..)
 SERVER    ?= $(REPO_ROOT)/TankAlarm-112025-Server-BluesOpta/TankAlarm-112025-Server-BluesOpta.ino
+UTILS_H   ?= $(REPO_ROOT)/TankAlarm-112025-Common/src/TankAlarm_Utils.h
 BUILD_DIR ?= $(SUITE_DIR)/build
 # What the lifted code includes beside it: the calibration log's header, and the shared limits
 HEADERS   := $(REPO_ROOT)/TankAlarm-112025-Server-BluesOpta $(REPO_ROOT)/TankAlarm-112025-Common/src
@@ -65,13 +66,16 @@ SERVER_FUNCTIONS := isValidPin buildFtpCredentialKey ftpCredentialHexDigit encod
                     redispatchConfigWithCalibration saveCalibrationEntry readCalibrationData \
                     saveCalibrationData calibrationCanChange handleCalibrationPost \
                     handleCalibrationDelete
+# ... and out of the Common library's TankAlarm_Utils.h, which itself needs Arduino.
+UTILS_FUNCTIONS  := tankalarm_signalIsWeak
 
 LIFT        := $(SUITE_DIR)/../tools/lift_from_sketch.py
 LIFT_BLOCKS := $(SUITE_DIR)/../ftp_transfer/lift_blocks.py
 BLOCKS      := $(BUILD_DIR)/short_memory_blocks.inc
 LIFTED      := $(BUILD_DIR)/short_memory_server.inc
+UTILS       := $(BUILD_DIR)/short_memory_utils.inc
 SRC         := $(SUITE_DIR)/short_memory_test.cpp
-DEPS        := $(SRC) $(BLOCKS) $(LIFTED) $(STUB)/Arduino.h
+DEPS        := $(SRC) $(BLOCKS) $(LIFTED) $(UTILS) $(STUB)/Arduino.h
 
 STRING_SAN := $(BUILD_DIR)/String_san.o
 STRING_O2  := $(BUILD_DIR)/String_o2.o
@@ -113,6 +117,11 @@ $(LIFTED): $(SERVER) $(LIFT) $(SUITE_DIR)/Makefile
 	@mkdir -p $(BUILD_DIR)
 	$(PYTHON) $(LIFT) $(SERVER) $@.part $(addprefix --variable ,$(SERVER_VARIABLES)) \
 	  $(addprefix --function ,$(SERVER_FUNCTIONS))
+	mv $@.part $@
+
+$(UTILS): $(UTILS_H) $(LIFT) $(SUITE_DIR)/Makefile
+	@mkdir -p $(BUILD_DIR)
+	$(PYTHON) $(LIFT) $(UTILS_H) $@.part $(addprefix --function ,$(UTILS_FUNCTIONS))
 	mv $@.part $@
 
 $(TEST_SAN): $(DEPS) $(STRING_SAN) | check-libraries

@@ -147,7 +147,6 @@ The last five of the solar alerts are the charger's own. Their `t` is to the sec
  "v": 12.98, "vs": "mppt",
  "solar": {"commOk": 1, "scInit": 1, "bv": 12.98, "av": 17.4, "ic": 1.22, "bvMin": 12.61, "bvMax": 14.32},
  "battery": {"v": 12.98, "src": "mppt", "vMin": 12.61, "vMax": 14.32},
- "sig": {"bars": 3, "rssi": -84, "rat": "lte"},
  "alarms": [],
  "sensors": [{"n": "Crude Tank", "k": 1, "un": 1, "ot": "tank", "mu": "inches",
               "st": "currentLoop", "pg": 1, "ma": 11.02, "vsup": 13.0, "t": 1781506080}],
@@ -160,7 +159,8 @@ The last five of the solar alerts are the charger's own. Their `t` is to the sec
 | `solar` | The charger, with `panel`: the solar panel's day (its fields are described at the top of `TankAlarm_PanelDay.h`). While the charger does not answer it holds `"commOk": 0` and error counts. After v2.3.1 also `at`, the report's time to the second, and `chg`: what the charger says of itself ([its fields](../../TankAlarm-112025-Client-BluesOpta/README.md#the-chargers-own-alarms-and-figures)). |
 | `battery` | Voltage now, and the lowest and highest since the last report |
 | `power` | Only outside the state `NORMAL`: `state`, `v`, `sleepMs`, `stateDurSec` |
-| `sig` | The radio signal at the last look |
+| `sig` | After v2.3.1, and only while the cellular signal is very weak (1 of 4 bars): `bars`, `rssi`, `rsrp`, `rsrq` and `rat` from the Notecard's `card.wireless`. A report without it means that the signal is better, or not known. |
+| `link` | After v2.3.1, and only when the Notecard was out of contact with Notehub for hours since the last report: `gap` (the longest such time, in minutes, at least), `rst` (how often the Client restarted it in that time), `why` (its own codes for the reason, such as `{network}`) |
 | `alarms` | The sensors with an alarm: `k`, `hi`, `lo`. An empty list means none; the Server ends what it still shows. |
 | `sensors` | The readings, as above |
 
@@ -189,6 +189,18 @@ The result of a firmware update comes in the same file, so that it needs no rout
 | `serial_ack.qo` | `client`, `status` (`processing`, then `complete`) |
 | `serial_log.qo` | `client`, `logs`: up to 20 entries with `timestamp` and `message` |
 | `location_response.qo` | `client`, `valid`, `lat`, `lon`, or `error` |
+
+### power.qi, from the Client's Notecard itself
+
+The Notecard keeps a file of its own, `_health.qo`. It writes a note there when its supply goes, on the capacitor of the Blues expansion, and when the supply is back. The Client turns this on at every start (`card.voltage` with `usb`, `alert` and `sync`; after v2.3.1). The route **PowerToServerRelay** ([Step 8](NOTEHUB_ROUTES_SETUP.md#step-8-create-route-6--powertoserverrelay-optional)) makes a note in the Server's `power.qi` of it:
+
+| Field | Meaning |
+|-------|---------|
+| `c`, `t` | The Client's device UID, and the time of the Notecard's note (of its arrival in Notehub, when the Notecard did not know the time yet) |
+| `x` | The Notecard's text. The Server goes by three words in it: `{usb-disabled}` (the supply is gone), `{usb-enabled}` (it is back) and `brown-out` (the Notecard has started after a power loss) |
+| `v` | The Notecard's own voltage, about 5V. It is not the battery's |
+
+### Files without a route
 
 Two files have no route and stay in Notehub, for you to read there: `diag.qo` (the Client had to restart its I2C bus) and `health.qo` (memory, uptime and error counts every six hours; only in a build with `TANKALARM_HEALTH_TELEMETRY_ENABLED`).
 

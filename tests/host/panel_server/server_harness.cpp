@@ -3952,6 +3952,86 @@ static void testEmailAlertResult() {
   CHECK(gLiveJ == 0);
 }
 
+// The list that an email goes to: that of the alarms, or the one that the caller names. The emails
+// about a client's power go to "adminEmailRecipients" (sendOwedPowerEmails()), and to nobody else.
+static void testEmailAlertList() {
+  freshServer();
+  const char *const kContacts =
+      "{\"contacts\":[{\"id\":\"c1\",\"email\":\"ops@example.com\"},{\"id\":\"c2\",\"email\":\"admin@example.com\"},"
+      "{\"id\":\"c3\",\"email\":\"second@example.com\"},{\"id\":\"c4\",\"email\":\"out@example.com\"}],"
+      "\"emailAlertRecipients\":[\"c1\"],\"adminEmailRecipients\":[\"c2\",\"c4\",\"c3\"],"
+      "\"optedOut\":[\"out@example.com\"]}";
+  setContacts(kContacts);
+  bool failed = true;
+  CHECK(sendEmailAlert("Power", "Message", nullptr, &failed, "power-1", "adminEmailRecipients") == 1 && !failed);
+  CHECK(gEmails.size() == 1);
+  if (gEmails.size() == 1) {
+    CHECK_TEXT(gEmails[0].to, "admin@example.com,second@example.com");
+    CHECK_TEXT(gEmails[0].id, "power-1");
+  }
+  CHECK(sendEmailAlert("Subject", "Message", nullptr, &failed) == 1 && !failed);
+  CHECK_TEXT(gEmails.size() == 2 ? gEmails[1].to : "", "ops@example.com");
+  // Nobody in the list named, or no such list: the alarms' list does not stand in for it.
+  setContacts(kContactsOne);
+  failed = true;
+  CHECK(sendEmailAlert("Power", "Message", nullptr, &failed, "power-2", "adminEmailRecipients") == 0 && !failed);
+  setContacts("{\"contacts\":[{\"id\":\"c1\",\"email\":\"ops@example.com\"}],\"emailAlertRecipients\":[\"c1\"],"
+              "\"adminEmailRecipients\":[]}");
+  failed = true;
+  CHECK(sendEmailAlert("Power", "Message", nullptr, &failed, "power-2", "adminEmailRecipients") == 0 && !failed);
+  CHECK(gEmails.size() == 2 && gCardRequests == 2);
+  // ... nor does its absence stop an email to the one named.
+  setContacts("{\"contacts\":[{\"id\":\"c1\",\"email\":\"ops@example.com\"}],\"adminEmailRecipients\":[\"c1\"]}");
+  CHECK(sendEmailAlert("Power", "Message", nullptr, &failed, "power-2", "adminEmailRecipients") == 1 && !failed);
+  CHECK_TEXT(gEmails.size() == 3 ? gEmails[2].to : "", "ops@example.com");
+  // Contacts that could not be read are not "nobody", for any list.
+  setContacts(kContacts);
+  gOpensToFail = 1;
+  failed = false;
+  CHECK(sendEmailAlert("Power", "Message", nullptr, &failed, "power-3", "adminEmailRecipients") == 0 && failed);
+  CHECK(gOpensToFail == 0 && gCardRequests == 3);
+  freshServer();
+}
+
+// The reports of two days reach the server in the wrong order, both within a second, as they may after
+// a time without contact: the client's signal is the newer report's, by the reports' own times. Of
+// reports without one, from a client whose clock is not set, it is that of the note which reached
+// Notehub last.
+static void testSignalOfALateReport() {
+  const std::string weak = "\"sig\":{\"bars\":1,\"rsrp\":-112},";
+  const auto report = [](uint32_t t, const std::string &sig) {
+    return "{\"c\":\"dev:1\",\"s\":\"North\",\"t\":" + std::to_string(t) + ",\"p\":0," + sig +
+           "\"sensors\":[],\"m\":false}";
+  };
+  const uint32_t today = kDay0 + kDaySec;
+  const double came = today + 30.0;
+  const auto bars = []() {
+    const ClientMetadata *meta = findClientMetadata("dev:1");
+    return meta != nullptr ? (int)meta->signalBars : -99;
+  };
+  for (int todayWeak = 0; todayWeak <= 1; ++todayWeak) {
+    freshServer();
+    gNow = came + 10.0;
+    dailyNote(report(today, todayWeak != 0 ? weak : "").c_str(), came);
+    CHECK(bars() == (todayWeak != 0 ? 1 : -1));
+    dailyNote(report(kDay0, todayWeak != 0 ? "" : weak).c_str(), came);
+    CHECK(bars() == (todayWeak != 0 ? 1 : -1));
+    // The next day's counts again.
+    gNow += kDaySec;
+    dailyNote(report(today + kDaySec, todayWeak != 0 ? "" : weak).c_str(), came + kDaySec);
+    CHECK(bars() == (todayWeak != 0 ? -1 : 1));
+
+    freshServer();
+    gNow = came + 10.0;
+    dailyNote(report(0, todayWeak != 0 ? weak : "").c_str(), came);
+    dailyNote(report(0, todayWeak != 0 ? "" : weak).c_str(), came - 5.0);
+    CHECK(bars() == (todayWeak != 0 ? 1 : -1));
+    dailyNote(report(0, todayWeak != 0 ? "" : weak).c_str(), came + 5.0);
+    CHECK(bars() == (todayWeak != 0 ? -1 : 1));
+  }
+  freshServer();
+}
+
 // The alert email's list of recipients when the memory for it runs short (the review's sixth
 // round). The list is an Arduino String, here the Opta core's own. Before, an address there was
 // no memory for was left out without a word (String's += does not say), the email went to the
@@ -14447,8 +14527,9 @@ static void testChargerThatIsSilent() {
     dailyHandled((std::string("{\"c\":\"") + kSilas + "\",\"s\":\"Silas\",\"t\":1796803200,\"p\":1,\"sensors\":[],\"m\":false}").c_str(), gNow);
     CHECK_TEXT(chargerJson(), off);
 
-    // Of a client that never told of a charger there is nothing to say, and it gets no entry for it. The
-    // first report that tells of one makes the entry, also with no voltage in it.
+    // Of a client that never told of a charger there is nothing to say: the entry that its daily report
+    // makes, for the time of its word on the signal (noteClientSignal()), has nothing of one. The first
+    // report that tells of a charger does, also with no voltage in it.
     freshServer();
     const uint8_t entries = gClientMetadataCount;
     chargerDay(1, nothing, kLinkIsDown);
@@ -14459,10 +14540,8 @@ static void testChargerThatIsSilent() {
                     (chg.empty() ? "" : ",\"chg\":" + chg) + "},\"sensors\":[],\"m\":false}").c_str(), gNow);
     };
     second(nothing);
-    CHECK((findClientMetadata(kSecondClient) != nullptr) == tells && gClientMetadataCount == entries + (tells ? 2 : 1));
-    if (tells) {
-      CHECK_TEXT(chargerJson(kSecondClient), "{\"at\":1796457600}");
-    }
+    CHECK(findClientMetadata(kSecondClient) != nullptr && gClientMetadataCount == entries + 2);
+    CHECK_TEXT(chargerJson(kSecondClient), tells ? "{\"at\":1796457600}" : "");
     second("{\"flt\":[0,1,0],\"fltp\":1}");
     CHECK_TEXT(chargerJson(kSecondClient), "{\"at\":1796457600,\"flt\":\"short circuit on LOAD\",\"al\":1,\"fltp\":1}");
 
@@ -14684,6 +14763,8 @@ int main() {
   testOwedAlertOwnTime();
   testContactsRead();
   testEmailAlertResult();
+  testEmailAlertList();
+  testSignalOfALateReport();
   testEmailAlertId();
   testEmailRecipients();
   testEmailLines();

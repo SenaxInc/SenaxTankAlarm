@@ -294,7 +294,8 @@ panel_at = report.index('      appendPanelDayToDaily(doc, reportEpoch);\n')
 sensors_at = report.index('    JsonArray sensors = doc["sensors"].to<JsonArray>();\n')
 assert solar_at < alarms_at < check_at < panel_at < sensors_at, 'the order of the first part'
 for earlier in ['      appendBatteryDataToDaily(doc);\n', '        JsonObject powerObj = doc["power"].to<JsonObject>();\n',
-                '        JsonObject sigObj = doc["sig"].to<JsonObject>();\n', '    doc["p"] = part;',
+                '        JsonObject sigObj = doc["sig"].to<JsonObject>();\n',
+                '        JsonObject linkObj = doc["link"].to<JsonObject>();\n', '    doc["p"] = part;',
                 '    doc["m"] = false;\n']:
     once(report, earlier, 'sendDailyReport()')
     assert report.index(earlier) < check_at, earlier

@@ -148,7 +148,7 @@ What the SunSaver MPPT knows beside a poll's four values: whether it is about to
 - `Texted` - The phone numbers that a text went out to, for the next try at the others: 12 at most, and nobody gets the text once they are full (`full()`)
 
 ### TankAlarm_Battery.h
-Battery voltage monitoring sourced from the SunSaver MPPT (Modbus RS-485) or an external analog Vin voltage divider — auto-selected by the client's `getEffectiveBatteryVoltage()` with strict MPPT > Vin-divider priority. The Notecard `card.voltage` API is **not** used on the Blues "Wireless for Opta" carrier (the Notecard V+ is the regulated ~5V DC-DC rail, not the battery).
+Battery voltage monitoring sourced from the SunSaver MPPT (Modbus RS-485) or an external analog Vin voltage divider — auto-selected by the client's `getEffectiveBatteryVoltage()` with strict MPPT > Vin-divider priority. The Notecard `card.voltage` API is **not** used for this on the Blues "Wireless for Opta" carrier (the Notecard V+ is the regulated ~5V DC-DC rail, not the battery).
 
 - `BatteryType` - Enum (NONE, AGM, FLOODED, GEL, SLA, LIFEPO4, LI_ION, LIPO, CUSTOM)
 - `BatteryAlertType` - Alert levels (NONE, LOW, CRITICAL, HIGH, DECLINING, USB_LOST, RECOVERED; DECLINING and USB_LOST are never raised)

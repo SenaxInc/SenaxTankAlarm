@@ -134,7 +134,7 @@ The Server keeps its device UID, so Notehub needs no change.
 
 The Server gets a new device UID. Then there are two more steps:
 
-1. In Notehub: put the new device into the fleet `tankalarm-server`, and enter its UID in the URL of the **ClientToServerRelay** route ([Step 3](NOTEHUB_ROUTES_SETUP.md#step-3-create-route-1--clienttoserverrelay)). Until then every Client sends to the old Server. Check the filters of the other routes for the old UID too.
+1. In Notehub: put the new device into the fleet `tankalarm-server`, and enter its UID in the URL of the **ClientToServerRelay** route ([Step 3](NOTEHUB_ROUTES_SETUP.md#step-3-create-route-1--clienttoserverrelay)), and in that of **PowerToServerRelay** if you have it. Until then every Client sends to the old Server. Check the filters of the other routes for the old UID too.
 2. On the FTP server: the new Server looks for its backup in a folder with its **own** UID. Copy the content of `dev_<old UID>` into `dev_<new UID>` (press **Backup Now** once, and the folder is there), then **Restore Now**.
 
 ### Afterwards

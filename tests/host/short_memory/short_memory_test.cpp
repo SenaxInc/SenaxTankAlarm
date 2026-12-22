@@ -410,6 +410,7 @@ static bool sendConfigViaNotecard(const char *, const char *config) {
 }
 static void saveClientConfigSnapshots();
 
+#include <short_memory_utils.inc>  // tankalarm_signalIsWeak()
 #define fopen hostOpen
 #define fclose hostClose
 #include <short_memory_server.inc>
@@ -426,7 +427,8 @@ static const char CONTACTS[] =
     "{\"id\":\"c2\",\"name\":\"Ann\",\"phone\":\"+19185550102\",\"email\":\"ann@example.org\",\"alarmAssociations\":[\"dev:1_1\"]},"
     "{\"id\":\"c3\",\"name\":\"Ben\",\"phone\":\"+19185550103\"}],"
     "\"dailyReportRecipients\":[\"c2\"],\"smsAlertRecipients\":[\"c1\",\"c2\",\"c3\"],\"serverSmsRecipients\":[],"
-    "\"emailAlertRecipients\":[\"c2\"],\"smsOptOut\":[\"+19185550103\"],\"emailOptOut\":[]}";
+    "\"emailAlertRecipients\":[\"c2\"],\"adminEmailRecipients\":[\"c2\"],"
+    "\"smsOptOut\":[\"+19185550103\"],\"emailOptOut\":[]}";
 
 static void start() {
   files.clear();

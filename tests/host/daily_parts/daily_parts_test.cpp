@@ -3,9 +3,10 @@
 //   make -C tests/host/daily_parts test ARDUINOJSON_DIR=/path/to/ArduinoJson/src
 //
 // The helper decides which part of a multi-part daily report is its first part. The tests cover
-// the helper's truth table, the decisions handleDaily() takes from it (voltage, signal, alarm
-// reconcile) on notes built the way the client builds them, and the sketch lines those
-// decisions mirror. The sketch paths can be overridden: daily_parts_test [server.ino [client.ino]].
+// the helper's truth table, the decisions handleDaily() takes from it (voltage, alarm reconcile)
+// or from the part's number (what part 0 says of the signal and the Notecard's link) on notes built
+// the way the client builds them, and the sketch lines those decisions mirror. The sketch paths can
+// be overridden: daily_parts_test [server.ino [client.ino]].
 
 #include <limits.h>
 #include <stddef.h>
@@ -85,13 +86,14 @@ enum Rule { RULE_SHIPPED, RULE_V2216 };
 struct DailyDecision {
   bool isFirstPart;
   bool vinAccepted;        // the report's voltage is stored for the client
-  bool signalRead;         // the "sig" block is stored for the client
+  bool linkRead;           // what the note says of the signal and of its Notecard's link is taken,
+                           // and so is that it says nothing: the signal is not weak (any more)
   bool runAlarmReconcile;  // alarms the note does not list are cleared
 };
 
 static bool sameDecision(const DailyDecision &a, const DailyDecision &b) {
   return a.isFirstPart == b.isFirstPart && a.vinAccepted == b.vinAccepted &&
-         a.signalRead == b.signalRead && a.runAlarmReconcile == b.runAlarmReconcile;
+         a.linkRead == b.linkRead && a.runAlarmReconcile == b.runAlarmReconcile;
 }
 
 static DailyDecision decide(const char *json, Rule rule = RULE_SHIPPED) {
@@ -119,8 +121,7 @@ static DailyDecision decide(const char *json, Rule rule = RULE_SHIPPED) {
   }
   const bool vinAccepted = isFirstPart && vinVoltage > 0.0f && (vTrusted || vinVoltage >= 6.0f);
 
-  JsonObject sigObj = doc["sig"];
-  const bool signalRead = (isFirstPart && !sigObj.isNull());
+  const bool linkRead = (part == 0);
 
   JsonArray dailyAlarms = doc["alarms"];
   int dailySchema = doc["_sv"] | 0;
@@ -129,7 +130,7 @@ static DailyDecision decide(const char *json, Rule rule = RULE_SHIPPED) {
 
   d.isFirstPart = isFirstPart;
   d.vinAccepted = vinAccepted;
-  d.signalRead = signalRead;
+  d.linkRead = linkRead;
   d.runAlarmReconcile = runAlarmReconcile;
   return d;
 }
@@ -155,8 +156,8 @@ static void buildPart(const PartSpec &s, char *out, size_t outLen) {
     doc["v"] = 12.6;
     doc["vs"] = "vin-divider";
     JsonObject sig = doc["sig"].to<JsonObject>();
-    sig["bars"] = 3;
-    sig["rsrp"] = -101;
+    sig["bars"] = 1;
+    sig["rsrp"] = -112;
     if (s.alarmsArray) {
       JsonArray alarms = doc["alarms"].to<JsonArray>();
       if (s.alarmActive) {
@@ -197,28 +198,28 @@ static DailyDecision decidePart(int schema, uint8_t part, uint8_t totalParts, bo
 static void testSchema1Notes() {
   // One sensor, so the whole report is part 0: voltage, signal and reconcile, as before.
   DailyDecision d = decidePart(1, 0, 1, true, false);
-  CHECK(d.isFirstPart && d.vinAccepted && d.signalRead && d.runAlarmReconcile);
+  CHECK(d.isFirstPart && d.vinAccepted && d.linkRead && d.runAlarmReconcile);
   d = decidePart(1, 0, 1, true, true);
-  CHECK(d.isFirstPart && d.vinAccepted && d.signalRead && d.runAlarmReconcile);
+  CHECK(d.isFirstPart && d.vinAccepted && d.linkRead && d.runAlarmReconcile);
 
   // A second part is not a first part and reconciles nothing.
   d = decidePart(1, 1, 2, true, true);
-  CHECK(!d.isFirstPart && !d.vinAccepted && !d.signalRead && !d.runAlarmReconcile);
+  CHECK(!d.isFirstPart && !d.vinAccepted && !d.linkRead && !d.runAlarmReconcile);
   d = decidePart(1, 2, 3, true, true);
-  CHECK(!d.isFirstPart && !d.vinAccepted && !d.signalRead && !d.runAlarmReconcile);
+  CHECK(!d.isFirstPart && !d.vinAccepted && !d.linkRead && !d.runAlarmReconcile);
 
   // Schema 1 without an alarms array (clients before the array was always sent): no reconcile.
   d = decidePart(1, 0, 1, false, false);
-  CHECK(d.isFirstPart && d.vinAccepted && d.signalRead && !d.runAlarmReconcile);
+  CHECK(d.isFirstPart && d.vinAccepted && d.linkRead && !d.runAlarmReconcile);
 
   // The literal notes: part 0 and part 1 of a two-part schema 1 report.
   d = decide("{\"c\":\"dev:1\",\"s\":\"Site\",\"t\":1760000000,\"p\":0,\"v\":12.4,\"vs\":\"mppt\","
              "\"sig\":{\"bars\":2},\"alarms\":[{\"k\":1,\"hi\":true,\"lo\":false}],"
              "\"sensors\":[{\"k\":1,\"lvl\":40}],\"m\":true,\"_sv\":1,\"fv\":\"2.2.16\"}");
-  CHECK(d.isFirstPart && d.vinAccepted && d.signalRead && d.runAlarmReconcile);
+  CHECK(d.isFirstPart && d.vinAccepted && d.linkRead && d.runAlarmReconcile);
   d = decide("{\"c\":\"dev:1\",\"s\":\"Site\",\"t\":1760000000,\"p\":1,"
              "\"sensors\":[{\"k\":2,\"lvl\":12}],\"m\":false,\"_sv\":1,\"fv\":\"2.2.16\"}");
-  CHECK(!d.isFirstPart && !d.vinAccepted && !d.signalRead && !d.runAlarmReconcile);
+  CHECK(!d.isFirstPart && !d.vinAccepted && !d.linkRead && !d.runAlarmReconcile);
 }
 
 // Schema 2 and later: a first part without an alarms array means "no active alarms", so the
@@ -226,7 +227,7 @@ static void testSchema1Notes() {
 static void testSchema2Notes() {
   // Part 0 with an alarm listed, with an empty list, and with no list: reconcile.
   DailyDecision d = decidePart(2, 0, 2, true, true);
-  CHECK(d.isFirstPart && d.vinAccepted && d.signalRead && d.runAlarmReconcile);
+  CHECK(d.isFirstPart && d.vinAccepted && d.linkRead && d.runAlarmReconcile);
   d = decidePart(2, 0, 2, true, false);
   CHECK(d.isFirstPart && d.runAlarmReconcile);
   d = decidePart(2, 0, 2, false, false);
@@ -235,7 +236,7 @@ static void testSchema2Notes() {
   // Part 1 has no alarms array. S-D08, the regression this suite prevents: it is not a first
   // part, so the reconcile does not run and the alarms part 0 confirmed stay.
   d = decidePart(2, 1, 2, true, true);
-  CHECK(!d.isFirstPart && !d.vinAccepted && !d.signalRead && !d.runAlarmReconcile);
+  CHECK(!d.isFirstPart && !d.vinAccepted && !d.linkRead && !d.runAlarmReconcile);
   // The rule up to v2.2.16 ran it, with no alarms to keep: every high/low alarm was cleared.
   d = decidePart(2, 1, 2, true, true, RULE_V2216);
   CHECK(d.isFirstPart && d.runAlarmReconcile);
@@ -245,7 +246,7 @@ static void testSchema2Notes() {
     CHECK(decidePart(schema, 0, 8, true, true).runAlarmReconcile);
     for (int p = 1; p < 8; ++p) {
       d = decidePart(schema, static_cast<uint8_t>(p), 8, true, true);
-      CHECK(!d.isFirstPart && !d.vinAccepted && !d.signalRead && !d.runAlarmReconcile);
+      CHECK(!d.isFirstPart && !d.vinAccepted && !d.linkRead && !d.runAlarmReconcile);
     }
   }
 
@@ -259,30 +260,31 @@ static void testSchema2Notes() {
 // the old rule, unchanged.
 static void testLegacyNotes() {
   DailyDecision d = decidePart(0, 0, 2, true, true);
-  CHECK(d.isFirstPart && d.vinAccepted && d.signalRead && d.runAlarmReconcile);
+  CHECK(d.isFirstPart && d.vinAccepted && d.linkRead && d.runAlarmReconcile);
   // Without an alarms array nothing is reconciled: the schema gate does not apply.
   d = decidePart(0, 0, 2, false, false);
-  CHECK(d.isFirstPart && d.vinAccepted && d.signalRead && !d.runAlarmReconcile);
+  CHECK(d.isFirstPart && d.vinAccepted && d.linkRead && !d.runAlarmReconcile);
   // Part 1 as the client builds it still counts as a first part, and still does nothing.
   d = decidePart(0, 1, 2, true, true);
-  CHECK(d.isFirstPart && !d.vinAccepted && !d.signalRead && !d.runAlarmReconcile);
+  CHECK(d.isFirstPart && !d.vinAccepted && !d.linkRead && !d.runAlarmReconcile);
   d = decidePart(0, 2, 3, true, true);
   CHECK(!d.isFirstPart && !d.runAlarmReconcile);
 
-  // A part 1 that does carry the first-part block is read as before.
-  d = decide("{\"c\":\"dev:1\",\"p\":1,\"v\":12.4,\"vs\":\"mppt\",\"sig\":{\"bars\":2},"
+  // A part 1 that does carry the first-part block is read as before, but for the signal: a part 1
+  // without one, as the client builds it, would otherwise end the weak signal that part 0 told of.
+  d = decide("{\"c\":\"dev:1\",\"p\":1,\"v\":12.4,\"vs\":\"mppt\",\"sig\":{\"bars\":1},"
              "\"alarms\":[{\"k\":1,\"hi\":true,\"lo\":false}],\"sensors\":[],\"m\":false}");
-  CHECK(d.isFirstPart && d.vinAccepted && d.signalRead && d.runAlarmReconcile);
+  CHECK(d.isFirstPart && d.vinAccepted && !d.linkRead && d.runAlarmReconcile);
   d = decide("{\"c\":\"dev:1\",\"p\":1,\"alarms\":[],\"sensors\":[],\"m\":false}");
   CHECK(d.isFirstPart && d.runAlarmReconcile);
   d = decide("{\"c\":\"dev:1\",\"p\":2,\"v\":12.4,\"vs\":\"mppt\",\"sig\":{\"bars\":2},"
              "\"alarms\":[{\"k\":1,\"hi\":true,\"lo\":false}],\"sensors\":[],\"m\":false}");
-  CHECK(!d.isFirstPart && !d.vinAccepted && !d.signalRead && !d.runAlarmReconcile);
+  CHECK(!d.isFirstPart && !d.vinAccepted && !d.linkRead && !d.runAlarmReconcile);
 
   // The oldest clients numbered parts from 1 in "part", which the server no longer reads, so
-  // each of their parts reads as p = 0. They sent no "v", "sig" or "alarms".
+  // each of their parts reads as p = 0. They sent no "v", "sig" or "alarms": no signal is known.
   d = decide("{\"c\":\"dev:1\",\"part\":2,\"vinVoltage\":12.4,\"tanks\":[],\"more\":false}");
-  CHECK(d.isFirstPart && !d.vinAccepted && !d.signalRead && !d.runAlarmReconcile);
+  CHECK(d.isFirstPart && !d.vinAccepted && d.linkRead && !d.runAlarmReconcile);
 }
 
 // A whole report, part by part: the reconcile runs once, on part 0.
@@ -294,7 +296,7 @@ static void testWholeReports() {
       for (int withAlarm = 0; withAlarm <= 1; ++withAlarm) {
         int reconciles = 0;
         int voltages = 0;
-        int signals = 0;
+        int links = 0;
         int v2216Reconciles = 0;
         for (int p = 0; p < total; ++p) {
           const uint8_t part = static_cast<uint8_t>(p);
@@ -305,14 +307,14 @@ static void testWholeReports() {
             CHECK(p == 0);
           }
           if (d.vinAccepted) ++voltages;
-          if (d.signalRead) ++signals;
+          if (d.linkRead) ++links;
           if (decidePart(schema, part, totalParts, true, withAlarm != 0, RULE_V2216).runAlarmReconcile) {
             ++v2216Reconciles;
           }
         }
         CHECK(reconciles == 1);
         CHECK(voltages == 1);
-        CHECK(signals == 1);
+        CHECK(links == 1);
         // Up to v2.2.16 a multi-part report at schema 2+ reconciled twice; the second run, on
         // part 1, had no alarm list.
         CHECK(v2216Reconciles == ((schema >= 2 && total >= 2) ? 2 : 1));
@@ -321,8 +323,8 @@ static void testWholeReports() {
   }
 }
 
-// No change for any note a schema 0 or schema 1 client builds: voltage, signal and reconcile
-// come out the same as under the rule up to v2.2.16. (isFirstPart itself differs for part 1 at
+// No change for any note a schema 0 or schema 1 client builds: voltage and reconcile come out the
+// same as under the rule up to v2.2.16. (isFirstPart itself differs for part 1 at
 // schema 1; nothing in that note depends on it.)
 static void testSameOutcomeBelowSchema2() {
   for (int schema = 0; schema <= 1; ++schema) {
@@ -335,7 +337,6 @@ static void testSameOutcomeBelowSchema2() {
           const DailyDecision was =
               decidePart(schema, part, totalParts, alarms >= 1, alarms == 2, RULE_V2216);
           CHECK(now.vinAccepted == was.vinAccepted);
-          CHECK(now.signalRead == was.signalRead);
           CHECK(now.runAlarmReconcile == was.runAlarmReconcile);
           if (schema == 0) CHECK(sameDecision(now, was));
         }
@@ -359,11 +360,11 @@ static void testFieldForms() {
   // A schema 1+ part 1 that carried the first-part block would be ignored. No client builds one.
   DailyDecision d = decide("{\"p\":1,\"v\":12.4,\"vs\":\"mppt\",\"solar\":{\"bv\":12.9},"
                            "\"sig\":{\"bars\":2},\"alarms\":[],\"_sv\":1}");
-  CHECK(!d.isFirstPart && !d.vinAccepted && !d.signalRead && !d.runAlarmReconcile);
+  CHECK(!d.isFirstPart && !d.vinAccepted && !d.linkRead && !d.runAlarmReconcile);
 
   // A missing "p" reads as part 0.
   d = decide("{\"v\":12.4,\"vs\":\"mppt\",\"sig\":{\"bars\":2},\"alarms\":[],\"_sv\":1}");
-  CHECK(d.isFirstPart && d.vinAccepted && d.signalRead && d.runAlarmReconcile);
+  CHECK(d.isFirstPart && d.vinAccepted && d.linkRead && d.runAlarmReconcile);
   CHECK(!decide("{\"p\":255,\"alarms\":[],\"_sv\":1}").isFirstPart);
   CHECK(!decide("{\"p\":255,\"alarms\":[]}").isFirstPart);
 
@@ -418,11 +419,15 @@ static void testServerSketchText(const char *path) {
   CHECK(strstr(text, "(part == 0 || part == 1)") == nullptr);
   CHECK(strstr(text, "part == 1") == nullptr);
 
-  // Its three uses, as decide() mirrors them. A fourth use needs a look at this suite.
-  CHECK(countOf(text, "isFirstPart") == 4);
+  // Its two uses, as decide() mirrors them. A third use needs a look at this suite.
+  CHECK(countOf(text, "isFirstPart") == 3);
   CHECK(countOf(text, "  const bool vinAccepted = isFirstPart && vinVoltage > 0.0f && (vTrusted || vinVoltage >= 6.0f);\n") == 1);
-  CHECK(countOf(text, "  JsonObject sigObj = doc[\"sig\"];\n"
-                      "  if (isFirstPart && !sigObj.isNull()) {\n") == 1);
+  // What part 0 says of the signal and of the Notecard's link goes by the part's number alone.
+  CHECK(countOf(text, "  if (part == 0) {\n"
+                      "    noteClientSignal(clientUid, doc[\"sig\"], noteWrittenAt(doc, epoch));\n"
+                      "    logClientLinkGap(clientUid, doc[\"link\"]);\n"
+                      "  }\n") == 1);
+  CHECK(countOf(text, "  noteClientSignal(") == 1 && countOf(text, "  logClientLinkGap(") == 1);
   CHECK(countOf(text, "  JsonArray dailyAlarms = doc[\"alarms\"];\n"
                       "  int dailySchema = doc[\"_sv\"] | 0;\n") == 1);
   CHECK(countOf(text, "  bool runAlarmReconcile = isFirstPart && (dailyAlarms || dailySchema >= 2);\n"
@@ -445,7 +450,7 @@ static void testServerSketchText(const char *path) {
   const char *fn = strstr(text, "\nstatic void handleDaily(JsonDocument &doc, double epoch) {\n");
   const char *first = fn ? strstr(fn, "  bool isFirstPart = dailyIsFirstPart(") : nullptr;
   const char *vin = first ? strstr(first, "  const bool vinAccepted = isFirstPart") : nullptr;
-  const char *sig = vin ? strstr(vin, "  if (isFirstPart && !sigObj.isNull()) {") : nullptr;
+  const char *sig = vin ? strstr(vin, "    noteClientSignal(clientUid, doc[\"sig\"], ") : nullptr;
   const char *rec = sig ? strstr(sig, "  bool runAlarmReconcile = isFirstPart") : nullptr;
   const char *end = rec ? strstr(rec, "\n}\n") : nullptr;
   CHECK(fn != nullptr && first != nullptr && vin != nullptr && sig != nullptr && rec != nullptr &&
@@ -482,9 +487,11 @@ static void testClientSketchText(const char *path) {
   CHECK(init != nullptr && loop != nullptr && stamp != nullptr && block != nullptr &&
         sig != nullptr && alarms != nullptr && blockEnd != nullptr && publish != nullptr &&
         next != nullptr);
-  // The alarm list and the signal block are built once each, in that block.
+  // The alarm list, the signal block and what is said of the link are built once each, in that block.
   CHECK(countOf(text, "doc[\"alarms\"].to<JsonArray>()") == 1);
   CHECK(countOf(text, "doc[\"sig\"].to<JsonObject>()") == 1);
+  const char *link = sig ? strstr(sig, "        JsonObject linkObj = doc[\"link\"].to<JsonObject>();\n") : nullptr;
+  CHECK(link != nullptr && link < alarms && countOf(text, "doc[\"link\"].to<JsonObject>()") == 1);
   CHECK(countOf(text, "    if (part == 0 && vinVoltage > 0.0f) {\n      doc[\"v\"] = vinVoltage;\n") == 1);
   CHECK(countOf(text, "publishNote(DAILY_FILE, ") == 1);
 }

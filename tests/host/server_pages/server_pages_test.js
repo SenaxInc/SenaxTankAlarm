@@ -527,6 +527,7 @@ test('login: only to a page of this server', async () => {
 function directory(contacts, more) {
   return () => Object.assign({
     contacts, smsAlertRecipients: contacts.map((c) => c.id), emailAlertRecipients: [], dailyReportRecipients: [], serverSmsRecipients: [],
+    adminEmailRecipients: [],
     smsOptOut: [], emailOptOut: [], sites: ['North', 'South'], dailySchedule: { hour: 6, minute: 0, tzOffset: -6, dst: true },
     alarms: [{ id: NORTH + '_1', site: 'North', label: 'Crude "A"', type: 'high' }, { id: SOUTH + '_1', site: 'South', label: 'Water', type: 'low' }],
   }, more);

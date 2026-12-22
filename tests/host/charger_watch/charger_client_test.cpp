@@ -275,7 +275,7 @@ static const char *JGetString(J *j, const char *key) {
 }
 static bool gNotecardAvailable = true;
 static unsigned gNotecardFailureCount = 0, gFlushes = 0;
-static unsigned long gLastSuccessfulNotecardComm = 0, gLastSuccessfulNoteSend = 0;
+static unsigned long gLastSuccessfulNotecardComm = 0;
 static bool gBufferTakesIt = true;
 static bool bufferNoteForRetry(const char *file, const char *payload, bool syncNow) {
   if (gBufferTakesIt) {

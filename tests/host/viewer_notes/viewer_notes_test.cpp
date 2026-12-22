@@ -611,8 +611,8 @@ static JsonDocument json(const char *text) {
   return doc;
 }
 
-// The server's contacts, as its own page may have left them: one of the office's, and two of the
-// viewer's, of which one gets one alarm only and no texts.
+// The server's contacts, as its own pages may have left them: one of the office's, and two of the
+// viewer's, of which one gets one alarm only and no texts, and is ticked for the admin's emails.
 static const char STORED_CONTACTS[] =
     "{\"contacts\":["
     "{\"id\":\"c1\",\"name\":\"Office\",\"phone\":\"+19185550101\",\"email\":\"office@example.org\"},"
@@ -621,6 +621,7 @@ static const char STORED_CONTACTS[] =
     "\"alarmAssociations\":[\"dev:1_1\"]}],"
     "\"dailyReportRecipients\":[\"c1\",\"vc_1_1\"],\"smsAlertRecipients\":[\"c1\",\"vc_1_0\"],"
     "\"emailAlertRecipients\":[\"c1\",\"vc_1_1\"],\"serverSmsRecipients\":[\"c1\"],"
+    "\"adminEmailRecipients\":[\"vc_1_1\",\"c1\"],"
     "\"smsOptOut\":[],\"emailOptOut\":[]}";
 
 // The list that waits on the server (the note's body), or "".
@@ -785,6 +786,7 @@ static void testContactsRoundTrip() {
   CHECK_TEXT(text(kept["emailAlertRecipients"]), "[\"c1\",\"vc_1_1\",\"" + id + "\"]");
   CHECK_TEXT(text(kept["dailyReportRecipients"]), "[\"c1\",\"vc_1_1\"]");
   CHECK_TEXT(text(kept["serverSmsRecipients"]), "[\"c1\"]");
+  CHECK_TEXT(text(kept["adminEmailRecipients"]), "[\"vc_1_1\",\"c1\"]");  // nobody is put there by a viewer
   CHECK(server::welcomed.size() == 1 && server::welcomed[0] == "+19185550104");
 
   // The server's answer is a summary with the list: the viewer's stays what it was.
@@ -877,6 +879,7 @@ static void testContactChanges() {
   CHECK_TEXT(text(kept["smsAlertRecipients"]), "[\"c1\",\"vc_1_1\"]");
   CHECK_TEXT(text(kept["emailAlertRecipients"]), "[\"c1\",\"vc_1_1\"]");
   CHECK_TEXT(text(kept["dailyReportRecipients"]), "[\"c1\",\"vc_1_1\"]");
+  CHECK_TEXT(text(kept["adminEmailRecipients"]), "[\"vc_1_1\",\"c1\"]");
 
   // All of them
   saveOnTheViewer(json("{\"contacts\":[]}"));
@@ -884,6 +887,7 @@ static void testContactChanges() {
   kept = stored();
   CHECK(kept["contacts"].size() == 1);
   CHECK_TEXT(text(kept["smsAlertRecipients"]), "[\"c1\"]");
+  CHECK_TEXT(text(kept["adminEmailRecipients"]), "[\"c1\"]");
   toTheViewer();
   runViewer(31);
   CHECK_TEXT(text(viewerContacts()["contacts"]), "[]");

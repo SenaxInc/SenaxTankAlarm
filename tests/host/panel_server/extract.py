@@ -129,7 +129,7 @@ parts.append(between('static bool loadContactsConfig(JsonDocument &doc);\n', '\n
 parts.append(function('posix_no_such_file'))
 # The email alert, whole: its declaration with the default arguments, its recipient cap, itself.
 parts.append(between('static uint8_t sendEmailAlert(const char *subject, const char *message, const char *alarmId = nullptr,\n',
-                     'bool *failed = nullptr, const char *messageId = nullptr);\n', True))
+                     'const char *listKey = "emailAlertRecipients");\n', True))
 parts.append(between('#ifndef MAX_EMAIL_ALERT_RECIPIENTS\n', '#endif\n', True))
 # The text of an alarm, whole, under a name of its own: the harness's sendSmsAlert() stands in for it,
 # but for the cases of a text that is not taken.
@@ -140,6 +140,12 @@ assert s.count('static uint8_t sendSmsAlert(const char *message, const char *ala
     'the prototype of sendSmsAlert()'
 texts = function('sendSmsAlert')
 assert texts.startswith('static uint8_t sendSmsAlert(')
+# The Common library's rule for a weak signal (TankAlarm_Utils.h, which itself needs Arduino), by which
+# the signal is kept from a daily report and given to the pages.
+weak = re.findall(r'\nstatic inline bool tankalarm_signalIsWeak\(int bars\) \{\n(?:  [^\n]*\n)*\}\n',
+                  open(repo + '/TankAlarm-112025-Common/src/TankAlarm_Utils.h', encoding='utf-8').read())
+assert len(weak) == 1, 'the rule for a weak signal'
+parts.append(weak[0])
 # The kinds of alert email a panel can owe, in the order they are tried, with what each tells of.
 parts.append(between('static const uint8_t kPanelAlertOwed[PANEL_ALERT_KINDS] = {\n',
                      '"sendOwedPanelAlerts() writes both kinds of email into one buffer");\n', True))
@@ -166,6 +172,8 @@ for name in ['isValidClientUid', 'fnv1a32', 'findClientMetadata', 'findOrCreateC
              'saveClientMetadataCache', 'fillClientMetadata', 'loadClientMetadataCache',
              # Whether two texts are one phone number, for the recipients of an alarm's text.
              'phoneDigits', 'samePhoneNumber',
+             # What a daily report says of the client's signal and of its Notecard's link.
+             'noteWrittenAt', 'noteClientSignal', 'logClientLinkGap',
              # The panel estimates (PR 348), whole.
              'unlinkPanelClient', 'foldPanelEstimates', 'notePanelEstimateInputs', 'notePanelEstimateInputsDue',
              'notePanelEstimateConfig', 'addPanelEstimateStatus', 'savePanelEstimates', 'savePanelEstimatesIfDue',

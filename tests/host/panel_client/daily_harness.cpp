@@ -18,6 +18,7 @@
 // of the Vin divider made before it (testBatteryDayAfterReport()).
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -38,6 +39,10 @@
 #if __has_include(<TankAlarm_SolarState.h>)
 #include <TankAlarm_SolarState.h>
 #endif
+// How long the Notecard has not got through to Notehub, which the report tells once it is over.
+#define private public
+#include <TankAlarm_NotecardLink.h>
+#undef private
 
 #define JsonDocument TestJsonDocument
 #include <TankAlarm_PanelDay.h>
@@ -238,6 +243,16 @@ static bool gSolarOnly = false;
 static bool isSolarOnlyActive() { return gSolarOnly; }
 static int gSolarStateSaves = 0;
 static void saveSolarStateToFlash() { ++gSolarStateSaves; }
+// The cellular signal as the Notecard has it, whether that is weak, and how often it was asked for
+// (tests/host/notecard_link runs the sketch's own readWeakSignal()).
+static SignalReading gSignal;
+static bool gSignalWeak = false;
+static unsigned gSignalReads = 0;
+static bool readWeakSignal(SignalReading &signal) {
+  ++gSignalReads;
+  signal = gSignal;
+  return gSignalWeak;
+}
 // The schedule: the sketch's own function (lifted under another name), with its calls counted.
 static int gSchedules = 0;
 static void scheduleNextDailyReportLifted();
@@ -454,11 +469,10 @@ static void start(uint8_t monitors, bool dailyOn) {
   gEffectiveBatteryVoltage = 0.0f;
   gEffectiveVoltageSource = nullptr;
   gPowerStateChangeMillis = 0;
-  gSignalBars = 3;
-  gSignalRssi = -71;
-  gSignalRsrp = -99;
-  gSignalRsrq = -11;
-  strcpy(gSignalRat, "lte");
+  gSignal = {1, -89, -112, -14, "lte"};
+  gSignalWeak = true;
+  gSignalReads = 0;
+  gNotecardLink = notecardlink::Watch();
   gCurrentLoopI2cErrors = 0;
   gI2cBusRecoveryCount = 0;
   gCurrentLoopReadsOk = 0;
@@ -637,7 +651,7 @@ static void testNoMonitors() {
                "\"solar\":{\"commOk\":1,\"scInit\":1,\"bv\":12.6,\"av\":0.3,\"ic\":0,\"bvMin\":12.6,\"bvMax\":13.2,\"chg\":{},\"at\":1796486430,"
                "\"panel\":{\"seen\":1439,\"sun\":599,\"vMax\":18.4,\"wMax\":39.6,\"wh\":395.7,\"pk\":39.6,"
                "\"prof\":\"9999............................9999999999999999\"}},"
-               "\"sig\":{\"bars\":3,\"rssi\":-71,\"rsrp\":-99,\"rsrq\":-11,\"rat\":\"lte\"},\"alarms\":[],\"sensors\":[],"
+               "\"sig\":{\"bars\":1,\"rssi\":-89,\"rsrp\":-112,\"rsrq\":-14,\"rat\":\"lte\"},\"alarms\":[],\"sensors\":[],"
                "\"_sv\":1,\"fv\":\"" FIRMWARE_VERSION "\"}");
   }
 }
@@ -691,7 +705,7 @@ static void testOneMonitor() {
                "\"solar\":{\"commOk\":1,\"scInit\":1,\"bv\":12.6,\"av\":0.3,\"ic\":0,\"bvMin\":12.6,\"bvMax\":13.2,\"chg\":{},\"at\":1796486430,"
                "\"panel\":{\"seen\":1439,\"sun\":599,\"vMax\":18.4,\"wMax\":39.6,\"wh\":395.7,\"pk\":39.6,"
                "\"prof\":\"9999............................9999999999999999\"}},"
-               "\"sig\":{\"bars\":3,\"rssi\":-71,\"rsrp\":-99,\"rsrq\":-11,\"rat\":\"lte\"},\"alarms\":[],"
+               "\"sig\":{\"bars\":1,\"rssi\":-89,\"rsrp\":-112,\"rsrq\":-14,\"rat\":\"lte\"},\"alarms\":[],"
                "\"sensors\":[{\"n\":\"Tank 1\",\"k\":1,\"ot\":\"tank\",\"st\":\"analog\",\"vt\":2.5,\"lvl\":40,\"cap\":96,\"t\":1796399880}],"
                "\"_sv\":1,\"fv\":\"" FIRMWARE_VERSION "\"}");
   }
@@ -723,7 +737,7 @@ static void testUseInTheReport() {
                "\"solar\":{\"commOk\":1,\"scInit\":1,\"bv\":12.6,\"av\":0.3,\"ic\":0,\"bvMin\":12.6,\"bvMax\":13.2,\"chg\":{},\"at\":1796486430,"
                "\"panel\":{\"seen\":1439,\"sun\":599,\"vMax\":18.4,\"wMax\":39.6,\"use\":30.8,\"wh\":395.7,\"pk\":39.6,"
                "\"prof\":\"9999............................9999999999999999\"}},"
-               "\"sig\":{\"bars\":3,\"rssi\":-71,\"rsrp\":-99,\"rsrq\":-11,\"rat\":\"lte\"},\"alarms\":[],"
+               "\"sig\":{\"bars\":1,\"rssi\":-89,\"rsrp\":-112,\"rsrq\":-14,\"rat\":\"lte\"},\"alarms\":[],"
                "\"sensors\":[{\"n\":\"Tank 1\",\"k\":1,\"ot\":\"tank\",\"st\":\"analog\",\"vt\":2.5,\"lvl\":40,\"cap\":96,\"t\":1796399880}],"
                "\"_sv\":1,\"fv\":\"" FIRMWARE_VERSION "\"}");
   }
@@ -769,7 +783,7 @@ static void testUseInTheReport() {
     const size_t size = measureJson(part);
     printf("  the first part with the longest panel day and one monitor: %u of %u bytes\n", (unsigned)size,
            (unsigned)DAILY_NOTE_PAYLOAD_LIMIT);
-    CHECK_NUM(size, 548);
+    CHECK_NUM(size, 549);
     CHECK(size <= DAILY_NOTE_PAYLOAD_LIMIT);
   }
   CHECK(gMonitorState[0].lastDailySentValue == 40.0f);
@@ -936,6 +950,104 @@ static void testManyMonitors() {
     CHECK(gNotes[0].json.find("\"sensors\":[{\"n\":\"Tank 8\",\"k\":8,") != std::string::npos);
     CHECK(gNotes[0].json.find("\"m\":false") != std::string::npos);
   }
+}
+
+// What the first part of a report says of the Notecard's link: the signal, only when it is weak, and
+// the longest time without contact with Notehub since the last report, once that is over. The signal
+// is asked for once in a report, however many parts it has. A report that ran out of memory leaves
+// the time without contact to the next one.
+static void testLinkInTheReport() {
+  printf("== the signal and the time without contact with Notehub, in the first part alone\n");
+  const unsigned long h = 60 * kMin;
+  for (int weak = 0; weak <= 1; ++weak) {
+    wipeFlash();
+    start(8, true);
+    gSignalWeak = weak == 1;
+    // Notehub is reached at 1 h, and then not again before 16 h: 14 h without contact at the looks
+    // between, over the 3 h after which the Notecard is late. From 16 h on it is out of contact
+    // again, for another reason, which is not that of the time that the report tells of.
+    CHECK_NUM(gNotecardLink.look(0, false, 1000, 60), notecardlink::STEP_NONE);
+    for (unsigned long i = 1; i <= 16; ++i) {
+      if (i == 15) gNotecardLink.heardWhy("{network}{no-coverage}");
+      gNotecardLink.look(i * h, false, i < 16 ? 1100 : 1200, 60);
+    }
+    CHECK_NUM(gNotecardLink.gapMinutes(), 14 * 60);
+    for (unsigned long i = 17; i <= 20; ++i) gNotecardLink.look(i * h, false, 1200, 60);
+    gNotecardLink.heardWhy("{extended-network-failure}");
+    CHECK(gNotecardLink.late());
+    reportPass(true);
+    printNotes(weak == 1 ? "weak signal" : "good signal");
+    CHECK(gNotes.size() >= 2);
+    CHECK_NUM(gSignalReads, 1);
+    for (size_t n = 0; n < gNotes.size(); ++n) {
+      const std::string &json = gNotes[n].json;
+      CHECK((json.find("\"sig\":{\"bars\":1,\"rssi\":-89,\"rsrp\":-112,\"rsrq\":-14,\"rat\":\"lte\"},") != std::string::npos) ==
+            (n == 0 && weak == 1));
+      CHECK((json.find("\"sig\"") != std::string::npos) == (n == 0 && weak == 1));
+      CHECK((json.find("\"link\":{\"gap\":840,\"why\":\"{network}{no-coverage}\"},") != std::string::npos) == (n == 0));
+      CHECK((json.find("\"link\"") != std::string::npos) == (n == 0));
+    }
+    // It is told: the next report has nothing of it.
+    CHECK_NUM(gNotecardLink.gapMinutes(), 0);
+    CHECK_TEXT(gNotecardLink.gapWhy(), "");
+    CHECK_TEXT(gNotecardLink.why(), "{extended-network-failure}");
+    gNotes.clear();
+    gRequests.clear();
+    reportPass(true);
+    CHECK(!gNotes.empty() && gNotes[0].json.find("\"link\"") == std::string::npos);
+  }
+
+  // A figure of the signal that the Notecard did not give is left out, and so is all of it without
+  // a reading.
+  wipeFlash();
+  start(1, true);
+  gSignal = {1, 0, -112, 0, ""};
+  reportPass(true);
+  CHECK(!gNotes.empty() && gNotes[0].json.find("\"sig\":{\"bars\":1,\"rsrp\":-112},") != std::string::npos);
+  wipeFlash();
+  start(1, true);
+  gSignalWeak = false;
+  gSignal = {0, 0, 0, 0, ""};
+  reportPass(true);
+  CHECK(!gNotes.empty() && gNotes[0].json.find("\"sig\"") == std::string::npos);
+
+  // A time without contact that lasts still when a report is made: that report does not tell of it,
+  // and the one after its end does, with the codes that the Notecard gave during it and the restart
+  // that it took.
+  wipeFlash();
+  start(1, true);
+  gNotecardLink.look(0, true, 1000, 60);
+  for (unsigned long i = 1; i <= 30; ++i) {
+    if (gNotecardLink.look(i * h, false, 1000, 60) == notecardlink::STEP_SYNC) {
+      gNotecardLink.heardWhy("{network}");
+    }
+    if (i == 25) {
+      CHECK(gNotecardLink.late());
+      gNotes.clear();
+      gRequests.clear();
+      reportPass(true);
+      CHECK(!gNotes.empty() && gNotes[0].json.find("\"link\"") == std::string::npos);
+      CHECK_TEXT(gNotecardLink.why(), "{network}");
+    }
+  }
+  gNotecardLink.look(31 * h, true, 2000, 60);
+  // The report's first try has no memory, and tells of nothing: the next one does.
+  gNotes.clear();
+  gRequests.clear();
+  heapLeft(0);
+  reportPass(true);
+  heapLeft(-1);
+  CHECK(gNotes.empty() && gDailyReportGivenUp);
+  CHECK_NUM(gNotecardLink.gapMinutes(), 30 * 60);
+  CHECK_TEXT(gNotecardLink.gapWhy(), "{network}");
+  gMillis += DAILY_REPORT_RETRY_MS;
+  reportPass(true);
+  CHECK(!gNotes.empty() &&
+        gNotes[0].json.find("\"link\":{\"gap\":1800,\"rst\":1,\"why\":\"{network}\"},") != std::string::npos);
+  CHECK_NUM(gNotecardLink.gapMinutes(), 0);
+  CHECK_NUM(gNotecardLink.gapRestarts(), 0);
+  CHECK_TEXT(gNotecardLink.gapWhy(), "");
+  gRequests.clear();
 }
 
 // The report of a client with monitors and without a solar block goes as it always did, and no
@@ -2821,10 +2933,14 @@ static void testLargestFirstPartFits() {
         gEffectiveBatteryVoltage = value;
         gMillis = 0xFFFFFFFFUL;
         gPowerStateChangeMillis = 1;
-        gSignalBars = 127;
-        gSignalRssi = gSignalRsrp = gSignalRsrq = -32768;
-        memset(gSignalRat, '"', sizeof(gSignalRat) - 1);
-        gSignalRat[sizeof(gSignalRat) - 1] = '\0';
+        // A weak signal, with every number at its longest, and a time without contact with Notehub.
+        gSignal.rssi = gSignal.rsrp = gSignal.rsrq = INT_MIN;
+        memset(gSignal.rat, '"', sizeof(gSignal.rat) - 1);
+        gSignal.rat[sizeof(gSignal.rat) - 1] = '\0';
+        gNotecardLink.gapMinutes_ = 0xFFFFFFFFUL;
+        gNotecardLink.gapRestarts_ = 255;
+        memset(gNotecardLink.gapWhy_, '"', sizeof(gNotecardLink.gapWhy_) - 1);
+        gNotecardLink.gapWhy_[sizeof(gNotecardLink.gapWhy_) - 1] = '\0';
         // The charger: every count at the most it holds, and every reading at `value`. With a
         // link that answers and a battery's voltage of 0.1 V or less, the divider's is the one
         // the report gives.
@@ -2886,15 +3002,17 @@ static void testLargestFirstPartFits() {
            (unsigned)withoutProfile(text).size(), text.c_str());
     // With the charger's other registers: all of them, or without a link what the day brought. Every text
     // is there at its full length: 47 quotes of the device's id, 31 of the site's name, 7 of the
-    // radio's technology and, without a link, the last error's, two characters each.
+    // radio's technology, 95 of the Notecard's codes for a time without contact and, without a link,
+    // the last error's, two characters each.
     CHECK(text.find(std::string(up ? kFullCharger : kFullChargerDay) + ",\"at\":1796400030,\"panel\":{") != std::string::npos);
-    CHECK_NUM(countText(text, "\\\""), 47 + 31 + 7 + (up ? 0 : SOLAR_ERROR_TEXT_ROOM - 1));
+    CHECK_NUM(countText(text, "\\\""), 47 + 31 + 7 + 95 + (up ? 0 : SOLAR_ERROR_TEXT_ROOM - 1));
     CHECK_NUM(countText(text, "{\"k\":"), MAX_MONITORS);
     // The profile at its longest, after a comma: 84 characters (testProfileSizes()).
     CHECK_NUM(text.size() - withoutProfile(text).size(), 1 + 84);
     // Beside the firmware's version in "fv". (With the texts of the charger's faults and alarms,
-    // which no client up to 2.3.1 could send, a link that answers had 1448.)
-    CHECK_NUM(text.size(), (up ? 1413 : 1444) + strlen(FIRMWARE_VERSION));
+    // which no client up to 2.3.1 could send, a link that answers had 1696.) A time without contact
+    // with Notehub is 235 of it.
+    CHECK_NUM(text.size(), (up ? 1661 : 1692) + strlen(FIRMWARE_VERSION));
   }
   const std::string &largestText = longest[0].size() > longest[1].size() ? longest[0] : longest[1];
   const size_t largest = largestText.size();
@@ -3212,7 +3330,7 @@ static void testReportTriedAgain() {
                "\"solar\":{\"commOk\":1,\"scInit\":1,\"bv\":13.2,\"av\":18.4,\"ic\":3,\"bvMin\":13.2,\"bvMax\":13.2,\"chg\":{},\"at\":1796405430,"
                "\"panel\":{\"seen\":89,\"sun\":89,\"vMax\":18.4,\"wMax\":39.6,\"wh\":59.4,\"pk\":39.6,"
                "\"prof\":\"--------------------------------999-------------\"}},"
-               "\"sig\":{\"bars\":3,\"rssi\":-71,\"rsrp\":-99,\"rsrq\":-11,\"rat\":\"lte\"},"
+               "\"sig\":{\"bars\":1,\"rssi\":-89,\"rsrp\":-112,\"rsrq\":-14,\"rat\":\"lte\"},"
                "\"alarms\":[{\"k\":1,\"hi\":true,\"lo\":false}],"
                "\"sensors\":[{\"n\":\"Tank 1\",\"k\":1,\"ot\":\"tank\",\"st\":\"analog\",\"vt\":2.5,\"lvl\":40,\"cap\":96,\"t\":1796399880}],"
                "\"_sv\":1,\"fv\":\"" FIRMWARE_VERSION "\"}");
@@ -3895,8 +4013,8 @@ static void testChargerOnlyIsConfigured() {
     // minutes while the client awaits its configuration, in every power state; once it has one,
     // every hour, with the notes sent without a sync of their own going every 6 hours, and in ECO,
     // LOW_POWER and CRITICAL_HIBERNATE 4 and 2 times, then 12 and 4 times as far apart; then the
-    // requests for the location and the motion, as always. The intervals set are kept as what
-    // the Notecard has (for followPowerStateWithNotecard()).
+    // requests for the location, the motion and the power-loss alert, as always. The intervals set
+    // are kept as what the Notecard has (for followPowerStateWithNotecard()).
     const PowerState all[] = {POWER_STATE_NORMAL, POWER_STATE_ECO, POWER_STATE_LOW_POWER,
                               POWER_STATE_CRITICAL_HIBERNATE};
     const char *const intervals[] = {"outbound=360;inbound=60;", "outbound=720;inbound=240;",
@@ -3915,13 +4033,14 @@ static void testChargerOnlyIsConfigured() {
       gNotecardInboundMinutes = 0;
       gNotecardOutboundMinutes = 0;
       configureNotecardHubMode(true);
-      gRequestsExpected += 3;
-      CHECK_NUM(gRequests.size(), 3);
-      if (gRequests.size() == 3) {
+      gRequestsExpected += 4;
+      CHECK_NUM(gRequests.size(), 4);
+      if (gRequests.size() == 4) {
         CHECK_TEXT(gRequests[0].name, "hub.set");
         CHECK_TEXT(gRequests[0].fields, "product=com.example.tank;mode=periodic;" + want);
         CHECK_TEXT(gRequests[1].name, "card.location.mode");
         CHECK_TEXT(gRequests[2].name, "card.motion.sync");
+        CHECK_TEXT(gRequests[3].name, "card.voltage");
       }
       CHECK_NUM(gNotecardInboundMinutes, k.awaiting ? 5 : inbounds[i]);
       CHECK_NUM(gNotecardOutboundMinutes, k.awaiting ? 360 : outbounds[i]);
@@ -3961,9 +4080,9 @@ static void testChargerOnlyIsConfigured() {
     gNotecardInboundMinutes = 240;
     gNotecardOutboundMinutes = 720;
     configureNotecardHubMode(true);
-    gRequestsExpected += 3;
-    CHECK_NUM(gRequests.size(), 3);
-    if (gRequests.size() == 3) {
+    gRequestsExpected += 4;
+    CHECK_NUM(gRequests.size(), 4);
+    if (gRequests.size() == 4) {
       CHECK_TEXT(gRequests[0].fields, "product=com.example.tank;mode=continuous;");
     }
     CHECK_NUM(gNotecardInboundMinutes, 0);
@@ -3982,7 +4101,7 @@ static void testChargerOnlyIsConfigured() {
 // turns the solar charger alone on or off on a client without monitors asks for them again while
 // the watchdog runs, as do one that changes the hardware and a Notecard that answers again
 // (checkNotecardHealth()). The Notecard library waits up to 30 seconds a try for the answer to
-// each of the three requests: the watchdog is kicked before each and after the last, so that the
+// each of the four requests: the watchdog is kicked before each and after the last, so that the
 // update is saved and its note deleted before 30 seconds run out. setup() calls
 // initializeNotecard() before it starts the watchdog, and that call kicks nothing
 // (daily_extract.py checks which call passes which).
@@ -3998,12 +4117,12 @@ static void testHubSettingsKickTheWatchdog() {
     gConfig.solarPowered = solar == 1;
     gCardTrace.clear();
     configureNotecardHubMode(true);
-    gRequestsExpected += 3;
-    CHECK_TEXT(gCardTrace, "kick hub.set kick card.location.mode kick card.motion.sync kick ");
+    gRequestsExpected += 4;
+    CHECK_TEXT(gCardTrace, "kick hub.set kick card.location.mode kick card.motion.sync kick card.voltage kick ");
     gCardTrace.clear();
     configureNotecardHubMode(false);
-    gRequestsExpected += 3;
-    CHECK_TEXT(gCardTrace, "hub.set card.location.mode card.motion.sync ");
+    gRequestsExpected += 4;
+    CHECK_TEXT(gCardTrace, "hub.set card.location.mode card.motion.sync card.voltage ");
   }
   gConfig = saved;
   gRequests.clear();
@@ -4040,6 +4159,7 @@ int main() {
   testNoSolarBlock();
   testNothingOfTheDay();
   testManyMonitors();
+  testLinkInTheReport();
   testMonitorsWithoutSolarBlock();
   testLibraryDownAndTheFlashCopy();
   testDayRangeStartsOver();

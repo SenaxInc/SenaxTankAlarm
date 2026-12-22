@@ -22,6 +22,7 @@ SUITE_DIR := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
 REPO_ROOT := $(abspath $(SUITE_DIR)/../../..)
 SERVER    ?= $(REPO_ROOT)/TankAlarm-112025-Server-BluesOpta/TankAlarm-112025-Server-BluesOpta.ino
 COMMON_DIR := $(REPO_ROOT)/TankAlarm-112025-Common/src
+UTILS_H   ?= $(COMMON_DIR)/TankAlarm_Utils.h
 BUILD_DIR ?= $(SUITE_DIR)/build
 
 ARDUINOJSON_DIR ?=
@@ -48,14 +49,17 @@ SERVER_FUNCTIONS := serialPrintUntrusted isValidClientUid findClientConfigSnapsh
                     findClientMetadata findOrCreateClientMetadata noteClientHeard \
                     noteClientFirmwareAndReconcile takeRegistrationNote addEpochSeconds \
                     addClientMetadataFields configuredMonitorCount addConfigOnlyClientFields
+# ... and out of the Common library's TankAlarm_Utils.h, which itself needs Arduino.
+UTILS_FUNCTIONS  := tankalarm_signalIsWeak
 
 LIFT          := $(SUITE_DIR)/../tools/lift_from_sketch.py
 SERVER_LIFTED := $(BUILD_DIR)/monitorless_lifted.inc
+UTILS_LIFTED  := $(BUILD_DIR)/monitorless_utils.inc
 LIFT_STARTS   := $(SUITE_DIR)/lift_starts.py
 STARTS        := $(BUILD_DIR)/monitorless_starts.inc
 SRC           := $(SUITE_DIR)/monitorless_client_test.cpp
-DEPS          := $(SRC) $(SERVER_LIFTED) $(STARTS) $(SUITE_DIR)/stub/Arduino.h $(COMMON_DIR)/TankAlarm_ChargerWatch.h \
-                 $(COMMON_DIR)/TankAlarm_Solar.h
+DEPS          := $(SRC) $(SERVER_LIFTED) $(UTILS_LIFTED) $(STARTS) $(SUITE_DIR)/stub/Arduino.h \
+                 $(COMMON_DIR)/TankAlarm_ChargerWatch.h $(COMMON_DIR)/TankAlarm_Solar.h
 PAGES_TEST    := $(SUITE_DIR)/monitorless_pages_test.js
 
 TEST_SAN := $(BUILD_DIR)/monitorless_client_test_san
@@ -78,6 +82,11 @@ $(SERVER_LIFTED): $(SERVER) $(LIFT) $(SUITE_DIR)/Makefile
 	@mkdir -p $(BUILD_DIR)
 	$(PYTHON) $(LIFT) $(SERVER) $@.part $(addprefix --define ,$(SERVER_DEFINES)) \
 	  $(addprefix --variable ,$(SERVER_VARIABLES)) $(addprefix --function ,$(SERVER_FUNCTIONS))
+	mv $@.part $@
+
+$(UTILS_LIFTED): $(UTILS_H) $(LIFT) $(SUITE_DIR)/Makefile
+	@mkdir -p $(BUILD_DIR)
+	$(PYTHON) $(LIFT) $(UTILS_H) $@.part $(addprefix --function ,$(UTILS_FUNCTIONS))
 	mv $@.part $@
 
 $(STARTS): $(SERVER) $(LIFT_STARTS) $(SUITE_DIR)/Makefile
