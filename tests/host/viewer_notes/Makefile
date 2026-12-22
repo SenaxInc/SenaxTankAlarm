@@ -70,8 +70,11 @@ SERVER_DEFINES   := VIEWER_SUMMARY_FILE CONTACTS_NOT_KEPT CONTACTS_IN_MEMORY CON
 SERVER_STRUCTS   := SensorRecord ConfiguredSensorDisplay ServerStoreDef HeldOptOut
 SERVER_VARIABLES := gSensorRecords gSensorRecordCount gContactsCache gContactsCacheValid \
                     gHeldOptOuts gHeldOptOutCount gHeldViewerContacts gHeldViewerContactsEpoch \
-                    gHeldViewerContactsTried gNextViewerSummaryEpoch gLastViewerSummaryEpoch
-SERVER_FUNCTIONS := scheduleNextViewerSummary viewerSummarySoon publishViewerSummary contactById \
+                    gHeldViewerContactsTried gNextViewerSummaryEpoch gLastViewerSummaryEpoch \
+                    gNextDailyEmailEpoch
+SERVER_FUNCTIONS := scheduleNextDailyEmail serviceDailyEmail scheduleNextViewerSummary \
+                    viewerSummaryWithin viewerSummarySoon serviceViewerSummary \
+                    publishViewerSummary contactById \
                     viewerTextOrStored viewerContactsHash handleViewerContacts handleViewerRequest \
                     handleContactsPost collectEnrolledPhones phoneDigits samePhoneNumber \
                     sameEmailAddress isRealPhoneNumber isRealEmailAddress \

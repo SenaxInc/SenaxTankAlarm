@@ -217,7 +217,7 @@ The Server writes every command into one file, `command.qo`. Two fields in the b
 
 | File | From | Content |
 |------|------|---------|
-| `viewer_summary.qo` | Server, at 0, 6, 12 and 18 h UTC and when a Viewer asks (once a minute at most) | `sn`, `si` (name and UID of the Server), `ge` (the time), `rs`, `bh` (interval and first hour), `net` (the Viewer's network settings, if set on the Server), `vc` (the contacts that Viewers added; after v2.3.1 also when there are none, and `vcu` in its place while the Server cannot read them), `sensors` |
+| `viewer_summary.qo` | Server, at 0, 6, 12 and 18 h UTC and when a Viewer asks (once a minute at most); after v2.3.1 also when somebody changes the Viewers' contacts on the Server, and once more every half hour while it could not be sent | `sn`, `si` (name and UID of the Server), `ge` (the time), `rs`, `bh` (interval and first hour), `net` (the Viewer's network settings, if set on the Server), `vc` (the contacts that Viewers added; after v2.3.1 also when there are none, and `vcu` in its place while the Server cannot read them), `sensors` |
 | `viewer_contacts.qo` | Viewer, when somebody saves its **Contacts** page | `vi` (UID of the Viewer), `t`, `contacts`: always the whole list, each with `id`, `name`, `phone`, `email` |
 | `viewer_request.qo` | Viewer, **Request Update** | `vi`, `t` |
 

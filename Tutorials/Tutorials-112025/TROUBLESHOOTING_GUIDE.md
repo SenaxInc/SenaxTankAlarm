@@ -163,7 +163,7 @@ A Client up to v2.3.1 with several of these sensors names the reason of the one 
 
 **Test it without an alarm:** **Send Test SMS** and **Send Test Email** on the Server Settings page.
 
-**The daily email is missing:** its time and recipients are on the **Contacts** page. The Server must have been running and online at that time.
+**The daily email is missing:** its time and recipients are on the **Contacts** page. The Server must have been running and online at that time. **Firmware up to v2.3.1 sends none at all when the Server started before its Notecard had the time**, as at its first start and after a long power failure: restart the Server once it is online, or save another time on the Contacts page.
 
 ---
 

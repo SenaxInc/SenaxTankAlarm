@@ -3528,7 +3528,9 @@ static bool learnServerUid(bool kickWatchdog);
 static void ensureTimeSync();
 static double currentEpoch();
 static void scheduleNextDailyEmail();
+static void serviceDailyEmail();
 static void scheduleNextViewerSummary();
+static void serviceViewerSummary();
 static void initializeEthernet();
 static bool ethernetBegin(bool useStatic, unsigned long waitMs);
 static void serviceEthernetLink(unsigned long now);
@@ -5910,10 +5912,7 @@ void loop() {
     }
   }
 
-  if (gNextDailyEmailEpoch > 0.0 && currentEpoch() >= gNextDailyEmailEpoch) {
-    sendDailyEmail();
-    scheduleNextDailyEmail();
-  }
+  serviceDailyEmail();
 
   // Re-notification sweep for still-active alarms (~1/min; cheap linear scan). Sends a
   // reminder SMS every gConfig.smsReminderHours until the alarm clears (0 = disabled).
@@ -5935,10 +5934,7 @@ void loop() {
     }
   }
 
-  if (gConfig.viewerEnabled && gNextViewerSummaryEpoch > 0.0 && currentEpoch() >= gNextViewerSummaryEpoch) {
-    publishViewerSummary();
-    scheduleNextViewerSummary();
-  }
+  serviceViewerSummary();
   
   // Periodic history maintenance - prune old data and archive to FTP
   static unsigned long lastHistoryMaintenance = 0;
@@ -11523,6 +11519,18 @@ static void scheduleNextDailyEmail() {
   gNextDailyEmailEpoch = scheduled;
 }
 
+// Sends the daily email when its time has come. The time is worked out at the start and after each
+// email, but not while the clock is not set: a Notecard that has lost its power has the time only
+// once it has been online again. It is worked out here then, as soon as the clock is set.
+static void serviceDailyEmail() {
+  if (gNextDailyEmailEpoch <= 0.0) {
+    scheduleNextDailyEmail();
+  } else if (currentEpoch() >= gNextDailyEmailEpoch) {
+    sendDailyEmail();
+    scheduleNextDailyEmail();
+  }
+}
+
 // ============================================================================
 // Device Firmware Update (DFU) via Blues Notecard
 // ============================================================================
@@ -11768,14 +11776,32 @@ static void scheduleNextViewerSummary() {
   gNextViewerSummaryEpoch = tankalarm_computeNextAlignedEpoch(epoch, VIEWER_SUMMARY_BASE_HOUR, VIEWER_SUMMARY_INTERVAL_SECONDS);
 }
 
-// Sends the viewer a summary half a minute from now, so that several changes in a row go in one.
-static void viewerSummarySoon() {
+// The viewer gets a summary no later than this many seconds from now.
+static void viewerSummaryWithin(double seconds) {
   if (!gConfig.viewerEnabled) {
     return;
   }
-  const double soon = currentEpoch() + 30.0;
-  if (gNextViewerSummaryEpoch <= 0.0 || gNextViewerSummaryEpoch > soon) {
-    gNextViewerSummaryEpoch = soon;
+  const double now = currentEpoch();
+  if (gNextViewerSummaryEpoch <= now || gNextViewerSummaryEpoch > now + seconds) {
+    gNextViewerSummaryEpoch = now + seconds;
+  }
+}
+
+// Tells the viewer of a change in half a minute, so that several changes in a row go in one summary.
+static void viewerSummarySoon() {
+  viewerSummaryWithin(30.0);
+}
+
+// Sends the viewer its summary when that is due (publishViewerSummary() sets the next time). As the
+// daily email's, the time is worked out here where the clock was not set at the start.
+static void serviceViewerSummary() {
+  if (!gConfig.viewerEnabled) {
+    return;
+  }
+  if (gNextViewerSummaryEpoch <= 0.0) {
+    scheduleNextViewerSummary();
+  } else if (currentEpoch() >= gNextViewerSummaryEpoch) {
+    publishViewerSummary();
   }
 }
 
@@ -20382,6 +20408,9 @@ static void publishViewerSummary() {
   if (!gConfig.viewerEnabled) {
     return;  // Viewer device not enabled
   }
+  // One that cannot be sent below is tried again in half an hour, not at its next hour: it can carry
+  // a change of the contacts, and until the viewer has it, the next change made there undoes it.
+  viewerSummaryWithin(1800.0);
   JsonDocument doc;
   doc["sn"] = gConfig.serverName;
   doc["si"] = gServerUid;
@@ -20537,6 +20566,7 @@ static void publishViewerSummary() {
   JAddItemToObject(req, "body", body);
   bool queued = notecard.sendRequest(req);
   if (queued) {
+    scheduleNextViewerSummary();
     gLastViewerSummaryEpoch = now;
     Serial.println(F("Viewer summary queued"));
     // Log to transmission log

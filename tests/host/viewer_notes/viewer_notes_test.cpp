@@ -11,6 +11,8 @@
 //     that list, and the opt-outs of a STOP or START. None is lost while it waits.
 //   - The time of the daily report, which the server's Contacts page sends with its lists: both
 //     are saved, or neither is.
+//   - When the summary goes out, and the daily email, which goes by the same clock: also when that
+//     is set only after the server's start, and again soon when a summary could not be sent.
 //   - The network profile: one from the server is used at once, and once.
 //   - "Request Update": the server answers with a summary, one a minute at the most.
 //
@@ -303,7 +305,8 @@ namespace server {
 struct EthernetClient {};
 
 static Notecard notecard;
-static double currentEpoch() { return now; }
+static bool clockSet = true;  // false: the Notecard does not have the time yet
+static double currentEpoch() { return clockSet ? now : 0.0; }
 
 static int status = 0;
 static std::string answer;
@@ -338,7 +341,8 @@ static bool saveConfig(const Settings &) {
   ++settingsSaved;
   return true;
 }
-static void scheduleNextDailyEmail() {}
+static std::vector<double> dailyEmails;  // when each was sent
+static void sendDailyEmail() { dailyEmails.push_back(now); }
 static char gServerUid[48] = "dev:server";
 
 // The stored contacts. The server's own functions keep them; here stand their file, and what the
@@ -464,6 +468,8 @@ static void startServer() {
   gHeldViewerContactsTried = false;
   gNextViewerSummaryEpoch = 0.0;
   gLastViewerSummaryEpoch = 0.0;
+  gNextDailyEmailEpoch = 0.0;
+  dailyEmails.clear();
   gConfig = Settings();
   strlcpy(gConfig.serverName, "Tulsa", sizeof(gConfig.serverName));
   gConfig.viewerEnabled = true;
@@ -479,6 +485,7 @@ static void startServer() {
   welcomed.clear();
   transmissions.clear();
   metadata = ClientMetadata();
+  scheduleNextDailyEmail();  // as setup() does
   scheduleNextViewerSummary();
 }
 
@@ -487,6 +494,7 @@ static void start() {
   hostMillis = 1000000;
   Serial.printed.clear();
   viewer::profileFile.clear();
+  server::clockSet = true;
   startViewer();
   startServer();
 }
@@ -523,12 +531,10 @@ static void runViewer(int seconds) {
   }
 }
 
-// loop() of the server, as far as the summary goes
+// loop() of the server, as far as the daily email and the summary go
 static void runServer() {
-  if (server::gNextViewerSummaryEpoch > 0.0 && now >= server::gNextViewerSummaryEpoch) {
-    server::publishViewerSummary();
-    server::scheduleNextViewerSummary();
-  }
+  server::serviceDailyEmail();
+  server::serviceViewerSummary();
 }
 
 // --- The pages ---
@@ -1558,6 +1564,110 @@ static void testAdminsChange() {
   CHECK(server::gNextViewerSummaryEpoch == 0.0);
 }
 
+// loop() of the server for so many hours, a pass each ten seconds. The answer: when a summary was
+// queued and when an email was sent, by the hour of the day.
+static std::string serverRunsFor(double hours) {
+  std::string times;
+  size_t emails = server::dailyEmails.size();
+  for (int i = 0; i < (int)(hours * 360.0); ++i) {
+    pass(10.0);
+    runServer();
+    const int minutes = (int)(fmod(now, 86400.0) / 60.0);
+    char at[24];
+    if (server::dailyEmails.size() > emails) {
+      ++emails;
+      snprintf(at, sizeof(at), "email %d:%02d, ", minutes / 60, minutes % 60);
+      times += at;
+    }
+    for (const Note &note : server::notecard.outbox) {
+      CHECK_TEXT(note.file, "viewer_summary.qo");
+      snprintf(at, sizeof(at), "%d:%02d, ", minutes / 60, minutes % 60);
+      times += at;
+    }
+    server::notecard.outbox.clear();
+  }
+  return times;
+}
+
+// The daily email and the summaries go out at set times, which the server works out at its start. A
+// Notecard that has lost its power does not have the time then: none was worked out, and neither
+// went out until the server was started once more.
+static void testClockSetLate() {
+  static const char DAY[] = "18:00, 0:00, email 5:30, 6:00, 12:00, ";
+  start();
+  CHECK_TEXT(serverRunsFor(24.0), DAY);
+  CHECK_TEXT(serverRunsFor(24.0), DAY);
+
+  start();
+  server::clockSet = false;
+  startServer();
+  CHECK_TEXT(serverRunsFor(0.5), "");
+  server::clockSet = true;
+  CHECK_TEXT(serverRunsFor(0.1), "");  // it does not make up for one that it missed
+  CHECK_TEXT(serverRunsFor(23.4), DAY);
+  CHECK_TEXT(serverRunsFor(24.0), DAY);
+
+  // Without a viewer there is the email alone.
+  start();
+  server::clockSet = false;
+  startServer();
+  server::gConfig.viewerEnabled = false;
+  serverRunsFor(0.1);
+  server::clockSet = true;
+  CHECK_TEXT(serverRunsFor(24.0), "email 5:30, ");
+  CHECK(server::gNextViewerSummaryEpoch == 0.0);
+}
+
+// A summary that could not be sent waited for its next hour, up to six hours later. Until then the
+// viewer did not know what the server's admin had changed, and its next save undid it.
+static void testSummaryNotSent() {
+  for (int why = 0; why < 3; ++why) {
+    startWithContacts();
+    server::EthernetClient client;
+    JsonDocument admin = stored();
+    admin["contacts"].add(
+        json("{\"id\":\"vc_3_0\",\"name\":\"Dee\",\"phone\":\"+19185550105\",\"cat\":\"viewer\"}"));
+    server::handleContactsPost(client, String(text(admin).c_str()));
+    CHECK(server::status == 200);
+    server::transmissions.clear();
+    // The Notecard does not take it, or does not answer; or there is no memory for it.
+    server::notecard.takesNotes = why != 0;
+    server::notecard.answers = why != 1;
+    memoryAsked = 0;
+    memoryRefusedFrom = (why == 2) ? 1 : 0;
+    memoryRefusedTo = ULONG_MAX;
+    CHECK_TEXT(serverRunsFor(1.25), "");
+    memoryRefusedFrom = 0;
+    CHECK_TEXT(joined(server::transmissions),
+               "viewer_summary failed, viewer_summary failed, viewer_summary failed");
+    server::notecard.takesNotes = server::notecard.answers = true;
+    CHECK_TEXT(serverRunsFor(0.2), "");
+    for (int i = 0; i < 10 && server::notecard.outbox.empty(); ++i) {
+      pass(30.0);
+      runServer();
+    }
+    CHECK(server::notecard.outbox.size() == 1);
+    CHECK(server::gNextViewerSummaryEpoch == 1781481600.0 + 18 * 3600.0);  // its usual hour again
+    toTheViewer();
+    runViewer(31);
+    CHECK(viewerContacts()["contacts"].size() == 3);
+    saveOnTheViewer(viewerContacts());
+    toTheServer();
+    CHECK(stored()["contacts"].size() == 4);
+  }
+
+  // So does one that answers the viewer. One that is due sooner than that is not put off.
+  start();
+  server::notecard.takesNotes = false;
+  JsonDocument request = json("{\"vi\":\"dev:viewer\"}");
+  pass(1800.0);  // the server answers one request a minute
+  server::handleViewerRequest(request, now);
+  CHECK(server::gNextViewerSummaryEpoch == now + 1800.0);
+  server::gNextViewerSummaryEpoch = now + 30.0;
+  server::publishViewerSummary();
+  CHECK(server::gNextViewerSummaryEpoch == now + 30.0);
+}
+
 static bool reportTimeIs(int hour, int minute, int offset, bool dst) {
   const server::Settings &config = server::gConfig;
   return config.dailyHour == hour && config.dailyMinute == minute && config.dailyTzOffsetMinutes == offset &&
@@ -1791,6 +1901,8 @@ int main() {
   testContactsShortOfMemory();
   testChangesThatWait();
   testAdminsChange();
+  testClockSetLate();
+  testSummaryNotSent();
   testReportTime();
   testNetworkProfile();
   testRequestUpdate();
