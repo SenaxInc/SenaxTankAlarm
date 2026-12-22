@@ -20,7 +20,8 @@ This suite tests the code that now does both:
   it is late no more without having got through; looks that could not be made, whose time the next one
   makes up for; and the wrap of the clock.
 - **The codes for why** (`notecardlink::statusCodes()`): the words in braces of the Notecard's status,
-  each once and whole.
+  each once and whole. Of several answers in one silence the newest that had any is told; one without
+  codes leaves them as they are.
 - **The client** (`checkNotecardLink()`, `askNotecard()`): a look every hour, which costs no radio
   time, and none while the Notecard does not answer, an update is staged or the battery is critical.
   What is asked of the Notecard and in which order, what the serial log says, and the watchdog's kicks

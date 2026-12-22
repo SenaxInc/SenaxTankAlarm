@@ -130,8 +130,15 @@ class Watch {
   bool wasLate() const { return asked_ || restarts_ > 0; }
 
   // Why there is no session, as the Notecard's own answers have it when it is asked (hub.status,
-  // hub.sync.status): the codes in them are kept for as long as this silence lasts.
-  void heardWhy(const char *status) { statusCodes(status, why_, sizeof(why_)); }
+  // hub.sync.status): the codes in them, the newest that there were in this silence. Words without a
+  // code say no more than those before.
+  void heardWhy(const char *status) {
+    char codes[sizeof(why_)] = "";
+    statusCodes(status, codes, sizeof(codes));
+    if (codes[0] != '\0') {
+      memcpy(why_, codes, sizeof(why_));
+    }
+  }
   const char *why() const { return why_; }
 
   // The longest silence that was late and has ended, with the restarts that it took and the last

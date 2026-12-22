@@ -331,6 +331,11 @@ static void testGap() {
   client.silence(4);
   client.watch.heardWhy("nothing {first}");
   CHECK_TEXT(client.watch.why(), "{first}");
+  // Words without a code, or with half of one, do not take away what was heard before.
+  for (const char *none : {"modem: connecting", "", "{half", "half}", (const char *)nullptr}) {
+    client.watch.heardWhy(none);
+    CHECK_TEXT(client.watch.why(), "{first}");
+  }
   client.silence(22);
   client.watch.heardWhy("modem {network}{no-coverage}");
   CHECK(client.watch.late());
@@ -1026,12 +1031,39 @@ static void testReasonsFromErrors() {
     CHECK_TEXT(gNotecardLink.why(), why);
     CHECK_EQ(gSerialLogs.size(), 1);
     CHECK_TEXT(gSerialLogs.back(), "Notehub not reached for 3 h: asking for a sync " + why);
-    // None the next time: the last one stays.
+    // None the next time, and then words without a code: the last one stays, up to the daily report.
     gAnswers["hub.status"] = J();
     gAnswers["hub.sync.status"] = (says & 1) != 0 ? noAnswer() : J();
     minutes(6 * 60);
     CHECK_EQ(gSerialLogs.size(), 2);
     CHECK_TEXT(gNotecardLink.why(), why);
+    gAnswers["hub.status"].texts["err"] = "not connected";
+    gAnswers["hub.sync.status"] = J();
+    gAnswers["hub.sync.status"].texts["status"] = "modem: connecting";
+    minutes(6 * 60);
+    CHECK_EQ(gSerialLogs.size(), 3);
+    CHECK_TEXT(gSerialLogs.back(), "Notehub not reached for 15 h: asking for a sync " + why);
+    CHECK_TEXT(gNotecardLink.why(), why);
+    gAnswers["hub.status"] = J();
+    session();
+    minutes(60);
+    CHECK_EQ(gNotecardLink.gapMinutes(), 15 * 60);
+    CHECK_TEXT(gNotecardLink.gapWhy(), why);
+    CHECK_EQ(gOpenAnswers, 0);
+  }
+  // No answer to the one question: the error that came for the other is the reason all the same.
+  for (int library = 0; library <= 1; ++library) {
+    reset("the reason of hub.status alone");
+    gAnswers["hub.status"].texts["err"] = failed;
+    if (library != 0) {
+      gAnswers["hub.sync.status"] = noAnswer();
+    } else {
+      gSilent["hub.sync.status"] = true;
+    }
+    minutes(3 * 60);
+    CHECK_TEXT(gNotecardLink.why(), "{notehub-open-failure}");
+    CHECK_TEXT(gSerialLogs.empty() ? "" : gSerialLogs.back(),
+               "Notehub not reached for 3 h: asking for a sync {notehub-open-failure}");
     CHECK_EQ(gOpenAnswers, 0);
   }
   // Texts longer than there is room for: no code is cut.

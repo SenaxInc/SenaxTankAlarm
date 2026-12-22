@@ -4903,16 +4903,14 @@ static void checkNotecardLink(unsigned long now) {
   J *rsp = nullptr;
   if (step == notecardlink::STEP_SYNC) {
     // Why, in the Notecard's words: the error of hub.status, that of the last sync, and how things
-    // stand now. The last reason stays where it gives none.
+    // stand now. Where they have no code in them, the last reason stays.
     J *status = askNotecard("hub.sync.status");
     if (status != nullptr) {
       const size_t used = strlen(why);
       snprintf(why + used, sizeof(why) - used, "%s%s", JGetString(status, "err"), JGetString(status, "status"));
       notecard.deleteResponse(status);
     }
-    if (why[0] != '\0') {
-      gNotecardLink.heardWhy(why);
-    }
+    gNotecardLink.heardWhy(why);
     snprintf(msg, sizeof(msg), "Notehub not reached for %u h: asking for a sync %s", hours, gNotecardLink.why());
     rsp = askNotecard("hub.sync", "allow");
   } else {
