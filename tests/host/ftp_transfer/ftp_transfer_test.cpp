@@ -1243,9 +1243,19 @@ static TankAlarmStored gStored[STORE_COUNT];
 // The server's own files, by the path the sketch names them with.
 static std::map<std::string, std::string> localFiles;
 static std::set<std::string> localUnreadable;  // there, and a read of them fails
-static std::vector<std::string> localWrites;   // what a restore wrote, in its order
-static std::map<std::string, std::string> restoredFiles;  // what it wrote there, before anything else did
+static std::vector<std::string> localWrites;   // what was written, in its order
+static std::map<std::string, std::string> restoredFiles;  // ... and what was written there first
 static bool localWriteFails = false;
+static std::string localWriteFailsAt;  // of this file alone
+static bool writeLocal(const std::string &name, const std::string &text) {
+  if (localWriteFails || name == localWriteFailsAt) {
+    return false;
+  }
+  localFiles[name] = text;
+  localWrites.push_back(name);
+  restoredFiles.insert(std::make_pair(name, text));
+  return true;
+}
 static unsigned markerWrites = 0;
 
 static bool readFileToBuffer(const char *relativePath, char *out, size_t outMax, size_t &outLen, bool &readFailed) {
@@ -1266,36 +1276,25 @@ static bool readFileToBuffer(const char *relativePath, char *out, size_t outMax,
 }
 
 static bool writeBufferToFile(const char *relativePath, const uint8_t *data, size_t len) {
-  if (localWriteFails || !data || len > FTP_MAX_FILE_BYTES) {
-    return false;
-  }
-  localFiles[relativePath] = std::string((const char *)data, len);
-  restoredFiles[relativePath] = localFiles[relativePath];
-  localWrites.push_back(relativePath);
-  return true;
+  return data && len <= FTP_MAX_FILE_BYTES && writeLocal(relativePath, std::string((const char *)data, len));
 }
 
 // (The rebuilt cache of client configurations keeps the name that it is written with: the tests
 // tell it by that from the file of the same name that the backup holds.)
-static std::vector<std::string> laterSaves;  // what the server saved itself
 static const char *localName(const char *fullPath) {
   return strcmp(fullPath, "/fs" CLIENT_CONFIG_CACHE_PATH) != 0 ? fullPath + 3 : fullPath;
 }
 static bool serverWriteFileAtomic(const char *fullPath, const char *data, size_t len) {
-  if (localWriteFails) {
-    return false;
-  }
-  localFiles[localName(fullPath)] = std::string(data, len);
-  (localName(fullPath) == fullPath ? localWrites : laterSaves).push_back(localName(fullPath));
-  return true;
+  return writeLocal(localName(fullPath), std::string(data, len));
 }
+static void noteSaved(const char *path);
 static bool posix_write_file(const char *path, const char *data, size_t len) {
-  return serverWriteFileAtomic(path, data, len);
+  const bool ok = serverWriteFileAtomic(path, data, len);
+  if (ok) noteSaved(path);
+  return ok;
 }
 
 // The stored files' rules (../stored_file) as the loaders and savers here ask for them.
-static bool storeFits(uint8_t, size_t) { return true; }
-static bool storeMaySave(uint8_t store) { return gStored[store] != TANKALARM_STORED_UNREAD; }
 static void storeNoteLoad(uint8_t store, TankAlarmStored found) { gStored[store] = found; }
 struct ServerStoreDef {
   const char *path;
@@ -1310,6 +1309,23 @@ static const ServerStoreDef kServerStores[STORE_COUNT] = {
   {"", "calibration data", 0},
   {"/fs" CONTACTS_CONFIG_PATH, "contacts", 32768},
 };
+static bool storeFits(uint8_t store, size_t bytes) { return bytes <= kServerStores[store].maxBytes; }
+// The sensors' and the clients' file, which the clients fill again, is moved aside when it was not
+// read or is damaged. Others that were not read stay.
+static bool storeMaySave(uint8_t store) {
+  if (gStored[store] != TANKALARM_STORED_UNREAD && gStored[store] != TANKALARM_STORED_DAMAGED) {
+    return true;
+  }
+  if (store != STORE_REGISTRY && store != STORE_METADATA) {
+    return gStored[store] == TANKALARM_STORED_DAMAGED;
+  }
+  const std::string name = localName(kServerStores[store].path);
+  localFiles[name + (gStored[store] == TANKALARM_STORED_DAMAGED ? ".bad" : ".unread")] = localFiles[name];
+  localFiles.erase(name);
+  localUnreadable.erase(name);
+  gStored[store] = TANKALARM_STORED_NONE;
+  return true;
+}
 static void loadClientConfigSnapshots() {}
 static void loadCalibrationData() {}
 #define POSIX_FILE_IO_AVAILABLE
@@ -1399,6 +1415,16 @@ static void *sketchMalloc(size_t size) { return sketchHasMemory ? hostMalloc(siz
 #include <ftp_transfer_lifted.inc>  // the sketch's variables and functions, made the same way
 #undef malloc
 
+// As the sketch's flashNoteRamImageSaved(), which ../flash_save tests: the file holds what memory
+// holds, and nothing of it is left to save.
+static void noteSaved(const char *path) {
+  if (strcmp(path, "/fs" SENSOR_REGISTRY_PATH) == 0) {
+    gSensorRegistryDirty = false;
+  } else if (strcmp(path, "/fs" CLIENT_METADATA_CACHE_PATH) == 0) {
+    gClientMetadataDirty = false;
+  }
+}
+
 static_assert(kLongestCommandLine == FTP_COMMAND_LINE_BYTES - 1, "the server's longest line is the sketch's");
 
 // ============================================================================
@@ -1415,8 +1441,8 @@ static void resetWorld() {
   localUnreadable.clear();
   localWrites.clear();
   restoredFiles.clear();
-  laterSaves.clear();
   localWriteFails = false;
+  localWriteFailsAt.clear();
   markerWrites = 0;
   gWebServer = EthernetServer();
   Ethernet.up = true;
@@ -3053,21 +3079,25 @@ static void testRemotePaths() {
 // ============================================================================
 // The restore
 // ============================================================================
-// A backup as a server holds it: each file of the table with a text of its kind.
+// A backup as a server holds it: each file of the table with a text of its kind. The sensors and
+// the clients are written as the server saves them, which it does again as it restores them.
 static std::map<std::string, std::string> sampleBackup() {
   std::map<std::string, std::string> files;
   for (size_t i = 0; i < kBackupFileCount; ++i) {
     const std::string name = kBackupFiles[i].remoteName;
     std::string text;
     if (name == "sensor_registry.json") {
-      // Larger than the 2,047 bytes that the restore's own buffer used to take.
-      text = "[";
-      for (unsigned n = 0; text.size() < 20000; ++n) {
-        char row[96];
-        snprintf(row, sizeof(row), "{\"c\":\"dev:8603220680%05u\",\"k\":%u,\"l\":\"Tank %u\",\"v\":%u.5},", n, n % 8, n, n);
+      // All that the registry holds. Larger than the 2,047 bytes that the restore's own buffer used to take.
+      for (unsigned n = 0; n < MAX_SENSOR_RECORDS; ++n) {
+        char row[320];
+        snprintf(row, sizeof(row),
+                 "%s{\"c\":\"dev:8603220680%05u\",\"k\":%u,\"un\":%u,\"s\":\"Site %u beside the county road\",\"n\":\"Tank %u\","
+                 "\"cn\":\"Produced water\",\"ot\":\"tank\",\"st\":\"currentLoop\",\"mu\":\"inches\",\"l\":%u.5,\"ma\":12.25,"
+                 "\"a\":false,\"u\":%u,\"re\":%u}",
+                 n ? "," : "[", n / 8, n % 8 + 1, n + 1, n / 8, n, n, 1765400001 + n, 1765400000 + n);
         text += row;
       }
-      text += "{\"end\":true}]";
+      text += "]";
     } else if (name == "client_metadata.json") {
       text = "[{\"c\":\"dev:860322068000001\",\"v\":12.5,\"ve\":1765400000}]";
     } else if (name.size() > 5 && name.compare(name.size() - 5, 5, ".json") == 0) {
@@ -3092,10 +3122,14 @@ static void putBackupOnServer(const std::map<std::string, std::string> &backup) 
 // One of the server's own files, with a mark that tells where the text is from. A .json file is
 // JSON, a list where the server's is one: a restore takes no other.
 static std::string fileText(const char *mark, const std::string &remoteName) {
+  if (remoteName == "sensor_registry.json") {
+    return std::string("[{\"c\":\"dev:") + mark + "\",\"k\":1,\"s\":\"" + mark + "\",\"n\":\"\",\"l\":1,\"a\":false,\"u\":1765400001}]";
+  }
+  if (remoteName == "client_metadata.json") {
+    return std::string("[{\"c\":\"dev:") + mark + "\",\"v\":12.5,\"ve\":1765400001}]";
+  }
   if (remoteName.size() > 5 && remoteName.compare(remoteName.size() - 5, 5, ".json") == 0) {
-    const std::string object = std::string("{\"from\":\"") + mark + "\",\"file\":\"" + remoteName + "\"}";
-    const bool list = remoteName == "sensor_registry.json" || remoteName == "client_metadata.json";
-    return list ? "[" + object + "]" : object;
+    return std::string("{\"from\":\"") + mark + "\",\"file\":\"" + remoteName + "\"}";
   }
   return std::string(mark) + " " + remoteName + "\n";
 }
@@ -3127,7 +3161,8 @@ static void testRestore() {
     gScenario = useFtps ? (way == 2 ? "restore over FTPS, library 0.3.0's exact fit" : "restore over FTPS")
                         : "restore over plain FTP";
 
-    // A whole backup: every file takes the local file's place, also the one of 20 KB.
+    // A whole backup: every file takes the local file's place, also the one of 14 KB, and is
+    // written once.
     resetWorld();
     gConfig.ftpsEnabled = useFtps;
     gFtpsClient.exactFitFails = (way == 2);
@@ -3140,6 +3175,7 @@ static void testRestore() {
       CHECK(restoredFiles[kBackupFiles[i].localPath] == backup.at(kBackupFiles[i].remoteName));
     }
     CHECK(localWrites.size() == kBackupFileCount);
+    CHECK(gSensorRecordCount == MAX_SENSOR_RECORDS && gClientMetadataCount == 1);
     CHECK(gPanelEstimatesRestored);
     CHECK(gWebServer.ends == 1 && gWebServer.begins == 1);  // the listener was closed for the job
     CHECK(hostTicker.attaches == 1);                         // and the watchdog had its guard
@@ -3158,7 +3194,7 @@ static void testRestore() {
     putLocalFiles("local");
     server.files[kBase + "/server_config.json"] = "";
     server.files[kBase + "/contacts_config.json"] = backup.at("contacts_config.json").substr(0, 20);
-    server.files[kBase + "/sensor_registry.json"] = backup.at("sensor_registry.json").substr(0, 16000);
+    server.files[kBase + "/sensor_registry.json"] = backup.at("sensor_registry.json").substr(0, 8000);
     server.files[kBase + "/calibration_data.txt"] = "";
     server.files.erase(kBase + "/email_format.json");
     result = performFtpRestoreDetailed();
@@ -3616,6 +3652,19 @@ static SensorRecord &addSensor(const char *uid, uint8_t k, const char *site, flo
   return *rec;
 }
 
+// The server starts again: memory has what the loaders make of the files.
+static void restartServer() {
+  memset((void *)gSensorRecords, 0, sizeof(gSensorRecords));
+  gSensorRecordCount = 0;
+  initSensorHashTable();
+  memset((void *)gClientMetadata, 0, sizeof(gClientMetadata));
+  gClientMetadataCount = 0;
+  gSensorRegistryDirty = gClientMetadataDirty = false;
+  gStored[STORE_REGISTRY] = gStored[STORE_METADATA] = TANKALARM_STORED_NONE;
+  loadSensorRegistry();
+  loadClientMetadataCache();
+}
+
 static double numberIn(const std::string &json, const char *uid, int k, const char *key) {
   JsonDocument doc;
   CHECK(!deserializeJson(doc, json));
@@ -3668,24 +3717,29 @@ static void testTakenUp() {
     FtpResult result = performFtpRestoreDetailed();
     CHECK(result.success && result.filesFailed == 0);
     CHECK(!printed("Contacts restored, without the opt-outs"));  // it had no contacts of its own
-    CHECK(gSensorRecordCount == 3 && gClientMetadataCount == 2);
-    SensorRecord *rec = findSensorByHash("dev:111", 1);
-    CHECK(rec && strcmp(rec->label, "Oil") == 0 && rec->userNumber == 7 && rec->currentValue == 50.5f);
-    rec = findSensorByHash("dev:111", 2);
-    CHECK(rec && rec->alarmActive && strcmp(rec->alarmType, "high") == 0);
-    rec = findSensorByHash("dev:222", 1);  // the later reading, and the earlier first day
-    CHECK(rec && rec->currentValue == 81.5f && rec->lastUpdateEpoch == 1766359000.0);
-    CHECK(rec && rec->firstSeenEpoch == 1700000002.0);
-    meta = findClientMetadata("dev:222");  // each reading from where it is later
-    CHECK(meta && meta->vinVoltage == 12.75f && meta->vinVoltageEpoch == 1766359000.0);
-    CHECK(meta && meta->latitude == 40.5f && meta->nwsGridValid && strcmp(meta->nwsGridOffice, "ILX") == 0);
-    CHECK(meta && strcmp(meta->firmwareVersion, "2.3.1") == 0 && meta->signalBars == 1);
-    CHECK(meta && strcmp(meta->lastSystemAlarmType, "solar") == 0 && meta->lastHeardEpoch == 1766359000.0);
-    meta = findClientMetadata("dev:111");
-    CHECK(meta && meta->signalBars == 3 && meta->longitude == -88.25f && meta->nwsGridX == 10);
-    CHECK(gSensorRegistryDirty && gClientMetadataDirty);  // loop() saves both
-    saveSensorRegistry();
-    saveClientMetadataCache();
+    // Nothing of it is left to save, and a restart right after the restore finds it all: with the
+    // backup's own text in the files until the next save, it would be the old readings again.
+    CHECK(!gSensorRegistryDirty && !gClientMetadataDirty && localWrites.size() == kBackupFileCount);
+    CHECK(findClientMetadata("dev:222") && findClientMetadata("dev:222")->lastHeardEpoch == 1766359000.0);
+    SensorRecord *rec = nullptr;
+    for (int restarted = 0; restarted < 2; ++restarted) {
+      if (restarted) restartServer();
+      CHECK(gSensorRecordCount == 3 && gClientMetadataCount == 2);
+      rec = findSensorByHash("dev:111", 1);
+      CHECK(rec && strcmp(rec->label, "Oil") == 0 && rec->userNumber == 7 && rec->currentValue == 50.5f);
+      rec = findSensorByHash("dev:111", 2);
+      CHECK(rec && rec->alarmActive && strcmp(rec->alarmType, "high") == 0);
+      rec = findSensorByHash("dev:222", 1);  // the later reading, and the earlier first day
+      CHECK(rec && rec->currentValue == 81.5f && rec->lastUpdateEpoch == 1766359000.0);
+      CHECK(rec && rec->firstSeenEpoch == 1700000002.0);
+      meta = findClientMetadata("dev:222");  // each reading from where it is later
+      CHECK(meta && meta->vinVoltage == 12.75f && meta->vinVoltageEpoch == 1766359000.0);
+      CHECK(meta && meta->latitude == 40.5f && meta->nwsGridValid && strcmp(meta->nwsGridOffice, "ILX") == 0);
+      CHECK(meta && strcmp(meta->firmwareVersion, "2.3.1") == 0 && meta->signalBars == 1);
+      CHECK(meta && strcmp(meta->lastSystemAlarmType, "solar") == 0);
+      meta = findClientMetadata("dev:111");
+      CHECK(meta && meta->signalBars == 3 && meta->longitude == -88.25f && meta->nwsGridX == 10);
+    }
     CHECK(numberIn(localFiles[SENSOR_REGISTRY_PATH], "dev:111", 1, "un") == 7.0);
     CHECK(numberIn(localFiles[SENSOR_REGISTRY_PATH], "dev:222", 1, "l") == 81.5);
     CHECK(numberIn(localFiles[CLIENT_METADATA_CACHE_PATH], "dev:111", -1, "lat") == 41.5);
@@ -3714,12 +3768,12 @@ static void testTakenUp() {
       CHECK(storeContactsConfig(now) == CONTACTS_WRITTEN && gContactsCacheValid);
     }
     addSensor("dev:333", 1, "West", 5.0f, 1766359000.0, 1766000000.0);  // set up since
-    laterSaves.clear();
+    localWrites.clear();
+    restoredFiles.clear();
     result = performFtpRestoreDetailed();
     CHECK(result.success && result.filesFailed == 0);
     // (It was in the text already when each file was written: a restart right after it loses none.)
-    CHECK(laterSaves.empty() && restoredFiles[CONTACTS_CONFIG_PATH] == localFiles[CONTACTS_CONFIG_PATH]);
-    CHECK(restoredFiles["/history_settings.json"] == localFiles["/history_settings.json"]);
+    CHECK(localWrites.size() == kBackupFileCount && restoredFiles.size() == kBackupFileCount);
     CHECK(!printed("Contacts restored, without the opt-outs"));
     const HistorySettings merged = gHistorySettings;
     gHistorySettings = HistorySettings{90, 24, true, 3, 0.0, 0.0, 0};
@@ -3827,10 +3881,12 @@ static void testTakenUp() {
     gHistorySettings = before;
     gLastDailyRollupDate = 20251209;
     CHECK(saveHistorySettings());
-    laterSaves.clear();
+    localWrites.clear();
+    restoredFiles.clear();
     result = performFtpRestoreDetailed();
     CHECK(result.success && localFiles[CONTACTS_CONFIG_PATH] == backup.at("contacts_config.json"));
-    CHECK(gHistorySettings.hotTierRetentionDays == 60 && laterSaves.empty());
+    CHECK(gHistorySettings.hotTierRetentionDays == 60);
+    CHECK(localWrites.size() == kBackupFileCount && restoredFiles.size() == kBackupFileCount);
     gHistorySettings = before;
     CHECK(saveHistorySettings());
     CHECK(localFiles["/history_settings.json"].find("\"hotDays\":90,") != std::string::npos);
@@ -3856,7 +3912,7 @@ static void testTakenUp() {
     result = performFtpRestoreDetailed();
     CHECK(result.success && result.filesFailed == 4);
     CHECK(gSensorRecordCount == 0 && gClientMetadataCount == 0 && !gSensorRegistryDirty && !gClientMetadataDirty);
-    CHECK(gHistorySettings.hotTierRetentionDays == 90 && laterSaves.empty());
+    CHECK(gHistorySettings.hotTierRetentionDays == 90 && localWrites.size() == kBackupFileCount - 4);
     contacts.clear();
     CHECK(readContactsConfig(contacts) == TANKALARM_STORED_READ && contacts["smsOptOut"].size() == 1);
 
@@ -3974,11 +4030,12 @@ static const char *const kHeldFiles[] = {"contacts_config.json", "sensor_registr
 static void setUpGoneOn(const std::map<std::string, std::string> &backup) {
   resetWorld();
   putBackupOnServer(backup);
-  addSensor("dev:222", 1, "South", 81.5f, 1766359000.0, 1766359000.0);
+  addSensor("dev:222", 1, "South", 81.5f, 1766359000.0, 1766359000.0).smsAlertTimestamps[0] = 1766358000.0;
   addSensor("dev:333", 1, "West", 5.0f, 1766359000.0, 1766000000.0);
   ClientMetadata *meta = findOrCreateClientMetadata("dev:222");
   meta->vinVoltage = 12.75f;
   meta->vinVoltageEpoch = 1766359000.0;
+  meta->lastHeardEpoch = 1766359000.0;
   findOrCreateClientMetadata("dev:333")->vinVoltageEpoch = 1766359000.0;
   saveSensorRegistry();
   saveClientMetadataCache();
@@ -3993,6 +4050,19 @@ static void setUpGoneOn(const std::map<std::string, std::string> &backup) {
                             "\"emailOptOut\":[\"b@example.com\"]}");
   CHECK(storeContactsConfig(contacts) == CONTACTS_WRITTEN);
   Serial.printed.clear();
+}
+
+// What memory alone has of the sensors and the clients stays there, whatever becomes of a restore,
+// and each sensor is found where it stands.
+static bool memoryStays() {
+  for (uint8_t i = 0; i < gSensorRecordCount; ++i) {
+    if (findSensorByHash(gSensorRecords[i].clientUid, gSensorRecords[i].sensorIndex) != &gSensorRecords[i]) {
+      return false;
+    }
+  }
+  const SensorRecord *rec = findSensorByHash("dev:222", 1);
+  const ClientMetadata *meta = findClientMetadata("dev:222");
+  return rec && rec->smsAlertTimestamps[0] == 1766358000.0 && meta && meta->lastHeardEpoch == 1766359000.0;
 }
 
 // One of these files on the flash, and what memory has of it: the text that it would save.
@@ -4017,6 +4087,12 @@ static std::string fileAndMemory(const std::string &remoteName) {
     localFiles[path] = file;
   }
   return file + "\n" + held;
+}
+
+// Whether the two are the same in what fileAndMemory() gives.
+static bool fileHoldsMemory(const std::string &both) {
+  const size_t half = both.size() / 2;
+  return both[half] == '\n' && both.substr(0, half) == both.substr(half + 1);
 }
 
 // A restore that does not get the memory it asks for: each request for it is refused once, and
@@ -4048,7 +4124,7 @@ static void testTakenUpShortOfMemory(bool fromFlash) {
   CHECK(performFtpRestoreDetailed().filesFailed == 0);
   for (int f = 0; f < 4; ++f) {
     after[f] = fileAndMemory(kHeldFiles[f]);
-    CHECK(after[f] != before[f]);
+    CHECK(after[f] != before[f] && fileHoldsMemory(after[f]));
   }
   CHECK(after[0].find("b@example.com") != std::string::npos && after[3].find("\"lastSync\":1766300000,") != std::string::npos);
 
@@ -4070,8 +4146,6 @@ static void testTakenUpShortOfMemory(bool fromFlash) {
       for (int f = 0; f < 4; ++f) {
         const bool failed = printed(std::string("FTP restore: not taken: ") + kHeldFiles[f] + " (");
         CHECK(failedHas(result, kHeldFiles[f]) == failed);
-        if (kHeldFiles[f] == std::string("sensor_registry.json")) CHECK(gSensorRegistryDirty == !failed);
-        if (kHeldFiles[f] == std::string("client_metadata.json")) CHECK(gClientMetadataDirty == !failed);
         if (failed && fromFlash && kHeldFiles[f] == std::string("history_settings.json")) {
           loadHistorySettings();  // as each minute, until they read
         }
@@ -4079,6 +4153,7 @@ static void testTakenUpShortOfMemory(bool fromFlash) {
         named += failed ? 1 : 0;
         notTaken[f] += failed ? 1 : 0;
       }
+      CHECK(memoryStays());
       CHECK(result.filesFailed >= named && result.filesProcessed + result.filesFailed == kBackupFileCount);
       CHECK(refused || result.filesFailed == 0);
       if (!refused) {
@@ -4102,6 +4177,95 @@ static void testTakenUpShortOfMemory(bool fromFlash) {
     CHECK(printed("not taken: history_settings.json (no memory to read this server's own history settings)"));
     loadHistorySettings();
     CHECK(fileAndMemory("history_settings.json") == before[3]);
+  }
+  gScenario.clear();
+}
+
+// A restore that cannot write one of the files: that one is not taken, and the others are.
+static void testTakenUpUnwritten() {
+  const std::map<std::string, std::string> backup = recordsBackup();
+  const char *const kWhy[] = {"it could not be written", "it could not be saved with this server's own sensors",
+                              "it could not be saved with this server's own client data",
+                              "it could not be written"};
+  std::string before[4], after[4];
+  setUpGoneOn(backup);
+  for (int f = 0; f < 4; ++f) before[f] = fileAndMemory(kHeldFiles[f]);
+  CHECK(performFtpRestoreDetailed().filesFailed == 0);
+  for (int f = 0; f < 4; ++f) after[f] = fileAndMemory(kHeldFiles[f]);
+  for (int failing = 0; failing < 4; ++failing) {
+    gScenario = std::string("a restore that cannot write ") + kHeldFiles[failing];
+    setUpGoneOn(backup);
+    gHistorySettingsLastHash = 1;  // (of the text that was saved last)
+    localWriteFailsAt = localPathOf(kHeldFiles[failing]);
+    const FtpResult result = performFtpRestoreDetailed();
+    localWriteFailsAt.clear();
+    CHECK(result.filesFailed == 1 && failedHas(result, kHeldFiles[failing]));
+    CHECK(printed(std::string("FTP restore: not taken: ") + kHeldFiles[failing] + " (" + kWhy[failing] + ")"));
+    // This server's own is to be saved again: the file can hold either text after such a write.
+    CHECK(gSensorRegistryDirty == (failing == 1) && gClientMetadataDirty == (failing == 2));
+    CHECK(gHistorySettingsLastHash == 0);
+    for (int f = 0; f < 4; ++f) CHECK(fileAndMemory(kHeldFiles[f]) == (f == failing ? before[f] : after[f]));
+    CHECK(memoryStays());
+  }
+
+  // Nothing was known here before a restore that fails: nothing is after it.
+  gScenario = "a restore that cannot write, on a new board";
+  resetWorld();
+  putBackupOnServer(backup);
+  gStored[STORE_REGISTRY] = gStored[STORE_METADATA] = TANKALARM_STORED_NONE;
+  localWriteFails = true;
+  CHECK(performFtpRestoreDetailed().filesFailed == kBackupFileCount);
+  CHECK(gSensorRecordCount == 0 && gClientMetadataCount == 0 && !findSensorByHash("dev:111", 1));
+  gScenario.clear();
+}
+
+// The server's own file of sensors or of clients was not read at the start, or is damaged: the
+// restore keeps it under another name, as the first save would, and starts the new one with what the
+// backup and memory know. And lists in which nobody is.
+static void testTakenUpBesideAnUnreadFile() {
+  const std::map<std::string, std::string> backup = recordsBackup();
+  for (TankAlarmStored own : {TANKALARM_STORED_UNREAD, TANKALARM_STORED_DAMAGED}) {
+    gScenario = own == TANKALARM_STORED_UNREAD ? "own sensors and clients unread" : "own sensors and clients damaged";
+    const std::string aside = own == TANKALARM_STORED_UNREAD ? ".unread" : ".bad";
+    setUpGoneOn(backup);
+    localFiles[SENSOR_REGISTRY_PATH] = localFiles[CLIENT_METADATA_CACHE_PATH] = "what is there";
+    gStored[STORE_REGISTRY] = gStored[STORE_METADATA] = own;
+    CHECK(performFtpRestoreDetailed().filesFailed == 0);
+    CHECK(localFiles[SENSOR_REGISTRY_PATH + aside] == "what is there");
+    CHECK(localFiles[CLIENT_METADATA_CACHE_PATH + aside] == "what is there");
+    CHECK(gStored[STORE_REGISTRY] == TANKALARM_STORED_READ && gStored[STORE_METADATA] == TANKALARM_STORED_READ);
+    CHECK(memoryStays());
+    restartServer();
+    CHECK(gSensorRecordCount == 4 && gClientMetadataCount == 3);
+    const SensorRecord *rec = findSensorByHash("dev:222", 1);
+    CHECK(rec && rec->currentValue == 81.5f && findSensorByHash("dev:333", 1) && findSensorByHash("dev:111", 2));
+  }
+
+  std::map<std::string, std::string> nobody = backup;
+  nobody["sensor_registry.json"] = nobody["client_metadata.json"] = "[]";
+  for (TankAlarmStored own : {TANKALARM_STORED_NONE, TANKALARM_STORED_READ}) {
+    gScenario = "a backup without a sensor or a client";
+    resetWorld();
+    putBackupOnServer(nobody);
+    gStored[STORE_REGISTRY] = gStored[STORE_METADATA] = own;
+    if (own == TANKALARM_STORED_READ) {
+      localFiles[SENSOR_REGISTRY_PATH] = localFiles[CLIENT_METADATA_CACHE_PATH] = "whoever was removed since";
+    }
+    CHECK(performFtpRestoreDetailed().filesFailed == 0);
+    CHECK(localFiles[SENSOR_REGISTRY_PATH] == (own == TANKALARM_STORED_READ ? "[]" : ""));
+    CHECK(localFiles[CLIENT_METADATA_CACHE_PATH] == (own == TANKALARM_STORED_READ ? "[]" : ""));
+    if (own == TANKALARM_STORED_READ) {
+      // Files that can have somebody are written, and that can fail.
+      for (const char *name : {"sensor_registry.json", "client_metadata.json"}) {
+        localWriteFailsAt = localPathOf(name);
+        const FtpResult result = performFtpRestoreDetailed();
+        CHECK(result.filesFailed == 1 && failedHas(result, name));
+      }
+    }
+    // Where somebody is known here, they stay.
+    setUpGoneOn(nobody);
+    CHECK(performFtpRestoreDetailed().filesFailed == 0);
+    CHECK(gSensorRecordCount == 2 && gClientMetadataCount == 2 && memoryStays());
   }
   gScenario.clear();
 }
@@ -4145,7 +4309,7 @@ static void testEmptied() {
     const std::map<std::string, std::string> before = localFiles;
     saveSensorRegistry();
     saveClientMetadataCache();
-    CHECK(localFiles == before && laterSaves.empty());
+    CHECK(localFiles == before && localWrites.empty());
   }
   gScenario.clear();
 }
@@ -5040,6 +5204,8 @@ int main() {
   testTakenUp();
   testTakenUpShortOfMemory(false);
   testTakenUpShortOfMemory(true);
+  testTakenUpUnwritten();
+  testTakenUpBesideAnUnreadFile();
   testEmptied();
   testMonthArchive();
   testClientArchive();

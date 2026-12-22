@@ -1880,10 +1880,9 @@ static inline bool serverWriteFileAtomic(const char *path, const char *data, siz
   }
   serverNoteFlashSave(path, (uint32_t)len, ok, dirUpdates);
   if (ok || oneStep == flashsave::UNSURE) {
-    // Whoever wrote one of the two files, an FTP restore for one: what it now holds is
-    // not taken as known, so its next periodic save does not wait. The saves of what is
-    // in RAM say more right after this (flashNoteRamImageSaved). After a close that
-    // failed it is not known either.
+    // Whoever wrote one of the two files: what it now holds is not taken as known, so its
+    // next periodic save does not wait. The saves of what is in RAM say more right after
+    // this (flashNoteRamImageSaved). After a close that failed it is not known either.
     if (strcmp(path, "/fs" SENSOR_REGISTRY_PATH) == 0) {
       gRegistrySaveGate = flashsave::SaveGate();
     } else if (strcmp(path, "/fs" CLIENT_METADATA_CACHE_PATH) == 0) {
@@ -9548,10 +9547,11 @@ static void runFtpAutoBackupIfDue() {
 // function here, with the text that came. (The callers of a restore read the configurations, the
 // calibrations and the panel estimates again.)
 //
-// Each function answers whether the file was taken. All that can fail comes before the file is
-// written over: a file that is not taken, for want of memory too, leaves the server's own file and
-// what memory holds as they were, and is counted and named as one that failed. `why` gets the
-// reason.
+// Each function answers whether the file was taken. The file is written once, with what this server
+// knows better already in it: a restart right after the restore finds there what memory had, and not
+// what the backup had alone. A file that is not taken, for want of memory too, leaves the server's
+// own file and what memory holds as they were, and is counted and named as one that failed. `why`
+// gets the reason.
 
 // Reads the text that came: a list of records, or one object. It is whole JSON
 // (ftpRestoredFileUsable()), and can still be more than there is memory for.
@@ -9686,40 +9686,40 @@ static bool restoreHistorySettings(char *text, size_t len, char *why, size_t why
   if (kept && !putRestoredText(settings, text, len, why, whySize)) {
     return false;
   }
+  // From here on the file is not known to hold the text that was saved last, also after a write
+  // that failed: the next save is written whatever its text (saveHistorySettings()).
+  gHistorySettingsLastHash = 0;
   if (!writeRestoredFile("/history_settings.json", text, len, why, whySize)) {
     return false;
   }
   applyHistorySettingsFromJson(settings);
   gStored[STORE_HISTORY_SETTINGS] = TANKALARM_STORED_READ;  // the file is what memory holds
-  gHistorySettingsLastHash = 0;  // and no longer the text that was saved last
   return true;
 }
 
 // The sensors: one record for each that the backup or memory knows. Of one that both know, the
 // record with the later report stays, which is memory's as a rule, and the earlier time of the two
 // at which it was first seen. Where they are more than the registry holds, room is made as it is
-// for a new sensor (upsertSensorRecord()). loop() saves what this makes.
+// for a new sensor (upsertSensorRecord()). saveSensorRegistry() then writes the file, and lowers
+// gSensorRegistryDirty once it holds what memory holds.
 static bool restoreSensorRegistry(const char *text, size_t len, char *why, size_t whySize) {
-  JsonDocument backup;
-  if (!readRestoredText(backup, text, len, true, why, whySize)) {
-    return false;
-  }
   const uint8_t heldCount = gSensorRecordCount;
   SensorRecord *held = nullptr;
-  if (heldCount > 0) {
-    held = (SensorRecord *)malloc((size_t)heldCount * sizeof(SensorRecord));
-    if (!held) {
-      snprintf(why, whySize, "no memory to keep this server's own sensors");
+  {
+    JsonDocument backup;  // gone before the save, which needs the memory
+    if (!readRestoredText(backup, text, len, true, why, whySize)) {
       return false;
     }
-    memcpy(held, gSensorRecords, (size_t)heldCount * sizeof(SensorRecord));
+    if (heldCount > 0) {
+      held = (SensorRecord *)malloc((size_t)heldCount * sizeof(SensorRecord));
+      if (!held) {
+        snprintf(why, whySize, "no memory to keep this server's own sensors");
+        return false;
+      }
+      memcpy(held, gSensorRecords, (size_t)heldCount * sizeof(SensorRecord));
+    }
+    fillSensorRegistry(backup.as<JsonArray>());
   }
-  if (!writeRestoredFile(SENSOR_REGISTRY_PATH, text, len, why, whySize)) {
-    free(held);
-    return false;
-  }
-  gStored[STORE_REGISTRY] = TANKALARM_STORED_READ;
-  fillSensorRegistry(backup.as<JsonArray>());
   for (uint8_t i = 0; i < heldCount; ++i) {
     SensorRecord *rec = findSensorByHash(held[i].clientUid, held[i].sensorIndex);
     double firstSeen = 0.0;
@@ -9739,9 +9739,23 @@ static bool restoreSensorRegistry(const char *text, size_t len, char *why, size_
       rec->firstSeenEpoch = firstSeen;
     }
   }
-  free(held);
   gSensorRegistryDirty = true;
-  return true;
+  saveSensorRegistry();
+  // (Without a sensor, and without a file that could have one, there is nothing to save.)
+  const bool saved = !gSensorRegistryDirty ||
+                     (gSensorRecordCount == 0 && gStored[STORE_REGISTRY] != TANKALARM_STORED_READ);
+  if (!saved) {
+    // The flag stays up, and loop() saves this server's own again: after a write that failed the
+    // file can hold either text.
+    gSensorRecordCount = heldCount;
+    if (held) {
+      memcpy(gSensorRecords, held, (size_t)heldCount * sizeof(SensorRecord));
+    }
+    rebuildSensorHashTable();
+    snprintf(why, whySize, "it could not be saved with this server's own sensors");
+  }
+  free(held);
+  return saved;
 }
 
 // Into a client's entry, what the backup's entry for it has that is later, or that the entry lacks.
@@ -9783,44 +9797,53 @@ static void takeLaterClientMetadata(ClientMetadata &meta, const ClientMetadata &
   }
 }
 
-// What is known of the clients: as the sensors, one entry for each that the backup or memory knows.
-// Memory's entry stays, with what lives in memory alone, and takes what the backup has later.
+// What is known of the clients: as the sensors, one entry for each that the backup or memory knows,
+// and saved in the same way. Memory's entry stays, with what lives in memory alone, and takes what
+// the backup has later.
 static bool restoreClientMetadata(const char *text, size_t len, char *why, size_t whySize) {
-  JsonDocument backup;
-  if (!readRestoredText(backup, text, len, true, why, whySize)) {
-    return false;
-  }
   const uint8_t heldCount = gClientMetadataCount;
   ClientMetadata *held = nullptr;
-  if (heldCount > 0) {
-    held = (ClientMetadata *)malloc((size_t)heldCount * sizeof(ClientMetadata));
-    if (!held) {
-      snprintf(why, whySize, "no memory to keep this server's own client data");
+  {
+    JsonDocument backup;  // gone before the save, which needs the memory
+    if (!readRestoredText(backup, text, len, true, why, whySize)) {
       return false;
     }
-    memcpy(held, gClientMetadata, (size_t)heldCount * sizeof(ClientMetadata));
+    if (heldCount > 0) {
+      held = (ClientMetadata *)malloc((size_t)heldCount * sizeof(ClientMetadata));
+      if (!held) {
+        snprintf(why, whySize, "no memory to keep this server's own client data");
+        return false;
+      }
+      memcpy(held, gClientMetadata, (size_t)heldCount * sizeof(ClientMetadata));
+    }
+    fillClientMetadata(backup.as<JsonArray>());
   }
-  if (!writeRestoredFile(CLIENT_METADATA_CACHE_PATH, text, len, why, whySize)) {
-    free(held);
-    return false;
-  }
-  gStored[STORE_METADATA] = TANKALARM_STORED_READ;
-  fillClientMetadata(backup.as<JsonArray>());
   for (uint8_t i = 0; i < heldCount; ++i) {
-    ClientMetadata *meta = findClientMetadata(held[i].clientUid);
+    ClientMetadata own = held[i];  // (held stays as it was, for a save that fails)
+    ClientMetadata *meta = findClientMetadata(own.clientUid);
     if (meta) {
-      takeLaterClientMetadata(held[i], *meta);
+      takeLaterClientMetadata(own, *meta);
     } else {
-      meta = findOrCreateClientMetadata(held[i].clientUid);
+      meta = findOrCreateClientMetadata(own.clientUid);
       if (!meta) {
         continue;
       }
     }
-    memcpy(meta, &held[i], sizeof(ClientMetadata));
+    memcpy(meta, &own, sizeof(ClientMetadata));
+  }
+  gClientMetadataDirty = true;
+  saveClientMetadataCache();
+  const bool saved = !gClientMetadataDirty ||
+                     (gClientMetadataCount == 0 && gStored[STORE_METADATA] != TANKALARM_STORED_READ);
+  if (!saved) {
+    gClientMetadataCount = heldCount;
+    if (held) {
+      memcpy(gClientMetadata, held, (size_t)heldCount * sizeof(ClientMetadata));
+    }
+    snprintf(why, whySize, "it could not be saved with this server's own client data");
   }
   free(held);
-  gClientMetadataDirty = true;
-  return true;
+  return saved;
 }
 
 // Writes a file of the backup over the server's own one, and takes it up where memory has a copy.

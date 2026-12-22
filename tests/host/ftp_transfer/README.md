@@ -76,10 +76,12 @@ This suite tests the code that now does it:
   own loaders and savers run here on files in memory: a server on a new board that has heard one
   client, a server that has gone on for days since its backup (its later readings, opt-outs, last
   archive), lists of opt-outs that are full, a file that does not come, one of another kind, own
-  contacts that do not read, and more sensors than the registry holds. A file is taken whole or not
-  at all: the restore runs once for each request for memory that it makes, with that one refused,
-  and once more with all those after it refused too, and a file that is named as failed has then
-  left the server's own file and what memory holds as they were.
+  contacts that do not read, own sensors and clients that do not read, and more sensors than the
+  registry holds. Each file is written once, with what the server knows better already in it, so a
+  restart right after the restore finds what memory had. A file is taken whole or not at all: the
+  restore runs once for each request for memory that it makes, with that one refused, and once more
+  with all those after it refused too, and once for each file that cannot be written. A file that is
+  named as failed has then left the server's own file and what memory holds as they were.
 - **`ftpJobBegin()`, `ftpJobEnd()`, `serviceTransferWatchdog()`, `ftpGuardTick()`** and the rest of
   the guard: while an FTP job runs the web server's listener is closed and a ticker kicks the
   watchdog, `FTP_GUARD_KICKS` times at most after the sketch's own last kick. A connect that is
