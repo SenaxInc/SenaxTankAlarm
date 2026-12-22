@@ -891,21 +891,6 @@ static bool tankalarm_performMcubootUpdate(
     Serial.println(F("MCUboot DFU: Firmware written, padded, and read back right."));
   }
 
-  // --- Step 4e: Persistent Trial state file pending_ota.json ---
-  {
-    FILE *f_pending = fopen("/fs/pending_ota.json", "w");
-    if (f_pending) {
-      uint32_t target_seq = tankalarm_versionToSeq(dfu.version);
-      fprintf(f_pending, "{\"target_seq\":%u,\"target_v\":\"%s\",\"status\":\"trial\"}\n", 
-              (unsigned int)target_seq, dfu.version);
-      fclose(f_pending);
-      Serial.println(F("MCUboot DFU: Written pending_ota.json for trial boot."));
-    } else {
-      Serial.println(F("MCUboot DFU: ERROR - failed to write pending_ota.json. Aborting update."));
-      goto mcuboot_restore_hub;
-    }
-  }
-
   // --- Step 5: Inform Notehub ---
   {
     J *req = notecard.newRequest("dfu.status");
@@ -939,6 +924,23 @@ static bool tankalarm_performMcubootUpdate(
   Serial.println(F("========================================"));
   Serial.flush();
   delay(500);
+
+  // --- Step 6: Persistent Trial state file pending_ota.json ---
+  // Written last: a restart that comes between this record and the swap order (a power cut)
+  // reads like new firmware that does not run, and the version is refused from then on.
+  {
+    FILE *f_pending = fopen("/fs/pending_ota.json", "w");
+    if (f_pending) {
+      uint32_t target_seq = tankalarm_versionToSeq(dfu.version);
+      fprintf(f_pending, "{\"target_seq\":%u,\"target_v\":\"%s\",\"status\":\"trial\"}\n", 
+              (unsigned int)target_seq, dfu.version);
+      fclose(f_pending);
+      Serial.println(F("MCUboot DFU: Written pending_ota.json for trial boot."));
+    } else {
+      Serial.println(F("MCUboot DFU: ERROR - failed to write pending_ota.json. Aborting update."));
+      goto mcuboot_restore_hub;
+    }
+  }
 
   // Set the MCUboot trailer and CHECK the result. Call boot_set_pending() directly
   // (instead of the void MCUboot::applyUpdate wrapper, which discards the return

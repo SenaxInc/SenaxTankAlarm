@@ -229,7 +229,7 @@ The Client could not store the file and still runs its old firmware. Apply the u
 
 The new firmware did not start and the old one is back. The Client will not take that version again. Send a corrected build under a new, higher version number.
 
-A Client with firmware up to v2.3.1 shows the same when only its copy of the file was damaged. Later firmware reads the copy back before it restarts: the Server then shows `stage-failed`, and the same version can be applied again.
+A Client with firmware up to v2.3.1 shows the same when only its copy of the file was damaged, or when its power failed in the last seconds before the restart. Later firmware reads the copy back first: the Server then shows `stage-failed`, and the same version can be applied again.
 
 ### After a USB Flash the Client Only Shows Up as a DFU Device
 

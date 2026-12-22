@@ -11,7 +11,8 @@
 // The last two belong together. The bootloader refuses an image that was damaged on its way into
 // the flash and starts the old firmware again, which looks just like a new firmware that does not
 // run: without the look at what was written, one bad write made a client refuse a good version for
-// good. testDamageOnTheFlash() plays that through to the end.
+// good. testDamageOnTheFlash() plays that through to the end, and testPowerCuts() a restart that
+// comes before the bootloader has its order.
 //
 // The files of the board's update partition are files of the PC, in the folder that the test gets
 // as its argument.
@@ -44,7 +45,11 @@ static unsigned long hostMillis = 0;
 static unsigned long lastKick = 0;
 static unsigned long longestWithoutKick = 0;
 unsigned long millis() { return hostMillis; }
+struct PowerCut {};
+static long steps = 0;     // of the clock
+static long cutAt = -1;    // the power fails at this one
 void delay(unsigned long ms) {
+  if (++steps == cutAt) throw PowerCut();
   hostMillis += ms;
   if (hostMillis - lastKick > longestWithoutKick) longestWithoutKick = hostMillis - lastKick;
 }
@@ -233,7 +238,12 @@ static uint32_t crcOf(const std::string &bytes) {
 }
 
 J *Notecard::requestAndResponse(J *req) {
-  delay(40);
+  try {
+    delay(40);
+  } catch (const PowerCut &) {
+    delete req;
+    throw;
+  }
   const std::string name = req->doc["req"] | "";
   J *rsp = new J();
   if (name == "hub.set") {
@@ -308,6 +318,8 @@ static void freshClient(size_t imageSize) {
   card.image = makeImage(imageSize);
   runningVersion = "2.3.1";
   hostMillis = lastKick = longestWithoutKick = 0;
+  steps = 0;
+  cutAt = -1;
   pendingAnswer = pendingCalls = 0;
   updateAtSwap.clear();
   updateWritten = false;
@@ -445,6 +457,37 @@ static void testDamageOnTheFlash() {
   freshClient(5000);
   faults.damageAt = 5000;
   CHECK(update() == kRestarted);
+}
+
+// The power fails somewhere between the last chunk and the restart. The old firmware starts again,
+// and the version has not been tried: it can be applied again.
+static void testPowerCuts() {
+  currentCase = "a power cut before the bootloader has its order";
+  freshClient(5000);
+  CHECK(update() == kRestarted);
+  const long whole = steps;
+  int cuts = 0;
+  for (long at = whole; at > whole - 40; --at) {
+    freshClient(5000);
+    cutAt = at;
+    Notecard notecard;
+    TankAlarmDfuStatus status;
+    CHECK(tankalarm_checkDfuStatus(notecard, status));
+    try {
+      tankalarm_performMcubootUpdate(notecard, status, "periodic", TANKALARM_ROLE_CLIENT, kickWatchdog);
+    } catch (const PowerCut &) {
+      ++cuts;
+    } catch (const Restart &) {
+    }
+    for (const auto &open : openFiles) fclose(open.first);
+    openFiles.clear();
+    cutAt = -1;
+    if (pendingCalls > 0) continue;  // the bootloader had its order
+    startWith("2.3.1");
+    CHECK(reportOf() == "");
+    CHECK(!tankalarm_isVersionBlacklisted("2.4.0"));
+  }
+  CHECK(cuts == 40);
 }
 
 static void testNotecardTrouble() {
@@ -609,6 +652,7 @@ int main(int argc, char **argv) {
   testGoodUpdate();
   testNewFirmwareDoesNotRun();
   testDamageOnTheFlash();
+  testPowerCuts();
   testNotecardTrouble();
   testRefused();
   testBoardFaults();
