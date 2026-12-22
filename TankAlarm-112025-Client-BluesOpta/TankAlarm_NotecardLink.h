@@ -123,6 +123,11 @@ class Watch {
   }
   bool late() const { return silentMinutes() >= lateMinutes(); }
 
+  // Whether it was late at one of the looks of this silence (the first such look asks something of it).
+  // Only a session ends that: a Notecard that is given longer check-ins meanwhile is late no more by
+  // those, and has not got through all the same.
+  bool wasLate() const { return asked_ || restarts_ > 0; }
+
   // Why there is no session, as the Notecard's own status has it when it is asked (hub.sync.status):
   // the codes in it are kept for as long as this silence lasts.
   void heardWhy(const char *status) { statusCodes(status, why_, sizeof(why_)); }
@@ -143,7 +148,7 @@ class Watch {
 
  private:
   void endSilence() {
-    if (late() && silentMinutes() > gapMinutes_) {
+    if (wasLate() && silentMinutes() > gapMinutes_) {
       gapMinutes_ = silentMinutes();
       gapRestarts_ = restarts_;
       memcpy(gapWhy_, why_, sizeof(gapWhy_));

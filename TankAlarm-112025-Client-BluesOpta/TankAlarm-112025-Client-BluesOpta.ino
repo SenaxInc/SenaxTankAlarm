@@ -4889,11 +4889,11 @@ static void checkNotecardLink(unsigned long now) {
     }
   }
 
-  const bool wasLate = gNotecardLink.late();
+  const bool wasLate = gNotecardLink.wasLate();
   unsigned int hours = (unsigned int)(gNotecardLink.silentMinutes() / 60U);
   const notecardlink::Step step = gNotecardLink.look(now, connected, received, (uint32_t)checkIn);
   char msg[160];
-  if (wasLate && !gNotecardLink.late()) {
+  if (wasLate && !gNotecardLink.wasLate()) {
     snprintf(msg, sizeof(msg), "Notehub reached again after %u h or more", hours);
     Serial.println(msg);
     addSerialLog(msg);

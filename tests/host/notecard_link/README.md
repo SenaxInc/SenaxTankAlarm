@@ -16,8 +16,9 @@ This suite tests the code that now does both:
   after a day. The suite checks the hours of each step for every interval that a client gives its
   Notecard; that one missed check-in asks for nothing; that a silence that was late is told once,
   after its end, with the restarts it took and the reason that was given in it, and of two the longer
-  one; a count that goes back or is not given; check-ins that change meanwhile; looks that could not
-  be made, whose time the next one makes up for; and the wrap of the clock.
+  one; a count that goes back or is not given; check-ins that change meanwhile, by the longer of which
+  it is late no more without having got through; looks that could not be made, whose time the next one
+  makes up for; and the wrap of the clock.
 - **The codes for why** (`notecardlink::statusCodes()`): the words in braces of the Notecard's status,
   each once and whole.
 - **The client** (`checkNotecardLink()`, `askNotecard()`): a look every hour, which costs no radio

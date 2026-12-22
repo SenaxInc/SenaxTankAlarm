@@ -448,6 +448,37 @@ static void testCheckInsChange() {
   CHECK_TEXT(client.silence(1), "S25");
 }
 
+// A Notecard that is late, and is then given longer check-ins: by those it is late no more, and is left
+// alone until it is late by them too. Only a session ends the silence, and all of it is told.
+static void testLongerCheckInsWhileLate() {
+  gCase = "longer check-ins while it is late";
+  Watched client(60);
+  client.hour(true);
+  client.hour(true);
+  CHECK_TEXT(client.silence(2), "");
+  CHECK(!client.watch.late() && !client.watch.wasLate());
+  CHECK_TEXT(client.silence(1), "S3");
+  CHECK(client.watch.late() && client.watch.wasLate());
+  client.checkIn = 240;
+  CHECK_TEXT(client.silence(5), "");
+  CHECK(!client.watch.late() && client.watch.wasLate());
+  Watched later = client;
+  client.hour(true);
+  CHECK(!client.watch.wasLate());
+  CHECK_EQ(client.watch.gapMinutes(), 8 * 60);
+  CHECK_TEXT(later.silence(17), "S9 S15 S21 R24 S25");
+  // ... also when the last that was asked of it was a restart.
+  Watched restarted(60);
+  CHECK_TEXT(restarted.silence(24), "S3 S9 S15 S21 R24");
+  restarted.checkIn = 1440;
+  CHECK_TEXT(restarted.silence(1), "");
+  CHECK(!restarted.watch.late() && restarted.watch.wasLate());
+  restarted.hour(true);
+  CHECK(!restarted.watch.wasLate());
+  CHECK_EQ(restarted.watch.gapMinutes(), 25 * 60);
+  CHECK_EQ(restarted.watch.gapRestarts(), 1);
+}
+
 // The next look makes up for those that could not be made (the battery in CRITICAL_HIBERNATE, a
 // Notecard that did not answer): the time counts, and a session in it is known by the count.
 static void testLooksLeftOut() {
@@ -715,6 +746,33 @@ static void testStepNotTaken() {
   CHECK_EQ(gOpenAnswers, 0);
 }
 
+// A client that goes over to ECO or LOW_POWER while its Notecard is late: by the longer check-ins it is
+// late no more, and nothing is asked of it. But there was no session, and the serial log says that
+// Notehub is reached again only once there is one. The daily report tells of all of it.
+static void testPowerStateChangesWhileLate() {
+  for (const PowerState state : {POWER_STATE_ECO, POWER_STATE_LOW_POWER}) {
+    reset(state == POWER_STATE_ECO ? "ECO while it is late" : "LOW_POWER while it is late");
+    gAnswers["hub.sync.status"].texts["status"] = "{network}";
+    minutes(60);
+    session();
+    minutes(60);
+    minutes(4 * 60);
+    CHECK_EQ(gSerialLogs.size(), 1);
+    CHECK_TEXT(gSerialLogs.back(), "Notehub not reached for 3 h: asking for a sync {network}");
+    gPowerState = state;
+    gNotecardInboundMinutes = state == POWER_STATE_ECO ? 240 : 720;
+    minutes(4 * 60);
+    CHECK_EQ(gSerialLogs.size(), 1);
+    CHECK_EQ(gNotecardLink.gapMinutes(), 0);
+    session();
+    minutes(60);
+    CHECK_EQ(gSerialLogs.size(), 2);
+    CHECK_TEXT(gSerialLogs.back(), "Notehub reached again after 8 h or more");
+    CHECK_EQ(gNotecardLink.gapMinutes(), 8 * 60);
+    CHECK_TEXT(gNotecardLink.gapWhy(), "{network}");
+  }
+}
+
 // A Notecard on grid power, with an open session: its count stands still.
 static void testConnectedClient() {
   reset("connected");
@@ -948,12 +1006,14 @@ int main() {
   testConnected();
   testCountGoesBackOrIsMissing();
   testCheckInsChange();
+  testLongerCheckInsWhileLate();
   testLooksLeftOut();
   testClockWraps();
   testStatusCodes();
   testLookEveryHour();
   testSilence();
   testReasonsOfTwoSilences();
+  testPowerStateChangesWhileLate();
   testStepNotTaken();
   testConnectedClient();
   testCheckInsOfThePowerState();
