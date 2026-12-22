@@ -4811,9 +4811,10 @@ static bool checkNotecardHealth() {
 }
 
 // Sends the Notecard a request with one argument at most, a flag that is set, and returns its answer,
-// which the caller deletes: null when none came, or there was no memory for the request. The
-// Notecard library can wait up to 30 seconds for an answer while the modem is busy, so the watchdog
-// is kicked before and after.
+// which the caller deletes: null when none came, or there was no memory for the request. (For an
+// answer that does not come the Notecard library makes one of its own, an error with "{io}".) The
+// library can wait up to 30 seconds for an answer while the modem is busy, so the watchdog is kicked
+// before and after.
 // (tests/host/notecard_link lifts this function from this file by name, and runs it.)
 static J *askNotecard(const char *request, const char *flag) {
   J *req = notecard.newRequest(request);
@@ -4826,6 +4827,10 @@ static J *askNotecard(const char *request, const char *flag) {
   dfuKickWatchdog();
   J *rsp = notecard.requestAndResponse(req);
   dfuKickWatchdog();
+  if (rsp != nullptr && strstr(JGetString(rsp, "err"), "{io}") != nullptr) {
+    notecard.deleteResponse(rsp);
+    return nullptr;
+  }
   return rsp;
 }
 
@@ -4845,21 +4850,30 @@ static void checkNotecardLink(unsigned long now) {
   gNotecardLinkMillis = now;
 
   J *usage = askNotecard("card.usage.get");
-  J *hub = (usage != nullptr) ? askNotecard("hub.status") : nullptr;
-  if (hub == nullptr) {
-    if (usage != nullptr) {
-      notecard.deleteResponse(usage);
-    }
+  if (usage == nullptr) {
     gNotecardFailureCount++;
-    return;  // the next look counts the time since the last one that got its answers
+    return;  // the next look counts the time since the last one that had an answer
   }
+  const bool counted = JGetString(usage, "err")[0] == '\0';
   const uint32_t received = (uint32_t)JGetInt(usage, "bytes_received");
-  const bool connected = JGetBool(hub, "connected");
-  const bool told = JGetString(usage, "err")[0] == '\0' && JGetString(hub, "err")[0] == '\0';
   notecard.deleteResponse(usage);
-  notecard.deleteResponse(hub);
-  if (!told) {
-    return;  // an error says nothing of a session, and the next look makes up for this one too
+
+  // hub.status can tell that a session is open. Whatever else comes of it leaves the count to decide:
+  // a connection that failed is an error there ("unable to connect to notehub
+  // {notehub-open-failure}"), and a Notecard that gives the count and no answer to this may well have
+  // a modem that hangs.
+  char why[256] = "";
+  bool connected = false;
+  J *hub = askNotecard("hub.status");
+  if (hub != nullptr) {
+    connected = JGetBool(hub, "connected");
+    strlcpy(why, JGetString(hub, "err"), sizeof(why));
+    notecard.deleteResponse(hub);
+  } else {
+    gNotecardFailureCount++;
+  }
+  if (!connected && !counted) {
+    return;  // there may have been a session since the last look, and the next makes up for this one too
   }
 
   // The Notecard's own check-ins: what it was given, or what its power state asks for where that is
@@ -4888,10 +4902,16 @@ static void checkNotecardLink(unsigned long now) {
   hours = (unsigned int)(gNotecardLink.silentMinutes() / 60U);
   J *rsp = nullptr;
   if (step == notecardlink::STEP_SYNC) {
+    // Why, in the Notecard's words: the error of hub.status, that of the last sync, and how things
+    // stand now. The last reason stays where it gives none.
     J *status = askNotecard("hub.sync.status");
     if (status != nullptr) {
-      gNotecardLink.heardWhy(JGetString(status, "status"));
+      const size_t used = strlen(why);
+      snprintf(why + used, sizeof(why) - used, "%s%s", JGetString(status, "err"), JGetString(status, "status"));
       notecard.deleteResponse(status);
+    }
+    if (why[0] != '\0') {
+      gNotecardLink.heardWhy(why);
     }
     snprintf(msg, sizeof(msg), "Notehub not reached for %u h: asking for a sync %s", hours, gNotecardLink.why());
     rsp = askNotecard("hub.sync", "allow");

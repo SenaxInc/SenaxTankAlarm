@@ -10,7 +10,7 @@
 //   - card.usage.get "bytes_received": what it has received from Notehub in all, counted at the end
 //     of each session. When it is higher than at the last look, there was a session in between.
 //   - hub.status "connected": a session is open. On grid power the Notecard keeps one open, and the
-//     count stands still for as long.
+//     count stands still for as long. A connection that failed is an error there ("err").
 // hub.sync.status is not asked for it: its "completed" counts the time since a sync that failed as
 // well, and neither its "alert" nor its status text tells a failed one every time (samples of all
 // three are on Blues' forum). It is asked for the reason, once no session was seen for too long.
@@ -84,8 +84,9 @@ class Watch {
       : silentMs_(0), lastLook_(0), longestCheckIn_(0), received_(0), asked_(false), askedAt_(0),
         restarts_(0), restartAt_(0), why_(), gapMinutes_(0), gapRestarts_(0), gapWhy_() {}
 
-  // One look at `now` (millis()): `connected` as hub.status gives it, and `received`, the count of
-  // card.usage.get, 0 when it gave none. `checkInMinutes` is the Notecard's longest wait between
+  // One look at `now` (millis()): `connected` as hub.status gives it, false when it does not say, and
+  // `received`, the count of card.usage.get, 0 when it gave none. Without both there is nothing to
+  // look at: leave the look out then. `checkInMinutes` is the Notecard's longest wait between
   // two check-ins of its own at present (0: it keeps a session open). Returns what to ask of the
   // Notecard. There may be any time up to 49 days between two looks: the next one makes up for one
   // that could not be made.
@@ -128,8 +129,8 @@ class Watch {
   // those, and has not got through all the same.
   bool wasLate() const { return asked_ || restarts_ > 0; }
 
-  // Why there is no session, as the Notecard's own status has it when it is asked (hub.sync.status):
-  // the codes in it are kept for as long as this silence lasts.
+  // Why there is no session, as the Notecard's own answers have it when it is asked (hub.status,
+  // hub.sync.status): the codes in them are kept for as long as this silence lasts.
   void heardWhy(const char *status) { statusCodes(status, why_, sizeof(why_)); }
   const char *why() const { return why_; }
 

@@ -1,10 +1,10 @@
 # notecard_link: whether the client's Notecard gets through to Notehub, and a weak signal
 
-A note that the Notecard has taken is a note in its queue, no more. Until now the client took each
-such note for one that was sent, so its check for a stuck modem (a restart of the Notecard after four
-hours without one) could not see a Notecard that takes notes and gets none of them out. The daily
-report's cellular signal was missing as well: it was read only after the Notecard had failed to
-answer, and its bars from a place in the answer where they do not stand.
+A note that the Notecard has taken is a note in its queue, no more. Before this check the client took
+each such note for one that was sent, so its look for a stuck modem (a restart of the Notecard after
+26 hours without one, 4 up to v2.3.1) could not see a Notecard that takes notes and gets none of them
+out. The daily report's cellular signal was missing as well: it was read only after the Notecard had
+failed to answer, and its bars from a place in the answer where they do not stand.
 
 This suite tests the code that now does both:
 
@@ -23,9 +23,10 @@ This suite tests the code that now does both:
   each once and whole.
 - **The client** (`checkNotecardLink()`, `askNotecard()`): a look every hour, which costs no radio
   time, and none while the Notecard does not answer, an update is staged or the battery is critical.
-  What is asked of the Notecard and in which order, what the serial log says, what happens when the
-  Notecard does not answer or answers with an error, and the watchdog's kicks before and after each
-  request.
+  What is asked of the Notecard and in which order, what the serial log says, and the watchdog's kicks
+  before and after each request. A connection that failed, which `hub.status` gives as an error, is a
+  silence like any other, and so is a `hub.status` without an answer; without the count nothing is
+  known unless a session is open. No answer at all is an error `{io}` of the Notecard library's own.
 - **The signal** (`readWeakSignal()`): only one bar, the fewest a signal gets, is weak. No bars are no
   reading.
 

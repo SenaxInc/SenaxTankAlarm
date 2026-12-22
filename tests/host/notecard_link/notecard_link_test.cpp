@@ -737,11 +737,11 @@ static void testStepNotTaken() {
   CHECK_TEXT(gNotecardLink.why(), "{no-coverage}");
   minutes(14 * 60);
   Serial.printed.clear();
-  gAnswers["card.restart"].texts["err"] = "cannot do that {io}";
+  gAnswers["card.restart"].texts["err"] = "cannot do that {dfu-in-progress}";
   minutes(60);
   CHECK_TEXT(Serial.printed,
              "Notehub not reached for 24 h: restarting the Notecard\n"
-             "WARNING: the Notecard did not take it: cannot do that {io}\n");
+             "WARNING: the Notecard did not take it: cannot do that {dfu-in-progress}\n");
   CHECK(!gNotecardAvailable);
   CHECK_EQ(gOpenAnswers, 0);
 }
@@ -870,26 +870,35 @@ static void testLongTimeWithoutLooks() {
   CHECK_EQ(gNotecardLink.gapMinutes(), 100 * 60 + 1);
 }
 
-// A question without an answer, or no memory for one: the failure counts, for the health check, no
-// step is taken, and the look an hour later makes up for the time.
+// What the Notecard library answers itself when the Notecard does not.
+static J noAnswer() {
+  J rsp;
+  rsp.texts["err"] = "failed to reset Notecard interface {io}";
+  rsp.texts["src"] = "note-c";
+  return rsp;
+}
+
+// No answer to the question for the count, or no memory for one: the failure counts, for the health
+// check, no step is taken, and the look an hour later makes up for the time.
 static void testNoAnswer() {
   for (int which = 0; which < 3; ++which) {
-    reset(which == 0 ? "no usage" : which == 1 ? "no hub status" : "no memory");
-    if (which == 2) {
-      gNoMemory = true;
+    reset(which == 0 ? "no usage" : which == 1 ? "no usage, in the library's words" : "no memory");
+    const J answer = gAnswers["card.usage.get"];
+    if (which == 0) {
+      gSilent["card.usage.get"] = true;
+    } else if (which == 1) {
+      gAnswers["card.usage.get"] = noAnswer();
     } else {
-      gSilent[which == 0 ? "card.usage.get" : "hub.status"] = true;
+      gNoMemory = true;
     }
     minutes(4 * 60);
     CHECK_EQ(gNotecardFailureCount, 4);
     CHECK(gSerialLogs.empty());
-    CHECK_TEXT(requests(), which == 0   ? "card.usage.get, card.usage.get, card.usage.get, card.usage.get"
-                           : which == 1 ? "card.usage.get, hub.status, card.usage.get, hub.status, "
-                                          "card.usage.get, hub.status, card.usage.get, hub.status"
-                                        : "");
+    CHECK_TEXT(requests(), which == 2 ? "" : "card.usage.get, card.usage.get, card.usage.get, card.usage.get");
     CHECK_EQ(gOpenAnswers, 0);
     gSilent.clear();
     gNoMemory = false;
+    gAnswers["card.usage.get"] = answer;
     minutes(60);
     CHECK_EQ(gNotecardFailureCount, 4);
     CHECK_EQ(gNotecardLink.silentMinutes(), 5 * 60);
@@ -897,33 +906,145 @@ static void testNoAnswer() {
   }
 }
 
-// An answer that is an error says nothing of a session, nor that there was none: a Notecard that
+// An error in place of the count says nothing of a session, nor that there was none: a Notecard that
 // gives one every time is not taken for one out of contact. The first look without an error makes up
-// for the time, and holds its count against the last one that was given.
-static void testErrorAnswers() {
-  for (int which = 0; which < 2; ++which) {
-    reset(which == 0 ? "no usage but an error" : "no hub status but an error");
-    const char *const request = which == 0 ? "card.usage.get" : "hub.status";
-    minutes(60);
-    session();
-    minutes(60);
-    const J answer = gAnswers[request];
-    gAnswers[request] = J();
-    gAnswers[request].texts["err"] = "cannot do that {io}";
+// for the time, and holds its count against the last one that was given. An open session is one all
+// the same.
+static void testErrorInPlaceOfTheCount() {
+  reset("an error in place of the count");
+  minutes(60);
+  session();
+  minutes(60);
+  const J answer = gAnswers["card.usage.get"];
+  gAnswers["card.usage.get"] = J();
+  gAnswers["card.usage.get"].texts["err"] = "cannot do that {not-supported}";
+  for (int failed = 0; failed < 2; ++failed) {
+    if (failed != 0) gAnswers["hub.status"].texts["err"] = "unable to connect to notehub {notehub-open-failure}";
     gRequests.clear();
-    minutes(10 * 60);
-    CHECK_EQ(gRequests.size(), 2 * 10);  // the looks, and nothing asked of the Notecard
+    minutes(5 * 60);
+    CHECK_EQ(gRequests.size(), 2 * 5);  // the looks, and nothing asked of the Notecard
     CHECK(gSerialLogs.empty());
     CHECK_EQ(gNotecardFailureCount, 0);
     CHECK_EQ(gNotecardLink.silentMinutes(), 0);
     CHECK_EQ(gOpenAnswers, 0);
-    gAnswers[request] = answer;
+  }
+  gAnswers["hub.status"] = J();
+  const J error = gAnswers["card.usage.get"];
+  gAnswers["card.usage.get"] = answer;
+  minutes(60);
+  CHECK_EQ(gNotecardLink.silentMinutes(), 11 * 60);
+  session();
+  minutes(60);
+  CHECK_EQ(gNotecardLink.silentMinutes(), 0);
+
+  gCase = "an error in place of the count, and an open session";
+  gSerialLogs.clear();
+  minutes(2 * 60);
+  CHECK_EQ(gNotecardLink.silentMinutes(), 2 * 60);
+  gAnswers["card.usage.get"] = error;
+  gAnswers["hub.status"].flags["connected"] = true;
+  minutes(60);
+  CHECK_EQ(gNotecardLink.silentMinutes(), 0);
+  minutes(5 * 60);
+  gAnswers["hub.status"].flags["connected"] = false;
+  gAnswers["card.usage.get"] = answer;  // the count of before
+  minutes(60);
+  CHECK_EQ(gNotecardLink.silentMinutes(), 60);
+  CHECK(gSerialLogs.empty());
+}
+
+// A connection that failed is an error in the answer of hub.status, which says nothing of "connected"
+// then, for as long as none works. The count goes on standing still, and the steps are taken as in
+// any silence: an error is not a reason to look away. The same where hub.status is not answered at
+// all, although the count is.
+static void testFailedConnection() {
+  for (int which = 0; which < 4; ++which) {
+    reset(which == 0   ? "a connection that failed"
+          : which == 1 ? "hub.status: no answer, in the library's words"
+          : which == 2 ? "hub.status: no answer"
+                       : "hub.status: another error");
     minutes(60);
-    CHECK_EQ(gNotecardLink.silentMinutes(), 11 * 60);
     session();
     minutes(60);
-    CHECK_EQ(gNotecardLink.silentMinutes(), 0);
+    if (which == 2) {
+      gSilent["hub.status"] = true;
+    } else {
+      gAnswers["hub.status"] = which == 1 ? noAnswer() : J();
+      if (which == 0) gAnswers["hub.status"].texts["err"] = "unable to connect to notehub {notehub-open-failure}";
+      if (which == 3) gAnswers["hub.status"].texts["err"] = "cannot tell";
+    }
+    minutes(2 * 60);
+    CHECK_EQ(gNotecardLink.silentMinutes(), 2 * 60);
+    gRequests.clear();
+    minutes(60);
+    checkKicks();
+    CHECK_TEXT(requests(), std::string(LOOK) + ", hub.sync.status, hub.sync allow");
+    const std::string why = which == 0 ? "{notehub-open-failure}" : "";
+    CHECK_TEXT(gSerialLogs.empty() ? "" : gSerialLogs.back(), "Notehub not reached for 3 h: asking for a sync " + why);
+    CHECK_TEXT(gNotecardLink.why(), why);
+    CHECK_EQ(gNotecardFailureCount, which == 1 || which == 2 ? 3 : 0);
+    minutes(20 * 60);
+    CHECK_EQ(gSerialLogs.size(), 4);  // after 3, 9, 15 and 21 hours
+    gRequests.clear();
+    minutes(60);
+    CHECK_TEXT(requests(), std::string(LOOK) + ", card.restart");
+    CHECK_TEXT(gSerialLogs.back(), "Notehub not reached for 24 h: restarting the Notecard");
+    gNotecardAvailable = true;  // the health check found it again
+    // A session, whatever hub.status says beside the count that went up
+    session();
+    minutes(60);
+    CHECK_TEXT(gSerialLogs.back(), "Notehub reached again after 24 h or more");
+    CHECK_EQ(gNotecardLink.gapMinutes(), 24 * 60);
+    CHECK_EQ(gNotecardLink.gapRestarts(), 1);
+    CHECK_TEXT(gNotecardLink.gapWhy(), why);
+    CHECK_EQ(gOpenAnswers, 0);
   }
+}
+
+// The reason has the codes of all that the Notecard says of it, each once: the error of hub.status,
+// that of the last sync, and how things stand. The library's word that no answer came is none.
+static void testReasonsFromErrors() {
+  const char *const failed = "unable to connect to notehub {notehub-open-failure}";
+  const char *const sync = "sync error {sync-error}";
+  const char *const status = "modem: can't connect (111 min remaining) {network}{sync-error}";
+  for (int says = 0; says < 8; ++says) {
+    reset("the reason's codes");
+    std::string why;
+    if ((says & 1) != 0) {
+      gAnswers["hub.status"].texts["err"] = failed;
+      why += "{notehub-open-failure}";
+    }
+    if ((says & 2) != 0) {
+      gAnswers["hub.sync.status"].texts["err"] = sync;
+      why += "{sync-error}";
+    }
+    if ((says & 4) != 0) {
+      gAnswers["hub.sync.status"].texts["status"] = status;
+      why += (says & 2) != 0 ? "{network}" : "{network}{sync-error}";
+    }
+    minutes(3 * 60);
+    CHECK_TEXT(gNotecardLink.why(), why);
+    CHECK_EQ(gSerialLogs.size(), 1);
+    CHECK_TEXT(gSerialLogs.back(), "Notehub not reached for 3 h: asking for a sync " + why);
+    // None the next time: the last one stays.
+    gAnswers["hub.status"] = J();
+    gAnswers["hub.sync.status"] = (says & 1) != 0 ? noAnswer() : J();
+    minutes(6 * 60);
+    CHECK_EQ(gSerialLogs.size(), 2);
+    CHECK_TEXT(gNotecardLink.why(), why);
+    CHECK_EQ(gOpenAnswers, 0);
+  }
+  // Texts longer than there is room for: no code is cut.
+  reset("a long reason");
+  gAnswers["hub.status"].texts["err"] = std::string(200, 'x') + " {notehub-open-failure}";
+  gAnswers["hub.sync.status"].texts["status"] = "{network}{extended-network-failure}{no-coverage}";
+  minutes(3 * 60);
+  CHECK_TEXT(gNotecardLink.why(), "{notehub-open-failure}{network}");
+  reset("a reason that is too long by itself");
+  gAnswers["hub.status"].texts["err"] = std::string(400, 'x') + " {notehub-open-failure}";
+  gAnswers["hub.sync.status"].texts["status"] = "{network}";
+  minutes(3 * 60);
+  CHECK_TEXT(gNotecardLink.why(), "");
 }
 
 // The looks go on over the wrap of the clock.
@@ -1020,7 +1141,9 @@ int main() {
   testNoLook();
   testLongTimeWithoutLooks();
   testNoAnswer();
-  testErrorAnswers();
+  testErrorInPlaceOfTheCount();
+  testFailedConnection();
+  testReasonsFromErrors();
   testSketchClockWraps();
   testWeakSignal();
   std::printf("notecard_link: %d checks, %d failed\n", gChecks, gFailures);
