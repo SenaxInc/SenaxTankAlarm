@@ -38,7 +38,7 @@
   
   <!-- Title -->
   <text x="500" y="32" text-anchor="middle" font-size="20" font-weight="bold" fill="#222">4-20mA Pressure Sensor — Dwyer 626 CB Wiring Detail</text>
-  <text x="500" y="52" text-anchor="middle" font-size="12" fill="#666">Based on Dwyer 626/628 CB Option instruction manual — accurate terminal mapping</text>
+  <text x="500" y="52" text-anchor="middle" font-size="12" fill="#666">For the setting Sensor Loop Power: Disabled (Externally powered, always on)</text>
 
   <!-- ================================================= -->
   <!-- SECTION 1: Detailed Wiring Diagram                -->
@@ -128,19 +128,19 @@
     <rect x="10" y="8" width="220" height="22" rx="3" fill="#00979D" opacity="0.9"/>
     <text x="120" y="24" text-anchor="middle" font-size="10" font-weight="bold" fill="white">OPTA EXT A0602 (RECEIVER)</text>
     <text x="120" y="45" text-anchor="middle" font-size="9" fill="#aaa">Analog Expansion Module</text>
-    <text x="120" y="60" text-anchor="middle" font-size="8" fill="#888">I2C Address: 0x64</text>
+    <text x="120" y="60" text-anchor="middle" font-size="8" fill="#888">Configuration page: A0602 Ch1</text>
     
     <!-- Channel 0 -->
     <rect x="15" y="72" width="210" height="55" rx="4" fill="#3a3a3a" stroke="#555" stroke-width="1"/>
-    <text x="120" y="90" text-anchor="middle" font-size="9" font-weight="bold" fill="#f39c12">CHANNEL 0 — Current Loop Input</text>
+    <text x="120" y="90" text-anchor="middle" font-size="9" font-weight="bold" fill="#f39c12">CHANNEL Ch1 — Current Loop Input</text>
     
     <rect x="25" y="98" width="75" height="22" rx="4" fill="#d4a017" stroke="#b8860b" stroke-width="1"/>
-    <text x="62" y="113" text-anchor="middle" font-size="9" font-weight="bold" fill="#333">CH0 (+)</text>
+    <text x="62" y="113" text-anchor="middle" font-size="9" font-weight="bold" fill="#333">I1 (+)</text>
     
     <rect x="130" y="98" width="75" height="22" rx="4" fill="#2c3e50"/>
-    <text x="167" y="113" text-anchor="middle" font-size="9" font-weight="bold" fill="white">CH0 (−)</text>
+    <text x="167" y="113" text-anchor="middle" font-size="9" font-weight="bold" fill="white">I1 (−)</text>
 
-    <text x="120" y="148" text-anchor="middle" font-size="8" fill="#888">12-bit ADC  |  8 channels  |  readCurrentLoopMilliamps()</text>
+    <text x="120" y="148" text-anchor="middle" font-size="8" fill="#888">A0602 Ch1 = terminals I1 + and I1 −</text>
   </g>
 
   <!-- ================================================= -->
@@ -161,7 +161,7 @@
   <circle cx="510" cy="252" r="14" fill="#e67e22"/>
   <text x="510" y="256" text-anchor="middle" font-size="11" font-weight="bold" fill="white">2</text>
   <text x="510" y="238" text-anchor="middle" font-size="9" font-weight="bold" fill="#e67e22">SIGNAL wire (4-20mA)</text>
-  <text x="510" y="275" text-anchor="middle" font-size="8" fill="#e67e22">TERM #2 (COM) → A0602 CH0 (+)</text>
+  <text x="510" y="275" text-anchor="middle" font-size="8" fill="#e67e22">TERM #2 (COM) → A0602 I1 (+)</text>
 
   <!-- STEP 3: A0602 CH0 (−) → PSU V− — BLACK wire (return) -->
   <path d="M 885 222 L 910 222 Q 920 222 920 232 L 920 430 Q 920 440 910 440 L 200 440 Q 190 440 190 430 L 190 395 Q 190 385 180 385 L 152 382" 
@@ -169,7 +169,7 @@
   <circle cx="550" cy="440" r="14" fill="#2c3e50"/>
   <text x="550" y="444" text-anchor="middle" font-size="11" font-weight="bold" fill="white">3</text>
   <text x="550" y="425" text-anchor="middle" font-size="9" font-weight="bold" fill="#2c3e50">BLACK wire (Return)</text>
-  <text x="550" y="460" text-anchor="middle" font-size="8" fill="#2c3e50">A0602 CH0 (−) → PSU V−</text>
+  <text x="550" y="460" text-anchor="middle" font-size="8" fill="#2c3e50">A0602 I1 (−) → PSU V−</text>
 
   <!-- Optional: Shield wire -->
   <path d="M 500 240 L 500 196 Q 500 186 510 186 L 530 186" 
@@ -183,7 +183,7 @@
   <!-- ================================================= -->
   <rect x="240" y="328" width="380" height="50" rx="6" fill="#f5eef8" stroke="#8e44ad" stroke-width="1.5"/>
   <text x="430" y="348" text-anchor="middle" font-size="11" font-weight="bold" fill="#8e44ad">Current Loop Path (series circuit):</text>
-  <text x="430" y="366" text-anchor="middle" font-size="9" fill="#6c3483">PSU V+ → VIN (#1) → [sensor] → COM (#2) → A0602 CH+(in) → CH−(out) → PSU V−</text>
+  <text x="430" y="366" text-anchor="middle" font-size="9" fill="#6c3483">PSU V+ → VIN (#1) → [sensor] → COM (#2) → A0602 I1 + → I1 − → PSU V−</text>
 
   <!-- ================================================= -->
   <!-- SECTION 2: Terminal Reference                     -->
@@ -216,7 +216,7 @@
     <text x="110" y="80" text-anchor="middle" font-size="10" font-weight="bold" fill="#333">COM</text>
     <text x="215" y="75" text-anchor="middle" font-size="8" fill="#555">Current output</text>
     <text x="215" y="87" text-anchor="middle" font-size="8" fill="#555">(4-20mA signal)</text>
-    <text x="355" y="80" text-anchor="middle" font-size="9" fill="#e67e22" font-weight="bold">A0602 CH (+)</text>
+    <text x="355" y="80" text-anchor="middle" font-size="9" fill="#e67e22" font-weight="bold">A0602 I1 (+)</text>
 
     <!-- Row 3 — Vo -->
     <rect x="0" y="94" width="415" height="32" rx="0" fill="#f2f3f4"/>
@@ -291,7 +291,7 @@
     <rect x="300" y="160" width="100" height="50" rx="6" fill="#3a3a3a" stroke="#222" stroke-width="2"/>
     <rect x="305" y="163" width="90" height="16" rx="2" fill="#00979D" opacity="0.8"/>
     <text x="350" y="175" text-anchor="middle" font-size="7" font-weight="bold" fill="white">A0602</text>
-    <text x="350" y="196" text-anchor="middle" font-size="8" fill="#aaa">CH0</text>
+    <text x="350" y="196" text-anchor="middle" font-size="8" fill="#aaa">I1</text>
     <!-- + terminal dot -->
     <circle cx="330" cy="157" r="5" fill="#d4a017"/>
     <text x="323" y="152" font-size="7" fill="#d4a017">+</text>
@@ -323,5 +323,5 @@
   <!-- Footer                                            -->
   <!-- ================================================= -->
   <rect x="30" y="836" width="940" height="2" rx="1" fill="#ddd"/>
-  <text x="500" y="848" text-anchor="middle" font-size="8" fill="#888">TankAlarm 112025 | Dwyer 626 CB 4-20mA Wiring Detail | Ref: Dwyer 626/628 CB Option Manual | Rev 1.1 Feb 2026</text>
+  <text x="500" y="848" text-anchor="middle" font-size="8" fill="#888">TankAlarm 112025 | Dwyer 626 CB 4-20mA Wiring Detail | Ref: Dwyer 626/628 CB Option Manual | Rev 1.2 Dec 2026</text>
 </svg>

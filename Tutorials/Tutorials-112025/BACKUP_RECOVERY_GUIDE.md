@@ -1,947 +1,219 @@
-﻿# TankAlarm Backup and Recovery Guide
+# Backup and Recovery Guide
 
-**Protecting Your Configuration and Data with Comprehensive Backup Strategies**
+**What to save, how to get it back, and how to replace a broken device**
 
----
-
-## Introduction
-
-A comprehensive backup strategy ensures your TankAlarm deployment can recover quickly from hardware failures, accidental misconfigurations, or data loss. This guide covers backup procedures for client devices, servers, and fleet-wide deployments.
-
-### What You'll Learn
-
-- Understanding what needs to be backed up
-- Manual and automated backup procedures  
-- Disaster recovery workflows
-- Fleet-wide backup strategies
-- Data preservation for compliance
-- Testing recovery procedures
-
-### What Gets Backed Up
-
-**Client Devices:**
-- Configuration (tank settings, thresholds, calibration)
-- Sensor calibration data
-- Relay assignments
-- Network settings (Product UID, fleet assignments)
-
-**Server Devices:**
-- All client configurations (stored centrally)
-- Historical telemetry data
-- Alarm logs and contact lists
-- Network configuration (IP, DNS)
-- Dashboard customizations
-
-**Cloud (Blues Notehub):**
-- Device registrations and fleet memberships
-- Event history
-- Route configurations
-
-### Recovery Scenarios
-
-This guide prepares you for:
-- 🔧 Hardware failure (replace Opta device)
-- ⚡ Power surge damage
-- 🔄 Accidental configuration overwrite
-- 💾 LittleFS corruption
-- 🌊 Complete site loss (disaster recovery)
-- 📊 Data forensics (compliance/audit)
+For firmware v2.3.1 (December 2026).
 
 ---
 
-## Understanding TankAlarm Data Storage
+## Contents
 
-### Client Device Storage
-
-**LittleFS Internal Flash:**
-```
-/config.json          - Active configuration
-/calibration.json     - Sensor calibration points
-/state.json           - Runtime state (peaks, counters)
-```
-
-**Characteristics:**
-- ✅ Survives power cycles
-- ✅ No SD card required
-- ❌ Lost if device reflashed/replaced
-- ❌ Not easily accessible without USB connection
-
-**Data Persistence:**
-- Configuration: Written on changes from server
-- Calibration: Written when points added
-- State: Updated periodically (varies by feature)
-
-### Server Device Storage
-
-**LittleFS Internal Flash:**
-```
-/server_config.json     - Server settings
-/clients/               - Client configurations (one file per device)
-  ├── dev_123456.json
-  ├── dev_789012.json
-  └── ...
-/history/               - Historical telemetry (tiered)
-  ├── recent.json       - Last 7 days detailed
-  ├── monthly_202601.json
-  └── ...
-/alarms/                - Alarm log
-/unloads/               - Unload event log
-```
-
-**Characteristics:**
-- ✅ Centralized storage for all clients
-- ✅ Accessible via web interface
-- ❌ Limited capacity (~1.5MB usable)
-- ❌ Lost if device replaced
-
-**Optional External Storage:**
-- FTP server for historical data archival
-- Automatic offload when 80% full
-- Long-term data retention
-
-### Cloud Storage (Blues Notehub)
-
-**Persisted Data:**
-- Device registrations (Notecard serial numbers)
-- Fleet memberships
-- Event history (retention policy dependent)
-
-**Characteristics:**
-- ✅ Accessible from anywhere
-- ✅ Survives local hardware failures
-- ✅ Automatic redundancy
-- ❌ Event history limited by plan (90 days typical)
-- ❌ Cannot store configuration directly
+1. [Where the data is](#1-where-the-data-is)
+2. [Set up the FTP backup](#2-set-up-the-ftp-backup)
+3. [What the backup holds](#3-what-the-backup-holds)
+4. [What to write down besides](#4-what-to-write-down-besides)
+5. [Restore on the same Server](#5-restore-on-the-same-server)
+6. [Replace the Server](#6-replace-the-server)
+7. [Replace a Client](#7-replace-a-client)
+8. [Test the backup](#8-test-the-backup)
+9. [Troubleshooting](#9-troubleshooting)
 
 ---
 
-## Backup Strategies
+## 1. Where the Data Is
 
-### Strategy 1: Manual Configuration Export
+| Place | What it holds | If the device is lost |
+|-------|---------------|-----------------------|
+| **Client** (its flash) | Its own configuration, alarms that could not be sent yet | The Server has a copy of the configuration |
+| **Server** (its flash) | Settings, PIN, contacts, every Client's configuration, calibrations, history | Gone, unless there is an FTP backup |
+| **Notehub** | Devices, fleets, routes, and the notes of the past weeks (how many depends on the plan) | Not affected |
+| **FTP server** | The backup, monthly history files, the records of removed Clients | Back it up like any other computer |
 
-**Best For:**
-- Small deployments (1-10 devices)
-- Infrequent changes
-- Compliance documentation
-
-**Procedure:**
-
-**Step 1: Export Server Configuration**
-
-1. Access server dashboard: `http://<server-ip>/`
-2. Navigate to **"System"** → **"Export Configuration"**
-3. Click **"Download All Configs"** button
-4. Save file: `tankalarm_backup_2026-01-07.zip`
-
-**Contents:**
-```
-tankalarm_backup_2026-01-07.zip
-├── server_config.json
-├── clients/
-│   ├── dev_864475044012345.json
-│   ├── dev_864475044056789.json
-│   └── ...
-├── contacts.json
-├── alarms_log.json
-└── metadata.json (backup date, firmware version)
-```
-
-**Step 2: Document Network Settings**
-
-Create `network_config.txt`:
-```
-Server Network Configuration
-============================
-IP Address: 192.168.1.150
-Subnet: 255.255.255.0
-Gateway: 192.168.1.1
-DNS: 192.168.1.1
-DHCP: false (static IP)
-
-Blues Notehub
-=============
-Product UID: com.company.tankalarm:production
-Server Fleet: tankalarm-server
-Client Fleet: tankalarm-clients
-
-Contact Information
-==================
-Primary SMS: +15555555555
-Secondary SMS: +15555555555
-Daily Email: alerts@company.com
-```
-
-**Step 3: Export Calibration Data**
-
-For each client with custom calibration:
-1. Access calibration page
-2. Click **"Export Calibration"** for each tank
-3. Save as: `calibration_sitename_tankid_date.csv`
-
-**Example CSV:**
-```csv
-Site,Tank,Sensor_mA,Height_in,Date
-North Farm,Diesel,4.2,2.0,2026-01-07
-North Farm,Diesel,12.3,48.5,2026-01-07
-North Farm,Diesel,19.6,93.0,2026-01-07
-```
-
-**Step 4: Store Backups Securely**
-
-- **Local**: USB drive in fireproof safe
-- **Cloud**: Google Drive, Dropbox, OneDrive
-- **Version Control**: GitHub private repository (for JSON files)
-- **Off-Site**: Another physical location
-
-**Frequency:**
-- After any configuration change
-- Weekly for active deployments
-- Monthly for stable systems
-
-### Strategy 2: Automated Server Backup
-
-**Best For:**
-- Medium deployments (10-50 devices)
-- Frequent configuration changes
-- Continuous operations
-
-**Automated Backup via FTP (Future Enhancement)**
-
-**Server Configuration:**
-```json
-{
-  "backup": {
-    "enabled": true,
-    "ftpServer": "backup.company.com",
-    "ftpUser": "tankalarm",
-    "ftpPassword": "encrypted_password",
-    "ftpPath": "/backups/tankalarm/",
-    "schedule": "daily",
-    "retention": 30
-  }
-}
-```
-
-**Backup Schedule:**
-- Daily at 3:00 AM (low activity time)
-- Uploads all configurations
-- Rotates old backups (keeps last 30 days)
-
-**Current Workaround (Manual FTP):**
-
-1. **Export configuration bundle** as above
-2. **Connect to FTP server** with client (FileZilla, etc.)
-3. **Upload** backup ZIP file
-4. **Name with date**: `backup_2026-01-07.zip`
-5. **Automate** with scheduled task:
-
-```powershell
-# Windows PowerShell scheduled task
-$date = Get-Date -Format "yyyy-MM-dd"
-$source = "http://192.168.1.150/api/export"
-$dest = "\\backupserver\tankalarm\backup_$date.zip"
-
-Invoke-WebRequest -Uri $source -OutFile $dest
-```
-
-### Strategy 3: Git Version Control
-
-**Best For:**
-- Development/testing environments
-- Multiple administrators
-- Change tracking requirements
-- Advanced users
-
-**Setup Git Repository:**
-
-```bash
-# Initialize repository
-mkdir tankalarm-config
-cd tankalarm-config
-git init
-
-# Create directory structure
-mkdir -p clients server calibration
-
-# Download current configs
-curl http://192.168.1.150/api/export -o backup.zip
-unzip backup.zip
-
-# Initial commit
-git add .
-git commit -m "Initial configuration backup"
-
-# Push to remote (GitHub/GitLab)
-git remote add origin https://github.com/company/tankalarm-config.git
-git push -u origin master
-```
-
-**Daily Backup Script:**
-
-```bash
-#!/bin/bash
-# daily_backup.sh
-
-DATE=$(date +%Y-%m-%d)
-SERVER_IP="192.168.1.150"
-
-# Export current config
-curl -s http://$SERVER_IP/api/export -o /tmp/tankalarm_export.zip
-
-# Extract
-cd /path/to/tankalarm-config
-unzip -o /tmp/tankalarm_export.zip
-
-# Commit changes
-git add .
-git diff --quiet || git commit -m "Auto backup $DATE"
-git push origin master
-
-echo "Backup complete: $DATE"
-```
-
-**Benefits:**
-- Full change history
-- Diff between versions
-- Rollback to any previous state
-- Collaboration-friendly
-
-### Strategy 4: Fleet-Wide Coordinated Backup
-
-**Best For:**
-- Large deployments (50+ devices)
-- Multiple servers
-- Enterprise environments
-
-**Architecture:**
-
-```
-Regional Servers:
-├── Server A (Site 1-20)
-├── Server B (Site 21-40)  
-├── Server C (Site 41-60)
-└── ...
-
-Central Backup Server:
-└── Receives nightly backups from all servers
-    ├── server_a_backup/
-    ├── server_b_backup/
-    └── server_c_backup/
-```
-
-**Coordination:**
-
-1. **Each Server** exports config at 2:00 AM local time
-2. **Central Script** collects from all servers
-3. **Validation** checks integrity
-4. **Archival** to long-term storage
-5. **Alerting** if any backup fails
-
-**Monitoring:**
-
-```python
-# Check all servers backed up
-servers = [
-  "192.168.1.150",  # Server A
-  "192.168.2.150",  # Server B  
-  "192.168.3.150",  # Server C
-]
-
-for server in servers:
-  try:
-    response = requests.get(f"http://{server}/api/backup/status")
-    data = response.json()
-    
-    if data['lastBackup'] < yesterday():
-      alert(f"Server {server} backup overdue!")
-  except:
-    alert(f"Server {server} unreachable!")
-```
+A new firmware leaves the flash data as it is, on the Server and on the Client, whether it comes over USB or over the air. Backups are for broken hardware, for a wrong change, and for a damaged flash.
 
 ---
 
-## Disaster Recovery Procedures
+## 2. Set Up the FTP Backup
 
-### Scenario 1: Replace Failed Client Device
+You need an FTP or FTPS server that the Server can reach on the local network, for example on a NAS, and a user with the right to write, rename and delete in one folder.
 
-**Problem:** Client Opta hardware failure, need replacement
+Under **Server Settings → FTP Backup & Restore**:
 
-**Required:**
-- ✅ Backup of client configuration
-- ✅ Replacement Opta + Notecard
-- ✅ Replacement Analog Expansion
-- ✅ Blues Notehub access
+1. Enter **Host**, **Port** (21), **User**, **Password** and **Path**. Tick **Enable FTP**, and for an encrypted connection **Enable FTPS (Explicit TLS)**.
+2. Press **Save FTP Settings**. For FTPS press **Discover** then, compare the fingerprint with the one of your FTP server, and save again.
+3. Press **Test Connection**. It sends a small file, reads it back and lists each step.
+4. Press **Backup Now**.
 
-**Recovery Steps:**
+> ⚠️ **Prefer FTPS.** The backup holds the admin PIN in readable form, the phone numbers and email addresses of all contacts, and the FTP password only lightly disguised. With plain FTP all of it crosses the network unencrypted. Give the folder to nobody who may not know the PIN.
 
-**1. Provision New Notecard**
+### When a backup runs
 
-- Log into Blues Notehub
-- Go to **Devices** → **Claim Device**
-- Enter new Notecard serial number
-- Assign to product
-- Assign to `tankalarm-clients` fleet
+| Trigger | |
+|---------|---|
+| **Backup Now** | At once |
+| **Auto-backup on save** | Shortly after each save of **Server Settings** and each change of the PIN |
 
-**2. Upload Firmware**
+There is no daily backup, and a changed contact, Client configuration or calibration does **not** start one. **Press Backup Now after you have changed any of these.**
 
-- Connect new Opta via USB-C
-- Open Arduino IDE
-- Upload latest client firmware
-- Verify compilation successful
+While a backup runs the web pages do not answer: some seconds with FTP, about 10 minutes with FTPS. Alarms that arrive in that time are handled right afterwards.
 
-**3. Restore Configuration**
-
-**Option A: Via Server Dashboard (Recommended)**
-
-1. Power on replacement client
-2. Wait for first telemetry (30 min default)
-3. Client appears in server dropdown
-4. Select client → **"Configure"**
-5. Load saved configuration JSON
-6. Send to device
-7. Verify settings applied
-
-**Option B: Via Serial Monitor**
-
-```cpp
-// Connect to client via USB
-// Open serial monitor (115200 baud)
-
-// Paste configuration JSON:
-CONFIG:{
-  "site": "North Farm",
-  "deviceLabel": "Tank-01",
-  ...
-}
-```
-
-**4. Restore Calibration**
-
-1. Access calibration page for this client
-2. Upload saved calibration CSV
-3. Or manually enter calibration points
-4. Verify accuracy with known level
-
-**5. Verify Operation**
-
-- [ ] Client sends telemetry
-- [ ] Levels read correctly (compare to physical measurement)
-- [ ] Alarms trigger at correct thresholds
-- [ ] Relay commands work (if configured)
-- [ ] Daily reports include this client
-
-**Downtime:** 1-2 hours (mostly waiting for first telemetry)
-
-### Scenario 2: Replace Failed Server Device
-
-**Problem:** Server Opta failure, clients still operational
-
-**Impact:** No dashboard access, no central configuration, clients continue monitoring independently
-
-**Required:**
-- ✅ Complete server backup (all client configs)
-- ✅ Network settings documentation
-- ✅ Replacement server hardware
-- ✅ Blues Notehub access
-
-**Recovery Steps:**
-
-**1. Provision New Server**
-
-- Claim new Notecard in Notehub
-- Assign to `tankalarm-server` fleet
-- Upload server firmware
-- Configure network (static IP or DHCP)
-
-**2. Restore Network Configuration**
-
-```cpp
-// ServerConfig.h (optional — create in server sketch folder)
-
-#define DEFAULT_SERVER_PRODUCT_UID "com.company.tankalarm:production"
-
-// Static IP (if used)
-#define USE_STATIC_IP true
-IPAddress static_ip(192, 168, 1, 150);
-IPAddress gateway(192, 168, 1, 1);
-IPAddress subnet(255, 255, 255, 0);
-```
-
-**3. Upload Server Firmware**
-
-- Compile with correct settings
-- Upload to new Opta
-- Verify Ethernet connection
-- Access dashboard at configured IP
-
-**4. Restore Server Configuration**
-
-Via API or dashboard import:
-
-```bash
-# Upload server config
-curl -X POST http://192.168.1.150/api/import \
-  -H "Content-Type: application/json" \
-  -d @server_config.json
-```
-
-**5. Restore All Client Configurations**
-
-```bash
-# Batch import all client configs
-for config in clients/*.json; do
-  curl -X POST http://192.168.1.150/api/clients/import \
-    -H "Content-Type: application/json" \
-    -d @$config
-done
-```
-
-**6. Verify Full Operation**
-
-- [ ] Dashboard loads correctly
-- [ ] All clients visible in dropdown
-- [ ] Historical data displayed (if preserved)
-- [ ] Can configure clients remotely
-- [ ] Alarms and notifications working
-- [ ] Daily reports sending
-
-**Downtime:** 2-4 hours
-
-**Note:** Historical data only restored if backed up to external FTP. Otherwise starts fresh.
-
-### Scenario 3: Complete Site Loss
-
-**Problem:** Fire, flood, theft - all equipment gone
-
-**Required:**
-- ✅ Off-site configuration backups
-- ✅ Insurance/budget for new equipment
-- ✅ Site access for reinstallation
-- ✅ Blues Notehub account intact
-
-**Recovery Steps:**
-
-**Phase 1: Assessment (Day 1)**
-
-1. Verify extent of loss
-2. Review backup currency (how old?)
-3. Order replacement hardware
-4. Plan installation logistics
-
-**Phase 2: Procurement (Days 2-7)**
-
-1. Order Opta devices (clients + server)
-2. Order Blues Notecards
-3. Order Analog Expansions
-4. Order sensors (if destroyed)
-5. Expedite shipping if critical
-
-**Phase 3: Notehub Cleanup (Day 3-4)**
-
-1. Remove old devices from Notehub (if not salvageable)
-2. Create new fleet if needed
-3. Prepare for new device provisioning
-
-**Phase 4: Installation (Days 8-10)**
-
-1. Install server first (central coordination)
-2. Restore server configuration from backup
-3. Test server dashboard access
-4. Install clients one at a time
-5. Restore each client configuration
-6. Test telemetry from each client
-
-**Phase 5: Validation (Days 11-14)**
-
-1. Verify all devices communicating
-2. Recalibrate all sensors (physical measurements required)
-3. Test alarms and notifications
-4. Monitor for issues
-5. Document any changes from backup
-
-**Total Recovery Time:** 2-3 weeks
-
-**Cost Optimization:**
-- Keep spare Opta/Notecard on hand (reduces downtime)
-- Insurance for equipment
-- Cloud backups ensure config not lost
+With v2.3.1, untick **Auto-backup on save** while you use **Test Connection**: the backup that the test's own save starts makes the test fail with "Failed to fetch".
 
 ---
 
-## Data Preservation for Compliance
+## 3. What the Backup Holds
 
-### Regulatory Requirements
-
-**Industries with retention requirements:**
-- Dairy (milk production records)
-- Fuel distribution (delivery logs)
-- Wastewater (discharge monitoring)
-- Chemical storage (inventory tracking)
-
-**Typical Requirements:**
-- 3-7 years retention
-- Tamper-evident storage
-- Audit trail of changes
-
-### Long-Term Data Archival
-
-**Export Historical Data:**
-
-```bash
-# Export all historical telemetry
-GET /api/history/export?start=2025-01-01&end=2025-12-31
-
-# Response: CSV file
-timestamp,site,device,tank,level,sensor,alarm
-2025-01-01T00:00:00Z,North Farm,dev:123,A,48.5,12.3,false
-2025-01-01T00:30:00Z,North Farm,dev:123,A,48.7,12.4,false
-...
-```
-
-**Archive Format:**
+The files go to a folder of their own per Server, named after its device UID with `_` for `:`
 
 ```
-compliance_archive_2025.zip
-├── telemetry_2025_Q1.csv
-├── telemetry_2025_Q2.csv
-├── telemetry_2025_Q3.csv
-├── telemetry_2025_Q4.csv
-├── alarms_2025.csv
-├── unloads_2025.csv
-├── configurations/
-│   └── (all client configs as of year-end)
-└── audit_log.txt
+<Path>/dev_864475000000000/
+├── server_config.json         Settings, PIN, FTP login
+├── contacts_config.json       Contacts and who gets what
+├── email_format.json          Daily email: subject and company line
+├── client_config_cache.txt    All Client configurations in one file
+├── clients_manifest.txt       List of the Clients
+├── clients/                   The same configurations, one file each
+├── calibration_log.txt        Calibration readings
+├── calibration_data.txt       The lines worked out from them
+├── sensor_registry.json       Last state of every sensor
+├── client_metadata.json       What the Server knows about each Client
+├── panel_estimates.ndjson     Solar panel estimates
+└── history_settings.json      How long history is kept
 ```
 
-**Storage:**
+Each backup replaces the one before. For older states, let the FTP server (or the NAS) keep versions or snapshots of the folder.
 
-- **Write-once media**: CD-R, DVD-R (for legal compliance)
-- **Cloud archive**: AWS Glacier, Azure Archive
-- **Encrypted**: AES-256 encryption
-- **Off-site**: Geographic separation
+**Not in the backup:** the readings behind the charts, the daily summaries of the last four months, the day records of the solar panels, and the list of archived Clients. Finished months are stored apart, as one summary per sensor, under `<Path>/history/`, and the records of a removed Client under `<Path>/<UID>/archived_clients/`. See [History](../../TankAlarm-112025-Server-BluesOpta/HISTORICAL_DATA_ARCHITECTURE.md).
 
-### Audit Trail
-
-**Track Configuration Changes:**
-
-```json
-{
-  "auditLog": [
-    {
-      "timestamp": "2026-01-07T10:30:00Z",
-      "user": "admin",
-      "action": "config_change",
-      "device": "dev:864475044012345",
-      "changes": {
-        "highAlarm": {"old": 90.0, "new": 85.0},
-        "lowAlarm": {"old": 10.0, "new": 15.0}
-      }
-    },
-    {
-      "timestamp": "2026-01-07T14:15:00Z",
-      "user": "admin",
-      "action": "calibration_add",
-      "device": "dev:864475044012345",
-      "sensorIndex": "A",
-      "point": {"sensor": 12.3, "height": 48.5}
-    }
-  ]
-}
-```
-
-**Export for Compliance:**
-
-```bash
-# Generate audit report
-GET /api/audit?start=2025-01-01&end=2025-12-31
-
-# PDF report with:
-- All configuration changes
-- Who made changes and when
-- Before/after values
-- Calibration history
-```
+A file of more than 24 KB is left out, and only the serial log says so. That can happen to `client_config_cache.txt` with many Clients (each of them is then still in `clients/`), and to `calibration_log.txt` after several hundred readings.
 
 ---
 
-## Testing Recovery Procedures
+## 4. What to Write Down Besides
 
-### Annual Disaster Recovery Drill
+These cannot be restored from the backup. Keep them on paper or in a password manager:
 
-**Purpose:** Verify backups are complete and recovery works
+- [ ] The **Product UID** of the Notehub project, and the login of its owner
+- [ ] The **device UID** of the Server and of each Client, with the site and the box it is in
+- [ ] The **routes** in Notehub: names, URLs, filters ([Notehub Routes](NOTEHUB_ROUTES_SETUP.md)), and the Twilio and email accounts behind them
+- [ ] The admin **PIN**
+- [ ] Host, user, password and path of the **FTP server**
+- [ ] The Server's **network settings**, if its address is reserved in the router
+- [ ] The **wiring** of each Client: sensor, range, terminal, loop power, a photo of the open box
+- [ ] For each calibrated tank, the readings with their dates ([worksheet](SENSOR_CALIBRATION_GUIDE.md#9-worksheet))
 
-**Procedure:**
-
-**1. Preparation (Week Before)**
-
-- Notify team of drill date/time
-- Ensure recent backups exist
-- Prepare test hardware (if available)
-- Or plan to use spare/dev server
-
-**2. Simulated Failure (Drill Day)**
-
-- Power off production server (or use test server)
-- Pretend all data lost
-- Start recovery from backups
-
-**3. Recovery Execution (2-4 hours)**
-
-- Follow disaster recovery procedure
-- Time each step
-- Document any issues
-- Note missing information
-
-**4. Validation**
-
-- Verify all client configs restored
-- Check calibration data accuracy
-- Test dashboard functionality
-- Confirm alarms working
-
-**5. Post-Drill Review**
-
-- Identify gaps in backup
-- Update recovery documentation
-- Fix discovered issues
-- Schedule next drill
-
-**6. Return to Production**
-
-- If test server used: discard
-- If production: restart normally
-- Document drill results
-
-### Backup Verification Checklist
-
-**Monthly Quick Check:**
-
-- [ ] Latest backup file exists and is recent
-- [ ] Backup file size reasonable (not 0 bytes)
-- [ ] Can extract/open backup file
-- [ ] Spot-check one config file for validity
-
-**Quarterly Deep Check:**
-
-- [ ] Restore one client config to test device
-- [ ] Verify config applies correctly
-- [ ] Test calibration data restores
-- [ ] Check off-site backup accessible
-- [ ] Review backup retention/rotation
-
-**Annual Full Test:**
-
-- [ ] Complete disaster recovery drill
-- [ ] Restore entire server from backup
-- [ ] Validate all clients operational
-- [ ] Test compliance reporting
-- [ ] Update recovery documentation
+For each Client you can also save its configuration as a file: open its configuration page and press **Download JSON**.
 
 ---
 
-## Best Practices
+## 5. Restore on the Same Server
 
-### The 3-2-1 Rule
+Use this after a wrong change or a damaged flash.
 
-**Follow industry-standard backup practice:**
+1. Log in. If the settings are gone, the Server asks for a new PIN: enter the old one again.
+2. If necessary enter the FTP settings again (section 2) and press **Save FTP Settings**. **Untick Auto-backup on save first**, so that the empty state does not overwrite the backup.
+3. Press **Restore Now** and read the message. It names files that did not come.
+4. **Restart the Server right away** (take the power off for a moment). Firmware up to v2.3.1 reads the state of the sensors, the list of Clients and the history settings only at a start, and without a restart it writes its old ones over the restored files within minutes.
+5. Check **Server Settings**, **Contacts** and one Client's configuration. If the dashboard shows the pause sign, press **Unpause**.
 
-- **3** copies of data (production + 2 backups)
-- **2** different media types (server + external drive/cloud)
-- **1** off-site copy (cloud or different physical location)
-
-**Example Implementation:**
-
-1. **Production**: Server LittleFS (active data)
-2. **Backup 1**: Local USB drive (weekly manual export)
-3. **Backup 2**: Cloud storage (automated daily upload)
-4. **Off-site**: Backup 2 is already off-site
-
-### Backup Frequency Guidelines
-
-**Configuration Changes:**
-
-- Immediately after any change
-- Before bulk updates
-- Before firmware upgrades
-
-**Regular Schedule:**
-
-| Deployment Size | Backup Frequency | Method |
-|-----------------|------------------|--------|
-| 1-5 devices | Weekly | Manual export |
-| 6-20 devices | Daily | Automated FTP |
-| 21-50 devices | Daily | Automated + Git |
-| 50+ devices | Continuous | Enterprise backup solution |
-
-### Documentation
-
-**Keep Updated:**
-
-- Network diagram
-- Device inventory (serial numbers)
-- Backup procedures
-- Recovery contact list
-- Vendor contacts
-
-**Sample Inventory:**
-
-```
-Device Inventory - TankAlarm Deployment
-=======================================
-
-Server:
-  Location: Main Office Server Room
-  IP: 192.168.1.150
-  Opta Serial: ABX00049-XXXXX
-  Notecard Serial: XXXXXXXXXXXX
-  Purchase Date: 2025-06-15
-  Warranty: Until 2027-06-15
-
-Client 1:
-  Location: North Farm - Diesel Tank
-  Site Label: "North Farm Diesel"
-  Opta Serial: ABX00049-YYYYY
-  Notecard Serial: YYYYYYYYYYYY
-  Notecard IMEI: 864475044012345
-  Analog Expansion: AFX00007-ZZZZZ
-  Sensors: CH0 (4-20mA Fuel Level)
-  Installation Date: 2025-07-01
-
-[Continue for all devices...]
-```
+**Restore on boot** does this at every start. Leave it off in normal use: with it on, every power cut takes the settings back to the last backup.
 
 ---
 
-## Troubleshooting
+## 6. Replace the Server
 
-### Backup File Corrupted
+### A. The Notecard is good: move it to the new Opta
 
-**Symptoms:**
-- Cannot extract ZIP file
-- JSON files won't parse
-- Import fails with errors
+The Server keeps its device UID, so Notehub needs no change.
 
-**Solutions:**
+1. Load the Server firmware on the new Opta over USB: [Firmware Update Guide](FIRMWARE_UPDATE_GUIDE.md#part-2-update-the-server-or-the-viewer-over-usb).
+2. Move the Notecard carrier with its SIM and antennas, and connect power and network.
+3. Open the dashboard, set the PIN, enter the Product UID and the FTP settings, and restore as in section 5.
 
-1. **Try older backup** (if available)
-2. **Manual config reconstruction**:
-   - Review screenshots/documentation
-   - Check Blues Notehub for device UIDs
-   - Rebuild configs from memory + defaults
+### B. The Notecard is new as well
 
-3. **Verify backup process**:
-   - Test export function with fresh download
-   - Check file integrity immediately after backup
-   - Use checksums (MD5/SHA256)
+The Server gets a new device UID. Then there are two more steps:
 
-### Restore Fails - Version Mismatch
+1. In Notehub: put the new device into the fleet `tankalarm-server`, and enter its UID in the URL of the **ClientToServerRelay** route ([Step 3](NOTEHUB_ROUTES_SETUP.md#step-3-create-route-1--clienttoserverrelay)). Until then every Client sends to the old Server. Check the filters of the other routes for the old UID too.
+2. On the FTP server: the new Server looks for its backup in a folder with its **own** UID. Copy the content of `dev_<old UID>` into `dev_<new UID>` (press **Backup Now** once, and the folder is there), then **Restore Now**.
 
-**Symptoms:**
-- Backup from v0.9, current firmware v1.0
-- JSON structure changed
-- Import errors
+### Afterwards
 
-**Solutions:**
+- [ ] All Clients are listed. Press **Update** on one card and wait for the answer
+- [ ] **Send Test SMS** and **Send Test Email** arrive
+- [ ] The Server is not paused
+- [ ] The router has the address reservation for the new MAC address
+- [ ] The charts start empty. That is normal: the readings behind them are not in the backup
 
-1. **Check firmware version** in backup metadata
-2. **Upgrade/downgrade** firmware to match
-3. **Manual migration**:
-   - Extract configs from backup
-   - Manually create new configs in current format
-   - Copy values field-by-field
-
-### Missing Calibration Data
-
-**Symptoms:**
-- Client configs restored but calibration lost
-- Levels reading incorrectly
-
-**Solutions:**
-
-1. **Check if calibration backed up separately**
-2. **Recalibrate from scratch**:
-   - Use known tank levels
-   - Add calibration points manually
-   - See Sensor Calibration Guide
-
-3. **Prevent future loss**:
-   - Ensure calibration export in backup process
-   - Document calibration points in site logbook
+While the Server is away the Clients go on measuring and sending, but **nobody gets an alarm text or email**: those come from the Server. Notehub holds the notes for the Server's device UID. With the same Notecard they arrive when it is back, with a new one they do not.
 
 ---
 
-## Resources
+## 7. Replace a Client
 
-### Related Guides
+First load the Client firmware with your Product UID on the new Opta, as in the [Client Installation Guide, section 2](CLIENT_INSTALLATION_GUIDE.md#2-load-the-firmware). A Client without the Product UID never appears.
 
-- [Server Installation Guide](SERVER_INSTALLATION_GUIDE.md) - Initial setup
-- [Fleet Setup Guide](FLEET_SETUP_GUIDE.md) - Multi-device management  
-- [Sensor Calibration Guide](SENSOR_CALIBRATION_GUIDE.md) - Calibration procedures
-- [Dashboard Guide](DASHBOARD_GUIDE.md) - Export/import via web interface
+### A. Same Notecard, new Opta
 
-### External Tools
+The UID stays, and so do the Server's records and calibrations.
 
-- [FileZilla](https://filezilla-project.org/) - FTP client for backups
-- [Git](https://git-scm.com/) - Version control for configs
-- [7-Zip](https://www.7-zip.org/) - Archive management
+1. Move the Notecard, wire the sensors to the same terminals, and power up.
+2. On the dashboard open the Client's configuration (**Edit Config**), check that all the old settings are there, and press **Save Configuration to Device**.
+3. Wait for the line that the Client has confirmed it (10 minutes on grid power, up to 2 hours on solar).
 
-### Standards and Best Practices
+### B. New Notecard
 
-- [NIST SP 800-34](https://csrc.nist.gov/publications/detail/sp/800-34/rev-1/final) - Contingency Planning
-- [ISO 22301](https://www.iso.org/standard/75106.html) - Business Continuity
-- [Backup 3-2-1 Rule](https://www.backblaze.com/blog/the-3-2-1-backup-strategy/)
+The Server sees a new Client.
 
----
-
-## Appendix: Backup Checklist
-
-### Pre-Change Backup
-
-Before any major change:
-
-- [ ] Export current server configuration
-- [ ] Export all client configurations
-- [ ] Export calibration data
-- [ ] Document current state (screenshots)
-- [ ] Note firmware versions
-- [ ] Save to multiple locations
-
-### Post-Change Verification
-
-After change complete:
-
-- [ ] Test all affected clients
-- [ ] Verify alarms still functional
-- [ ] Check calibration still accurate
-- [ ] Create new backup with changes
-- [ ] Update documentation
-
-### Monthly Maintenance
-
-- [ ] Verify latest backup exists
-- [ ] Test backup file integrity
-- [ ] Check off-site backup current
-- [ ] Review backup retention
-- [ ] Update device inventory
-- [ ] Document any changes
-
-### Quarterly Review
-
-- [ ] Restore test from backup
-- [ ] Update recovery procedures
-- [ ] Review disaster recovery plan
-- [ ] Test backup automation
-- [ ] Audit backup security
-
-### Annual Drill
-
-- [ ] Schedule disaster recovery drill
-- [ ] Full server restore from backup
-- [ ] Document recovery time
-- [ ] Identify improvement areas
-- [ ] Update all documentation
+1. Open the configuration of the **old** Client and press **Download JSON**.
+2. Put the new device into the fleet `tankalarm-clients`, and wait until it appears on the Server.
+3. Open the configuration of the **new** Client and press **Import JSON**. **Check the Device UID field**: the file brings the old Client's UID along, and the field must hold the new one. Then press **Save Configuration to Device**.
+4. [Calibrate](SENSOR_CALIBRATION_GUIDE.md) its sensors again. The old readings belong to the old UID, and the page cannot take them over.
+5. In **Contacts**, tick the alarms of the new Client for the people who had only some alarms.
+6. Remove the old Client on its site page (**Client Console → Manage**). With FTP set up its records are archived first.
 
 ---
 
-*Backup and Recovery Guide v1.1 | Last Updated: February 20, 2026*  
-*Compatible with TankAlarm Firmware 1.1.2+*
+## 8. Test the Backup
+
+A backup that was never restored is a hope. Twice a year:
+
+- [ ] Press **Backup Now** and read the message: no failed file
+- [ ] Look at the folder: today's date on the files, none with 0 bytes
+- [ ] Open `server_config.json` and one file in `clients/` in an editor: they must end with `}`
+- [ ] Copy the folder to a second place outside the building
+- [ ] Compare the list in section 4 with reality
+
+### Rehearse a Restore on a Spare Opta
+
+> ⚠️ **Take the Notecard off the spare Opta first, with the power off.** A restored Server has your contacts and the configurations of your Clients. With a Notecard in your Notehub project it is a second Server: it sends daily reports, alarm reminders and "silent Client" texts to the same people, and it can send old configurations to the Clients. **Pause** does not stop all of that.
+
+1. Load the Server firmware on the spare, connect it to your network, open its dashboard, and set a PIN.
+2. Copy the content of the real Server's backup folder (`dev_<UID>`) into a folder named `server` beside it. That is where a Server without a Notecard looks.
+3. Enter the FTP settings with **Auto-backup on save** unticked. Press **Restore Now**, and restart.
+4. Compare **Server Settings**, **Contacts** and some Clients' configurations with the real Server.
+5. Delete the folder `server`. Leave the Notecard off until the spare has to replace the real Server (section 6).
+
+---
+
+## 9. Troubleshooting
+
+| Problem | What to check |
+|---------|---------------|
+| "N files uploaded, M failed" | The message names the files. On an FTP server under **Windows** the files in `clients/` fail with firmware up to v2.3.1, because their names contain a `:`. The same settings are in `client_config_cache.txt`, so a restore still works as long as that file is in the folder |
+| "No files restored" | The folder for this Server's UID is empty or missing (section 6B), or the **Path** differs from the one used for the backup |
+| "FTP disabled" | Tick **Enable FTP** and save |
+| Test Connection: "Failed to fetch" | **Auto-backup on save** is on (section 2) |
+| Backup takes about 10 minutes | Normal with FTPS: the Server waits 65 seconds between two files |
+| Files named `.part` or `.prev` | Left by an interrupted upload. The next backup deals with them |
+| Settings are back to old values after a power cut | **Restore on boot** is on |
+| PIN forgotten | It stands in `server_config.json` of the backup, as `configPin` |
+
+---
+
+## See Also
+
+- [Server Installation Guide](SERVER_INSTALLATION_GUIDE.md)
+- [Firmware Update Guide](FIRMWARE_UPDATE_GUIDE.md)
+- [Fleet Setup Guide](FLEET_SETUP_GUIDE.md)
+- [Server README: FTP Backup and Restore](../../TankAlarm-112025-Server-BluesOpta/README.md#ftp-backup-and-restore)

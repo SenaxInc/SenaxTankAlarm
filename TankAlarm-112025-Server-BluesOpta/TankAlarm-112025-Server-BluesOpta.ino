@@ -380,11 +380,16 @@ static_assert(FTP_REMOTE_PATH_MAX <= 186, "the FTPS library sends no longer path
 #ifndef FTP_BACKUP_RETRY_BACKOFF_2_MS
 #define FTP_BACKUP_RETRY_BACKOFF_2_MS 40000UL
 #endif
-// Inter-file pacing: see SPEED-OPT comment near the loop body. Promoted from
+// Inter-file pacing: see the SPEED-OPT comment in runFtpAutoBackupIfDue(). Promoted from
 // magic literal to a #define so it can be tuned without code-search regressions
 // once retry telemetry shows we can shorten it (target 45000 once stable).
 #ifndef FTP_BACKUP_INTER_FILE_DELAY_MS
 #define FTP_BACKUP_INTER_FILE_DELAY_MS 65000UL
+#endif
+// How long the automatic backup ("Auto-backup on save") waits after the last save that asked for
+// it (armFtpAutoBackup()), so that the request a page sends right after a save is answered first.
+#ifndef FTP_AUTO_BACKUP_DELAY_MS
+#define FTP_AUTO_BACKUP_DELAY_MS 10000UL
 #endif
 // Deterministic retry-path verification hook.
 // When enabled, the first successful transfer of the target file is
@@ -535,7 +540,6 @@ static_assert(FTP_REMOTE_PATH_MAX <= 186, "the FTPS library sends no longer path
 // Temperature sentinel value (indicates no weather data available)
 #define TEMPERATURE_UNAVAILABLE -999.0f
 
-static byte gMacAddress[6] = { 0 }; // Initialize to 0, will be read from hardware or set if needed
 static IPAddress gStaticIp(192, 168, 1, 200);
 static IPAddress gStaticGateway(192, 168, 1, 1);
 static IPAddress gStaticSubnet(255, 255, 255, 0);
@@ -1159,7 +1163,10 @@ static bool gConfigDirty = false;
 // (handleServerSettingsPost(), through saveConfigOverUnread()), which puts those settings in its
 // place and lifts this.
 static bool gConfigUnread = false;
+// An automatic backup that a save asked for, and when the last save that asked for it was made:
+// it runs FTP_AUTO_BACKUP_DELAY_MS after that (armFtpAutoBackup(), runFtpAutoBackupIfDue()).
 static bool gPendingFtpBackup = false;
+static unsigned long gPendingFtpBackupSinceMs = 0;
 static bool gPaused = false;  // When true, pause Notecard processing for maintenance
 
 // Rate limiting for authentication attempts
@@ -2312,6 +2319,9 @@ static void respondStatus(EthernetClient &client, int status, const String &mess
 // Forward declarations for FTP backup/restore functions (defined in FTP section)
 static bool performFtpBackup(char *errorOut = nullptr, size_t errorSize = 0);
 static bool performFtpRestore(char *errorOut = nullptr, size_t errorSize = 0);
+static void armFtpAutoBackup();
+static bool ftpAutoBackupDue();
+static void runFtpAutoBackupIfDue();
 
 // Forward declaration for purgePendingConfigNotes (defined in Notecard Config Dispatch section)
 static uint8_t purgePendingConfigNotes(const char *clientUid);
@@ -6022,7 +6032,7 @@ void loop() {
         flashSaveTried(gConfigSaveRetry, saveConfig(gConfig))) {
       gConfigDirty = false;
       if (gConfig.ftpEnabled && gConfig.ftpBackupOnChange) {
-        gPendingFtpBackup = true;
+        armFtpAutoBackup();
       }
     }
   }
@@ -6041,31 +6051,15 @@ void loop() {
       }
       if (sAutoBackupArmMs != 0 && now - sAutoBackupArmMs > 20000UL && !gBackupInProgress && !gPendingFtpBackup) {
         Serial.println(F("[ftp-auto-test] firing one-shot FTP backup"));
-        gPendingFtpBackup = true;
+        armFtpAutoBackup();
         sAutoBackupFired = true;
       }
     }
   }
 #endif
 
-  if (gPendingFtpBackup) {
-    char error[128];
-    gBackupInProgress = true;
-    gWebServer.end();  // Free LISTEN PCB so FTPS data sockets have headroom (Opta LWIP pool=4)
-    // SPEED-OPT (background backup): performFtpBackup is synchronous and
-    // currently blocks the main loop for ~N*65 seconds. Moving it to a
-    // ticker that runs one file per loop pass would let the device keep
-    // serving telemetry/web requests during a long backup. See
-    // CODE REVIEW/MULTI_FILE_BACKUP_FOLLOWUPS_04172026.md item 3.
-    bool ok = performFtpBackup(error, sizeof(error));
-    gWebServer.begin();
-    gBackupInProgress = false;
-    gPendingFtpBackup = false;
-    if (!ok) {
-      Serial.print(F("FTP auto-backup failed: "));
-      Serial.println(error);
-    }
-  }
+  // The automatic backup that a save asked for, once its wait is over
+  runFtpAutoBackupIfDue();
 }
 
 /**
@@ -9349,6 +9343,10 @@ static bool ftpRestoreClientConfigs(FtpSession &session, bool useFtps, char *err
 static FtpResult performFtpBackupDetailed() {
   FtpResult result;
   bool abortRemainingTransfers = false;
+  // This backup does what an automatic one that waits (armFtpAutoBackup()) would do, so that one
+  // is not run after it: Backup Now pressed in the wait sends the files once. (Also where this
+  // backup ends before it sends anything: one that waited would end alike.)
+  gPendingFtpBackup = false;
   
   if (!gConfig.ftpEnabled) {
     strlcpy(result.errorMessage, "FTP disabled", sizeof(result.errorMessage));
@@ -9692,6 +9690,52 @@ static bool performFtpBackup(char *errorOut, size_t errorSize) {
     strlcpy(errorOut, result.errorMessage, errorSize);
   }
   return result.success;
+}
+
+// "Auto-backup on save": a save of the settings asks for a backup here, and loop() runs it once
+// FTP_AUTO_BACKUP_DELAY_MS have passed since the last save that asked (runFtpAutoBackupIfDue()).
+// It used to begin in the pass of loop() that answered the save, and the listener stayed closed
+// for the whole backup (seconds over plain FTP, about ten minutes over FTPS). So the request that
+// a page sends right after a save was turned away: the settings page's Test Connection saves the
+// form, then asks for the test, and showed "Failed to fetch" whenever the switch was on. Each save
+// that asks starts the wait again (saves in a row give one backup), and a backup that runs in the
+// wait takes this one's place (performFtpBackupDetailed()). A later save that turns the switch off
+// does not take back the backup that an earlier save asked for, which ran at once before (with FTP
+// turned off it ends at "FTP disabled"). A restore in the wait takes what the FTP server holds,
+// from before that save, and the backup that waits then sends the restored files back.
+static void armFtpAutoBackup() {
+  gPendingFtpBackup = true;
+  gPendingFtpBackupSinceMs = millis();
+}
+
+// The time is read here, not passed in: loop()'s `now` is read at the top of its pass, before the
+// web is served, and a save answered in that pass is later than it. The difference would wrap
+// round to a wait that is over.
+static bool ftpAutoBackupDue() {
+  return gPendingFtpBackup && (millis() - gPendingFtpBackupSinceMs) >= FTP_AUTO_BACKUP_DELAY_MS;
+}
+
+// From loop(): the automatic backup, once it is due.
+static void runFtpAutoBackupIfDue() {
+  if (!ftpAutoBackupDue()) {
+    return;
+  }
+  char error[128];
+  gBackupInProgress = true;
+  gWebServer.end();  // Free LISTEN PCB so FTPS data sockets have headroom (Opta LWIP pool=4)
+  // SPEED-OPT (background backup): performFtpBackup is synchronous and
+  // currently blocks the main loop for ~N*65 seconds. Moving it to a
+  // ticker that runs one file per loop pass would let the device keep
+  // serving telemetry/web requests during a long backup. See
+  // CODE REVIEW/MULTI_FILE_BACKUP_FOLLOWUPS_04172026.md item 3.
+  bool ok = performFtpBackup(error, sizeof(error));
+  gWebServer.begin();
+  gBackupInProgress = false;
+  gPendingFtpBackup = false;
+  if (!ok) {
+    Serial.print(F("FTP auto-backup failed: "));
+    Serial.println(error);
+  }
 }
 
 // FTP restore with detailed result reporting
@@ -11689,10 +11733,13 @@ static void ethRestartMarkTake() {
 // answer is what the interface is at that moment.
 static bool ethernetBegin(bool useStatic, unsigned long waitMs) {
   const unsigned long noWait = 0UL;
+  // No hardware (MAC) address is handed over: the interface uses the board's own, which the Opta
+  // keeps from the factory. Its Ethernet driver takes no other (see ethernetHardwareAddress()).
+  uint8_t *const boardsOwnAddress = nullptr;
   dfuKickWatchdog();  // the call itself can take a while: a start's first one sets the hardware up
   int up = useStatic
-    ? Ethernet.begin(gMacAddress, gStaticIp, gStaticDns, gStaticGateway, gStaticSubnet, noWait)
-    : Ethernet.begin(gMacAddress, noWait);
+    ? Ethernet.begin(boardsOwnAddress, gStaticIp, gStaticDns, gStaticGateway, gStaticSubnet, noWait)
+    : Ethernet.begin(boardsOwnAddress, noWait);
   dfuKickWatchdog();
   const unsigned long start = millis();
   while (up == 0 && (millis() - start) < waitMs) {
@@ -11700,6 +11747,29 @@ static bool ethernetBegin(bool useStatic, unsigned long waitMs) {
     up = (Ethernet.linkStatus() == LinkON) ? 1 : 0;
   }
   return up != 0;
+}
+
+// The hardware (MAC) address of the Ethernet interface as text in capitals, such as
+// "A8:61:0A:50:0B:07", or "" where the network stack has none to tell.
+//
+// It is the board's own, which the Opta keeps from the factory. A sketch cannot set another: the
+// Opta's Ethernet driver does nothing with an address that Ethernet.begin() is given.
+//
+// The stack can tell the address once the interface is there, and the first Ethernet.begin() of
+// a start makes it. Before that the library's text is "ff:ff:ff:ff:ff:ff". Its other form,
+// Ethernet.MACAddress(bytes), is not to be called before that at all: it reads the text through
+// a pointer that is null then, and hands back whatever was in memory. That is how a server's log
+// came to say "Using MAC: 30:30:30:30:30:30" while the network had the board's own address.
+static void ethernetHardwareAddress(char *out, size_t outSize) {
+  if (outSize == 0) {
+    return;
+  }
+  const String text = Ethernet.macAddress();
+  const bool none = text.equalsIgnoreCase("ff:ff:ff:ff:ff:ff");
+  strlcpy(out, none ? "" : text.c_str(), outSize);
+  for (char *p = out; *p != '\0'; ++p) {
+    *p = (char)toupper((unsigned char)*p);
+  }
 }
 
 static void initializeEthernet() {
@@ -11713,19 +11783,6 @@ static void initializeEthernet() {
     Serial.println(F("ERROR: Cannot continue without Ethernet. Please check hardware."));
     // Don't halt, just return and let the main loop handle the lack of network
     return;
-  }
-
-  // Get raw hardware MAC address directly from the STM32 OTP/registers via PortentaEthernet
-  if (gMacAddress[0] == 0 && gMacAddress[1] == 0 && gMacAddress[2] == 0 &&
-      gMacAddress[3] == 0 && gMacAddress[4] == 0 && gMacAddress[5] == 0) {
-    Ethernet.MACAddress(gMacAddress);
-  }
-
-  // Fallback to a valid default MAC if the hardware registers did not return any MAC bytes
-  if (gMacAddress[0] == 0 && gMacAddress[1] == 0 && gMacAddress[2] == 0 &&
-      gMacAddress[3] == 0 && gMacAddress[4] == 0 && gMacAddress[5] == 0) {
-    gMacAddress[0] = 0x02; gMacAddress[1] = 0x00; gMacAddress[2] = 0x01;
-    gMacAddress[3] = 0x11; gMacAddress[4] = 0x20; gMacAddress[5] = 0x10;
   }
 
   // Up to ETH_START_ATTEMPTS tries, 1.5 seconds apart, each waiting ETH_BEGIN_WAIT_MS for the
@@ -11792,13 +11849,10 @@ static void initializeEthernet() {
     Serial.println(F("Continuing, but web server will not be accessible."));
   } else {
     Serial.println(F(" ok"));
+    char hardwareAddress[18];  // "A8:61:0A:50:0B:07" and its end
+    ethernetHardwareAddress(hardwareAddress, sizeof(hardwareAddress));
     Serial.print(F("Using MAC: "));
-    for (int i=0; i<6; i++) {
-        if (i>0) Serial.print(":");
-        if (gMacAddress[i] < 16) Serial.print("0");
-        Serial.print(gMacAddress[i], HEX);
-    }
-    Serial.println();
+    Serial.println(hardwareAddress);
     Serial.print(F("IP Address: "));
     Serial.println(Ethernet.localIP());
     Serial.print(F("Gateway: "));
@@ -24718,7 +24772,7 @@ static void handleServerSettingsPost(EthernetClient &client, const String &body)
   }
   gConfigDirty = false;
   if (gConfig.ftpEnabled && gConfig.ftpBackupOnChange) {
-    gPendingFtpBackup = true;
+    armFtpAutoBackup();
   }
   
   // Reschedule daily email if time changed

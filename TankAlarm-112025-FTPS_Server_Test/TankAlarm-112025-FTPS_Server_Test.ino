@@ -12,7 +12,7 @@
 //   5. The device will reboot into the selected sketch when flashing completes.
 //
 // This sketch preserves:
-//   - Same Ethernet IP / MAC (reads from hardware + saved config)
+//   - Same Ethernet IP (reads from saved config) and MAC (the board's own, as in any sketch)
 //   - Same Notecard product UID / fleet (reads from saved config)
 //   - DFU system (can update back to the regular server sketch)
 //   - Web UI on port 80 with serial log, DFU controls, FTPS test controls
@@ -87,7 +87,6 @@ static char gServerUid[48] = {0};
 // ============================================================================
 // Ethernet
 // ============================================================================
-static byte gMacAddress[6] = {0};
 static EthernetServer gWebServer(ETHERNET_PORT);  // Port 80
 
 // Static IP defaults (match the regular server sketch)
@@ -1880,19 +1879,20 @@ static void initializeEthernet() {
     return;
   }
 
-  if (gMacAddress[0] == 0 && gMacAddress[1] == 0 && gMacAddress[2] == 0 &&
-      gMacAddress[3] == 0 && gMacAddress[4] == 0 && gMacAddress[5] == 0) {
-    Ethernet.MACAddress(gMacAddress);
-  }
+  // No hardware (MAC) address is handed to Ethernet.begin(): the interface uses the board's own,
+  // which the Opta keeps from the factory, and its Ethernet driver takes no other. (The address
+  // cannot be asked for here either: Ethernet.MACAddress(bytes) before the first begin() hands
+  // back whatever was in memory.)
+  uint8_t *const boardsOwnAddress = nullptr;
 
   int status;
   if (gUseStaticIp) {
     Serial.print(F("Ethernet: static IP "));
     Serial.println(gStaticIp);
-    status = Ethernet.begin(gMacAddress, gStaticIp, gStaticDns, gStaticGateway, gStaticSubnet);
+    status = Ethernet.begin(boardsOwnAddress, gStaticIp, gStaticDns, gStaticGateway, gStaticSubnet);
   } else {
     Serial.println(F("Ethernet: DHCP..."));
-    status = Ethernet.begin(gMacAddress);
+    status = Ethernet.begin(boardsOwnAddress);
   }
   Serial.print(F("Ethernet.begin returned: "));
   Serial.println(status);

@@ -1,5 +1,7 @@
 # TankAlarm UI Update - February 2026
 
+> 📜 **Release note of February 2026, kept for the record.** It describes a change of the configuration page as it was then. Some of it no longer holds: a sensor can name one relay target, the configuration page has six channels (A0602 Ch1 to Ch6), and **Download JSON** is a button of its own. For the page as it is today see the [Client Installation Guide, section 4](CLIENT_INSTALLATION_GUIDE.md#4-configure-it-from-the-dashboard) and the [Dashboard Guide](DASHBOARD_GUIDE.md).
+
 **Major User Interface Improvements to Configuration System**
 
 ---

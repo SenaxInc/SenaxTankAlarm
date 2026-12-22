@@ -262,20 +262,24 @@ def once_in(text, piece, where):
     assert text.count(piece) == 1, (where, piece[:60], text.count(piece))
 once_in(function('awaitingConfiguration'), '  return gConfig.monitorCount == 0 && !gConfig.solarCharger.enabled;\n',
         'awaitingConfiguration()')
-# The definition, setup(), the heartbeat, the inbound interval and its multipliers, the hub
-# settings, the end of a service window, and the config update twice (below).
-assert code_only.count('awaitingConfiguration()') == 9, code_only.count('awaitingConfiguration()')
+# The definition, setup(), the heartbeat, the inbound interval, the Notecard's two intervals (which
+# the hub settings and the end of a service window go by), and the config update twice (below).
+assert code_only.count('awaitingConfiguration()') == 8, code_only.count('awaitingConfiguration()')
 for d in ['#define AWAITING_CONFIG_INBOUND_INTERVAL_MS ', '#define AWAITING_CONFIG_SOLAR_INBOUND_MINUTES ',
           '#define POWER_ECO_INBOUND_MULTIPLIER ', '#define POWER_LOW_INBOUND_MULTIPLIER ',
+          '#define POWER_ECO_OUTBOUND_MULTIPLIER ', '#define POWER_LOW_OUTBOUND_MULTIPLIER ',
           '#define POWER_ECO_SAMPLE_MULTIPLIER ', '#define POWER_LOW_SAMPLE_MULTIPLIER ',
           '#define HEALTH_TELEMETRY_INTERVAL_MS ', '#define DEFAULT_PRODUCT_UID ']:
     types.append(line(d))
 for d in ['#define SOLAR_INBOUND_INTERVAL_MINUTES ', '#define SOLAR_OUTBOUND_INTERVAL_MINUTES ']:
     types.append(line(d, config))
 for g in ['static unsigned long gLastTelemetryMillis = ', 'static unsigned long gLastHeartbeatMillis = ',
-          'static unsigned long gServiceWindowUntil = ', 'static bool gServiceWindowActive = ']:
+          'static unsigned long gServiceWindowUntil = ', 'static bool gServiceWindowActive = ',
+          'static int gNotecardInboundMinutes = ', 'static int gNotecardOutboundMinutes = ']:
     types.append(line(g))
 code.append(function('awaitingConfiguration'))
+code.append(function('notecardInboundMinutes'))
+code.append(function('notecardOutboundMinutes'))
 code.append(function('configureNotecardHubMode'))
 code.append(function('checkServiceWindowExpiry'))
 # setup(): the note at the start, from the first line of its if to the end of its else.

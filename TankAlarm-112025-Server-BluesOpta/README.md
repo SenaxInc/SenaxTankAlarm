@@ -1,86 +1,24 @@
 # TankAlarm 112025 Server - Blues Opta
 
-Central data aggregation server for TankAlarm system using Arduino Opta with Blues Wireless Notecard and Ethernet connectivity.
+The office side of TankAlarm: an Arduino Opta with a Blues Notecard and an Ethernet port. It takes in the Clients' readings and alarms through Blues Notehub, shows them on web pages, sends texts and emails, and sends the Clients their settings.
 
-## Overview
+**To set one up:** [Server Installation Guide](../Tutorials/Tutorials-112025/SERVER_INSTALLATION_GUIDE.md). **What each page does:** [Dashboard Guide](../Tutorials/Tutorials-112025/DASHBOARD_GUIDE.md). This file covers what those two leave out: the solar panel and battery checks, the web API, the stored files and the notes.
 
-The TankAlarm 112025 Server receives tank level data from multiple clients, displays real-time status on a web dashboard, sends SMS/email alerts, and enables remote client configuration. Key features include:
+*Checked against firmware v2.3.1, December 2026*
 
-- **Web dashboard** - Real-time tank monitoring via Ethernet
-- **Remote configuration** - Update clients from web interface
-- **Alert distribution** - SMS and email notifications for alarms
-- **Daily reports** - Scheduled email summaries
-- **Fleet management** - Centralized control of multiple clients
-- **Persistent storage** - LittleFS internal flash (no SD card needed)
-- **Blues Notehub integration** - Cellular data aggregation
+## Contents
 
-## Hardware
+- [Solar Panel and Battery Checks](#solar-panel-and-battery-checks)
+- [Web Pages and API](#web-pages-and-api)
+- [Stored Files](#stored-files)
+- [How Alarms and Reports Go Out](#how-alarms-and-reports-go-out)
+- [FTP Backup and Restore](#ftp-backup-and-restore)
+- [Notes To and From the Clients](#notes-to-and-from-the-clients)
+- [Development](#development)
 
-- **Arduino Opta Lite** - Industrial controller
-- **Blues Wireless for Opta** - Cellular Notecard carrier
-- **Ethernet connection** - RJ45 cable for network connectivity
-- **12-24V DC power supply** - For continuous operation
+## Solar Panel and Battery Checks
 
-## Quick Start
-
-### 1. Hardware Setup
-1. Install Blues Wireless for Opta carrier on Arduino Opta
-2. Activate Notecard with Blues Wireless (see [blues.io](https://blues.io))
-3. Connect Ethernet cable to local network
-4. Connect 12-24V DC power supply
-
-### 2. Software Setup
-1. Install Arduino IDE 2.x or later
-2. Install Arduino Mbed OS Opta Boards core via Boards Manager
-3. Install required libraries:
-   - **ArduinoJson** (version 7.x or later)
-   - **Blues Wireless Notecard** (latest)
-   - **Ethernet** (built-in)
-   - LittleFS (built into Mbed core)
-4. Open `TankAlarm-112025-Server-BluesOpta.ino` in Arduino IDE
-5. Compile and upload to Arduino Opta
-6. Access the web dashboard and set your Blues Notehub **Product UID** in **Server Settings**
-
-**For detailed step-by-step instructions, see [INSTALLATION.md](INSTALLATION.md)**
-
-**For Notecard I2C diagnostics/recovery, see [../Tutorials/Tutorials-112025/I2C_UTILITY_GUIDE.md](../Tutorials/Tutorials-112025/I2C_UTILITY_GUIDE.md)**
-
-### 3. Blues Notehub Setup
-1. Create account at [notehub.io](https://notehub.io)
-2. Create a product for your tank alarm system
-3. Create three fleets:
-   - `tankalarm-server` - For the server device
-   - `tankalarm-clients` - For all client devices
-   - `tankalarm-viewer` - For viewer device(s)
-4. Assign server Notecard to server fleet
-5. Assign client Notecards to client fleet
-6. Claim all Notecards into the product
-
-**For detailed fleet setup, see [FLEET_SETUP.md](FLEET_SETUP.md)**
-
-### 4. Access Web Dashboard
-1. Power on the server and wait for Ethernet connection
-2. Check serial monitor (115200 baud) for IP address
-3. From a computer on the same network, navigate to: `http://<server-ip>/`
-4. The dashboard displays real-time tank levels from all clients
-
-## Web Dashboard Features
-
-### Real-Time Monitoring
-- **Tank Levels**: Current levels from all connected clients
-- **Alarm Status**: Visual indicators for high/low alarms
-- **Last Update**: Timestamp of most recent data from each client
-- **System Status**: Server and client connectivity
-
-### Client Configuration
-Update client settings remotely via the dashboard:
-- Site name and device label
-- Server fleet name
-- Sample interval and level change threshold
-- Tank configurations (up to 8 per client)
-- Individual tank alarms and calibration
-- The solar panel's label, for a client that reads its SunSaver MPPT over RS-485
-- The battery's capacity and model, beside its type and pack voltage
+A Client's configuration page takes the figures of its solar panel and its battery, and the Server judges both by what the daily reports bring.
 
 **Solar panel label.** For a client whose Voltage Monitor is *RS485 (SunSaver Modbus)*, the page shows a **Solar Panel** block for the figures on the panel's label sticker: the model, the rated power of one panel (Pmax, W), Vmp, Imp, Voc, Isc and the number of panels. They are saved with the client's settings as `solarPanel`, and only with the rated power: the page refuses the other figures without it, and figures out of range. The figures are typed into text fields that bring up a keypad for numbers, so that the page sees what was typed and can say what is wrong with it. A phone's keypad for numbers may offer only its region's decimal comma, so the page reads a figure of digits with one comma and one or two digits after it ("16,9", "4,14") with the comma as its point. It refuses any other comma in the rated power, Vmp, Imp, Voc or Isc (a thousands separator, as in "1,000", or one beside a point) with "Solar panel: the rated power has a comma that is not a decimal one. Write decimals as 70.5 or 70,5, and no thousands separator, as 1000." (naming the first figure that has one); a rated power of one to three digits, the first not 0, a point and three digits ("1.000", as many of the regions that write 16,9 write a thousand, which would be read as 1 W: a label gives the rated power to a tenth at the most), with "Solar panel: the rated power has a point that may be a thousands separator. Write a thousand as 1000, and decimals as 70.5 or 70,5."; a figure with text in it, such as "70 W", with what the figure must be ("Solar panel: the rated power must be a number of watts above 0 and at most 20000."); and a label that comes to under half a watt in all, which the server would read as no label and which is most likely a rated power typed in kW, with "Solar panel: 0.4 W is under half a watt, which the server reads as no label. Enter the rated power in watts, not kW." (for 0.4 W). While the block is hidden (another voltage monitor) its inputs are disabled: the browser and the page check none of them, they are not sent, and they keep what they hold, which a save sends once the block is shown again. The page disables them once the server has answered its first request, and not in its markup: a browser that brings the page back from its history (Back, or a tab that it restores) gives back what each input held, but nothing to an input that is disabled when it does so, and the figures typed would be lost. Chromium gives them back only once the page has loaded, and on every Back tried in Chromium 157 the server's answer came after that, from its cache too; other browsers were not tried. Until that answer the block stays hidden, as its markup has it, with what was given back in its inputs, and a save (Save, or Enter in a field) is stopped with "The page is still loading, so nothing was saved. Try again in a moment.": the form has no handler of its own until then, and the browser would load the page again, empty. From the client's next daily report on, the server judges the panel's days against the panels' rated power (the rated power of one panel times the number of panels), to say when the panel looks weak or too small for its site (below), and a lead-acid battery's size against it. Without a rated power it judges none of these. The other figures are kept for reference, and the client takes no notice of any of them. The block adds at most 275 bytes to the settings (103 for a typical label with every figure), which the server keeps, and sends to the client, only while they are under 4,096 bytes: a save that would go over is refused whole with "Config payload too large", and the stored settings stay as they were.
 
@@ -112,118 +50,92 @@ Each of the three shows on the site page as the client's badge (**Battery: too b
 
 The site's use is what the charger's LOAD output gave on a typical day of the last week (the median of the days measured, once there are 3 of them; 1 keeps a warning said), with the SunSaver's own draw of 35 mA added (its datasheet's figure: 10 Wh a day at 12 V, 20 Wh at 24 V), which neither of its current readings sees. So the use is measured only where the TankAlarm takes its power from the LOAD output. Wired to the battery's posts, its draw does not pass that output, the use reads as nothing (a typical draw under 40 mA, reckoned at the pack's nominal 12 or 24 V, counts as none), and neither the panel's keeping up nor the days of backup is judged. On the LOAD output the TankAlarm is behind the charger's low voltage disconnect, which cuts its days short while the battery is flat. So once the margin or the backup is said, and no day of the last week that the server judges (20 hours of polls) has the use, days that polls covered for 6 hours or more hold it with any use over the 40 mA that they give, and end it where none of them has the figure, or theirs is under the 40 mA: otherwise it could end while the battery is flat, and begin again, with a second email, once it is back. They begin neither. A week in which polls covered no day for 6 hours shows nothing of the use, as a few hours could give any figure (as where the daily report comes a few hours after the disconnect lets the TankAlarm back on, and the disconnect cuts it off again before its next copy of the day to flash): it begins neither, and holds one said without a use, while what else ends it still does (too small or weak, or the days showing the panel keeping up, for the margin; the capacity taken out, for the backup; a change of the settings, below). While days cut short hold one alone, its figure is not given, as a figure from those days could say the opposite: the words say that the panel barely keeps up with the site's use, or that the battery holds few days of it, its email gives the rest without the figure (or, while a week that shows nothing of the use holds it, the site and those words alone), and the badge of such a backup reads **Battery: little backup**, without the use or the days. A change of the settings that could make it less true, a bigger battery say, has it judged on those days' use that day, and ends it where they show none. The client's README says what to check on the bench before the use is trusted. The capacity adds 16 bytes to the settings for 75 Ah, and the model 11 more than its length in UTF-8 (32 for "Optima YELLOWTOP D31T"). A save that would take the settings to 4,096 bytes or more is refused whole with "Config payload too large: the server keeps at most 4,095 bytes of a client's settings. Leave out what is not needed: the battery's model, the solar panel's model and its figures other than the rated power, or optional sensor settings." The page shows each of its messages for 300 ms a word, and never under 3 s, so that one as long as this can be read.
 
-### Server Configuration
-Configure server behavior:
-- Server name
-- Client fleet name (for routing)
-- SMS phone numbers (primary, secondary, tertiary)
-- Email recipients for daily reports
-- Daily report schedule (time of day)
+## Web Pages and API
 
-### API Endpoints
+The pages load without a login, but hold no data. Every address under `/api/` except `/api/login` and `/api/session/check` needs a session, which a login with the PIN gives. The Server keeps **one** session: each login ends the one before, in the browser as well.
 
-The server exposes a simple REST API:
+| Pages | |
+|---|---|
+| `/` | Dashboard |
+| `/client-console`, `/site-config?site=...`, `/config-generator?uid=...` | Clients, one site, one Client's configuration |
+| `/historical` | History |
+| `/contacts`, `/email-format` | Contacts, daily email layout |
+| `/server-settings`, `/serial-monitor`, `/transmission-log` | Settings and tools |
+| `/calibration`, `/email-setup`, `/sms-setup` | Calibration, set-up guides |
 
-- `GET /` - Web dashboard (HTML)
-- `GET /client-console` - Client configuration console (HTML)
-- `GET /serial-monitor` - Server + client serial log viewer (HTML)
-- `GET /calibration` - Calibration dashboard (HTML)
-- `GET /api/tanks` - Tank records (JSON)
-- `GET /api/clients` - Client metadata + cached configs (JSON)
-- `GET /api/calibration` - Calibration status (JSON)
-- `GET /api/serial-logs?...` - Fetch serial logs (JSON)
-- `GET /api/serial-export?...` - Download serial logs (CSV)
-- `POST /api/pin` - Set/verify/change admin PIN
-- `POST /api/config` - Update server settings and/or push client configuration (PIN required)
-- `POST /api/refresh` - Trigger manual refresh of a client (PIN required)
-- `POST /api/relay` - Send relay command to a client (PIN required)
-- `POST /api/relay/clear` - Clear a relay alarm on a client tank (PIN required if PIN configured)
-- `POST /api/pause` - Pause/resume Notecard processing (PIN required if PIN configured)
-- `POST /api/ftp-backup` - Backup configs to FTP (PIN required)
-- `POST /api/ftp-restore` - Restore configs from FTP (PIN required)
+| Read (`GET`) | Answer |
+|---|---|
+| `/api/clients`, `/api/clients?summary=1` | Clients with their sensors, the Server's state (`srv`) and settings |
+| `/api/sensors` | Sensor records |
+| `/api/client?uid=...` | One Client's stored configuration |
+| `/api/history`, `/api/history/archived` | Readings, alarms and voltages; removed Clients |
+| `/api/history/compare`, `/api/history/yoy` | Month against month, year against year. No page uses them yet |
+| `/api/unloads` | Unload events. No page shows them yet |
+| `/api/contacts`, `/api/email-format`, `/api/calibration` | As on the pages |
+| `/api/serial-logs`, `/api/serial-export` | Log lines as JSON or CSV |
+| `/api/system-status`, `/api/notecard/status`, `/api/dfu/status`, `/api/github/update`, `/api/ftp-backup-status`, `/api/transmission-log`, `/api/location`, `/api/debug/sensors` | State and diagnostics |
 
-Example: Push config to client
+| Change (`POST`) | What it does |
+|---|---|
+| `/api/login`, `/api/logout`, `/api/pin` | Session and PIN |
+| `/api/config`, `/api/config/retry`, `/api/config/cancel`, `/api/sync-request` | A Client's configuration |
+| `/api/request-update` | Ask a Client for a reading |
+| `/api/relay`, `/api/relay/clear` | Relay commands. The relays do not switch in Client firmware v2.3.1 |
+| `/api/alarm/snooze` | Stop or resume the reminders of an alarm |
+| `/api/contacts`, `/api/email-format`, `/api/sms/optout`, `/api/email/optout`, `/api/sms/test`, `/api/email/test` | People and messages |
+| `/api/server-settings`, `/api/pause` | The Server itself |
+| `/api/calibration` (also `DELETE`) | Calibration readings; reset |
+| `/api/client` (`DELETE` only) | Remove a Client |
+| `/api/ftp-test`, `/api/ftp-discover-fingerprint`, `/api/ftp-backup`, `/api/ftp-restore` | Backup |
+| `/api/ota/expect`, `/api/dfu/check`, `/api/dfu/enable` | Firmware |
+| `/api/serial-request`, `/api/location`, `/api/refresh` | Ask for a Client's log or position; look for new notes in the Server's Notecard now |
+
+Request bodies are JSON, at most 16 KB (less for most addresses). Example, from a computer on the same network:
+
 ```bash
-curl -X POST http://server-ip/api/config \
-  -H "Content-Type: application/json" \
-  -d '{
-    "client": "dev:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
-    "config": {
-      "sampleSeconds": 1800,
-      "tanks": [
-        {
-          "id": "A",
-          "name": "North Tank",
-          "highAlarm": 110.0,
-          "lowAlarm": 18.0
-        }
-      ]
-    }
-  }'
+# Log in; the session comes as a cookie. This logs out the browser that was logged in before
+curl -c jar.txt -H "Content-Type: application/json" -d '{"pin":"<your PIN>"}' http://<server>/api/login
+
+# Read all Clients
+curl -b jar.txt http://<server>/api/clients
+
+# Send a Client its configuration. The Server stores exactly what it gets as this Client's
+# configuration, so send the whole one ("Download JSON" on the configuration page), not a part
+curl -b jar.txt -H "Content-Type: application/json" \
+  -d "{\"client\":\"dev:864475044123456\",\"config\":$(cat client.json)}" http://<server>/api/config
 ```
 
-## Configuration
+## Stored Files
 
-### Server Configuration
+The Server keeps these files in its flash memory, under `/fs`. They survive restarts and firmware updates.
 
-Stored in `/server_config.json` on LittleFS. Default values:
+| File | Holds | In the FTP backup |
+|------|-------|:---:|
+| `server_config.json` | Settings, with the PIN | yes |
+| `contacts_config.json` | Contacts, recipients, opt-outs | yes |
+| `email_format.json` | Daily email layout | yes |
+| `client_config_cache.txt` | Each Client's configuration, one per line (at most 20 Clients, 4,095 bytes each) | yes |
+| `sensor_registry.json`, `client_metadata.json` | Last readings and what is known of each Client | yes |
+| `calibration_log.txt`, `calibration_data.txt` | Calibration readings and results | yes |
+| `panel_estimates.ndjson` | Estimates of each solar panel (above) | yes |
+| `history_settings.json` | How long history is kept | yes |
+| `panel_days.ndjson` | The last days of each solar panel | no |
+| `history/hot_tier.json`, `history/daily_YYYYMM.json` | Readings: see [Historical Data Architecture](HISTORICAL_DATA_ARCHITECTURE.md) | no |
+| `history/outdoor_temp.json` | Outdoor temperature for the History page's VIN chart, from the National Weather Service (see [Historical Data Architecture](HISTORICAL_DATA_ARCHITECTURE.md)) | no |
+| `archived_clients.json` | List of removed Clients | no |
+| `server_heartbeat.json` | Time stamp for noticing a power outage | no |
 
-```json
-{
-  "serverName": "Tank Alarm Server",
-  "clientFleet": "tankalarm-clients",
-  "smsPrimary": "+15555555555",
-  "smsSecondary": "+15555555555",
-  "smsTertiary": "",
-  "emailPrimary": "alerts@example.com",
-  "emailSecondary": "",
-  "dailyReportHour": 7,
-  "dailyReportMinute": 0
-}
-```
+A new Server starts with the name "Tank Alarm Server", DHCP, texts for high and low alarms, reminders every 6 hours, the daily email at 6:00, FTP and Viewer off, and **paused**.
 
-### Client Configuration Cache
+## How Alarms and Reports Go Out
 
-The server caches configuration for each client in `/client_configs/<device-uid>.json`. This allows the dashboard to display current client settings.
+- **An alarm** arrives as a note in `alarm.qi`. The Server shows it on the dashboard and queues one text (`sms.qo`) and one email (`email.qo`) for the contacts it belongs to. Limits: 2 texts per sensor and hour, 5 minutes apart. While it lasts, a reminder goes out every 6 hours unless it is snoozed.
+- **Sensor faults** (`sensor-fault`, `sensor-stuck`) are shown on the dashboard only.
+- **System alarms** of a solar site (battery, charger, panel) go to all recipients, at most one in 5 minutes per Client.
+- **A Client that is silent for 49 hours** brings one text to the recipients of Server events. After 7 days it is marked for removal, which somebody has to approve on the **Client Console**.
+- **The daily email** lists every sensor with its last level and the change over 24 hours, and lines about solar panels and batteries that need attention. Its time, time zone and recipients are on the **Contacts** page.
 
-## Operation
-
-### Data Flow
-
-1. **Clients → Server**:
-   - Clients send telemetry, alarms, and daily reports
-   - Data routed via Blues Notehub using fleet targeting
-   - Server receives notes in `.qi` inbox files
-
-2. **Server Processing**:
-   - Polls Notecard for incoming notes every 5 seconds
-   - Processes telemetry to update dashboard
-   - Handles alarms and triggers SMS/email
-   - Aggregates daily reports
-
-3. **Server → Clients**:
-   - Configuration updates pushed from web interface
-   - Routed via Blues Notehub using device-specific targeting
-   - Clients receive and apply configuration immediately
-
-### Alert Processing
-
-When an alarm is received:
-1. Server detects alarm in incoming `alarm.qi` note
-2. Composes SMS message with tank details
-3. Queues SMS for delivery via Blues Notehub
-4. Updates dashboard to show alarm status
-5. Logs alarm in system memory
-
-### Daily Reports
-
-The server generates daily reports:
-1. Aggregates data from all clients at scheduled time
-2. Formats email with current levels and changes
-3. Queues email for delivery via Blues Notehub
-4. Includes alarm history and status summary
-
-### FTP Backup and Restore
+## FTP Backup and Restore
 
 With FTP or FTPS enabled, the server backs its files up to the FTP server (on demand, or after a change of the settings), restores them from there, and stores a month's history and a removed client's records there (see `HISTORICAL_DATA_ARCHITECTURE.md`).
 
@@ -235,40 +147,14 @@ With FTP or FTPS enabled, the server backs its files up to the FTP server (on de
 
 These parts are host-tested in `tests/host/ftp_transfer`.
 
-## Communication
+## Notes To and From the Clients
 
-### Notes Received from Clients
+The devices do not talk to each other directly. Notehub routes copy each note: see the [Notehub Routes Setup Guide](../Tutorials/Tutorials-112025/NOTEHUB_ROUTES_SETUP.md).
 
-1. **Telemetry** (`telemetry.qi`)
-   - Tank levels and sensor data
-   - Timestamp and client identifier
-   - Used to update dashboard
-
-2. **Alarms** (`alarm.qi`)
-   - Immediate notification of threshold breach
-   - Tank ID, name, level, threshold
-   - Triggers SMS/email alerts
-
-3. **Daily Reports** (`daily.qi`)
-   - Once per day summary
-   - All tanks and status
-   - Used for email reporting
-
-### Notes Sent to Clients
-
-1. **Configuration** (via `command.qo`)
-   - Pushed from web interface
-   - Sent to `command.qo` with `_target` (device UID) and `_type: "config"` in body
-   - ServerToClientRelay route delivers as `config.qi` on the target client
-   - Contains updated settings for client
-
-2. **SMS Requests** (`sms.qo`)
-   - Outbound SMS via Blues Notehub integration
-   - Can be routed to Twilio or other SMS provider
-
-3. **Email Requests** (`email.qo`)
-   - Outbound email via Blues Notehub integration
-   - Can be routed to SendGrid or other email provider
+- **From the Clients:** `telemetry.qi`, `alarm.qi`, `daily.qi`, `unload.qi`, `config_ack.qi`, `relay_forward.qi`, `serial_log.qi`, `serial_ack.qi`, `location_response.qi`. The Server asks its Notecard for new notes every 5 seconds.
+- **To the Clients:** everything goes out as `command.qo`, with `_target` (the Client's device UID) and `_type` (`config`, `relay`, `serial_request`, `location_request`, `telemetry_request`, `sync_request`) in the body. Route #2 turns it into the right file on that Client.
+- **To the Viewer:** `viewer_summary.qo`, every 6 hours. Contact changes and update requests come back from it as `viewer_contacts.qi` and `viewer_request.qi`.
+- **Texts and emails:** `sms.qo` with `message` and `to`; `email.qo`. Replies come back as `sms_inbound.qi` and `email_inbound.qi`.
    - Each note carries a message `id` (left out only if the note would not fit with it); the
      Apps Script bridge on `/email-setup` uses it and the Notehub event ID to skip route
      retries of an email it has already sent. Each alert email about a solar panel or its
@@ -277,140 +163,15 @@ These parts are host-tested in `tests/host/ftp_transfer`.
      the server has none (its Notecard gave none at the start), it asks the Notecard again at
      each try, and the alert waits for the UID
 
-## Troubleshooting
-
-### Cannot Access Dashboard
-
-**Check Network Connection:**
-- Verify Ethernet cable is connected
-- Check link lights on Ethernet port
-- Ensure server obtained IP via DHCP
-- Check serial monitor for IP address
-
-**Check Firewall:**
-- Allow port 80 through firewall
-- Verify computer is on same network/subnet
-- Try accessing from different device
-
-**Check Server Status:**
-- Serial monitor should show "Server listening on port 80"
-- Try pinging the IP address
-- Verify power supply is adequate
-
-### Dashboard Shows No Data
-
-**Verify Client Communication:**
-- Check that clients have checked in (sample interval)
-- Verify fleet configuration in Blues Notehub
-- Check Blues Notehub Events for note traffic
-- Confirm clients are configured with correct server fleet
-
-**Check Server Processing:**
-- Serial monitor shows "Polling for client data..."
-- Verify Notecard is connected and syncing
-- Check that server is in correct fleet
-
-### Cannot Update Client Config
-
-**Verify Client UID:**
-- Copy UID directly from Blues Notehub device page
-- Format: `dev:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx`
-- Check for typos or truncation
-
-**Check Notehub Configuration:**
-- Verify client is assigned to correct fleet
-- Check that client is online and syncing
-- Review Events for config note delivery
-
-**Check Network:**
-- Ensure server can communicate with Notecard
-- Verify I2C connection to Notecard
-- Check serial monitor for error messages
-
-### SMS/Email Not Sending
-
-**Configure Downstream Routes:**
-- SMS and email require additional Blues Notehub routes
-- Route `sms.qo` to Twilio or SMS provider
-- Route `email.qo` to SendGrid or email provider
-- See Blues Notehub documentation for route setup
-
-**Verify Phone Numbers/Emails:**
-- Check format in server configuration
-- Phone: +1XXXXXXXXXX format
-- Email: valid email addresses
-- Test with known good numbers/addresses
-
 ## Development
 
-### Serial Console Output
-Monitor at 115200 baud for diagnostic information:
-- Server startup and IP assignment
-- Notecard connection status
-- Incoming note processing
-- Configuration updates
-- Alarm processing
-- Error messages
-
-### Memory Usage
-- Flash: ~70-85% (server is larger than client)
-- RAM: ~50-70% during operation
-- LittleFS: <5KB for all configuration files
-
-### Network Configuration
-
-**Default: DHCP**
-The server obtains an IP address automatically.
-
-**Static IP (if needed):**
-Modify the code before `Ethernet.begin()`:
-```cpp
-IPAddress ip(192, 168, 1, 100);
-IPAddress dns(192, 168, 1, 1);
-IPAddress gateway(192, 168, 1, 1);
-IPAddress subnet(255, 255, 255, 0);
-Ethernet.begin(mac, ip, dns, gateway, subnet);
-```
-
-## Security Considerations
-
-**Intranet Use Only:**
-- Read-only pages and `GET` endpoints have no authentication
-- Control endpoints are protected by a 4-digit admin PIN once configured
-- Designed for trusted local networks only
-- Do not expose port 80 to internet
-- Use firewall rules to restrict access
-
-**For Internet Access:**
-- Implement authentication (not included) and avoid exposing the Opta directly
-- Use HTTPS with valid certificates
-- Consider VPN for remote access
-- Add rate limiting and input validation
-
-## Documentation
-
-- **[INSTALLATION.md](INSTALLATION.md)** - Complete setup guide with Arduino IDE and library installation
-- **[FLEET_SETUP.md](FLEET_SETUP.md)** - Simplified fleet-based configuration
-- **[WEBSITE_PREVIEW.md](WEBSITE_PREVIEW.md)** - Dashboard features and screenshots
-
-## Additional Resources
-
-- [Arduino Opta Documentation](https://docs.arduino.cc/hardware/opta)
-- [Blues Wireless Developer Portal](https://dev.blues.io)
-- [ArduinoJson Documentation](https://arduinojson.org/)
-- [Arduino Ethernet Library](https://www.arduino.cc/reference/en/libraries/ethernet/)
-- [TankAlarm 112025 Client](../TankAlarm-112025-Client-BluesOpta/)
-
-## Support
-
-For issues or questions:
-1. Check [INSTALLATION.md](INSTALLATION.md) troubleshooting section
-2. Review serial console output at 115200 baud
-3. Verify network connectivity (ping test)
-4. Check Blues Notehub note traffic
-5. Consult Blues Wireless documentation
-6. Check GitHub issues in this repository
+- Serial output at 115200 baud. The first line names the version.
+- Libraries and board: [Quick Start Guide](../Tutorials/Tutorials-112025/QUICK_START_GUIDE.md#step-2-install-the-tools). Building: [Firmware Update Guide](../Tutorials/Tutorials-112025/FIRMWARE_UPDATE_GUIDE.md#part-3-build-it-yourself).
+- The web pages are strings in the sketch. `python3 check_web_pages.py` checks their HTML and JavaScript, and CI runs it on every change. `update_html.py` takes the configuration page out into a file and puts it back.
+- The program is about 1.2 MB.
+- Host tests that build parts of this sketch on a PC: [tests/host](../tests/host/README.md).
+- Pages with screenshots: [WEBSITE_PREVIEW.md](WEBSITE_PREVIEW.md).
 
 ## License
 
-See [LICENSE](../LICENSE) file in repository root.
+See the [LICENSE](../LICENSE) file in the repository root.

@@ -1,12 +1,12 @@
 # TankAlarm Client MCUboot Provisioning Guide
 
-**One-Time USB Setup to Enable Secure Over-The-Air Updates on Field Clients**
+**One-Time USB Setup to Enable Over-The-Air Updates on Field Clients**
 
 ---
 
 ## Introduction
 
-The TankAlarm 112025 Client uses the Arduino Opta's **MCUboot** bootloader to perform secure, rollback-protected over-the-air (OTA) firmware updates. Before a Client can receive OTA updates in the field, it must be prepared **once over USB**. This guide walks you through that one-time provisioning process: installing the MCUboot bootloader, loading the signing/encryption keys, partitioning the QSPI flash, and flashing the first signed application.
+The TankAlarm 112025 Client uses the Arduino Opta's **MCUboot** bootloader for over-the-air (OTA) firmware updates that check the new image and go back to the old one if it does not start. Before a Client can receive OTA updates in the field, it must be prepared **once over USB**. This guide walks you through that one-time provisioning process: installing the MCUboot bootloader, loading the signing/encryption keys, partitioning the QSPI flash, and flashing the first signed application.
 
 Because Clients are the only remotely located devices in the system, getting this provisioning right is what makes truck-free firmware updates possible for the rest of the device's service life.
 
@@ -20,13 +20,14 @@ Because Clients are the only remotely located devices in the system, getting thi
 ### Required Materials
 
 **Hardware:**
-- [Arduino Opta](https://docs.arduino.cc/hardware/opta) (Lite or WiFi) with Blues Wireless for Opta
+- [Arduino Opta](https://docs.arduino.cc/hardware/opta) with Blues Wireless for Opta (the RS485 or WiFi model if the Client also reads a SunSaver charge controller: the Lite has no RS-485 port)
 - USB-C cable for programming
 - A workstation running the Arduino IDE and this repository
 
 **Software:**
 - Arduino IDE 2.0+ with the **Arduino Mbed OS Opta** core installed (`arduino:mbed_opta`)
-- This repository checked out locally (provides `arduino-cli.exe`, the sketches, and `mcuboot_keys/`)
+- [Arduino CLI](https://arduino.github.io/arduino-cli/latest/installation/) for Step 3 (the commands below expect `arduino-cli.exe` in the repository's root folder. If it is on your path instead, write `arduino-cli` in place of `& ".\arduino-cli.exe"`)
+- This repository checked out locally (provides the sketches)
 
 ### Suggested Reading
 
@@ -64,7 +65,7 @@ The Opta's 16 MB QSPI external flash is divided into an MBR (Master Boot Record)
 | 3 | Provisioning KVStore (unused by TankAlarm) | 1 MB |
 | **4** | **Application config store** (LittleFS) | 7 MB |
 
-> 🛑 **Critical architecture rule:** The Client firmware stores its configuration on **Partition 4 only**. It must **never** mount or reformat the entire raw QSPI device (`get_default_instance()`) — doing so destroys the MBR and the Partition 2 OTA staging area, which permanently blocks OTA updates until the device is physically re-provisioned. The v1.9.1+ Client firmware enforces this boundary automatically.
+> 🛑 **Critical architecture rule:** The Client firmware stores its configuration on **Partition 4 only**. It must **never** mount or reformat the entire raw QSPI device (`get_default_instance()`) — doing so destroys the MBR and the Partition 2 OTA staging area, which blocks OTA updates until the device is provisioned again on site. The Client firmware keeps to this boundary by itself.
 
 ### Security Posture
 
@@ -149,12 +150,12 @@ From a terminal in the repository root, compile with the `security=sien` FQBN. T
   --fqbn "arduino:mbed_opta:opta:security=sien" `
   --library ".\TankAlarm-112025-Common" `
   --build-property "build.extra_flags=-DTANKALARM_DFU_MCUBOOT" `
-  --build-property "build.version=1.9.1+191" `
+  --build-property "build.version=2.3.1+0" `
   --output-dir "build\secure-client" `
   ".\TankAlarm-112025-Client-BluesOpta\TankAlarm-112025-Client-BluesOpta.ino"
 ```
 
-> ℹ️ The explicit `build.version` overrides the core's default of `1.2.3+4`. Keep it in sync with `FIRMWARE_VERSION` / `FIRMWARE_BUILD_SEQ`.
+> ℹ️ The explicit `build.version` overrides the core's default of `1.2.3+4`. Put the version from `FIRMWARE_VERSION` in front of the plus sign. The release builds write `+0` after it.
 
 ### 3c. Flash Over DFU
 
@@ -182,14 +183,14 @@ From a terminal in the repository root, compile with the `security=sien` FQBN. T
 
 Validate staging, swap, and rollback on the bench before shipping the unit:
 
-1. **Staging verification** — Upload the Client `.slot.bin` to your Notehub developer fleet. The device should download, stage cleanly, and write `"status": "trial"` to `/fs_ota/pending_ota.json`.
+1. **Staging verification** — Upload a Client `.slot.bin` with a **higher** version than the running one to Notehub and apply it to the bench device ([how](FIRMWARE_UPDATE_GUIDE.md#part-1-update-a-client-over-the-air)). The device should download it, stage it cleanly, and print `MCUboot DFU: Written pending_ota.json for trial boot.`
 2. **A/B swap & rollback** — Let it auto-restart; the bootloader should mount and confirm the new image without watchdog timeouts.
 3. **Corrupted image rejection** — Stage a corrupted binary; staging must detect the CRC32 mismatch and return to normal operation without rebooting.
 4. **Role-mismatch rejection** — Stage a Server `.slot.bin` to the Client; it must abort with:
    ```text
    MCUboot DFU: ERROR - firmware source does not match device role: Client
    ```
-5. **Stability rollback** — Stage a deliberately crashing image. The watchdog should reset within ~30 s, the bootloader rolls back, and the restored firmware logs `ROLLBACK DETECTED!` and blacklists the bad version.
+5. **Rollback** — Stage an image that crashes **before** the first line of `setup()` (for example in a global constructor). At the next reset the bootloader puts the old image back, and the restored firmware logs `ROLLBACK DETECTED!` and refuses that version from then on. An image that crashes later is **not** taken back: the Client confirms new firmware in the first lines of `setup()`, so that a missing Notecard or a fault in the flash store cannot undo an update.
 
 ---
 
@@ -223,7 +224,7 @@ Validate staging, swap, and rollback on the bench before shipping the unit:
 
 ## Conclusion
 
-Provisioning prepares a Client for a lifetime of secure, truck-free firmware updates. By installing the MCUboot bootloader, loading keys, building the QSPI partition layout, and flashing a signed application, you give the device atomic A/B swap and automatic rollback protection in the field.
+Provisioning prepares a Client for firmware updates without a site visit. By installing the MCUboot bootloader, loading keys, building the QSPI partition layout, and flashing a signed application, you give the device atomic A/B swap and automatic rollback protection in the field.
 
 **Key Takeaways:**
 - Provisioning is a one-time, per-device USB procedure
@@ -236,6 +237,5 @@ Happy provisioning! 🚀
 
 ---
 
-*Last Updated: June 11, 2026*  
-*Firmware Version: 1.9.1+ (build 191)*  
+*Checked against firmware v2.3.1, December 2026*  
 *Compatible with: TankAlarm-112025-Client (Arduino Opta + Blues Notecard)*

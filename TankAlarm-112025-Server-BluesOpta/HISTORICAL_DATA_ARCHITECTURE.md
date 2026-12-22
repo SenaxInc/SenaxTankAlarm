@@ -1,101 +1,38 @@
 # Historical Data Architecture - TankAlarm 112025 Server
 
-## Storage Capacity & Multi-Year Strategy
+How the Server stores past readings, how long it keeps them, and how they can be read.
 
-### LittleFS Limitations
-- **Total Capacity**: ~2MB on Arduino Opta
-- **Practical Limit**: ~1.5MB for historical data (rest for config, alarms, contacts)
-- **When Full**: Write operations fail silently, system continues but stops logging new history
-
-### Tiered Storage Model
-
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                    TIERED DATA STORAGE                          │
-├─────────────────────────────────────────────────────────────────┤
-│  HOT TIER (LittleFS - 1.5MB)                                    │
-│  ├─ Last 7-30 days of detailed readings                         │
-│  ├─ Hourly telemetry samples                                    │
-│  ├─ All recent alarms with full context                         │
-│  └─ Auto-pruned when 80% full                                   │
-├─────────────────────────────────────────────────────────────────┤
-│  WARM TIER (FTP Server - Optional)                              │
-│  ├─ Monthly rolled data files (YYYYMM_history.json)             │
-│  ├─ Daily aggregated summaries                                  │
-│  ├─ 2+ years of queryable data                                  │
-│  └─ Downloaded on-demand to RAM for charting                    │
-├─────────────────────────────────────────────────────────────────┤
-│  COLD TIER (FTP Archive)                                        │
-│  ├─ Yearly compressed archives (YYYY_archive.json.gz)           │
-│  ├─ Full alarm history with resolution details                  │
-│  └─ Accessed only for compliance/audit                          │
-└─────────────────────────────────────────────────────────────────┘
-```
-
-### Data Retention Calculations
-
-| Data Type | Size/Record | Records/Day | 30-Day Size | 1-Year Size |
-|-----------|-------------|-------------|-------------|-------------|
-| Telemetry | ~100 bytes | 48/tank | ~144KB | ~1.7MB |
-| Alarms | ~150 bytes | ~2/tank | ~9KB | ~110KB |
-| Daily Summary | ~200 bytes | 1/tank | ~6KB | ~73KB |
-| Monthly Summary | ~100 bytes | 0.033/tank | ~100B | ~1.2KB |
-
-**For 10 tanks over 30 days**: ~1.5MB ✓ (fits in LittleFS)  
-**For 10 tanks over 1 year**: ~19MB ✗ (requires tiered storage)
-
-### Automatic Data Management
-
-When LittleFS reaches **80% capacity**:
-1. **Export**: Upload oldest month to FTP server (if configured)
-2. **Aggregate**: Convert hourly readings to daily summaries
-3. **Prune**: Delete raw hourly data older than retention period
-4. **Log**: Record pruning event for audit trail
-
-### FTP Sync Schedule
-- **Daily at 3:00 AM**: Sync previous day's detailed data to warm tier
-- **Monthly on 1st**: Roll previous month into monthly archive
-- **Yearly on Jan 1**: Compress previous year to cold archive
-
-### Multi-Year Data Access
-
-```javascript
-// Historical Data page fetches data in tiers:
-async function loadHistoricalData(range) {
-  if (range <= '30d') {
-    // HOT: Fetch from local LittleFS API (fast, <100ms)
-    return await fetch('/api/history?range=' + range);
-  } else if (range <= '2y') {
-    // WARM: Server downloads from FTP, returns to client (1-5 sec)
-    return await fetch('/api/history/archived?range=' + range);
-  } else {
-    // COLD: May require decompression (5-30 sec)
-    return await fetch('/api/history/archive?year=' + year);
-  }
-}
-```
-
-### What If No FTP Server?
-
-Without FTP, local storage is limited to ~30 days. Options:
-
-1. **Accept limitation**: 30 days is sufficient for most operational needs
-2. **Use Notehub Routes**: Push data to cloud database (see below)
-3. **Manual export**: Download CSV monthly via web UI
-4. **SD Card**: Add external storage via Portenta carrier
-
----
+*Checked against firmware v2.3.1, December 2026*
 
 ## Overview
 
-The Historical Data page provides charts and graphs for visualizing collected telemetry, alarm history, and trends over time. This document outlines the architecture decisions and implementation details.
+| Tier | Where | Holds | Read by |
+|------|-------|-------|---------|
+| **Hot** | RAM, saved every hour to `/fs/history/hot_tier.json` | The last 90 readings of each sensor, for up to 20 sensors in all | The History page and the dashboard's small curves |
+| **Warm** | `/fs/history/daily_YYYYMM.json` | One row per sensor and day: the current month and the 3 before it | `/api/history/compare` and `/api/history/yoy`, and the monthly archive |
+| **Archive** | FTP server, `<path>/history/YYYYMM_history.json` | One summary per sensor and month (lowest, highest, average, number of readings) and the month's alarms, if FTP is set up | The same two addresses |
 
-## Data Storage Strategy
+**What this means for the History page:** it draws the hot tier only. Its range list goes up to two years, but a chart never holds more than the last 90 readings of a sensor. A Client that reports once a day fills that in three months, one that reports every half hour in two days. The daily summaries and the archives are there for longer looks, but no page shows them yet.
 
-### Primary: Local LittleFS Storage
-- **Hot tier**: RAM ring of 90 snapshots per sensor (20 sensors fleet-wide), saved hourly to `/fs/history/hot_tier.json`
-- **Daily Summary (warm tier)**: `/fs/history/daily_YYYYMM.json` - one row per sensor per day, see below
-- *Not implemented*: the `/history/telemetry_YYYYMM.log` and `/history/alarms.log` files described in earlier drafts
+A Client does not send every sample. It reports at its start, after a configuration, on an alarm, on a change (if **Report on Change** is set), on request and once a day, and only what it reports can enter the history.
+
+### Settings
+
+`/fs/history_settings.json` keeps the retention: 90 days hot, 24 months for the daily summaries (limited to 4 months of files by `MAX_DAILY_SUMMARY_MONTHS`), and whether months go to the FTP server. The FTP switch is **Archive history to FTP** under **Server Settings**.
+
+### Schedule
+
+| When | What |
+|------|------|
+| Every hour | Roll finished days up into the daily summaries, remove what is too old, save the hot tier |
+| From the 1st of the month, at 03:00 **UTC** | Archive the past month to the FTP server, if that is switched on. If it fails, it is tried again the next day |
+| When a Client is removed | Archive its records to the FTP server, if FTP is set up |
+
+## Storage in Detail
+
+### Hot Tier
+
+A ring of 90 snapshots per sensor in RAM. `/fs/history/hot_tier.json` is written once an hour, and only if something changed. After a power cut, the readings since the last save are missing from the charts.
 
 ### Warm Tier: Daily Summaries on Flash
 Each month is one JSON array in `/fs/history/daily_YYYYMM.json` (UTC days). Each
@@ -233,8 +170,10 @@ taken (S-D03):
   512 s of a UTC midnight is dropped, since its day is not known.
 
 ### Outdoor Temperature (VIN chart)
-The History page's VIN Voltage History chart can show the outdoor air temperature next
-to the voltage. The server looks it up from the National Weather Service
+The History page's VIN Voltage History chart shows one client at a time (a site picker;
+clients that share a site name are told apart by the end of their device ID, and the
+note under the chart names the client). It can show the outdoor air temperature on a
+second axis (**Show outdoor temperature**). The server looks it up from the National Weather Service
 (`api.weather.gov`, HTTPS, no key) and keeps it per client in
 `/fs/history/outdoor_temp.json`; the code is `NwsTemperature.h`, host-tested in
 `tests/host/nws_temp`.
@@ -317,11 +256,10 @@ first/last seen, archive time, FTP path, sensor count) is added to
   `warmTier.manifestSalvages`); the archive then counts as failed. Removing a client
   does not depend on the archive (it works with FTP off or failing).
 
-### Optional: FTP Server Backup
-When FTP is enabled, historical data can be backed up to the FTP server:
-- **Path**: `{ftpPath}/history/`
-- **Files**: Same structure as local storage
-- **Benefits**: Off-device storage, survives device replacement
+### FTP Archive
+
+With FTP set up and **Archive history to FTP** on, each month's summary goes to `<path>/history/YYYYMM_history.json`.
+
 - **How a file is stored**: under `<name>.part` first; it takes its name once the FTP
   server holds all of it, so an upload that is cut leaves the file of before in place
   (see "FTP Backup and Restore" in `README.md`). A month counts as archived only then.
@@ -329,201 +267,44 @@ When FTP is enabled, historical data can be backed up to the FTP server:
   (`FTP_MAX_FILE_BYTES`) is loaded back for the History pages, whole or not at all. A
   larger one is stored as the month's record and cannot be loaded back, which the server
   logs (source `archive`) when it stores it.
+- The summary is made from the hot tier if that holds any reading of the month, and from the daily summaries otherwise. For a fleet that reports often, the hot tier holds only the month's last days, and the summary then covers only those.
+- Two Servers that use the same FTP path write to the same month files. Give each Server its own path.
 
-### Why FTP is Optional (Not Mandatory)
-1. **Simplicity**: Many deployments don't have FTP infrastructure
-2. **Cost**: FTP server adds infrastructure cost
-3. **Reliability**: Local storage works without network dependency
-4. **Recovery**: Device can restore from FTP backup if configured
+The Server itself keeps about 4 months of daily values. To keep every reading for longer, add a Notehub route that also sends `telemetry.qo` and `daily.qo` to a database of your own.
 
-## Data Processing Schedule
+## Reading It Over the Web API
 
-### Real-time Processing
-- Telemetry logged on receipt (every sample interval)
-- Alarms logged immediately when triggered/cleared
-
-### Daily Processing (at daily report time)
-- Calculate 24-hour statistics (min, max, avg, change)
-- Aggregate alarm counts per tank
-- Prune old data (keep 90 days by default)
-
-### On-demand Processing
-- When historical page is requested, data is assembled from logs
-- Charts use client-side rendering (Chart.js)
-
-## Alternative Storage Options (No FTP)
-
-### Option 1: Blues Notehub Routes (Recommended)
-Configure Notehub routes to push telemetry to:
-- AWS S3/CloudWatch
-- Google Cloud Storage
-- Azure Blob Storage
-- Custom webhook endpoint
-
-### Option 2: SD Card Storage
-For Arduino Opta with SD card shield:
-- Store extended historical data on SD card
-- Local backup with physical media
-
-### Option 3: Serial Export
-- Download historical data via Serial Monitor CSV export
-- Manual archival to external systems
-
-## Chart Types
-
-### 1. Tank Level Trends (Line Chart)
-- Shows level over time for selected tank(s)
-- Configurable time range: 24h, 7d, 30d, 90d
-- Multiple tanks can be overlaid
-
-### 2. Alarm Frequency (Bar Chart)
-- Number of alarms by tank per time period
-- Grouped by alarm type (High, Low, Critical)
-- Helps identify problematic tanks
-
-### 3. Daily Consumption (Area Chart)
-- Net change in level per day
-- Useful for usage tracking and forecasting
-
-### 4. Fleet Overview (Gauge Charts)
-- Current level as percentage of capacity
-- Color-coded by status
-
-### 5. VIN Voltage Trends (Line Chart)
-- Battery/power supply voltage over time, one client at a time (site picker; clients that
-  share a site name are told apart by the end of their device ID, and the note under the
-  chart names the client)
-- Optional outdoor temperature on a second axis ("Show outdoor temperature"; see
-  Outdoor Temperature above)
-- Early warning for power issues
-
-## UI Organization
-
-### Site Cards
-Sites are displayed as collapsible cards containing:
-- Site name and total tanks
-- Individual tank cards within
-
-### Tank Cards
-Each tank shows:
-- Current level and trend indicator
-- Mini sparkline of last 24 hours
-- Alarm count badge
-- Quick link to detailed chart
-
-## API Endpoints
+All of these need a session: see [Web Pages and API](README.md#web-pages-and-api).
 
 ### GET /api/history
-Query parameters:
-- `site`: Filter by site name
-- `client`: Filter by client UID
-- `sensor`: Filter by sensor index
-- `range`: Time range (24h, 7d, 30d, 90d)
-- `type`: Data type (levels, alarms, voltage)
 
-Response includes:
-- `sensors[]`: Array of sensor history with readings, change24h, currentLevel, and each sensor's `objectType` and `measurementUnit` where the server knows them (the History page shows each sensor in its unit: a tank's level in feet and inches, a wellhead's pressure in psi)
-- `alarms[]`: Array of alarm events with cleared status
-- `voltage[]`: Array of voltage readings over time
-- `settings`: History retention settings and FTP sync status
+| Parameter | |
+|---|---|
+| `days` | Only readings of the last N days |
+| `sensor` | Only one sensor, as `<client UID>:<sensor index>`, for example `dev:864475044123456:1` |
+
+The answer holds:
+
+- `sensors[]`: `client`, `site`, `sensorIndex`, `label`, `currentLevel`, `change24h` (left out when it is not known), the readings, and `objectType` and `measurementUnit` where the Server knows them (a tank is shown in feet and inches, a wellhead in psi)
+- `alarms[]`: `timestamp`, `site`, `clientUid`, `sensorIndex`, `type` (`HIGH` or `LOW`), `level`, `cleared`, `clearedAt`. The Server keeps the last 50 alarms in RAM, and they are gone after a restart
+- `voltage[]`: `timestamp`, `voltage`, `client`
+- `temperature[]`: the outdoor temperature for the VIN chart, per client (see Outdoor Temperature above)
+- `settings` and `dataInfo`: retention, last archive, which tiers hold data
 
 ### GET /api/history/compare
-Month-over-month comparison for trending analysis.
 
-Query parameters:
-- `current`: Current period in YYYYMM format (e.g., 202501)
-- `previous`: Previous period in YYYYMM format (e.g., 202412)
-
-Response:
-```json
-{
-  "current": { "year": 2025, "month": 1 },
-  "previous": { "year": 2024, "month": 12 },
-  "tanks": [
-    {
-      "client": "dev:client001",
-      "site": "North Facility",
-      "sensorIndex": 1,
-      "currentStats": { "min": 25.5, "max": 95.2, "avg": 62.3, "readings": 744 },
-      "previousStats": { "available": false, "archivePath": "/history/2024/12/tanks.json" }
-    }
-  ],
-  "archiveInfo": { "ftpEnabled": true, "lastSync": 1704067200 }
-}
-```
+Compares two months: `?current=202612&previous=202611`. For each sensor it gives `currentStats` and `previousStats` with `min`, `max`, `avg`, `readings`, `available` and `dataSource` (`hot`, `warm` or `archive`), and `deltaAvg` if both months have data.
 
 ### GET /api/history/yoy
-Year-over-year comparison for seasonal analysis.
 
-Query parameters:
-- `sensor`: (optional) Specific sensor in format "CLIENT_UID:SENSOR_INDEX"
-- `years`: (optional) Number of years to compare (default: 3, max: 5)
+Compares years: `?years=3` (at most 5), and `&sensor=<client UID>:<sensor index>` for one sensor's months. Earlier years come from the FTP archive.
 
-Response:
-```json
-{
-  "currentYear": 2025,
-  "currentMonth": 1,
-  "yearsCompared": 3,
-  "tanks": [
-    {
-      "client": "dev:client001",
-      "site": "North Facility",
-      "sensorIndex": 1,
-      "currentYear": { "min": 25.5, "max": 95.2, "avg": 62.3, "readings": 168 },
-      "previousYears": [
-        { "year": 2024, "available": false, "archivePath": "/history/2024/annual_summary.json" },
-        { "year": 2023, "available": false, "archivePath": "/history/2023/annual_summary.json" }
-      ]
-    }
-  ],
-  "archiveInfo": { "ftpEnabled": true, "note": "Previous year data requires FTP archive retrieval" }
-}
-```
+### GET /api/history/archived
 
-### GET /api/history/summary
-Returns aggregated statistics for all tanks:
-- Current day metrics
-- Week-over-week comparison
-- Alarm counts by type
+Lists the removed Clients (above). `?file=...` loads one of their archive files.
 
-## Memory Considerations
+## Limits
 
-### Arduino Opta Constraints
-- Limited RAM (~500KB available)
-- Data aggregation done on-device for small datasets
-- Large queries return paginated results
-
-### Optimization Strategies
-1. Store only aggregated data (daily min/max/avg)
-2. Use fixed-point integers instead of floats where possible
-3. Compress old data (keep hourly for 7 days, daily for 90 days)
-
-## Implementation Phases
-
-### Phase 1: Basic Visualization
-- Line chart for tank levels
-- Bar chart for alarm counts
-- Data from in-memory telemetry
-
-### Phase 2: Persistent Storage
-- Log telemetry to LittleFS
-- Daily aggregation job
-- FTP backup support
-
-### Phase 3: Advanced Analytics
-- Trend prediction
-- Anomaly detection
-- Custom date range queries
-
-## Security
-
-- Historical data API requires valid PIN
-- FTP backup uses configured credentials
-- No sensitive data exposed in chart responses
-
-## Browser Compatibility
-
-- Uses Chart.js 4.x for cross-browser support
-- Works in modern browsers (Chrome, Firefox, Edge, Safari)
-- Responsive design for mobile viewing
+- 20 sensors in the history. A 21st sensor is shown on the dashboard but gets no history.
+- An archive over 24,576 bytes is stored on the FTP server but cannot be loaded back.
+- Times are UTC. A "day" in the summaries is a UTC day.

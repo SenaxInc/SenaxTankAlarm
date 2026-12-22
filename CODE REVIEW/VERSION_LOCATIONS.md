@@ -1,102 +1,49 @@
 # Version Number Locations
 
-**Current Version:** 1.2.3  
-**Last Updated:** April 2, 2026
+**Last Updated:** December 21, 2026 (checked at firmware 2.3.1)
 
-This document lists every place a version number appears across the codebase and project files, so bumping the version in a future release is straightforward.
-
----
-
-## Source Code (must update each release)
-
-| File | Location | Type |
-|------|----------|------|
-| `TankAlarm-112025-Common/src/TankAlarm_Common.h` | Line ~17 — `#define FIRMWARE_VERSION "1.1.6"` | **Primary definition** — all runtime version strings derive from this |
-| `TankAlarm-112025-Common/library.properties` | Line 2 — `version=1.1.6` | Arduino library version |
-| `TankAlarm-112025-Server-BluesOpta/TankAlarm-112025-Server-BluesOpta.ino` | Line 2 — `// Version: 1.1.6` | File header comment |
-| `TankAlarm-112025-Client-BluesOpta/TankAlarm-112025-Client-BluesOpta.ino` | Line 3 — `Version: 1.1.6` | File header comment |
-| `TankAlarm-112025-Viewer-BluesOpta/TankAlarm-112025-Viewer-BluesOpta.ino` | Line 3 — `Version: 1.1.6` | File header comment |
+Every place that has to change for a new release, and what the repository's workflows do with it.
 
 ---
 
-## Project Documentation (must update each release)
+## Change for every release
 
-| File | Location | Notes |
-|------|----------|-------|
-| `README.md` | Line 1 — title heading `# TankAlarm v1.1.6` | Main project title |
-| `README.md` | Line 4 — `**Version:** 1.1.6` | Version badge |
-| `README.md` | Line ~342 — `Firmware version 1.1.6 confirmed` | Deployment checklist item |
-| `README.md` | Line ~362 — `Flash all devices with v1.1.6 firmware` | Deployment step 1 |
-| `TankAlarm-112025-BillOfMaterials.md` | Line 3 — `**Version:** 1.1.6` | BOM header |
+| File | What | Used by |
+|------|------|---------|
+| `TankAlarm-112025-Common/src/TankAlarm_Common.h` | `#define FIRMWARE_VERSION "2.3.1"` | **The version.** Every sketch, note, page and workflow takes it from here |
+| `TankAlarm-112025-Common/src/TankAlarm_Common.h` | `#define FIRMWARE_BUILD_SEQ 305` | A running number that only goes up. The client keeps the number that it last ran with; at the first start with another number it sends its readings at once, so you see that the update has worked. (Whether an offered update is newer is decided by the version, not by this number.) |
+| `TankAlarm-112025-Common/library.properties` | `version=2.3.1` | The Arduino IDE's library list. Keep it equal to `FIRMWARE_VERSION` |
+| `release-notes/v2.3.1.md` | A new file for each release | The text of the GitHub release. Without this file the release gets a placeholder text |
+| `README.md` | Title, release date and version at the top; a line in the changelog's table for a larger release | Readers |
 
----
-
-## Code Review / Release Docs (update or create each release)
-
-| File | Location | Notes |
-|------|----------|-------|
-| `CODE REVIEW/SECURITY_AND_ADVANCED_FEATURES.md` | `#define FIRMWARE_VERSION "1.1.2"` (code block) | Example code block |
-| `CODE REVIEW/SECURITY_AND_ADVANCED_FEATURES.md` | `/api/dfu/status` JSON example — `currentVersion`, `availableVersion` | API example payload |
-| `CODE REVIEW/SECURITY_AND_ADVANCED_FEATURES.md` | Notehub upload form example — `**Version**: 1.1.2` | Upload instructions |
-| `CODE REVIEW/SECURITY_AND_ADVANCED_FEATURES.md` | Serial monitor example — `FIRMWARE UPDATE AVAILABLE: v1.1.2` | Serial output example |
-| `CODE REVIEW/COMMUNICATION_ARCHITECTURE_VERDICT_02192026.md` | `**Firmware version:** \`1.1.2\`` | Architecture review |
-| `CODE REVIEW/CODE_REVIEW_01072026_AI.md` | `**Version:** 1.1.2` | Code review header |
-| `CODE REVIEW/CODE_REVIEW_02062026.md` | `**Version:** 1.1.2` | Code review header |
-| `CODE REVIEW/CODE_REVIEW_02192026_COMPREHENSIVE.md` | `**Version Reviewed:** 1.1.2` | Code review header |
-| `CODE REVIEW/CODE_REVIEW_02192026_COMPREHENSIVE_CLAUDE.md` | `**Version Reviewed:** 1.1.2` | Code review header |
-
-> **Note:** Keep historical code review documents accurate to the version they reviewed — don't update older reviews retroactively. Only update the code review docs that are ongoing/current.
+The sketches have no version of their own: their header comments say "see FIRMWARE_VERSION". The tutorials name the firmware version that they were last checked against (last line of each file); change that line when you check a tutorial, not in bulk.
 
 ---
 
-## Tutorials (must update each release)
+## What happens on a push to `master`
 
-All files under `Tutorials/Tutorials-112025/` use `1.1.2+` compatibility footers and inline version references. Updated via bulk script. Files that contain version numbers:
+1. `auto-tag-on-version-bump.yml` sees that `TankAlarm_Common.h` has changed. If `v<FIRMWARE_VERSION>` is not a tag yet, it creates the tag and starts the release workflow on it.
+2. `release-firmware-112025.yml` builds the firmware and publishes the GitHub release "TankAlarm Beta v<version>" with four files: `TankAlarm-Client-v<version>.bin`, `TankAlarm-Client-secure-v<version>.slot.bin` (the client's update image for Notehub), `TankAlarm-Server-v<version>.bin` and `TankAlarm-Viewer-v<version>.bin`.
+3. `arduino-ci-112025.yml` builds the binaries again and commits the client's, the server's and the FTPS test's to `firmware/112025/`.
 
-| File | Version Reference Type |
-|------|----------------------|
-| `ADVANCED_CONFIGURATION_GUIDE.md` | Compatibility footer |
-| `BACKUP_RECOVERY_GUIDE.md` | Compatibility footer |
-| `CLIENT_INSTALLATION_GUIDE.md` | Boot banner example, compatibility footer |
-| `DASHBOARD_GUIDE.md` | Dashboard UI example, compatibility footer |
-| `FIRMWARE_UPDATE_GUIDE.md` | Code block, Notehub form field, serial output examples, file naming examples, git tag example |
-| `FLEET_SETUP_GUIDE.md` | Compatibility footer |
-| `NOTEHUB_ROUTES_SETUP.md` | Title heading, compatibility footer |
-| `QUICK_START_GUIDE.md` | Revision history table, compatibility footer |
-| `README.md` (Tutorials) | Version compatibility table (12 rows), compatibility footer |
-| `RELAY_CONTROL_GUIDE.md` | Compatibility footer |
-| `SENSOR_CALIBRATION_GUIDE.md` | Compatibility footer |
-| `SERVER_INSTALLATION_GUIDE.md` | Boot banner example, compatibility footer |
-| `TROUBLESHOOTING_GUIDE.md` | Serial output example, compatibility footer |
-| `UNLOAD_TRACKING_GUIDE.md` | Compatibility footer |
-| `WIRING_DIAGRAM.md` | Compatibility footer (if present) |
+So **merging a pull request that changes `FIRMWARE_VERSION` publishes a release.** Pushing a tag by hand is not needed.
 
 ---
 
-## README.md Changelog Section (do NOT change old entries)
+## Do not change
 
-The `README.md` changelog keeps a running history. When releasing a new version:
-1. **Add** a new `### v1.1.2 (February 23, 2026)` section at the top of the changelog.
-2. **Do not** modify the `### v1.1.1` or earlier entries.
-3. Add a corresponding release notes link under **Code Reviews & Release History**.
+- The entries of earlier releases in `README.md`, `release-notes/` and `CODE REVIEW/V*_RELEASE_NOTES.md`.
+- Version numbers in dated code reviews: they say which version was reviewed.
+- Version numbers in examples of output (`v1.9.1` and the like) unless the output itself has changed.
 
 ---
 
-## Recommended Version Bump Procedure
+## Procedure
 
-1. Update `FIRMWARE_VERSION` in `TankAlarm_Common.h` — this is the canonical source of truth.
-2. Update `library.properties` to match.
-3. Update all three `.ino` file header comments.
-4. Update `README.md` title, badge, checklist, and deployment step.
-5. Update `TankAlarm-112025-BillOfMaterials.md`.
-6. Bulk-replace tutorials (PowerShell one-liner):
-   ```powershell
-   Get-ChildItem -Path "Tutorials" -Recurse -Include "*.md" | ForEach-Object {
-     $c = Get-Content $_.FullName -Raw -Encoding UTF8
-     $u = $c -replace '1\.1\.2', '1.1.3'   # adjust versions
-     if ($c -ne $u) { Set-Content $_.FullName $u -Encoding UTF8 -NoNewline; Write-Host $_.Name }
-   }
-   ```
-7. Create a new release notes file `CODE REVIEW/V1.1.2_RELEASE_NOTES.md`.
-8. Add changelog entry and release notes link to `README.md`.
-9. Update `CODE REVIEW/VERSION_LOCATIONS.md` (this file) with the new version.
+1. Raise `FIRMWARE_VERSION` and `FIRMWARE_BUILD_SEQ` in `TankAlarm_Common.h`.
+2. Set `version=` in `TankAlarm-112025-Common/library.properties` to the same version.
+3. Write `release-notes/v<version>.md`.
+4. Change the top of `README.md`, and add a line to its changelog table if the release is a larger one.
+5. Open a pull request. When its checks are green, merge it: the release follows by itself.
+6. Look at the release on GitHub: four files, the right text.
+7. Client: upload the `.slot.bin` to Notehub and offer it to the client fleet. Server and viewer: flash their `.bin` over USB. See the [Firmware Update Guide](../Tutorials/Tutorials-112025/FIRMWARE_UPDATE_GUIDE.md).
