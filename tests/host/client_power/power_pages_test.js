@@ -125,8 +125,15 @@ class FakeElement {
   querySelector() { return null; }
   querySelectorAll() { return []; }
   closest() { return null; }
-  focus() {}
+  focus() { if (!this.off) FakeElement.focused = this; }
+  get disabled() { return this.off; }
+  // An element that is disabled loses the focus, as in a browser.
+  set disabled(v) {
+    this.off = Boolean(v);
+    if (this.off && FakeElement.focused === this) FakeElement.focused = null;
+  }
 }
+FakeElement.focused = null;  // the element that has the focus: none, and it is the page's body
 
 // This element and every one under it that `wanted` picks.
 function pick(root, wanted) {
@@ -175,9 +182,10 @@ function loadPage(name, now) {
       getElementById: element,
       createElement: tag => new FakeElement(tag),
       querySelector: () => null,
-      // The one that the settings page asks for: the ticks set in the list of the admin emails.
-      querySelectorAll: sel => (sel === '#adminEmailList input:checked'
-        ? pick(element('adminEmailList'), el => el.tagName === 'INPUT' && el.checked) : []),
+      get activeElement() { return FakeElement.focused || this.body; },
+      // The one that the settings page asks for: the ticks in the list of the admin emails.
+      querySelectorAll: sel => (sel === '#adminEmailList input'
+        ? pick(element('adminEmailList'), el => el.tagName === 'INPUT') : []),
       addEventListener(type, fn) { if (type === 'DOMContentLoaded') onLoad.push(fn); },
       removeEventListener() {},
     },
@@ -234,14 +242,22 @@ async function testAdminEmails() {
   const toast = page.byId('toast');
   const ticks = () => pick(list, el => el.tagName === 'INPUT');
   const set = () => ticks().filter(t => t.checked).map(t => t.value).join();
-  // A person sets or clears the tick of a contact.
-  const tick = async (id, on) => {
+  // A person sets or clears the tick of a contact. One that is disabled does not take it.
+  const boxOf = id => {
     const box = ticks().filter(t => t.value === id)[0];
     if (!box) throw new Error('no tick for ' + id);
+    return box;
+  };
+  const tick = async (id, on) => {
+    const box = boxOf(id);
+    if (box.disabled) return false;
+    box.focus();
     box.checked = on;
     (box.listeners.change || []).forEach(fn => fn({ type: 'change', target: box }));
     await settle();
+    return true;
   };
+  const enabled = () => ticks().filter(t => !t.disabled).length;
   let contacts = { contacts: PEOPLE, adminEmailRecipients: ['c3'], serverSmsRecipients: ['c2'], dailyReportRecipients: ['c1'] };
   let post = () => reply(200, { success: true, saved: true });
   page.answer = (url, options) => {
@@ -298,6 +314,30 @@ async function testAdminEmails() {
   await tick('c3', true);
   checkEq('settings: the save after a refused one', posts()[posts().length - 1].options.body,
           '{"adminEmailRecipients":["c3","c6"]}');
+
+  // One save at a time: while the server has not answered, no tick can be set, so that the answer to
+  // an older save cannot undo a newer choice. Then all can again, whatever the answer was, and the
+  // keyboard is where it was, unless it went on to something else meanwhile.
+  for (const fails of [true, false]) {
+    const name = 'settings: ' + (fails ? 'refused' : 'taken') + ' late: ';
+    const before = set();
+    const count = posts().length;
+    let answer = null;
+    post = () => new Promise(done => { answer = done; });
+    checkEq(name + 'the first is taken', await tick('c1', true), true);
+    checkEq(name + 'none can be set meanwhile', enabled(), 0);
+    checkEq(name + 'a second is not taken', await tick('c6', false), false);
+    checkEq(name + 'one save', posts().length - count, 1);
+    if (!fails) page.byId('ftpHost').focus();
+    answer(fails ? reply(503, { error: 'busy' }) : reply(200, { success: true, saved: true }));
+    await settle();
+    checkEq(name + 'who is ticked', set(), fails ? before : 'c1,c3,c6');
+    checkEq(name + 'all can be set again', enabled(), 3);
+    checkEq(name + 'the keyboard', FakeElement.focused === (fails ? boxOf('c1') : page.byId('ftpHost')), true);
+    post = () => reply(200, { success: true, saved: true });
+    await tick('c1', false);
+    checkEq(name + 'the next save', posts()[posts().length - 1].options.body, '{"adminEmailRecipients":["c3","c6"]}');
+  }
 
   // Taken, but not written to flash.
   post = () => reply(200, { success: true, saved: false });

@@ -21,6 +21,7 @@
 #include <TankAlarm_PanelDay.h>  // panelday::noteTime()
 #include <client_power_utils.inc>  // tankalarm_signalIsWeak()
 
+using clientpower::NOTES_HELD;
 using clientpower::RETRY_MS;
 using clientpower::SAID_BACK;
 using clientpower::SAID_LOST;
@@ -211,6 +212,7 @@ static void testWaits() {
   CHECK_NUM(TWO_EMAILS_MS, 3 * HOUR_MS);
   CHECK_NUM(RETRY_MS, 5 * MIN_MS);
   CHECK_NUM(SAME_RETURN_SEC, 10 * 60);
+  CHECK_NUM(NOTES_HELD, 16);
 }
 
 // The email of a loss, and the one of its return: each two minutes after its note, and once.
@@ -218,9 +220,11 @@ static void testLossAndReturn() {
   gCase = "a loss and its return";
   Supply s;
   uint32_t now = 5000;
-  CHECK(!s.lost() && !s.owed() && !s.due(now));
+  CHECK(!s.lost() && !s.owed() && !s.due(now + 10 * HOUR_MS));
+  CHECK_NUM(s.newestAt(), 0);
   CHECK(!s.take(SAID_NOTHING, TEN_02, now));
   CHECK(!s.owed());
+  CHECK_NUM(s.newestAt(), 0);
   CHECK(s.take(SAID_LOST, TEN_02, now));
   CHECK(s.lost() && s.owed());
   CHECK_NUM(s.newestAt(), TEN_02);
@@ -313,10 +317,10 @@ static void testReturnWithoutALoss() {
   CHECK(s.take(SAID_STARTED, TEN_02 + SAME_RETURN_SEC, 701000));
 }
 
-// Notes that come out of their order. A loss's note that comes after its return's, hours later, does
-// not turn the power off again. When the return was told as one of unknown length, the time of the
-// loss is taken for an email that has not gone out yet, and it owes none of its own. When the
-// return was no news, the loss is.
+// Notes that come out of their order are read in the order in which they were written. A loss that is
+// older than what the last email told of does not turn the power off again, and owes no email: when
+// that email had a return of unknown length, it was this one's. When the return was no news, the loss
+// is.
 static void testLateNotes() {
   gCase = "the note of a loss comes long after its return's";
   Supply s;
@@ -324,12 +328,14 @@ static void testLateNotes() {
   s.told(5000 + SETTLE_MS);
   CHECK(!s.take(SAID_LOST, TEN_02, 5000 + HOUR_MS));
   CHECK(!s.lost() && !s.owed());
+  CHECK_NUM(s.newestAt(), TEN_02 + 3600);
 
   gCase = "... whose return was no news";
   CHECK(!s.take(SAID_BACK, TEN_02 + 7200, 5000 + 2 * HOUR_MS));
   CHECK(!s.owed());
   CHECK(s.take(SAID_LOST, TEN_02 + 7000, 5000 + 2 * HOUR_MS + 1000));
   CHECK(!s.lost() && s.owed());
+  CHECK(!s.due(5000 + 2 * HOUR_MS + 1000 + SETTLE_MS - 1) && s.due(5000 + 2 * HOUR_MS + 1000 + SETTLE_MS));
   CHECK_NUM(s.newestAt(), TEN_02 + 7200);
   CHECK_TEXT(told(s), "Ridge (dev:1) has power again since 12:02 PM on Dec 22. It was out for 3 min, from "
                       "11:58 AM on Dec 22.");
@@ -337,25 +343,52 @@ static void testLateNotes() {
   // ... which comes again: nothing new.
   CHECK(!s.take(SAID_LOST, TEN_02 + 7000, 5000 + 3 * HOUR_MS));
   CHECK(!s.owed());
+  // An outage before the one that was told: that email said how it is now.
+  CHECK(!s.take(SAID_LOST, TEN_02 + 5000, 5000 + 3 * HOUR_MS));
+  CHECK(!s.take(SAID_BACK, TEN_02 + 5100, 5000 + 3 * HOUR_MS));
+  CHECK(!s.lost() && !s.owed());
+
+  // The Notecard's start, and then the supply's return, while the power was known to be there. The
+  // note of the start is the only one that tells of the outage, and it comes last.
+  gCase = "a start after the return that it was written before";
+  Supply b;
+  CHECK(b.take(SAID_BACK, TEN_02, 5000));
+  b.told(5000 + SETTLE_MS);
+  CHECK(!b.take(SAID_BACK, TEN_02 + 3605, 5000 + HOUR_MS));
+  CHECK(!b.owed());
+  CHECK(b.take(SAID_STARTED, TEN_02 + 3600, 9000 + HOUR_MS));
+  CHECK(!b.lost() && b.owed());
+  CHECK(!b.due(9000 + HOUR_MS + SETTLE_MS - 1) && b.due(9000 + HOUR_MS + SETTLE_MS));
+  CHECK_TEXT(told(b), "Ridge (dev:1) has power again since 11:02 AM on Dec 22. When it was lost is not known.");
+  // ... and the note of the loss after all.
+  CHECK(!b.take(SAID_LOST, TEN_02 + 3000, 10000 + HOUR_MS));
+  CHECK_TEXT(told(b), "Ridge (dev:1) has power again since 11:02 AM on Dec 22. It was out for 10 min, from "
+                      "10:52 AM on Dec 22.");
 
   gCase = "an old return after a newer loss";
   Supply t;
-  CHECK(t.take(SAID_LOST, TEN_02 + 3600, 5000));
-  CHECK(!t.take(SAID_BACK, TEN_02 + 1800, 6000));
-  CHECK(!t.take(SAID_STARTED, TEN_02 + 1801, 7000));
+  CHECK(t.take(SAID_STARTED, TEN_02, 5000));
+  t.told(5000 + SETTLE_MS);
+  CHECK(t.take(SAID_LOST, TEN_02 + 3600, 5000 + HOUR_MS));
+  CHECK(!t.take(SAID_BACK, TEN_02 + 1, 6000 + HOUR_MS));
+  CHECK(!t.take(SAID_BACK, TEN_02 + 1800, 6000 + HOUR_MS));
   CHECK(t.lost());
   CHECK_TEXT(told(t), "Ridge (dev:1) lost power at 11:02 AM on Dec 22. Its modem sent this on its backup capacitor. "
                       "No readings or alarms come from this client until its power is back.");
+  // A start between the two is one of another outage, whose loss left no note.
+  CHECK(t.take(SAID_STARTED, TEN_02 + 1800, 7000 + HOUR_MS));
+  CHECK(t.lost() && told(t).find(" lost power at 11:02 AM on Dec 22. ") != std::string::npos);
+  CHECK(told(t).find(" It lost power 2 times since the last email about it.") != std::string::npos);
 
   gCase = "a loss of an outage before the last one";
   Supply u;
-  CHECK(u.take(SAID_LOST, TEN_02, 5000));
-  CHECK(u.take(SAID_BACK, TEN_02 + 60, 6000));
-  CHECK(u.take(SAID_STARTED, TEN_02 + 7200, 7000));  // no note of its loss
-  CHECK(!u.take(SAID_LOST, TEN_02 + 30, 8000));      // of the first outage: not of this one
-  CHECK(!u.take(SAID_LOST, TEN_02 + 60, 8000));      // ... in the second of its end
-  CHECK_TEXT(told(u), "Ridge (dev:1) has power again since 12:02 PM on Dec 22. When it was lost is not known. It lost "
-                      "power 2 times since the last email about it.");
+  CHECK(u.take(SAID_STARTED, TEN_02 + 60, 6000));    // no note of its loss
+  CHECK(u.take(SAID_STARTED, TEN_02 + 7200, 7000));  // nor of this one's
+  const char *const WANT_ONE = "Ridge (dev:1) has power again since 12:02 PM on Dec 22. When it was lost is not known. "
+                               "It lost power 2 times since the last email about it.";
+  CHECK_TEXT(told(u), WANT_ONE);
+  CHECK(!u.take(SAID_LOST, TEN_02 + 30, 8000));  // of the first outage: not of this one
+  CHECK_TEXT(told(u), WANT_ONE);
   CHECK(!u.take(SAID_LOST, TEN_02 + 7000, 9000));  // this one's
   const char *const WANT_TWO = "Ridge (dev:1) has power again since 12:02 PM on Dec 22. It was out for 3 min, from "
                                "11:58 AM on Dec 22. It lost power 2 times since the last email about it.";
@@ -370,26 +403,176 @@ static void testLateNotes() {
   CHECK(!v.take(SAID_BACK, TEN_02 + 7200, 7000 + HOUR_MS));
   CHECK(v.take(SAID_LOST, TEN_02 + 7000, 8000 + HOUR_MS));
   CHECK_TEXT(told(v), WANT_TWO);
+
+  // Each loss belongs to the return that was written after it, not to the one that came last.
+  for (int turned = 0; turned <= 1; ++turned) {
+    gCase = std::string("two outages, both returns before both losses, ") + (turned ? "the later first" : "in turn");
+    Supply w;
+    CHECK(w.take(SAID_BACK, TEN_02, 5000));
+    w.told(5000 + SETTLE_MS);
+    CHECK(!w.take(SAID_BACK, TEN_02 + 3600, 5000 + HOUR_MS));
+    CHECK(!w.take(SAID_BACK, TEN_02 + 7200, 6000 + HOUR_MS));
+    CHECK(!w.owed());
+    CHECK(w.take(SAID_LOST, TEN_02 + (turned ? 7000 : 3000), 7000 + HOUR_MS));
+    CHECK(w.take(SAID_LOST, TEN_02 + (turned ? 3000 : 7000), 8000 + HOUR_MS));
+    CHECK(!w.lost() && w.owed());
+    CHECK_TEXT(told(w), WANT_TWO);
+  }
 }
 
-// The times of the notes are whole seconds. Of a loss and a return in the same one, the note that
-// comes later says how it is.
+// More notes than are held. In their order all count, and what the oldest said is not lost with
+// them: how often the power went, and that it is gone when no newer note says anything else. One that
+// is older than all that are held is left alone.
+static void testMoreNotesThanAreHeld() {
+  gCase = "more notes than are held, in order";
+  const uint32_t outages = 20;
+  const auto lostAt = [](uint32_t i) { return TEN_02 + i * 1200; };
+  const auto backAt = [](uint32_t i) { return TEN_02 + i * 1200 + 600; };
+  Supply s;
+  for (uint32_t i = 0; i < outages; ++i) {
+    CHECK(s.take(SAID_LOST, lostAt(i), 5000));
+    CHECK(s.take(SAID_BACK, backAt(i), 5000));
+  }
+  CHECK_TEXT(told(s), "Ridge (dev:1) has power again since 4:32 PM on Dec 22. It was out for 10 min, from 4:22 PM on "
+                      "Dec 22. It lost power 20 times since the last email about it.");
+  s.told(5000 + SETTLE_MS);
+  CHECK(!s.owed());
+  // ... and none of them counts once more as the later ones push it out.
+  for (uint32_t i = outages; i < 2 * outages; ++i) {
+    const uint32_t since = i - outages + 1;
+    CHECK(s.take(SAID_LOST, lostAt(i), 900000));
+    const size_t often = told(s).find(" It lost power " + std::to_string(since) + " times since the last email");
+    CHECK((often != std::string::npos) == (since > 1));
+    CHECK(s.take(SAID_BACK, backAt(i), 900000));
+  }
+
+  gCase = "more notes than are held, the newest first";
+  Supply t;
+  uint32_t news = 0;
+  for (uint32_t i = outages; i-- > 0;) {
+    const bool back = t.take(SAID_BACK, backAt(i), 5000), loss = t.take(SAID_LOST, lostAt(i), 5000);
+    // Of the first return the loss is not known yet: an outage is counted for it. Each further one
+    // is the first note of all in its turn, and its loss is of the same outage.
+    CHECK(!loss);
+    news += back ? 1 : 0;
+  }
+  CHECK_NUM(news, NOTES_HELD / 2);
+  CHECK_NUM(t.newestAt(), backAt(outages - 1));
+  CHECK_TEXT(told(t), "Ridge (dev:1) has power again since 4:32 PM on Dec 22. It was out for 10 min, from 4:22 PM on "
+                      "Dec 22. It lost power 8 times since the last email about it.");
+
+  // A loss that is no longer held itself, as the returns after it take every place: it ends at the
+  // first of them all the same. Another one that comes late is read in its place.
+  gCase = "a loss, as many notes after it as are held, and one that comes late";
+  Supply u;
+  CHECK(u.take(SAID_LOST, TEN_02, 5000));
+  for (uint32_t i = 1; i <= NOTES_HELD; ++i) CHECK(u.take(SAID_BACK, TEN_02 + i * 60, 5000) == (i == 1));
+  CHECK(!u.take(SAID_LOST, TEN_02 + 59, 5000));  // older than all of them
+  CHECK_TEXT(told(u), "Ridge (dev:1) has power again since 10:03 AM on Dec 22. It was out for 1 min, from 10:02 AM on "
+                      "Dec 22.");
+  CHECK(u.take(SAID_LOST, TEN_02 + 90, 5000));  // among them
+  CHECK_TEXT(told(u), "Ridge (dev:1) has power again since 10:04 AM on Dec 22. It was out for less than a minute, from "
+                      "10:03 AM on Dec 22. It lost power 2 times since the last email about it.");
+  // ... or in the second of the oldest one.
+  Supply v;
+  v.take(SAID_LOST, TEN_02, 5000);
+  for (uint32_t i = 1; i <= NOTES_HELD; ++i) v.take(SAID_BACK, TEN_02 + i * 60, 5000);
+  CHECK(v.take(SAID_LOST, TEN_02 + 60, 5000));
+  CHECK_TEXT(told(v), "Ridge (dev:1) has power again since 10:04 AM on Dec 22. It was out for 1 min, from 10:03 AM on "
+                      "Dec 22. It lost power 2 times since the last email about it.");
+}
+
+// What the notes say does not hang on the order in which they come. Random histories, as a Notecard
+// may write them: losses and returns in turn, a start with some of the returns, before or after its
+// note of the supply, and some notes missing. Each is read in its own order, and in another one with
+// some of the notes twice: whether the power is there, whether an email is owed, and its text are the
+// same. Of up to as many notes as are held in any order, and of more when none comes behind more than
+// half as many that were written after it. An email may have gone out after the first few.
+static void testOrderOfArrival() {
+  gCase = "the order of arrival";
+  std::mt19937 random(369);
+  const auto upTo = [&random](uint32_t most) { return (uint32_t)(random() % (most + 1)); };
+  struct Written {
+    Said said;
+    uint32_t at;
+  };
+  unsigned long read = 0, longOnes = 0, withEmail = 0;
+  for (int history = 0; history < 30000; ++history) {
+    std::vector<Written> notes;
+    uint32_t t = TEN_02;
+    const uint32_t outages = 1 + upTo(history % 2 == 0 ? 4 : 24);
+    for (uint32_t i = 0; i < outages; ++i) {
+      t += 1 + upTo(upTo(1) == 0 ? 30 : 5000);
+      if (upTo(4) != 0) notes.push_back({SAID_LOST, t});
+      t += 1 + upTo(upTo(1) == 0 ? 30 : 5000);
+      const uint32_t of = upTo(5);  // which notes there are of the return
+      if (of == 1 || of == 2) notes.push_back({SAID_STARTED, t++});
+      if (of != 1 && of != 0) notes.push_back({SAID_BACK, t++});
+      if (of == 3) notes.push_back({SAID_STARTED, t + upTo(20)});
+      t += 21;
+    }
+    if (notes.empty()) continue;
+    const size_t told_ = upTo(2) == 0 ? upTo((uint32_t)notes.size()) : 0;  // that an email told of
+    // The rest, each with the place in which it comes.
+    std::vector<std::pair<uint32_t, Written>> rest;
+    const bool isLong = notes.size() > NOTES_HELD;
+    for (size_t i = told_; i < notes.size(); ++i) {
+      const uint32_t place = isLong ? 100 * (uint32_t)i + upTo(100 * NOTES_HELD / 2) : upTo(1000000);
+      rest.push_back({place, notes[i]});
+      if (upTo(5) == 0) rest.push_back({place + upTo(100), notes[i]});  // twice
+    }
+    std::stable_sort(rest.begin(), rest.end(), [](const std::pair<uint32_t, Written> &a,
+                                                  const std::pair<uint32_t, Written> &b) { return a.first < b.first; });
+    Supply inOrder, asTheyCame;
+    for (size_t i = 0; i < told_; ++i) {
+      inOrder.take(notes[i].said, notes[i].at, 5000);
+      asTheyCame.take(notes[i].said, notes[i].at, 5000);
+    }
+    if (told_ > 0) {
+      inOrder.told(6000);
+      asTheyCame.told(6000);
+      CHECK(!inOrder.owed());
+      ++withEmail;
+    }
+    for (size_t i = told_; i < notes.size(); ++i) inOrder.take(notes[i].said, notes[i].at, 7000);
+    for (const auto &note : rest) asTheyCame.take(note.second.said, note.second.at, 7000);
+    CHECK(inOrder.lost() == (notes.back().said == SAID_LOST));
+    CHECK(asTheyCame.lost() == inOrder.lost() && asTheyCame.owed() == inOrder.owed());
+    CHECK_NUM(asTheyCame.newestAt(), notes.back().at);
+    CHECK_TEXT(told(asTheyCame), told(inOrder));
+    ++read;
+    longOnes += isLong ? 1 : 0;
+  }
+  std::printf("  the order of arrival: %lu histories, %lu of them longer than what is held, %lu with an email before\n",
+              read, longOnes, withEmail);
+  CHECK(longOnes > 5000 && withEmail > 5000);
+}
+
+// The times of the notes are whole seconds. Of notes of the same one, that which comes later was
+// written later.
 static void testSameSecond() {
   gCase = "a loss and its return in one second";
   Supply s;
   CHECK(s.take(SAID_LOST, TEN_02, 5000));
   CHECK(s.take(SAID_BACK, TEN_02, 6000));
   CHECK(!s.lost());
-  const char *const WANT = "Ridge (dev:1) has power again since 10:02 AM on Dec 22. It was out for less than a minute, "
-                           "from 10:02 AM on Dec 22.";
-  CHECK_TEXT(told(s), WANT);
-  gCase = "a loss in the second of the return that is known";
+  CHECK_TEXT(told(s), "Ridge (dev:1) has power again since 10:02 AM on Dec 22. It was out for less than a minute, "
+                      "from 10:02 AM on Dec 22.");
+  gCase = "a return in the second of the next loss";
   Supply t;
-  CHECK(t.take(SAID_STARTED, TEN_02, 5000));
-  CHECK(!t.take(SAID_BACK, TEN_02 + 5, 6000));
-  CHECK(!t.take(SAID_LOST, TEN_02, 7000));
-  CHECK(!t.lost());
-  CHECK_TEXT(told(t), WANT);
+  CHECK(t.take(SAID_LOST, TEN_02 - 3600, 5000));
+  CHECK(t.take(SAID_BACK, TEN_02, 6000));
+  CHECK(t.take(SAID_LOST, TEN_02, 7000));
+  CHECK(t.lost());
+  // ... whose own return is known already.
+  Supply u;
+  CHECK(u.take(SAID_LOST, TEN_02 - 3600, 5000));
+  CHECK(u.take(SAID_BACK, TEN_02, 6000));
+  CHECK(!u.take(SAID_BACK, TEN_02 + 300, 7000));
+  CHECK(u.take(SAID_LOST, TEN_02, 8000));
+  CHECK(!u.lost());
+  CHECK_TEXT(told(u), "Ridge (dev:1) has power again since 10:07 AM on Dec 22. It was out for 5 min, from 10:02 AM on "
+                      "Dec 22. It lost power 2 times since the last email about it.");
 }
 
 // A supply that keeps coming and going: two emails, and then none before three hours after the
@@ -467,6 +650,11 @@ static void testRefusedAndTheClocksWrap() {
     s.told(now);  // the first
     CHECK(s.take(SAID_LOST, TEN_02 + 900, now + 1000));
     CHECK(s.due(now + 1000 + SETTLE_MS));  // no wait is left of the refusal
+    // ... nor 49.7 days later, when the clock shows the time of the refusal once more.
+    const uint32_t refusedAt = now - RETRY_MS;
+    Supply later = s;
+    CHECK(later.take(SAID_BACK, TEN_02 + 50 * 86400u, refusedAt - SETTLE_MS));
+    CHECK(later.due(refusedAt));
     s.told(now + 1000 + SETTLE_MS);        // the second
     CHECK(s.take(SAID_BACK, TEN_02 + 1200, now + 10 * MIN_MS));
     CHECK(!s.due(now + TWO_EMAILS_MS - 1) && s.due(now + TWO_EMAILS_MS));
@@ -520,9 +708,7 @@ static void testWords() {
 // minutes late, and some twice, as Notehub's route tries again), once all of them are in it knows
 // whether the power is there; the last email says the same; and no three emails go out within three
 // hours. Of a history in which the Notecard tells of every loss and every return. The last email
-// also names the time of the last loss, where the notes of one outage do not come among those of
-// another; but for a history whose first note is a return, and whose loss comes after the email of
-// it.
+// also names the time of the last loss, when the note of that has come by then.
 static void testAnyOrder() {
   gCase = "any order";
   std::mt19937 random(20261222);
@@ -533,38 +719,28 @@ static void testAnyOrder() {
       uint32_t when;  // seconds after TEN_02
       Said said;
       uint32_t at;
-      uint32_t event;  // 0 for the first loss, 1 for its return, 2 for the second loss ...
     };
     std::vector<Arrival> arrivals;
     const uint32_t outages = 1 + upTo(5);
     uint32_t t = 0;
     bool lost = false;
-    uint32_t lastLoss = 0;
+    uint32_t lastLoss = 0, lastLossCame = 0;
     const uint32_t events = 2 * outages - upTo(1);  // the last loss may last
     for (uint32_t i = 0; i < events; ++i) {
       t += 1 + (upTo(3) == 0 ? upTo(6 * 3600) : upTo(600));
       lost = i % 2 == 0;
       if (lost) lastLoss = t;
       const int copies = upTo(4) == 0 ? 2 : 1;
+      uint32_t came = 0xFFFFFFFFu;
       for (int copy = 0; copy < copies; ++copy) {
-        arrivals.push_back({t + upTo(upTo(2) == 0 ? 400 : 20), lost ? SAID_LOST : SAID_BACK, TEN_02 + t, i});
+        arrivals.push_back({t + upTo(upTo(2) == 0 ? 400 : 20), lost ? SAID_LOST : SAID_BACK, TEN_02 + t});
+        came = std::min(came, arrivals.back().when);
       }
+      if (lost) lastLossCame = came;
     }
     const uint32_t lastEvent = TEN_02 + t;
     std::stable_sort(arrivals.begin(), arrivals.end(),
                      [](const Arrival &a, const Arrival &b) { return a.when < b.when; });
-    // Whether the notes of each outage come before those of the next, and the first loss's before the
-    // email of its return.
-    bool tidy = true;
-    std::vector<bool> seen(events, false);
-    uint32_t newestOutage = 0;
-    for (const Arrival &a : arrivals) {
-      if (seen[a.event]) continue;
-      seen[a.event] = true;
-      if (a.event / 2 < newestOutage) tidy = false;
-      newestOutage = std::max(newestOutage, a.event / 2);
-      if (a.event == 0 && a.when >= arrivals[0].when + 100) tidy = false;
-    }
     Supply s;
     const uint32_t start = upTo(0xFFFFFFFEu);
     std::vector<uint32_t> sent;
@@ -591,7 +767,7 @@ static void testAnyOrder() {
     // The last email names the last outage: when it began, and for how long, where it is over.
     char began[40];
     clientpower::clockText(TEN_02 + lastLoss, -360, began, sizeof(began));
-    if (tidy) {
+    if (!sent.empty() && lastLossCame <= sent.back()) {
       CHECK(last.find((lost ? "lost power at " : "from ") + std::string(began)) != std::string::npos);
       ++named;
     }
@@ -601,7 +777,7 @@ static void testAnyOrder() {
   }
   std::printf("  any order: %lu emails for %lu outages; the last loss named in %lu of 20000 histories\n", emailsInAll,
               outagesInAll, named);
-  CHECK(named > 10000);
+  CHECK(named > 19000);
 }
 
 // ---- The sketch's functions ----
@@ -648,6 +824,14 @@ static void note(const std::string &body, double epoch = TEN_02 + 5.0) {
 static std::string noteOf(const char *clientUid, const char *text, uint32_t at) {
   return std::string("{\"c\":\"") + clientUid + "\",\"t\":" + std::to_string(at) + ",\"x\":\"" + text + "\",\"v\":4.93}";
 }
+// The id of an email: the server, the client, and the 32-bit FNV-1a hash of the text.
+static std::string idOf(const char *clientUid, const std::string &text) {
+  uint32_t hash = 2166136261u;
+  for (const char c : text) hash = (hash ^ (uint8_t)c) * 16777619u;
+  char hex[9];
+  snprintf(hex, sizeof(hex), "%08x", (unsigned)hash);
+  return std::string(gServerUid) + "-power-" + clientUid + "-" + hex;
+}
 // loop() for `ms`, a pass a second.
 static void passes(uint32_t ms) {
   for (uint32_t t = 0; t < ms; t += 1000) {
@@ -681,13 +865,13 @@ static void testPowerNoteToEmail() {
                               "capacitor. No readings or alarms come from this client until its power is back.");
     // To the admin's list alone, not that of the alarms, and told apart from every other email.
     CHECK_TEXT(email.list, "adminEmailRecipients");
-    CHECK_TEXT(email.id, "dev:server-power-lost-dev:1-" + std::to_string(TEN_02));
+    CHECK_TEXT(email.id, idOf("dev:1", email.message));
     CHECK(!email.alarmId && email.asksWhetherFailed);
   }
   // The note again, as the route sends it when it tries again.
   note(noteOf("dev:1", LOST_TEXT, TEN_02));
   CHECK_NUM(gTransmissions.size(), 1);
-  CHECK_TEXT(gLog.back(), std::string("warn power: Power lost at Ridge, known already: ") + LOST_TEXT + " (4.9 V)");
+  CHECK_TEXT(gLog.back(), std::string("warn power: Power lost at Ridge, no news: ") + LOST_TEXT + " (4.9 V)");
   // The return.
   const uint32_t back = TEN_02 + 3700;
   note(noteOf("dev:1", BACK_TEXT, back), back + 3.0);
@@ -699,7 +883,8 @@ static void testPowerNoteToEmail() {
   CHECK_TEXT(gEmails.back().subject, "TankAlarm Client Power Back");
   CHECK_TEXT(gEmails.back().message,
              "Ridge (dev:1) has power again since 11:03 AM on Dec 22. It was out for 1 h 1 min, from 10:02 AM on Dec 22.");
-  CHECK_TEXT(gEmails.back().id, "dev:server-power-back-dev:1-" + std::to_string(back));
+  CHECK_TEXT(gEmails.back().id, idOf("dev:1", gEmails.back().message));
+  CHECK(gEmails.back().id != gEmails.front().id);
   CHECK_NUM(gLog.size(), 3);
 }
 
@@ -786,7 +971,7 @@ static void testEmailsNotSent() {
   CHECK(Serial.printed.find("Power email for dev:1 not sent, to be tried again\n") != std::string::npos);
   passes(1000);
   CHECK_NUM(gEmails.size(), 2);
-  CHECK_TEXT(gEmails.back().id, "dev:server-power-lost-dev:2-" + std::to_string(TEN_02 + 1));
+  CHECK_TEXT(gEmails.back().id, idOf("dev:2", gEmails.back().message));
   passes(RETRY_MS - 2000);
   CHECK_NUM(gEmails.size(), 2);
   passes(1000);
@@ -798,7 +983,8 @@ static void testEmailsNotSent() {
   gRefuseFor.clear();
   passes(RETRY_MS);
   CHECK_NUM(gEmails.size(), 4);
-  CHECK_TEXT(gEmails.back().id, "dev:server-power-back-dev:1-" + std::to_string(TEN_02 + 480));
+  CHECK_TEXT(gEmails.back().subject, "TankAlarm Client Power Back");
+  CHECK_TEXT(gEmails.back().id, idOf("dev:1", gEmails.back().message));
   passes(HOUR_MS);
   CHECK_NUM(gEmails.size(), 4);
   for (const std::string &line : gLog) CHECK(line.find("not sent") == std::string::npos);
@@ -894,7 +1080,7 @@ static void testLongestTexts() {
                who + " lost power at 1:15 PM UTC on Dec 24. Its modem sent this on its backup capacitor. No readings or "
                      "alarms come from this client until its power is back. It lost power 65535 times since the last "
                      "email about it.");
-    CHECK_TEXT(gEmails[0].id, std::string(gServerUid) + "-power-lost-" + uid + "-" + std::to_string(at + 140000));
+    CHECK_TEXT(gEmails[0].id, idOf(uid.c_str(), gEmails[0].message));
   }
   strlcpy(gServerUid, "dev:server", sizeof(gServerUid));
 }
@@ -1014,6 +1200,8 @@ int main() {
   testBothNotesTogether();
   testReturnWithoutALoss();
   testLateNotes();
+  testMoreNotesThanAreHeld();
+  testOrderOfArrival();
   testSameSecond();
   testComingAndGoing();
   testRefusedAndTheClocksWrap();

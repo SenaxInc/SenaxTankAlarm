@@ -10,24 +10,28 @@ else. This suite tests what the server makes of them:
   when that is worth an email (`clientpower::Supply`). An email waits two minutes for the notes that
   come with it: the capacitor may not last until the note of a loss is sent, which then comes with the
   note of the return, in either order, and makes one email of the whole outage. A supply that keeps
-  coming and going gets two emails in three hours, and then one with how often it went. Notes that come
-  twice or out of their order, a return whose loss was never told, a start after a brown-out, an email
-  that the Notecard did not take, the wrap of the server's clock, the words of the email and of its
-  times; and 20,000 random histories of one to six outages, whose notes come late, twice and in any
-  order: the server knows in the end whether the power is there, its last email says the same, and no
-  three emails go out within three hours.
+  coming and going gets two emails in three hours, and then one with how often it went. A return whose
+  loss was never told, a start after a brown-out, an email that the Notecard did not take, the wrap of
+  the server's clock, the words of the email and of its times.
+- **Notes out of their order.** Notehub sends on each note by itself, so they may come in any order. The
+  server holds a client's newest 16 and reads them in the order in which they were written. In 30,000
+  random histories, with some notes missing, some twice and most of them late, the email has the same
+  text as when they come in their own order. In 20,000 more, whose notes come late while emails go out,
+  the server knows in the end whether the power is there, its last email says the same, and no three
+  emails go out within three hours.
 - **The server** (`handlePowerNote()`, `clientPowerOf()`, `sendOwedPowerEmails()`): only the notes of a
   client that the server knows count, as its own Notecard and a viewer's write such notes too. The time
   that a note stands for, the logs, the list of contacts that the email goes to, its id (the same for
-  a try of the same email, so that the email bridge skips one that did go out), the wait after an
+  the same text, so that the email bridge skips a second try of one that did go out), the wait after an
   email that was not taken, nobody ticked, a full table of clients, and the longest texts.
 - **The daily report** (`noteClientSignal()`, `logClientLinkGap()`): a weak signal is kept and logged,
   a report without one ends it, and an older client's good signal or 0 bars are not kept. The longest
   time that the client's Notecard was out of contact with Notehub goes into the logs.
 - **The pages** (`power_pages_test.js`): on Server Settings, the list of contacts with an email address
-  and a tick for each, which is saved at once and alone, and is as it was when the server refuses it. On
-  the dashboard and the client console, "Weak signal" for a client whose signal is weak, also for one
-  without monitors, and not a word of the signal for any other.
+  and a tick for each, which is saved at once and alone, and is as it was when the server refuses it.
+  Until the server has answered, no other tick can be set. On the dashboard and the client console,
+  "Weak signal" for a client whose signal is weak, also for one without monitors, and not a word of
+  the signal for any other.
 
 The rules are in a header, which the test includes as it is. The functions are the server sketch's own
 text: `../tools/lift_from_sketch.py` copies what the `Makefile` names out of the `.ino` file into the
