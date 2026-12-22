@@ -27,7 +27,11 @@ ln -s /path/to/SenaxTankAlarm/TankAlarm-112025-Common ~/Arduino/libraries/TankAl
 Copy the entire `TankAlarm-112025-Common` folder to your Arduino libraries folder:
 - Windows: `%USERPROFILE%\Documents\Arduino\libraries\`
 - Linux: `~/Arduino/libraries/`
-- macOS: `~/Documents/Arduino/libraries/`
+- macOS: `~/Documents/Arduino/libraries/` (also the folder for the link above)
+
+### Option 3: The ZIP File, From the Arduino IDE
+
+**Sketch → Include Library → Add .ZIP Library**, then choose `TankAlarm-112025-Common.zip` from the repository's root. After an update of the repository, remove the old library folder and add the file again.
 
 ## Usage
 
@@ -37,33 +41,33 @@ Include the main header in your sketch:
 #include <TankAlarm_Common.h>
 ```
 
-Or include specific headers:
-
-```cpp
-#include <TankAlarm_Platform.h>   // Platform detection and abstractions
-#include <TankAlarm_Utils.h>      // Utility functions
-#include <TankAlarm_Notecard.h>   // Notecard helper functions
-```
+It brings in every header below except `TankAlarm_PanelDay.h` and `TankAlarm_MCUbootConfig.h`.
 
 ## Components
 
 ### TankAlarm_Common.h
-Main header that includes all other headers. Also defines:
-- `FIRMWARE_VERSION` - Version string
-- `FIRMWARE_BUILD_DATE` - Build date
+Main header that includes the others. Also defines:
+- `FIRMWARE_VERSION` - Version string: the one place where a release's number is set ([the other places](../CODE%20REVIEW/VERSION_LOCATIONS.md) have to match it)
+- `FIRMWARE_BUILD_SEQ` - Number that grows with each release
+- `FIRMWARE_BUILD_DATE`, `FIRMWARE_BUILD_TIME` - When it was compiled
+- `NOTEFILE_SCHEMA_VERSION` - Goes into every note as `_sv`
 - `NOTECARD_I2C_ADDRESS` - Default 0x17
-- `NOTECARD_I2C_FREQUENCY` - Default 400kHz
-- `MAX_TANK_RECORDS` - Default 64
+- `MAX_SENSOR_RECORDS` - Default 64
 - `WATCHDOG_TIMEOUT_SECONDS` - Default 30
-- Notefile names (TELEMETRY_FILE, ALARM_FILE, etc.)
+- Notefile names (`TELEMETRY_OUTBOX_FILE`, `TELEMETRY_INBOX_FILE`, `ALARM_OUTBOX_FILE` and so on). What travels in them: [Firmware Communication Guide](../Tutorials/Tutorials-112025/FIRMWARE_COMMUNICATION_GUIDE.md)
+
+### TankAlarm_Config.h
+Defaults that the three sketches share: how often to measure and to check in, and when to recover the I2C bus or restart. Each stands in an `#ifndef`, so a build can set its own value with a compiler flag. The sketches read their `ClientConfig.h`, `ServerConfig.h` or `ViewerConfig.h` after this header, so a value of this library cannot be changed there.
 
 ### TankAlarm_Platform.h
 Platform detection and abstractions:
 - PROGMEM compatibility for non-AVR platforms
 - Filesystem availability detection
 - Watchdog macros (`TANKALARM_WATCHDOG_KICK`, `TANKALARM_WATCHDOG_START`)
-- POSIX file I/O helpers (Mbed OS only)
 - `MbedWatchdogHelper` class
+- POSIX file I/O helpers (Mbed OS only). `tankalarm_posix_write_file_atomic()` writes a file as `<name>.tmp` and then puts it in the place of the old one, so that a power cut leaves the one or the other; `tankalarm_posix_put_tmp_in_place()` and `tankalarm_posix_cleanup_tmp_files()` rescue a `.tmp` that a power cut left alone
+
+Host tests: `tests/host/file_in_tmp`.
 
 ### TankAlarm_StoredFile.h
 Keeps a failed read from costing the file (Mbed OS only). A file that is there and was not
@@ -82,11 +86,35 @@ Utility functions:
 - `strlcpy()` - Safe string copy (for platforms without it)
 - `tankalarm_roundTo()` - Round float to decimal places
 - `tankalarm_computeNextAlignedEpoch()` - Schedule aligned tasks
+- `getPressureConversionFactor()`, `getDistanceConversionFactor()` - From a sensor's unit to inches (of water)
 
 ### TankAlarm_Notecard.h
 Notecard helper functions:
 - `tankalarm_ensureTimeSync()` - Sync time from Notecard
 - `tankalarm_currentEpoch()` - Get current epoch from last sync
+- `tankalarm_ensureNotecardBinding()` - Attach the Notecard to the I2C bus again after a bus recovery
+
+### TankAlarm_I2C.h
+The I2C bus, which the Notecard and the A0602 expansion share:
+- `tankalarm_recoverI2CBus()` - Frees a bus that a device holds low
+- `tankalarm_scanI2CBus()` - Looks for the expected devices at the start
+- `tankalarm_configureDacLoopPowered()`, `tankalarm_configureCurrentAdcChannel()`, `tankalarm_readLoopPoweredCurrentAdcFramed()`, `tankalarm_readCurrentAdcFramed()` - Set an A0602 channel up for a 4-20mA sensor and read it, with the frames and checksums of the expansion's own protocol
+- `tankalarm_setPwm()`, `tankalarm_rampUpPwm()`, `tankalarm_rampDownPwm()` - The A0602's PWM outputs, which can switch a sensor's supply
+- `tankalarm_readCurrentLoopMilliamps()` - The old way to read a channel. A standard A0602 answers it with a value that does not change: do not use it in new code
+
+A sketch that uses these functions defines the two counters `gCurrentLoopI2cErrors` and `gI2cBusRecoveryCount`.
+
+### TankAlarm_DFU.h
+Firmware updates that arrive through the Notecard:
+- `tankalarm_enableIapDfu()`, `tankalarm_checkDfuStatus()` - Let the Notecard download a firmware from Notehub, and ask whether one is ready
+- `tankalarm_performMcubootUpdate()` - Copies it from the Notecard into the update slot, for the MCUboot bootloader to install at the next start
+- `tankalarm_markFirmwareHealthy()` - Confirms the new firmware. Without it the bootloader goes back to the old one at the next start
+- `tankalarm_resolvePendingOta()`, `tankalarm_isVersionBlacklisted()`, `tankalarm_peekOtaReport()` - Remember what became of an update
+
+The MCUboot part needs the build flag `TANKALARM_DFU_MCUBOOT`. Only the Client is released with it: Server and Viewer are updated over USB ([Firmware Update Guide](../Tutorials/Tutorials-112025/FIRMWARE_UPDATE_GUIDE.md)). `TankAlarm_MCUbootConfig.h` holds the sizes of the update slots, which the key provisioning sketch uses too.
+
+### TankAlarm_Diagnostics.h
+- `tankalarm_freeRam()`, `tankalarm_printHeapStats()`, `tankalarm_collectHealthSnapshot()` - Free memory, for the log and for health notes
 
 ### TankAlarm_Solar.h
 SunSaver MPPT solar charger monitoring via Modbus RTU over RS-485:
@@ -94,12 +122,13 @@ SunSaver MPPT solar charger monitoring via Modbus RTU over RS-485:
 - `SolarData` - Data structure with all readings and status; `arrayVoltageRead`, `chargeCurrentRead` and `loadCurrentRead` say whether the array voltage and the two currents are the last poll's own readings (one out of range is not taken, and an earlier poll's value stays in its place)
 - `SolarManager` - Main class for polling and health assessment
 - Modbus register definitions for SunSaver MPPT
-- Battery voltage thresholds for 12V AGM systems
-- Fault and alarm bitfield parsing
-- Charge state descriptions (Night, Bulk, Absorption, Float, etc.)
+- Battery voltage limits for the alerts: low 11.8V, critical 11.5V, high 14.8V by default, for a 12V battery
+- Texts for charge states, faults and alarms
+
+**Read today:** battery and panel voltage, charge and LOAD current (registers 0x0008, 0x0009, 0x000B and 0x000C). The registers for the charge state, faults, alarms, temperatures and daily figures are skipped, as their numbers in this header do not match Morningstar's document. So the texts above are never used ([details](../TankAlarm-112025-Client-BluesOpta/README.md#known-gaps-in-fault-detection)).
 
 **Hardware Required:**
-- Arduino Opta with RS485 (WiFi/RS485 model or RS485 shield)
+- Arduino Opta RS485 (AFX00001) or Opta WiFi (AFX00002). The Opta Lite has no RS-485
 - Morningstar MRC-1 (MeterBus to EIA-485 Adapter) — **power switch must be ON** (LED is solid
   green either way; switch OFF = RS-485 side inert)
 - SunSaver MPPT solar charge controller
@@ -108,11 +137,13 @@ SunSaver MPPT solar charger monitoring via Modbus RTU over RS-485:
 Battery voltage monitoring sourced from the SunSaver MPPT (Modbus RS-485) or an external analog Vin voltage divider — auto-selected by the client's `getEffectiveBatteryVoltage()` with strict MPPT > Vin-divider priority. The Notecard `card.voltage` API is **not** used on the Blues "Wireless for Opta" carrier (the Notecard V+ is the regulated ~5V DC-DC rail, not the battery).
 
 - `BatteryType` - Enum (NONE, AGM, FLOODED, GEL, SLA, LIFEPO4, LI_ION, LIPO, CUSTOM)
-- `BatteryAlertType` - Alert levels (NONE, LOW, CRITICAL, HIGH, DECLINING, USB_LOST, RECOVERED)
+- `BatteryAlertType` - Alert levels (NONE, LOW, CRITICAL, HIGH, DECLINING, USB_LOST, RECOVERED; DECLINING and USB_LOST are never raised)
 - `BatteryData` - Voltage from the active source, source identifier (`mode` = "mppt" | "vin-divider"), the day's lowest and highest voltage (`voltageMin`, `voltageMax`), validity flag
 - `BatteryConfig` - Thresholds, poll interval, alert enable
-- `initBatteryConfig()` - Initialize config with defaults for battery type
+- `initBatteryConfig()` - Initialize config with defaults for battery type and 12V or 24V
 - `getBatteryStateDescription()` - User-friendly battery state description
+- `VinMonitorConfig`, `vinDividerRatio()`, `vinMaxReadableVoltage()` - The voltage divider
+- `SolarOnlyConfig` - Settings of a Client that runs from a panel without a battery
 
 **Features:**
 - The lowest and highest voltage sampled from readings made since the last daily report (until the first of them, the last reading before it stands in), included in the daily report
@@ -181,7 +212,6 @@ void setup() {
   Serial.begin(115200);
   
   Wire.begin();
-  Wire.setClock(NOTECARD_I2C_FREQUENCY);
   
   notecard.begin(NOTECARD_I2C_ADDRESS);
   
@@ -215,7 +245,10 @@ void loop() {
 - [Blues Wireless Notecard](https://github.com/blues/note-arduino) - Notecard Arduino library
 - [ArduinoRS485](https://github.com/arduino-libraries/ArduinoRS485) - RS-485 hardware interface (for solar monitoring)
 - [ArduinoModbus](https://github.com/arduino-libraries/ArduinoModbus) - Modbus protocol (for solar monitoring)
+- [ArduinoJson](https://arduinojson.org/) 7 - only for `TankAlarm_PanelDay.h`
+
+All of the first three are needed to compile the library, also where a sketch has no solar charger.
 
 ## License
 
-Copyright (c) 2025-2026 Senax Inc. All rights reserved.
+See the [LICENSE](../LICENSE) file in the repository root.
