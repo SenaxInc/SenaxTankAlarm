@@ -1459,6 +1459,50 @@ static void testNetworkProfile() {
   viewer::gNetCfgStorageOk = false;
   sendProfile(1, "192.168.7.120", "192.168.7.1", revision);
   CHECK(viewer::addressesAskedFor == 1 && viewer::profileFile.empty());
+
+  // Memory runs out while one is taken up: the file holds the profile before or all of the new
+  // one, and the next summary brings what is missing. With a part of the new one the viewer would
+  // have started with a mixture of two networks.
+  start();
+  sendProfile(1, "192.168.7.120", "192.168.7.1", revision);
+  const std::string before = viewer::profileFile;
+  sendProfile(1, "10.20.30.41", "10.20.30.1", revision + 60.0);
+  const std::string after = viewer::profileFile;
+  CHECK(before != after && after.find("41") != std::string::npos);
+  int kept = 0, notKept = 0;
+  for (int fromThereOn = 0; fromThereOn < 2; ++fromThereOn) {
+    for (unsigned long request = 1;; ++request) {
+      start();
+      sendProfile(1, "192.168.7.120", "192.168.7.1", revision);
+      strlcpy(server::gConfig.viewerNetIp, "10.20.30.41", sizeof(server::gConfig.viewerNetIp));
+      strlcpy(server::gConfig.viewerNetGateway, "10.20.30.1", sizeof(server::gConfig.viewerNetGateway));
+      server::gConfig.viewerNetRev = revision + 60.0;
+      server::publishViewerSummary();
+      toTheViewer();
+      memoryAsked = 0;
+      memoryRefusedFrom = request;
+      memoryRefusedTo = fromThereOn ? ULONG_MAX : request;
+      viewer::fetchViewerSummary();
+      memoryRefusedFrom = 0;
+      const bool wasRefused = memoryAsked >= request;
+      CHECK(viewer::profileFile == before || viewer::profileFile == after);
+      if (viewer::profileFile == before) {
+        CHECK(wasRefused);
+        ++notKept;
+        startViewer();
+        CHECK(viewersAddressIs(192, 168, 7, 120) && viewer::gConfig.staticGateway[2] == 7);
+        server::publishViewerSummary();
+        toTheViewer();
+        runViewer(31);
+      } else {
+        ++kept;
+      }
+      CHECK_TEXT(viewer::profileFile, after);
+      CHECK(viewersAddressIs(10, 20, 30, 41) && viewer::gConfig.staticGateway[2] == 30);
+      if (!wasRefused) break;
+    }
+  }
+  CHECK(kept >= 2 && notKept >= 5);
 }
 
 // --- "Request Update" ---

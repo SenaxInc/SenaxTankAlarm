@@ -676,7 +676,7 @@ static bool saveNetConfig() {
   doc["rev"] = (uint32_t)gConfig.netConfigRev;
   char buf[256];
   size_t len = serializeJson(doc, buf, sizeof(buf));
-  if (len == 0 || len >= sizeof(buf)) return false;
+  if (doc.overflowed() || len == 0 || len >= sizeof(buf)) return false;
   if (!tankalarm_posix_write_file_atomic(VIEWER_NET_CONFIG_PATH, buf, len)) return false;
   Serial.println(F("Net profile saved"));
   return true;
