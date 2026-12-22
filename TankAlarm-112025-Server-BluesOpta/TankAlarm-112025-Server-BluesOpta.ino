@@ -17622,13 +17622,13 @@ static void handlePowerNote(JsonDocument &doc, double epoch) {
 // From loop(), at every pass: the emails about a client's power that are due
 // (clientpower::Supply::due()), to the contacts ticked under "Admin Email Recipients" on the Server
 // Settings page, and to nobody else while it is not known how well this works. With none ticked no
-// email goes out, and the server log says so. One that was not sent is tried again after
-// clientpower::RETRY_MS. Its message id goes by the second in which the power went or came back, and by
-// its text: the bridge skips it when the first did go out, unless there is more to tell by then, and
-// does not take an email about another outage in the same minute for it, whose text can be the same.
-// The id also names this server by its Notecard's device UID, and while the server has none the email
-// waits like one that was not sent, as a panel's does (sendOwedPanelAlerts()): a try with the UID would
-// not have the id of one without it.
+// email goes out, and the server log says so: the first one after somebody is ticked tells of that too.
+// One that fails is tried again after clientpower::RETRY_MS. Its message id goes by the second in which
+// the power went or came back, and by its text: the bridge skips it when the first did go out, unless
+// there is more to tell by then, and does not take an email about another outage in the same minute for
+// it, whose text can be the same. The id also names this server by its Notecard's device UID, and while
+// the server has none the email waits like one that failed, as a panel's does (sendOwedPanelAlerts()):
+// a try with the UID would not have the id of one without it.
 static void sendOwedPowerEmails() {
   for (uint8_t i = 0; i < gClientPowerCount; ++i) {
     ClientPower &client = gClientPower[i];
@@ -17657,8 +17657,10 @@ static void sendOwedPowerEmails() {
       Serial.println(F(" not sent, to be tried again"));
       return;  // the next would most often fare no better now
     }
-    supply.told(millis());
-    if (sent == 0) {
+    if (sent > 0) {
+      supply.told(millis());
+    } else {
+      supply.nobodyToTell();
       addServerSerialLog("Power email not sent: no contact with an address is ticked as an admin email recipient",
                          "warn", "power");
     }

@@ -717,7 +717,8 @@ Set the timeout and the reroute as in [step 3e](#3e-timeout-and-retry-settings),
 If no `_health.qo` event with `{usb-disabled}` comes from the client while its supply is off, the
 capacitor was empty before the Notecard had a connection. The server then hears of it when the supply is
 back, and sends one email with the times of the whole power loss. A supply that keeps going and coming
-gets two emails in three hours at most, and then one that says how often it went.
+gets two emails in three hours at most, and then one that says how often it went. To test again within
+that time, restart the server first: it then knows of no earlier email.
 
 ---
 

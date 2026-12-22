@@ -13,8 +13,10 @@ else. This suite tests what the server makes of them:
   coming and going gets two emails in three hours, and then one with how often it went. A return whose
   loss was never told, a start after a brown-out, two starts close together (each of an outage of its
   own, while the note of the supply right before a start is of the same return), an email that the
-  Notecard did not take, the wrap of the server's clock and the time of old emails that it shows again
-  after 49.7 days, the words of the email and of its times.
+  Notecard did not take, one that there was nobody to send to (it counts for none of the two, and the
+  next one tells of its outage too; also in 3,000 random histories in which somebody is ticked at
+  times), the wrap of the server's clock and the time of old emails that it shows again after 49.7
+  days, the words of the email and of its times.
 - **Notes out of their order.** Notehub sends on each note by itself, so they may come in any order. The
   server holds a client's newest 16 and reads them in the order in which they were written. In 30,000
   random histories, with some notes missing, some twice and most of them late, the email has the same

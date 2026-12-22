@@ -77,8 +77,8 @@ static const uint8_t NOTES_HELD = 16;
 class Supply {
  public:
   Supply()
-      : before_(), state_(), notes_(), held_(0), told_(false), toldLost_(false), refused_(false), recent_(0),
-        toldThrough_(0), owedSince_(0), refusedAt_(0), sentAt_() {}
+      : before_(), state_(), notes_(), held_(0), told_(false), toldLost_(false), refused_(false), nobody_(false),
+        recent_(0), toldThrough_(0), owedSince_(0), refusedAt_(0), sentAt_() {}
 
   // Takes what a note says that the Notecard wrote at `at` (UTC seconds); `now` is the server's
   // millis(). True when it is news: one more outage to tell of, or the power is not as it was. A
@@ -91,10 +91,14 @@ class Supply {
     const bool wasOwed = owed();
     hold(said, at);
     readAll();
+    const bool news = state_.outages != was.outages || state_.lost != was.lost;
+    if (news) {
+      nobody_ = false;
+    }
     if (owed() && !wasOwed) {
       owedSince_ = now;
     }
-    return state_.outages != was.outages || state_.lost != was.lost;
+    return news;
   }
 
   bool lost() const { return state_.lost; }
@@ -105,8 +109,8 @@ class Supply {
   uint32_t changedAt() const { return state_.lost ? state_.lostAt : state_.backAt; }
 
   // Whether there is something to tell: an outage since the last email, or the end of the one that it
-  // told of.
-  bool owed() const { return state_.outages > 0 || state_.lost != toldLost_; }
+  // told of. Nothing is while there was nobody to tell it to (nobodyToTell()).
+  bool owed() const { return !nobody_ && (state_.outages > 0 || state_.lost != toldLost_); }
 
   // Whether the email that is owed goes out now. loop() asks at every pass, also while none is owed or
   // none can be sent: an email is forgotten here once it is TWO_EMAILS_MS old, so that it does not
@@ -121,7 +125,7 @@ class Supply {
     return recent_ < 2;
   }
 
-  // The email went out, or there is nobody to send it to.
+  // The email went out.
   void told(uint32_t now) {
     sentAt_[1] = sentAt_[0];
     sentAt_[0] = now;
@@ -134,9 +138,18 @@ class Supply {
     readAll();
   }
 
+  // It could not be sent.
   void refused(uint32_t now) {
     refused_ = true;
     refusedAt_ = now;
+  }
+
+  // There was nobody to send it to. The next news is told to whoever is there by then, with all the
+  // outages since the last email that did go out. This one is none of the two of TWO_EMAILS_MS: who
+  // tries this out before anybody is ticked would else hear nothing for hours after that.
+  void nobodyToTell() {
+    nobody_ = true;
+    refused_ = false;
   }
 
   const char *subject() const { return state_.lost ? "TankAlarm Client Power Lost" : "TankAlarm Client Power Back"; }
@@ -234,6 +247,7 @@ class Supply {
   bool told_;               // there was an email: told()
   bool toldLost_;           // the last email said that the power is lost
   bool refused_;            // the last try at an email, at refusedAt_ (millis())
+  bool nobody_;             // there was nobody to send it to, and no news since
   uint8_t recent_;          // emails of the last TWO_EMAILS_MS, 2 at the most: the first of sentAt_[]
   uint32_t toldThrough_;    // the time in the last email at which the power went, or came back
   uint32_t owedSince_;      // millis()

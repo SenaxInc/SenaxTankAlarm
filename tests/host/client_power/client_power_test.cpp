@@ -743,6 +743,17 @@ static void testSameSecond() {
   CHECK(!u.lost());
   CHECK_TEXT(told(u), "Ridge (dev:1) has power again since 10:07 AM on Dec 22. It was out for 5 min, from 10:02 AM on "
                       "Dec 22. It lost power 2 times in all.");
+  // ... and which an email told of before the note of that loss came. The loss is told, as the power is
+  // gone, and counts for none: with its return things are as the email had them. Both notes are news.
+  // The same with nobody there to tell of the loss.
+  for (int nobody = 0; nobody <= 1; ++nobody) {
+    Supply v;
+    CHECK(v.take(SAID_BACK, TEN_02, 5000));
+    v.told(5000 + SETTLE_MS);
+    CHECK(v.take(SAID_LOST, TEN_02, 5000 + 5 * MIN_MS) && v.lost() && v.owed());
+    if (nobody != 0) v.nobodyToTell();
+    CHECK(v.take(SAID_BACK, TEN_02 + 600, 5000 + 6 * MIN_MS) && !v.lost() && !v.owed());
+  }
 }
 
 // A supply that keeps coming and going: two emails, and then none before three hours after the
@@ -882,6 +893,162 @@ static void testEmailOfTheDayBefore() {
   CHECK(!s.due(now + SETTLE_MS - 1) && s.due(now + SETTLE_MS));
   CHECK_TEXT(told(s), "Ridge (dev:1) has power again since 10:42 AM on Dec 23. It was out for 10 min, from 10:32 AM on "
                       "Dec 23. It lost power 2 times since the last email about it.");
+}
+
+// Nobody to send an email to: it is owed no more, whatever time goes by and also when its note comes
+// again, until there is news. That goes out after two minutes, whatever nobody heard before, and tells of
+// all the outages since the last email that did go out.
+static void testNobodyToTell() {
+  gCase = "nobody to tell";
+  Supply s;
+  CHECK(s.take(SAID_LOST, TEN_02, 5000));
+  CHECK(s.due(5000 + SETTLE_MS));
+  s.nobodyToTell();
+  CHECK(!s.owed() && s.lost());
+  bool quiet = true;
+  for (uint32_t m = 0; m < 5 * 60; ++m) quiet = quiet && !s.due(5000 + SETTLE_MS + m * MIN_MS);
+  CHECK(quiet);
+  uint32_t now = 5000 + 5 * HOUR_MS;
+  CHECK(!s.take(SAID_LOST, TEN_02, now) && !s.owed());
+  // The return: again nobody. The next loss: somebody is there.
+  CHECK(s.take(SAID_BACK, TEN_02 + 5 * 3600, now) && s.owed());
+  CHECK(!s.due(now + SETTLE_MS - 1) && s.due(now + SETTLE_MS));
+  CHECK_TEXT(told(s), "Ridge (dev:1) has power again since 3:02 PM on Dec 22. It was out for 5 h 0 min, from 10:02 AM on "
+                      "Dec 22.");
+  s.nobodyToTell();
+  CHECK(!s.owed() && !s.lost());
+  const auto loss = [&s](uint32_t minutes, uint32_t at) {
+    return s.take(minutes % 20 == 0 ? SAID_LOST : SAID_BACK, TEN_02 + 5 * 3600 + minutes * 60, at + minutes * MIN_MS);
+  };
+  CHECK(loss(20, now) && !s.due(now + 20 * MIN_MS + SETTLE_MS - 1) && s.due(now + 20 * MIN_MS + SETTLE_MS));
+  CHECK_TEXT(told(s), "Ridge (dev:1) lost power at 3:22 PM on Dec 22. Its modem sent this on its backup capacitor. No "
+                      "readings or alarms come from this client until its power is back. It lost power 2 times in all.");
+  s.told(now + 20 * MIN_MS + SETTLE_MS);
+  CHECK(loss(30, now) && !s.due(now + 30 * MIN_MS + SETTLE_MS - 1) && s.due(now + 30 * MIN_MS + SETTLE_MS));
+  CHECK_TEXT(told(s), "Ridge (dev:1) has power again since 3:32 PM on Dec 22. It was out for 10 min, from 3:22 PM on "
+                      "Dec 22.");
+  s.told(now + 30 * MIN_MS + SETTLE_MS);
+  // These two count. Nobody is there for the third, which waited, and somebody for the one after it.
+  CHECK(loss(40, now) && !s.due(now + 20 * MIN_MS + SETTLE_MS + TWO_EMAILS_MS - 1));
+  now += 20 * MIN_MS + SETTLE_MS + TWO_EMAILS_MS;
+  CHECK(s.due(now));
+  s.nobodyToTell();
+  CHECK(!s.owed() && s.lost());
+  CHECK(s.take(SAID_BACK, TEN_02 + 9 * 3600, now) && s.take(SAID_LOST, TEN_02 + 9 * 3600 + 60, now));
+  CHECK(!s.due(now + SETTLE_MS - 1) && s.due(now + SETTLE_MS));
+  CHECK(told(s).find(" lost power at 7:03 PM on Dec 22. ") != std::string::npos);
+  CHECK(told(s).find(" It lost power 2 times since the last email about it.") != std::string::npos);
+
+  // An outage that only the start after it tells of is news as well: the power is there, as it was.
+  Supply starts = s;
+  starts.nobodyToTell();
+  CHECK(starts.take(SAID_BACK, TEN_02 + 9 * 3600 + 120, now + MIN_MS) && starts.owed());
+  starts.nobodyToTell();
+  CHECK(starts.take(SAID_STARTED, TEN_02 + 10 * 3600, now + HOUR_MS) && !starts.lost() && starts.owed());
+  CHECK(told(starts).find(" It lost power 3 times since the last email about it.") != std::string::npos);
+
+  // An email told of the loss, and nobody is there for the return. No news: a start that is of it.
+  gCase = "nobody to tell of the return";
+  Supply t;
+  CHECK(t.take(SAID_LOST, TEN_02, 5000));
+  t.told(5000 + SETTLE_MS);
+  CHECK(t.take(SAID_BACK, TEN_02 + 300, 5000 + 5 * MIN_MS) && t.owed());
+  t.nobodyToTell();
+  CHECK(!t.take(SAID_STARTED, TEN_02 + 310, 5000 + 6 * MIN_MS) && !t.owed());
+  CHECK(t.take(SAID_LOST, TEN_02 + 600, 5000 + 10 * MIN_MS) && t.due(5000 + 10 * MIN_MS + SETTLE_MS));
+  CHECK(told(t).find(" lost power at 10:12 AM on Dec 22. ") != std::string::npos);
+  CHECK(told(t).find("times") == std::string::npos);
+
+  // After a try that failed: what comes next does not wait for the time of the next one.
+  gCase = "nobody to tell after a try that failed";
+  Supply u;
+  CHECK(u.take(SAID_LOST, TEN_02, 5000));
+  u.refused(5000 + SETTLE_MS);
+  CHECK(u.due(5000 + SETTLE_MS + RETRY_MS));
+  u.nobodyToTell();
+  Supply later = u;
+  CHECK(later.take(SAID_BACK, TEN_02 + 50 * 86400u, 5000));  // the clock shows the time of the try again
+  CHECK(!later.due(5000 + SETTLE_MS - 1) && later.due(5000 + SETTLE_MS));
+
+  // Of more outages than there are notes held, each one counts.
+  gCase = "forty outages and nobody to tell";
+  Supply v;
+  for (uint32_t i = 0; i < 40; ++i) {
+    CHECK(v.take(SAID_LOST, TEN_02 + i * 600, 5000 + i * 10 * MIN_MS));
+    CHECK(v.due(5000 + i * 10 * MIN_MS + SETTLE_MS));
+    v.nobodyToTell();
+    CHECK(v.take(SAID_BACK, TEN_02 + i * 600 + 300, 5000 + (i * 10 + 5) * MIN_MS));
+    CHECK(v.due(5000 + (i * 10 + 5) * MIN_MS + SETTLE_MS));
+    if (i < 39) v.nobodyToTell();
+  }
+  CHECK(told(v).find(" It lost power 40 times in all.") != std::string::npos);
+}
+
+// Random histories in which somebody is ticked at times. An email that goes out tells of all the
+// outages since the one before it that did, and waits for two minutes after the first news for it, or
+// for as long as it would be the third within three hours. When somebody is ticked to the end, the last
+// one tells how it is then.
+static void testNobodyAtTimes() {
+  gCase = "nobody at times";
+  std::mt19937 random(369);
+  const auto upTo = [&random](uint32_t most) { return (uint32_t)(random() % (most + 1)); };
+  const uint32_t PASS = 10000;
+  unsigned long emails = 0, unheard = 0, soon = 0;
+  for (int history = 0; history < 3000; ++history) {
+    Supply s;
+    const uint32_t began = (uint32_t)random();  // the server's clock, which may come round
+    const uint32_t changes = 2 + upTo(20);
+    uint64_t t = 0, newsAt = 0;
+    std::vector<uint64_t> sent;
+    uint32_t outages = 0;
+    bool lost = false, somebody = upTo(1) == 0, waiting = false, tellsHow = false;
+    std::string last;
+    const auto passes = [&](uint64_t until) {
+      for (; t < until; t += PASS) {
+        if (!s.due(began + (uint32_t)t)) continue;
+        CHECK(waiting);
+        waiting = false;
+        if (!somebody) {
+          s.nobodyToTell();
+          ++unheard;
+          continue;
+        }
+        last = told(s);
+        const std::string want = outages > 1 ? " It lost power " + std::to_string(outages) + " times " +
+                                                   (sent.empty() ? "in all." : "since the last email about it.")
+                                             : "";
+        CHECK_TEXT(last.find(" It lost power ") == std::string::npos ? "" : last.substr(last.find(" It lost power ")),
+                   want);
+        const size_t n = sent.size();
+        const uint64_t limit = n < 2 ? 0 : sent[n - 2] + TWO_EMAILS_MS, settled = newsAt + SETTLE_MS;
+        const uint64_t from = limit > settled ? limit : settled;
+        CHECK(t >= from && t < from + PASS);
+        soon += t < settled + PASS ? 1 : 0;
+        s.told(began + (uint32_t)t);
+        sent.push_back(t);
+        outages = 0;
+        tellsHow = lost;
+        ++emails;
+      }
+    };
+    for (uint32_t i = 0; i < changes; ++i) {
+      passes(t + PASS * (1 + upTo(upTo(2) == 0 ? 1000 : 60)));
+      if (upTo(3) == 0) somebody = !somebody;
+      if (i + 1 == changes) somebody = true;
+      lost = !lost;
+      outages += lost ? 1 : 0;
+      CHECK(s.take(lost ? SAID_LOST : SAID_BACK, TEN_02 + (uint32_t)(t / 1000), began + (uint32_t)t));
+      if (!waiting && s.owed()) newsAt = t;
+      waiting = waiting || s.owed();
+    }
+    passes(t + TWO_EMAILS_MS + SETTLE_MS + PASS);
+    CHECK(!s.owed() && outages == 0);
+    CHECK(!sent.empty() && tellsHow == lost);
+    CHECK(last.find(lost ? " lost power at " : " has power again since ") != std::string::npos);
+  }
+  std::printf("  nobody at times: %lu emails, %lu of them two minutes after the news; %lu with nobody to go to\n", emails,
+              soon, unheard);
+  CHECK(emails > 8000 && soon > 5000 && unheard > 5000);
 }
 
 // The clock's words, and the time that the power was out.
@@ -1336,14 +1503,40 @@ static void testEmailsNotSent() {
   CHECK_NUM(gEmails.size(), 2);
   if (gEmails.size() == 2) CHECK_TEXT(gEmails[1].id, gEmails[0].id);
 
+  // Nobody ticked, for a loss and its return. Those cost none of the two emails in three hours: once
+  // somebody is, the next loss goes out after two minutes, with how often there was one, and so does its
+  // return. The loss after that is the third.
   reset("nobody ticked");
   know("dev:1", "Ridge");
   gRecipients = 0;
   note(noteOf("dev:1", LOST_TEXT, TEN_02));
-  passes(HOUR_MS);
+  passes(10 * MIN_MS);
   CHECK_NUM(gEmails.size(), 1);
-  CHECK_TEXT(gLog.back(), "warn power: Power email not sent: no contact with an address is ticked as an admin email "
-                          "recipient");
+  const std::string nobody = "warn power: Power email not sent: no contact with an address is ticked as an admin email "
+                             "recipient";
+  CHECK_TEXT(gLog.back(), nobody);
+  note(noteOf("dev:1", BACK_TEXT, TEN_02 + 600), TEN_02 + 605.0);
+  passes(10 * MIN_MS);
+  CHECK_NUM(gEmails.size(), 2);
+  CHECK_TEXT(gLog.back(), nobody);
+  gRecipients = 1;
+  passes(10 * MIN_MS);
+  CHECK_NUM(gEmails.size(), 2);  // nothing new
+  for (uint32_t i = 0; i < 3; ++i) {
+    const uint32_t cameAt = gNow, writtenAt = TEN_02 + 1800 + i * 600;
+    note(noteOf("dev:1", i == 1 ? BACK_TEXT : LOST_TEXT, writtenAt), writtenAt + 5.0);
+    passes(10 * MIN_MS);
+    CHECK_NUM(gEmails.size(), i < 2 ? 3 + i : 4);
+    if (i < 2) CHECK_NUM(gEmails.back().when - cameAt, SETTLE_MS);
+    CHECK(gLog.back() != nobody);
+  }
+  if (gEmails.size() == 4) {
+    CHECK_TEXT(gEmails[2].message, "Ridge (dev:1) lost power at 10:32 AM on Dec 22. Its modem sent this on its backup "
+                                   "capacitor. No readings or alarms come from this client until its power is back. It "
+                                   "lost power 2 times in all.");
+    CHECK_TEXT(gEmails[3].message, "Ridge (dev:1) has power again since 10:42 AM on Dec 22. It was out for 10 min, from "
+                                   "10:32 AM on Dec 22.");
+  }
 
   for (int paused = 0; paused <= 1; ++paused) {
     reset(paused ? "the server is paused" : "the server's Notecard does not answer");
@@ -1713,6 +1906,8 @@ int main() {
   testRefusedAndTheClocksWrap();
   testTheClockComesRound();
   testEmailOfTheDayBefore();
+  testNobodyToTell();
+  testNobodyAtTimes();
   testWords();
   testAnyOrder();
   testTheSecondOfAnEmail();
