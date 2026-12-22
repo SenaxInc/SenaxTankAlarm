@@ -438,7 +438,7 @@ static std::string block(bool linkUp = true) {
   return jsonOf(doc);
 }
 
-static const char *const GROUPS[charger::Rounds::GROUPS] = {"12 1B 23 24", "2F 30 31 32", "28 29 2A 28",
+static const char *const GROUPS[charger::Rounds::GROUPS] = {"12 1B 23 24", "2F 30 31 32", "28 29 2A 28 29 2A",
                                                             "0D 0F 10",    "17 18 17",    "1F 20 1F"};
 // Those of the `round`-th round: 0 is the start's own, and the n-th poll's is n. The faults' and the
 // temperatures' groups begin with another register each time they come round.

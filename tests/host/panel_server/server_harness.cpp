@@ -13212,9 +13212,11 @@ static void testChargerAlarmsWithoutATimeTwice() {
   // A fault that a daily report has as over is not back by the second note of its alarm: of one without
   // a time, and of one with a time that the server did not take, as it was more than ten minutes ahead
   // of its note's. That one is the first again also where its second note comes so much later that
-  // its own time is within the ten minutes, and would be taken.
+  // its own time is within the ten minutes, and would be taken. The twelve hours are between the two
+  // notes, whatever the alarm's own time is.
   struct Again { uint32_t t, at; };
-  for (const Again again : {Again{0U - kDay0, 7 * 3600}, Again{10 * 3600, 7 * 3600}, Again{7 * 3600 + 500, 7 * 3600}}) {
+  for (const Again again : {Again{0U - kDay0, 7 * 3600}, Again{10 * 3600, 7 * 3600}, Again{7 * 3600 + 500, 7 * 3600},
+                            Again{12 * 3600 + 400, 12 * 3600}}) {
     freshServer();
     const std::string fault = chargerNote(again.t, "charger_fault", ",\"flt\":[0,1,0]");
     comes(fault, 100);

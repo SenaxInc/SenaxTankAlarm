@@ -513,7 +513,7 @@ struct FakeBus {
 
 // The registers of each group. Those of the faults and of the temperatures count one by one, and the
 // group begins with another of them each time it comes round (`lap`).
-static const std::vector<uint16_t> OF_GROUP[Rounds::GROUPS] = {{0x12, 0x1B, 0x23, 0x24}, {0x2F, 0x30, 0x31, 0x32}, {0x28, 0x29, 0x2A, 0x28},
+static const std::vector<uint16_t> OF_GROUP[Rounds::GROUPS] = {{0x12, 0x1B, 0x23, 0x24}, {0x2F, 0x30, 0x31, 0x32}, {0x28, 0x29, 0x2A, 0x28, 0x29, 0x2A},
                                                                {0x0D, 0x0F, 0x10},       {0x17, 0x18, 0x17},       {0x1F, 0x20, 0x1F}};
 static bool oneByOne(int group) { return group == 0 || group == 1 || group == 3; }
 static uint16_t asksFor(int lap, int group, size_t place) {
@@ -590,7 +590,7 @@ static void testRounds() {
   CHECK_TEXT(roundOf(0, 0), "1A 1C 12 1B 23 24");
   CHECK_TEXT(roundOf(3, 1), "1A 1C 32 2F 30 31");
   CHECK_TEXT(roundOf(4, 3), "1A 1C 0F 10 0D");
-  CHECK_TEXT(roundOf(5, 2), "1A 1C 28 29 2A 28");
+  CHECK_TEXT(roundOf(5, 2), "1A 1C 28 29 2A 28 29 2A");
   for (int turn = 0; turn < 300 * Rounds::GROUPS; ++turn) {
     const int group = turn % Rounds::GROUPS;
     const Reads r = readRound(&rounds, &bus);
@@ -746,11 +746,11 @@ static void testRoundsWithASilentRegister() {
     const char *asked;
   };
   static const Case CASES[] = {
-      {{0x1C}, "1A 1C|1A 1C|1A 1C|1A 12 1B 23 24|1A 2F 30 31 32|1A 28 29 2A 28|1A 0D 0F 10|1A 17 18 17|"
-               "1A 1C|1A 1F 20 1F|1A 1B 23 24 12|1A 30 31 32 2F|1A 28 29 2A 28|1A 0F 10 0D|1A 1C|"},
-      {{0x1A}, "1A|1A|1A|1C 12 1B 23 24|1C 2F 30 31 32|1C 28 29 2A 28|1C 0D 0F 10|1C 17 18 17|"
-               "1A|1C 1F 20 1F|1C 1B 23 24 12|1C 30 31 32 2F|1C 28 29 2A 28|1C 0F 10 0D|1A|"},
-      {{0x1A, 0x1C}, "1A|1A|1A|1C|1C|1C|12 1B 23 24|2F 30 31 32|1A|28 29 2A 28|0D 0F 10|17 18 17|1C|1F 20 1F|1A|"},
+      {{0x1C}, "1A 1C|1A 1C|1A 1C|1A 12 1B 23 24|1A 2F 30 31 32|1A 28 29 2A 28 29 2A|1A 0D 0F 10|1A 17 18 17|"
+               "1A 1C|1A 1F 20 1F|1A 1B 23 24 12|1A 30 31 32 2F|1A 28 29 2A 28 29 2A|1A 0F 10 0D|1A 1C|"},
+      {{0x1A}, "1A|1A|1A|1C 12 1B 23 24|1C 2F 30 31 32|1C 28 29 2A 28 29 2A|1C 0D 0F 10|1C 17 18 17|"
+               "1A|1C 1F 20 1F|1C 1B 23 24 12|1C 30 31 32 2F|1C 28 29 2A 28 29 2A|1C 0F 10 0D|1A|"},
+      {{0x1A, 0x1C}, "1A|1A|1A|1C|1C|1C|12 1B 23 24|2F 30 31 32|1A|28 29 2A 28 29 2A|0D 0F 10|17 18 17|1C|1F 20 1F|1A|"},
   };
   for (const Case &c : CASES) {
     FakeBus bus;
@@ -882,7 +882,7 @@ static void testRoundsLeaveTheCutoff() {
       asked += poll(&rounds, &bus, &load, &group) + "|";
       CHECK(load.hasState && !load.hasCutoff && !group.hasCutoff);
     }
-    CHECK_TEXT(asked, "1A, 1C|1A, 1C|1A, 1C|1A, 12 1B 23 24|1A, 2F 30 31 32|1A, 28 29 2A 28|1A, 0D 0F 10|1A, 17 18 17|1A, 1C|1A, 1F 20 1F|");
+    CHECK_TEXT(asked, "1A, 1C|1A, 1C|1A, 1C|1A, 12 1B 23 24|1A, 2F 30 31 32|1A, 28 29 2A 28 29 2A|1A, 0D 0F 10|1A, 17 18 17|1A, 1C|1A, 1F 20 1F|");
   }
   // Refused, it costs nothing.
   {
@@ -922,6 +922,54 @@ static void testRoundsHoldWhatBelongsTogether() {
   bus.after[2] = {{0x28, 0x1600}, {0x29, 0x0C00}, {0x2A, 0x1B00}};  // after the first of the three
   CHECK(!readRound(&rounds, &bus).hasSweep);
   readRound(&rounds, &bus);
+  // So after any of the group's six requests, which are the round's third to eighth, whatever the new
+  // sweep gave anew: its voltage, its power, the voltage without load, or some of them. A figure
+  // that changes between its two reads tells of it. The others are the new sweep's both times,
+  // or the old one's, and so the three that are taken are always those of one sweep.
+  const auto sweepWith = [](int request, const std::map<uint16_t, uint16_t> &change) {
+    FakeBus line;
+    fill(&line);
+    Rounds turns;
+    readRound(&turns, &line);
+    readRound(&turns, &line);
+    line.asked.clear();
+    line.after[request] = change;
+    return readRound(&turns, &line);
+  };
+  static const uint16_t kOld[3] = {0x1700, 0x0B00, 0x1C00}, kNew[3] = {0x1600, 0x0C00, 0x1B00};
+  int taken = 0, left = 0;
+  for (int request = 2; request <= 7; ++request) {
+    for (unsigned changed = 1; changed < 8; ++changed) {
+      std::map<uint16_t, uint16_t> change;
+      uint16_t sweepAfter[3], want[3];
+      bool differs = false;
+      for (int i = 0; i < 3; ++i) {
+        const bool changes = ((changed >> i) & 1u) != 0;
+        if (changes) {
+          change[(uint16_t)(0x28 + i)] = kNew[i];
+        }
+        sweepAfter[i] = changes ? kNew[i] : kOld[i];
+        // Its two reads are the round's requests 2 + i and 5 + i, from 0.
+        differs = differs || (changes && request >= 2 + i && request < 5 + i);
+        want[i] = changes && request < 2 + i ? kNew[i] : kOld[i];
+      }
+      const Reads r = sweepWith(request, change);
+      CHECK(r.hasSweep == !differs);
+      if (r.hasSweep) {
+        const uint16_t got[3] = {r.vmp, r.pmax, r.voc};
+        CHECK(memcmp(got, want, sizeof(got)) == 0);
+        CHECK(memcmp(got, kOld, sizeof(got)) == 0 || memcmp(got, sweepAfter, sizeof(got)) == 0);
+      }
+      ++(r.hasSweep ? taken : left);
+    }
+    // A sweep that gave what the one before it gave is that one again.
+    const Reads same = sweepWith(request, {{0x28, 0x1700}, {0x29, 0x0B00}, {0x2A, 0x1C00}});
+    CHECK(same.hasSweep && same.vmp == 0x1700 && same.pmax == 0x0B00 && same.voc == 0x1C00);
+  }
+  // Taken where the new sweep changes none of the figures that were read once by then: all of them
+  // after the last request, and before that those that are yet to be read, or were read twice.
+  CHECK_NUM(taken, 15);
+  CHECK_NUM(left, 27);
   bus.asked.clear();
   bus.after.clear();
   bus.words[0x17] = 0;
@@ -1882,6 +1930,39 @@ static void testSights() {
   b.miss();
   b.add(11.0f, nothingRead());
   CHECK(sentAlert(EVENT_CLEAR, b.watch).batteryVolts == late.batteryVolts && fabsf(late.batteryVolts - 12.75f) < 0.001f);
+  // On again is of the last poll that showed LOAD on, also where the cut-off says nothing of the
+  // battery any more: it was read at another current of LOAD's, and is not given since. With the
+  // time of the first of those polls, an hour before, the note could be older than what the server
+  // heard in between.
+  Bench other;
+  other.sends = false;
+  other.poll(12.00f, ON, 11.5f);
+  other.poll(11.40f, OFF, 11.5f);
+  other.watch.told(EVENT_CUT);
+  other.amps = 3.0f;
+  other.polls(LASTS - 1, 12.80f, ON, 0.0f);
+  CHECK_NUM(other.watch.owed(), EVENT_NONE);
+  other.poll(12.85f, ON, 0.0f);
+  CHECK_NUM(other.watch.owed(), EVENT_ON);
+  CHECK_TEXT(sightOf(other, EVENT_ON), "3780 12.85 0.00");
+  other.poll(12.90f, ON, 0.0f);
+  CHECK_TEXT(sightOf(other, EVENT_ON), "3840 12.90 0.00");
+  // Not of a poll that did not get LOAD's state, or failed.
+  other.add(12.95f, nothingRead());
+  other.miss();
+  CHECK_NUM(other.watch.owed(), EVENT_ON);
+  CHECK_TEXT(sightOf(other, EVENT_ON), "3840 12.90 0.00");
+  // A warning that waits is of the poll that showed the battery near the cut-off, as before: these
+  // polls say nothing of that.
+  Bench warned;
+  warned.sends = false;
+  warned.poll(11.60f, ON, 11.5f);
+  warned.poll(11.58f, ON, 11.5f);
+  CHECK_NUM(warned.watch.owed(), EVENT_NEAR);
+  warned.amps = 3.0f;
+  warned.polls(3, 12.80f, ON, 0.0f);
+  CHECK_NUM(warned.watch.owed(), EVENT_NEAR);
+  CHECK_TEXT(sightOf(warned, EVENT_NEAR), "120 11.58 11.50");
   // Without a cut-off, on without a warning is clear of it once the hour is over, and not before.
   Bench blind;
   blind.sends = false;
@@ -1938,6 +2019,7 @@ static void testSightsByWalks() {
     b.stepMs = 5 * 60000UL;
     float battery = 11.2f + 0.01f * (float)randomBelow(150), cutoffAmps = 0.0f;
     bool known = false;
+    bool wentOff = false;  // LOAD, at the cut-off, since the last of its events that was told
     uint8_t cut = CUT_NONE;
     std::string want = "0 0.00 0.00";
     for (int poll = 0; poll < 100; ++poll) {
@@ -1964,12 +2046,14 @@ static void testSightsByWalks() {
       cutoffAmps = given ? b.amps : cutoffAmps;
       const bool stands = known && fabsf(b.amps - cutoffAmps) <= 1.0f;
       const uint8_t now = b.watch.cut();
+      wentOff = wentOff || now == CUT_OFF;
       bool shows = false;
       if (r.hasState && (state == OFF || state == WARNING)) {
         shows = true;
       } else if (r.hasState && state == ON) {
         const float above = battery - volts(rawVolts(11.5f));
-        shows = now != cut || (!known && now == CUT_NONE) || (stands && (now == CUT_NONE ? above > 0.2f : above < 0.5f));
+        shows = now != cut || (!known && now == CUT_NONE) || (stands && (now == CUT_NONE ? above > 0.2f : above < 0.5f)) ||
+                (known && !stands && now == CUT_NONE && wentOff);  // on again, which needs no cut-off
       }
       if (shows) {
         char text[48];
@@ -1984,7 +2068,9 @@ static void testSightsByWalks() {
         return;
       }
       if (randomBelow(20) == 0) {
-        b.watch.told(b.watch.owed());
+        const Event event = b.watch.owed();
+        b.watch.told(event);
+        wentOff = event == EVENT_NONE ? wentOff : now == CUT_OFF;
       }
     }
   }

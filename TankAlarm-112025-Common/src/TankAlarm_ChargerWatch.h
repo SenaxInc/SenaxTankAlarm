@@ -289,7 +289,7 @@ class Rounds {
     }
     const uint8_t turn = _turn;
     _turn = (uint8_t)((turn + 1) % GROUPS);
-    uint16_t w[4] = {0, 0, 0, 0};
+    uint16_t w[6] = {0, 0, 0, 0, 0, 0};
     switch (turn) {
       case 0: {
         static const uint16_t LIVE[4] = {SS_REG_ARRAY_FAULT, SS_REG_LOAD_FAULT, SS_REG_ALARM_HI, SS_REG_ALARM_LO};
@@ -303,10 +303,12 @@ class Rounds {
         break;
       }
       case 2: {
-        // The first register again at the end: where it changed, a new sweep came in between, and
-        // the three are not of one sweep. So for the totals' high words, below.
-        static const uint16_t SWEEP[4] = {SS_REG_SWEEP_VMP, SS_REG_SWEEP_PMAX, SS_REG_SWEEP_VOC, SS_REG_SWEEP_VMP};
-        r.hasSweep = readAll(bus, SWEEP, 4, w) && w[0] == w[3];
+        // All three a second time: where one of them changed, a new sweep came in between, and the
+        // three may not be of one sweep. The first alone would not show a sweep that gave the same
+        // voltage with another power. (The totals' high words are read twice for the like, below.)
+        static const uint16_t SWEEP[6] = {SS_REG_SWEEP_VMP, SS_REG_SWEEP_PMAX, SS_REG_SWEEP_VOC,
+                                          SS_REG_SWEEP_VMP, SS_REG_SWEEP_PMAX, SS_REG_SWEEP_VOC};
+        r.hasSweep = readAll(bus, SWEEP, 6, w) && w[0] == w[3] && w[1] == w[4] && w[2] == w[5];
         r.vmp = w[0];
         r.pmax = w[1];
         r.voc = w[2];
@@ -799,6 +801,12 @@ class Watch {
     // warning is clear.
     const bool known = _s.cutoffVolts > 0.0f;
     if (known && !_s.cutoffStands) {
+      // That LOAD is on it does say. Where that is what waits to be told, after LOAD was off, this is
+      // the last poll that showed it: with the first one's time the server could take the note for
+      // older than what it heard in between.
+      if (_s.cut == CUT_NONE && _s.wentOff) {
+        _s.cutSeen = _s.poll;
+      }
       return;
     }
     if (_s.unseenPolls > GAP_POLLS + 1) {  // this one is counted too
