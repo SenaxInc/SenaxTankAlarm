@@ -1,0 +1,3081 @@
+// The client's own charger code on a simulated SunSaver MPPT: the Opta's side of
+// TankAlarm-112025-Common/src/TankAlarm_Solar.cpp, whole, with TankAlarm_ChargerWatch.h, and the
+// client sketch's functions from noteChargerPoll() to publishNote(), and its loopSleepMs() and
+// updatePowerState(), lifted out of the sketch (../tools/lift_from_sketch.py). What is asked of the
+// charger, and when; that nothing is written to it; that a reply which comes late is never taken for
+// another register's; the alarm notes, LOAD's ahead of every read that can wait, and each kept, with
+// its time, until it is safe with the Notecard or in the note buffer, and has the client's UID; and
+// that a poll goes on soon after a lost reply, however long the client sleeps.
+//
+//   make -C tests/host/charger_watch test ARDUINOJSON_DIR=/path/to/ArduinoJson/src    # v7.4.3
+
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include <algorithm>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include <Arduino.h>
+#include <ArduinoJson.h>
+#include "../panel_client/failing_alloc.h"
+
+#ifndef CLIENT_SKETCH
+#define CLIENT_SKETCH "../../../TankAlarm-112025-Client-BluesOpta/TankAlarm-112025-Client-BluesOpta.ino"
+#endif
+
+static unsigned long gChecks = 0;
+static unsigned long gFailures = 0;
+#define CHECK(cond)                                                    \
+  do {                                                                 \
+    ++gChecks;                                                         \
+    if (!(cond)) {                                                     \
+      ++gFailures;                                                     \
+      printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);           \
+    }                                                                  \
+  } while (0)
+#define CHECK_TEXT(got, want)                                                                               \
+  do {                                                                                                      \
+    ++gChecks;                                                                                              \
+    const std::string got_ = (got);                                                                         \
+    const std::string want_ = (want);                                                                       \
+    if (got_ != want_) {                                                                                    \
+      ++gFailures;                                                                                          \
+      printf("FAIL %s:%d:\n  got  \"%s\"\n  want \"%s\"\n", __FILE__, __LINE__, got_.c_str(), want_.c_str()); \
+    }                                                                                                       \
+  } while (0)
+#define CHECK_NUM(got, want)                                                                \
+  do {                                                                                      \
+    ++gChecks;                                                                              \
+    const long long got_ = (long long)(got);                                                \
+    const long long want_ = (long long)(want);                                              \
+    if (got_ != want_) {                                                                    \
+      ++gFailures;                                                                          \
+      printf("FAIL %s:%d: %s is %lld, want %lld\n", __FILE__, __LINE__, #got, got_, want_); \
+    }                                                                                       \
+  } while (0)
+
+// ---------------------------------------------------------------------------------------------
+// The reader, built as for the Opta
+// ---------------------------------------------------------------------------------------------
+
+// The watchdog: when it was last kicked, and the longest that the reader has left it since.
+class Watchdog {
+ public:
+  static Watchdog &get_instance() {
+    static Watchdog one;
+    return one;
+  }
+  void kick() {
+    longestMs = std::max(longestMs, hostMillis - lastMs);
+    lastMs = hostMillis;
+  }
+  uint32_t lastMs = 0, longestMs = 0;
+};
+
+#define ARDUINO_OPTA 1
+#define ARDUINO_ARCH_MBED 1
+// TankAlarm_Common.h stays out, by its own guard: all that the reader takes from it is the macro
+// for the watchdog, as TankAlarm_Platform.h has it.
+#define TANKALARM_COMMON_H
+#define TANKALARM_WATCHDOG_KICK(watchdog) (watchdog).kick()
+#include "TankAlarm_Solar.cpp"
+
+#include "TankAlarm_Battery.h"
+#include "TankAlarm_ChargerWatch.h"
+
+// ---------------------------------------------------------------------------------------------
+// The sketch's functions, and stand-ins for what they use of it
+// ---------------------------------------------------------------------------------------------
+
+#define JsonDocument TestJsonDocument
+#define ALARM_FILE "alarm.qo"
+
+static const double T0 = 1798000042.0;  // December 2026, 42 seconds into a minute
+
+static SolarManager gSolarManager;
+static charger::Rounds gChargerRounds;
+// The sketch's watch, which looks at the totals that it is given: a daily report has only what came to
+// them, and that would not show each one that is wrong.
+struct LookingWatch : charger::Watch {
+  unsigned totals = 0;  // that were read
+  void addGroup(const charger::Reads &reads) {
+    const auto held = [](uint16_t high) { return (uint32_t)gWire.registers[high] << 16 | gWire.registers[(uint16_t)(high + 1)]; };
+    if (reads.hasCharge) {
+      CHECK_NUM(reads.chargeTenths, held(0x17));
+    }
+    if (reads.hasLoad) {
+      CHECK_NUM(reads.loadTenths, held(0x1F));
+    }
+    totals += (reads.hasCharge ? 1 : 0) + (reads.hasLoad ? 1 : 0);
+    charger::Watch::addGroup(reads);
+  }
+};
+static LookingWatch gChargerWatch;
+static const char *const UID = "dev:860000000000001";
+static char gDeviceUID[48];
+static bool gConfigDirty = false;
+struct MonitorConfig {
+  char name[4], relayTargetClient[4];
+  uint8_t relayMask, relayMode;
+};
+struct {
+  char siteName[32], deviceUid[32];
+  SolarConfig solarCharger;
+  BatteryConfig batteryMonitor;
+  // For updatePowerState(): no thresholds of its own, and no monitor whose relays it would move.
+  float powerEcoEnterV, powerLowEnterV, powerCriticalEnterV, powerEcoExitV, powerLowExitV, powerCriticalExitV;
+  uint8_t monitorCount;
+  MonitorConfig monitors[1];
+  struct {
+    bool enabled, batteryFailureFallback;
+    uint8_t batteryFailureThreshold;
+  } solarOnlyConfig;
+} static gConfig;
+
+static double gClockAtStart = T0;  // 0: not set
+static double currentEpoch() { return gClockAtStart > 0.0 ? gClockAtStart + hostMillis / 1000.0 : 0.0; }
+
+// The STM32's RTC backup registers, in one of which the client counts its runs for the run's mark
+// and number (chargerRunNumber()). They keep their values through a restart of the client, so
+// startClient() leaves them as they are; a test that has the client without power for longer than
+// they last sets the count back to nothing. A write takes only while the protection is off, as on the STM32, and
+// each start of the client here begins with it on: the count stands still where the sketch stops
+// taking it off.
+struct RTC_TypeDef {
+  int unused;
+};
+static RTC_TypeDef gRtc;
+#define RTC (&gRtc)
+struct RTC_HandleTypeDef {
+  RTC_TypeDef *Instance;
+  int Lock;
+};
+#define RTC_BKP_DR21 21u
+static uint32_t gBackup[32];
+static bool gBackupOpen = false;  // the write protection is off (PWR_CR1's DBP bit)
+static int gBackupReads = 0, gBackupWrites = 0, gBackupBadHandles = 0;
+// (inline: where the sketch stops calling one of these, a check fails, not the build)
+static inline void HAL_PWR_EnableBkUpAccess() { gBackupOpen = true; }
+static inline uint32_t HAL_RTCEx_BKUPRead(RTC_HandleTypeDef *hrtc, uint32_t backupRegister) {
+  if (hrtc->Instance != RTC) ++gBackupBadHandles;
+  ++gBackupReads;
+  return gBackup[backupRegister];
+}
+static inline void HAL_RTCEx_BKUPWrite(RTC_HandleTypeDef *hrtc, uint32_t backupRegister, uint32_t data) {
+  if (hrtc->Instance != RTC) ++gBackupBadHandles;
+  ++gBackupWrites;
+  if (gBackupOpen) gBackup[backupRegister] = data;
+}
+// This run's number in the client's count of its runs, once its mark is made: the count in the lower
+// half and the counting's tag in the upper one (charger::nextRunNumber()).
+static uint32_t &gRunCount = gBackup[RTC_BKP_DR21];
+// As TankAlarm_Utils.h has it.
+static float roundTo(float val, int decimals) {
+  float multiplier = pow(10, decimals);
+  return round(val * multiplier) / multiplier;
+}
+static std::vector<std::string> gLog;
+static void addSerialLog(const char *message) { gLog.push_back(message); }
+
+static std::string jsonOf(JsonVariantConst v) {
+  std::string text;
+  serializeJson(v, text);
+  return text;
+}
+
+// What publishNote() and lookUpDeviceUid() use of the Notecard's library (note-c), and the note buffer
+// in flash, which tests/host/note_buffer tests. Either can fail to take a note, and the library can lack
+// the memory for a part of the request.
+#define NOTEFILE_SCHEMA_VERSION 1
+#define FIRMWARE_VERSION "0.0.0"
+static const std::string STAMPS = ",\"_sv\":1,\"fv\":\"0.0.0\"}";  // what publishNote() adds, at the note's end
+struct Note {
+  std::string file, json;  // without the stamps
+  bool sync, buffered;
+  bool kept;               // in the note buffer, which was asked to keep it before other notes
+  uint32_t atMs;           // when it was safe, ...
+  size_t requests;         // ... and what the charger had been asked for by then (gWire.requests)
+};
+static std::vector<Note> gNotes;  // that are safe
+static void keepNote(const std::string &file, std::string json, bool sync, bool buffered, bool kept = false) {
+  const size_t end = json.size() - std::min(json.size(), STAMPS.size());
+  CHECK_TEXT(json.substr(end), STAMPS);
+  gNotes.push_back({file, json.substr(0, end) + "}", sync, buffered, kept, hostMillis, gWire.requests.size()});
+}
+
+struct J {
+  std::string name, file;       // a request's
+  std::string text;             // a body's
+  std::string err, device;      // an answer's
+  bool sync = false;
+  J *body = nullptr;
+  ~J() { delete body; }
+};
+static bool gKickOwed = false;  // a request was made, and the watchdog has not been kicked since
+struct FakeNotecard {
+  // What becomes of a note: the Notecard answers, or does not; or there is no memory for the request,
+  // its file, its sync, its body, or the body's place in it.
+  enum Answer { TAKES_IT, AN_ERROR, NO_ANSWER, NO_REQUEST, NO_FILE, NO_SYNC, NO_PARSE, NO_BODY } answer = TAKES_IT;
+  static const int ANSWERS = NO_BODY + 1;
+  uint32_t takesMs = 0;  // how long a request holds the loop
+  unsigned tries = 0, requests = 0;  // notes that were tried, and requests that went out
+  std::string lastBody;              // of the last note that went out, taken or not, without the stamps
+  // The other request, for its UID: it gives it, or has none yet; or it does not answer; or there is no
+  // memory for the request.
+  enum UidAnswer { GIVES_UID, HAS_NONE, NO_UID_ANSWER, NO_UID_REQUEST } uidAnswer = GIVES_UID;
+  std::string uid = UID;
+  unsigned lookUps = 0;
+  J *newRequest(const char *name) {
+    J *request = new J;
+    request->name = name;
+    const bool forUid = request->name == "hub.get";
+    CHECK(forUid || request->name == "note.add");
+    ++(forUid ? lookUps : tries);
+    if (forUid ? uidAnswer == NO_UID_REQUEST : answer == NO_REQUEST) {
+      delete request;
+      return nullptr;
+    }
+    return request;
+  }
+  J *requestAndResponse(J *request) {
+    if (request->name == "hub.get") {
+      delete request;
+      J *response = uidAnswer == NO_UID_ANSWER ? nullptr : new J;
+      if (response != nullptr) {
+        response->device = uidAnswer == GIVES_UID ? uid : "";
+        response->err = uidAnswer == GIVES_UID ? "" : "no UID yet";
+      }
+      return response;
+    }
+    CHECK(!request->file.empty() && request->body != nullptr);  // whole
+    ++requests;
+    lastBody = request->body->text.substr(0, request->body->text.size() - std::min(request->body->text.size(), STAMPS.size())) + "}";
+    CHECK(Watchdog::get_instance().lastMs == hostMillis);  // kicked right before it
+    hostMillis += takesMs;
+    gKickOwed = true;
+    J *response = answer == NO_ANSWER ? nullptr : new J;
+    if (answer == AN_ERROR) {
+      response->err = "notefile is full";
+    } else if (response != nullptr) {
+      keepNote(request->file, request->body->text, request->sync, false);
+    }
+    delete request;
+    return response;
+  }
+  void deleteResponse(J *response) { delete response; }
+};
+static FakeNotecard notecard;
+static J *JAddStringToObject(J *j, const char *key, const char *value) {
+  CHECK_TEXT(key, "file");
+  if (notecard.answer == FakeNotecard::NO_FILE) {
+    return nullptr;
+  }
+  j->file = value;
+  return j;
+}
+static J *JAddBoolToObject(J *j, const char *key, bool value) {
+  CHECK_TEXT(key, "sync");
+  if (notecard.answer == FakeNotecard::NO_SYNC) {
+    return nullptr;
+  }
+  j->sync = value;
+  return j;
+}
+static J *JParse(const char *text) {
+  if (notecard.answer == FakeNotecard::NO_PARSE) {
+    return nullptr;
+  }
+  J *j = new J;
+  j->text = text;
+  return j;
+}
+static void JDelete(J *j) { delete j; }
+static void JAddItemToObject(J *j, const char *key, J *item) {
+  CHECK_TEXT(key, "body");
+  if (notecard.answer == FakeNotecard::NO_BODY) {
+    JDelete(item);  // as note-c does
+    return;
+  }
+  j->body = item;
+}
+static J *JGetObjectItem(J *j, const char *key) {
+  CHECK_TEXT(key, "body");
+  return j->body;
+}
+static const char *JGetString(J *j, const char *key) {
+  CHECK(strcmp(key, "err") == 0 || strcmp(key, "device") == 0);
+  return strcmp(key, "err") == 0 ? j->err.c_str() : j->device.c_str();
+}
+static bool gNotecardAvailable = true;
+static unsigned gNotecardFailureCount = 0, gFlushes = 0;
+static unsigned long gLastSuccessfulNotecardComm = 0;
+static bool gBufferTakesIt = true;
+static bool bufferNoteForRetry(const char *file, const char *payload, bool syncNow, bool keep) {
+  if (gBufferTakesIt) {
+    keepNote(file, payload, syncNow, true, keep);
+  }
+  return gBufferTakesIt;
+}
+static void flushBufferedNotes() { ++gFlushes; }
+static void dfuKickWatchdog() {
+  gKickOwed = false;
+  Watchdog::get_instance().kick();
+}
+#define TANKALARM_WATCHDOG_AVAILABLE
+#define mbedWatchdog Watchdog::get_instance()
+
+// And what updatePowerState() uses of the sketch: PowerState as it is there, and stand-ins that
+// have nothing to do here, as no monitor is configured.
+enum PowerState : uint8_t { POWER_STATE_NORMAL = 0, POWER_STATE_ECO = 1, POWER_STATE_LOW_POWER = 2, POWER_STATE_CRITICAL_HIBERNATE = 3 };
+enum { MAX_RELAYS = 4, RELAY_MODE_MOMENTARY = 0, RELAY_SRC_ALARM = 1 };
+struct {
+  bool highAlarmLatched, lowAlarmLatched;
+} static gMonitorState[1];
+static void setRelayState(uint8_t, bool on) { CHECK(!on); }
+static bool isMonitorRelayActive(uint8_t) { return false; }
+static void triggerRemoteRelays(const char *, uint8_t, bool) {}
+static void activateRelayForMonitor(uint8_t, uint8_t, int, unsigned long) {}
+static void takeStoredSolarCounters() {}
+static void saveSolarStateToFlash() {}
+static uint32_t noteEpochMinute(double epoch) { return (uint32_t)epoch / 60 * 60; }
+static float getEffectiveBatteryVoltage() { return gSolarManager.isCommunicationOk() ? gSolarManager.getData().batteryVoltage : 0.0f; }
+static const char *const gEffectiveVoltageSource = "mppt";  // where that one is from: not a divider,
+static const uint32_t gVinReadCount = 0;                    // which was never read
+static std::string gStates;  // that the client went into
+static void sendPowerStateChange(PowerState, PowerState to, float) { gStates += (char)('0' + to); }
+
+static bool gHeapIsEmpty = false;  // for publishNote()'s own buffer
+static void *hostMalloc(size_t size) { return gHeapIsEmpty ? nullptr : malloc(size); }
+// As the sketch declares it: the lifter's own declarations have no default arguments.
+static bool publishNote(const char *fileName, JsonDocument &doc, bool syncNow, bool *sent = nullptr, bool keep = false);
+
+#define malloc hostMalloc
+#include <charger_client_lifted.inc>
+#undef malloc
+
+// ---------------------------------------------------------------------------------------------
+// The client
+// ---------------------------------------------------------------------------------------------
+
+static const uint32_t POLL_MS = SOLAR_DEFAULT_POLL_INTERVAL_SEC * 1000UL;
+static const uint32_t TICK_MS = 100;  // from one pass of loop() to the next
+
+static uint16_t rawVolts(float v) { return (uint16_t)lroundf(v * SS_SCALE_DIVISOR / SS_SCALE_VOLTAGE_12V); }
+
+// A charger with a value of its own in every register that the client reads, so that a value taken
+// for another register's shows. It refuses every other one.
+static void fillCharger() {
+  gWire = SunSaverWire();
+  gWire.registers = {
+      {0x08, 4236},   // 12.50 V
+      {0x09, 5911},   // 17.44 V
+      {0x0B, 911},    // 2.20 A
+      {0x0C, 33},     // 0.08 A: a TankAlarm on LOAD
+      {0x0D, 0x0021}, {0x0F, 0x0013}, {0x10, 0x0011},                 // 33, 19 and 17 degrees
+      {0x12, 0x0000}, {0x1B, 0x0000}, {0x23, 0x0000}, {0x24, 0x0040},  // no fault; "current limit"
+      {0x2F, 0x0000}, {0x30, 0x0040}, {0x31, 0x0000}, {0x32, 0x0080},  // two that raise no alarm
+      {0x17, 0x0002}, {0x18, 0x1234}, {0x1F, 0x0001}, {0x20, 0x4321},
+      {0x1A, 0x0001}, {0x1C, 3768},                                    // LOAD on; cut-off 11.12 V
+      {0x28, 5700},   {0x29, 2980},   {0x2A, 7190},                    // the last sweep
+  };
+}
+
+// Whether the last request of the last asked() was given up, and when.
+static bool gGivenUp = false;
+static uint32_t gGivenUpMs = 0;
+// When the client started, by millis(): startClient()'s five seconds, or where a test sets the time on
+// before the reader begins.
+static uint32_t gStartedMs = 0;
+
+// An alarm's note without how long its run had gone, the run's mark and the run's number, which every
+// one of them has before its "alert" (testAlarmsWithoutAClock() holds them against the poll's time and
+// the run's first note): what the tests of other things hold a note against.
+static std::string lessRun(const std::string &json) {
+  const size_t from = json.find(",\"up\":"), to = json.find(",\"alert\":");
+  const size_t mark = json.find(",\"run\":", from == std::string::npos ? 0 : from);
+  const size_t number = json.find(",\"rn\":", mark == std::string::npos ? 0 : mark);
+  if (from == std::string::npos || to == std::string::npos || mark == std::string::npos || number == std::string::npos || number > to ||
+      mark < from + 7 || number < mark + 8 || to < number + 6 || json.find_first_not_of("0123456789", from + 6) != mark ||
+      json.find_first_not_of("0123456789", mark + 7) != number || json.find_first_not_of("0123456789", number + 6) != to) {
+    return "no up, run and rn before the alert: " + json;
+  }
+  return json.substr(0, from) + json.substr(to);
+}
+
+static void startClient(uint32_t timeoutMs = 1000) {
+  fillCharger();
+  gGivenUp = false;
+  gGivenUpMs = 0;
+  hostMillis = gStartedMs = 5000;
+  hostMicrosIn = 0;
+  gChargerRun = gChargerRunNumber = 0;  // a start of the client, five seconds ago
+  gBackupOpen = false;
+  gRunLookMillis = 0;
+  gRunMs = 0;
+  Serial.printed.clear();
+  gLog.clear();
+  gNotes.clear();
+  notecard = FakeNotecard();
+  gNotecardAvailable = gBufferTakesIt = true;
+  gNotecardFailureCount = gFlushes = 0;
+  gHeapIsEmpty = false;
+  gClockAtStart = T0;
+  heapLeft(-1);
+  strcpy(gDeviceUID, UID);
+  gConfigDirty = false;
+  gConfig = decltype(gConfig)();
+  strcpy(gConfig.siteName, "Silas");
+  strcpy(gConfig.deviceUid, UID);
+  gConfig.batteryMonitor.batteryType = BATTERY_TYPE_AGM;
+  gSolarManager = SolarManager();
+  gSolarManager.resetModbusErrorStats();
+  gChargerRounds = charger::Rounds();
+  gChargerWatch = LookingWatch();
+  gChargerReadMillis = 0;
+  gConfig.solarCharger = gSolarManager.getConfig();
+  gConfig.solarCharger.enabled = true;
+  gConfig.solarCharger.modbusTimeoutMs = (uint16_t)timeoutMs;
+}
+static std::string asked();
+// What setup() does. The start's reading counts as a poll does: the first round of the charger's other
+// registers follows it.
+static void beginCharger() {
+  CHECK(gSolarManager.begin(gConfig.solarCharger));
+  noteChargerStartRead();
+  asked();
+}
+
+// What loop() does in a pass, at the time `now` that it took as the pass began: testLoop() holds
+// both this and beginCharger() against the sketch. True where a poll was over in the pass.
+static bool loopPass(unsigned long now) {
+  Watchdog::get_instance().lastMs = hostMillis;
+  if (gSolarManager.isEnabled()) {
+    noteChargerStartRead();
+  }
+  if (gSolarManager.isEnabled()) {
+    if (gSolarManager.poll(now)) {
+      noteChargerPoll();
+      return true;
+    }
+  }
+  return false;
+}
+// The next poll, at the next whole minute: the passes until it is over. (By the count of millis(),
+// which starts over every 49.7 days: the minute after that is one all the same.) A reader that is on
+// has polled within forty seconds of it; where it is off, those forty seconds pass.
+static void nextPoll() {
+  hostMillis += POLL_MS - hostMillis % POLL_MS;
+  int pass = 0;
+  for (; pass < 400 && !loopPass(millis()); ++pass) {
+    hostMillis += TICK_MS;
+  }
+  CHECK(pass < 400 || !gSolarManager.isEnabled());
+}
+static void nextPolls(int count) {
+  for (int i = 0; i < count; ++i) {
+    nextPoll();
+  }
+}
+
+// The registers asked for since the last call: "08 09 0B", with "04:" before one asked by function 4.
+// None was asked for while the reply to a request that was given up before it could still come.
+static std::string asked() {
+  std::string text;
+  for (const SunSaverWire::Request &r : gWire.requests) {
+    char one[16];
+    snprintf(one, sizeof(one), "%s%s%02X", text.empty() ? "" : " ", r.function == 4 ? "04:" : "", (unsigned)r.address);
+    text += one;
+    CHECK(r.function == 3 || r.function == 4);  // reads, of one register at a time
+    CHECK_NUM(r.count, 1);
+    CHECK_NUM(r.slave, 1);
+    CHECK(!gGivenUp || r.atMs - gGivenUpMs >= SOLAR_LATE_REPLY_MS);
+    gGivenUp = r.givenUp;
+    gGivenUpMs = r.givenUpMs;
+  }
+  gWire.requests.clear();
+  gWire.replyMsOf.clear();
+  return text;
+}
+static std::string block(bool linkUp = true) {
+  JsonDocument doc;
+  gChargerWatch.writeDay(doc.to<JsonObject>(), linkUp);
+  return jsonOf(doc);
+}
+
+static const char *const GROUPS[charger::Rounds::GROUPS] = {"12 1B 23 24", "2F 30 31 32", "28 29 2A 28 29 2A",
+                                                            "0D 0F 10",    "17 18 17",    "1F 20 1F"};
+// Those of the `round`-th round: 0 is the start's own, and the n-th poll's is n. The faults' and the
+// temperatures' groups begin with another register each time they come round.
+static std::string ofRound(int round) {
+  const int group = round % charger::Rounds::GROUPS, lap = round / charger::Rounds::GROUPS;
+  const std::string all = GROUPS[group];
+  if (group != 0 && group != 1 && group != 3) {
+    return all;
+  }
+  const size_t first = 3 * (size_t)(lap % (group == 3 ? 3 : 4));
+  return first == 0 ? all : all.substr(first) + " " + all.substr(0, first - 1);
+}
+static const std::string POLL = "08 09 0B 0C";
+// What follows a poll that succeeded: LOAD's two registers and the round's group.
+static std::string after(int round) { return "1A 1C " + ofRound(round); }
+// The first `count` of some registers.
+static std::string firstOf(const std::string &registers, size_t count) {
+  size_t end = 0;
+  for (; count > 0 && end != std::string::npos; --count) {
+    end = registers.find(' ', end == 0 ? 0 : end + 1);
+  }
+  return registers.substr(0, end);
+}
+
+// The first start after the client's own (so it is the first test): nothing was asked of the charger
+// before, and it does not wait for a reply.
+static void testFirstStart() {
+  startClient();
+  hostMillis = 0;
+  CHECK(gSolarManager.begin(gConfig.solarCharger));
+  CHECK_NUM(gWire.requests[0].atMs, 0);
+}
+
+static void testWhatIsAsked() {
+  startClient();
+  CHECK(gSolarManager.begin(gConfig.solarCharger));
+  CHECK_TEXT(asked(), POLL);
+  noteChargerStartRead();
+  CHECK_TEXT(asked(), after(0));
+  for (int poll = 1; poll <= 12 * charger::Rounds::GROUPS; ++poll) {
+    nextPoll();
+    CHECK_TEXT(asked(), POLL + " " + after(poll));
+    CHECK(gSolarManager.lastPollClean());
+    gWire.registers[0x18] = (uint16_t)(0x1234 + poll / 10);
+    gWire.registers[0x20] = (uint16_t)(0x4321 + poll / 30);
+  }
+  CHECK(gNotes.empty());
+  // All of it, as the daily report has it. The sweep is the one that the client found at its start.
+  // The amp hours are of 66 minutes: from the fourth and the fifth poll to the last but two and but one.
+  CHECK_TEXT(block(), "{\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[0,64,192],\"ai\":6,\"aih\":1,\"ao\":2,\"aoh\":1,"
+                      "\"ta\":[19,19],\"th\":33,\"tb\":[17,17]}}");
+  gWire.registers[0x29] = 3200;
+  nextPolls(6);
+  CHECK_TEXT(block(), "{\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[0,64,192],\"ai\":7,\"aih\":1,\"ao\":2,\"aoh\":1,"
+                      "\"pm\":48.3,\"vmp\":16.8,\"voc\":21.2,\"ta\":[19,19],\"th\":33,\"tb\":[17,17]}}");
+
+  // One that gives nothing beside the poll's four: the groups have their turn once LOAD's two
+  // registers are left out for a while.
+  startClient();
+  for (const auto &one : gWire.registers) {
+    if (one.first < 0x08 || one.first > 0x0C) {
+      gWire.silent.insert(one.first);
+    }
+  }
+  beginCharger();
+  nextPolls(2 * charger::Rounds::SILENT_ROUNDS - 1);
+  CHECK(asked().find("12") == std::string::npos);
+  nextPoll();
+  CHECK_TEXT(asked(), POLL + " 12");
+  CHECK_TEXT(block(), "{\"chg\":{}}");
+
+  // Nothing is asked for between the polls, or of a charger that is switched off in the settings.
+  hostMillis += 100;
+  CHECK(!gSolarManager.poll(millis()));
+  gConfig.solarCharger.enabled = false;
+  gSolarManager.setConfig(gConfig.solarCharger);
+  nextPolls(5);
+  CHECK_TEXT(asked(), "");
+}
+
+// A panel in daylight that brings no charge, at three polls in a row, while the battery is more than
+// 0.2 V under the float voltage: that is 13.4 V, by the measure of the setting for a low battery.
+static void testNoCharge() {
+  for (float bank : {1.0f, 2.0f}) {
+    for (float above : {-0.05f, 0.05f}) {
+      startClient();
+      gConfig.solarCharger.batteryLowVoltage = bank * BATTERY_VOLTAGE_LOW;
+      const float volts = bank * 13.4f - 0.2f + above;
+      gWire.registers[0x08] = rawVolts(volts);
+      gWire.registers[0x09] = rawVolts(volts + 3.2f);
+      gWire.registers[0x0B] = 0;
+      beginCharger();
+      nextPoll();
+      CHECK(!gSolarManager.getData().noChargeAlertActive);
+      nextPoll();
+      CHECK(gSolarManager.getData().noChargeAlertActive == (above < 0.0f));
+    }
+  }
+}
+
+// Each of the registers asked for by function 4: "04:08 04:09" of "08 09".
+static std::string byFunction4(const std::string &registers) {
+  std::string text = "04:";
+  for (char c : registers) {
+    text += c;
+    text += c == ' ' ? "04:" : "";
+  }
+  return text;
+}
+
+// A charger that answers function 4 alone.
+static void testInputRegisters() {
+  // One that refuses function 3: function 4 follows at once, as a refusal is an answer.
+  startClient();
+  gWire.holding = false;
+  gWire.input = true;
+  CHECK(gSolarManager.begin(gConfig.solarCharger));
+  CHECK(hostMillis < 5000 + 2000);
+  CHECK_TEXT(asked(), "08 " + byFunction4(POLL));
+  CHECK(Serial.printed.find("Startup probe OK via FC04 (input)\n") != std::string::npos);
+  // Started again, for another charger, the reader begins with function 3 as at first.
+  gWire.holding = true;
+  gWire.input = false;
+  Serial.printed.clear();
+  CHECK(gSolarManager.begin(gConfig.solarCharger));
+  CHECK_TEXT(asked(), POLL);
+  CHECK(Serial.printed.find("Startup probe OK via FC03 (holding)\n") != std::string::npos);
+  // One that says nothing to it: the second try is by function 4.
+  startClient();
+  gWire.holding = false;
+  gWire.input = gWire.ignores = true;
+  CHECK(gSolarManager.begin(gConfig.solarCharger));
+  CHECK_TEXT(asked(), "08 " + byFunction4(POLL));
+  CHECK(gSolarManager.getData().lastPollOk);
+  noteChargerStartRead();
+  CHECK_TEXT(asked(), byFunction4(after(0)));
+
+  startClient();
+  gWire.holding = false;
+  gWire.input = true;
+  beginCharger();
+  nextPoll();
+  CHECK_TEXT(asked(), "04:08 04:09 04:0B 04:0C 04:1A 04:1C 04:2F 04:30 04:31 04:32");
+  for (int poll = 2; poll <= 11; ++poll) {
+    nextPoll();
+    CHECK_TEXT(asked(), byFunction4(POLL + " " + after(poll)));
+  }
+  CHECK_TEXT(block(), "{\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[0,64,192],\"ta\":[19,19],\"th\":33,\"tb\":[17,17]}}");
+  CHECK_NUM(gChargerWatch.totals, 4);  // twice each
+}
+
+// What the poll has is what the charger holds.
+static void checkPollIsTrue() {
+  const SolarData &data = gSolarManager.getData();
+  CHECK(fabsf(data.batteryVoltage - 12.50f) < 0.01f && fabsf(data.arrayVoltage - 17.44f) < 0.01f);
+  CHECK(fabsf(data.chargeCurrent - 2.20f) < 0.01f && fabsf(data.loadCurrent - 0.08f) < 0.01f);
+}
+
+// The registers of a try at a poll: by function 3, or with function 4 asked first, which this charger
+// refuses. It ends with the request `lost` (from 0), if that is one of them.
+static std::string tryOf(int number, int lost) {
+  const std::string all = number % 2 == 0 ? POLL : "04:08 " + POLL;
+  return lost < 0 ? all : firstOf(all, (size_t)lost + 1);
+}
+
+// A request of the poll's own that gets no answer ends the try. The poll goes on in a later pass,
+// when no reply to it can come any more, and asks by the other function first. The other registers
+// follow once it has succeeded. A poll has three tries, and one where the poll before it failed.
+static void testTries() {
+  for (int first = 0; first < 4; ++first) {
+    for (int second = -1; second < 5; ++second) {
+      for (int third = -1; third < (second < 0 ? 0 : 4); ++third) {
+        startClient();
+        beginCharger();
+        nextPolls(2);
+        asked();
+        gWire.registers[0x08] = rawVolts(12.9f);
+        const int lost[3] = {first, second, third};
+        hostMillis = (hostMillis / POLL_MS + 1) * POLL_MS;
+        const uint32_t startMs = hostMillis;
+        int tries = 0;
+        for (bool over = false; !over; ++tries) {
+          CHECK(tries < 3);
+          if (lost[tries] >= 0) {
+            gWire.replyMsOf[(size_t)lost[tries]] = SunSaverWire::NEVER;
+          }
+          const uint32_t givenUpMs = gGivenUpMs;
+          while (gWire.requests.empty()) {
+            over = loopPass(hostMillis);
+            CHECK(over || !gSolarManager.lastPollClean());
+            hostMillis += gWire.requests.empty() ? TICK_MS : 0;
+          }
+          if (tries > 0) {
+            // As soon as it can.
+            CHECK(gWire.requests[0].atMs - givenUpMs < SOLAR_LATE_REPLY_MS + TICK_MS);
+          }
+          CHECK(over == (lost[tries] < 0 || tries == 2));
+          if (!over) {
+            // Until it is over the data are the last poll's, which was a good one.
+            CHECK(fabsf(gSolarManager.getData().batteryVoltage - 12.50f) < 0.01f);
+            CHECK(gSolarManager.getData().lastPollOk && gSolarManager.isCommunicationOk());
+          }
+          CHECK_TEXT(asked(), tryOf(tries, lost[tries]) + (lost[tries] < 0 ? " " + after(3) : ""));
+        }
+        CHECK_NUM(tries, second < 0 ? 2 : 3);
+        const bool failed = third >= 0;
+        CHECK(gSolarManager.getData().lastPollOk == !failed && gSolarManager.lastPollClean() == !failed);
+        CHECK(fabsf(gSolarManager.getData().batteryVoltage - (failed ? 12.50f : 12.90f)) < 0.01f);
+        // The next poll comes an interval after this one began. After one that failed it has one try.
+        gWire.replyMsOf[1] = SunSaverWire::NEVER;
+        while (gWire.requests.empty()) {
+          CHECK(loopPass(hostMillis) == (failed && !gWire.requests.empty()));
+          hostMillis += TICK_MS;
+        }
+        CHECK(gWire.requests[0].atMs - startMs >= POLL_MS && gWire.requests[0].atMs - startMs < POLL_MS + TICK_MS);
+        CHECK_TEXT(asked(), "08 09");
+        CHECK(gSolarManager.getData().lastPollOk == !failed);
+        nextPoll();
+        CHECK(gSolarManager.lastPollClean());
+      }
+    }
+  }
+
+  // A charger that answers both functions goes on with the one that it answered last.
+  startClient();
+  gWire.input = true;
+  beginCharger();
+  gWire.replyMsOf[2] = SunSaverWire::NEVER;
+  nextPoll();
+  CHECK_TEXT(asked(), "08 09 0B " + byFunction4(POLL + " " + after(1)));
+  nextPoll();
+  CHECK_TEXT(asked(), byFunction4(POLL + " " + after(2)));
+  gWire.replyMsOf[0] = SunSaverWire::NEVER;
+  nextPoll();
+  CHECK_TEXT(asked(), "04:08 " + POLL + " " + after(3));
+  checkPollIsTrue();
+
+  // The reader's start makes its tries in place, and has a reading where one of them succeeds. It has
+  // three as soon as it knows a function that is answered, and two before that.
+  for (int answered = 0; answered < 4; ++answered) {
+    startClient();
+    gWire.replyMsOf[(size_t)answered] = SunSaverWire::NEVER;
+    gWire.replyMsOf[(size_t)answered + 2] = SunSaverWire::NEVER;
+    CHECK(gSolarManager.begin(gConfig.solarCharger));
+    CHECK(gSolarManager.getData().lastPollOk == (answered > 0));
+    CHECK_TEXT(asked(), answered == 0 ? "08 04:08 08" : tryOf(0, answered) + " 04:08 08 " + POLL);
+    if (answered > 0) {
+      checkPollIsTrue();
+    }
+  }
+
+  // A dead line: every pass of the loop is held for one time-out at the most.
+  for (uint32_t timeoutMs : {500u, 1000u, 4000u}) {
+    for (bool everAnswered : {true, false}) {
+      startClient(timeoutMs);
+      gWire.replyMs = everAnswered ? 60 : SunSaverWire::NEVER;
+      CHECK(gSolarManager.begin(gConfig.solarCharger));
+      noteChargerStartRead();
+      CHECK_TEXT(asked(), everAnswered ? POLL + " " + after(0) : "08 04:08");
+      gWire.replyMs = SunSaverWire::NEVER;
+      std::string text;
+      for (int polls = 0; polls < 5; hostMillis += TICK_MS) {
+        const uint32_t startMs = hostMillis;
+        const bool over = loopPass(hostMillis);
+        CHECK(hostMillis - startMs <= timeoutMs);
+        if (over) {
+          text += asked() + "|";
+          ++polls;
+        }
+      }
+      CHECK_TEXT(text, everAnswered ? "08 04:08 08|08|08|08|08|" : "08 04:08|08 04:08|08 04:08|08 04:08|08 04:08|");
+      CHECK(!gSolarManager.isCommunicationOk());
+      gWire.replyMs = 60;
+      nextPolls(7);
+      CHECK(gSolarManager.isCommunicationOk() && gSolarManager.lastPollClean());
+    }
+  }
+}
+
+// A charger that says nothing to function 4, where the SunSaver answers it and the charger of
+// testTries() refuses it. After a reply that was lost, the second try's one request, by function 4,
+// gets no answer either, and the third try has the reading by function 3 again: one time-out and
+// one rest later than at the other two, and with one try by function 3 less. The next poll comes an
+// interval after the poll's first try all the same, and the reader stays with function 3.
+static void testTriesAtAChargerSilentToFunction4() {
+  for (int first = 0; first < 4; ++first) {
+    for (int third = -1; third < 4; ++third) {
+      startClient();
+      gWire.ignores = true;
+      beginCharger();
+      nextPolls(2);
+      asked();
+      gWire.registers[0x08] = rawVolts(12.9f);
+      hostMillis = (hostMillis / POLL_MS + 1) * POLL_MS;
+      const uint32_t startMs = hostMillis;
+      const bool failed = third >= 0;
+      const std::string texts[3] = {firstOf(POLL, (size_t)first + 1), "04:08",
+                                    failed ? firstOf(POLL, (size_t)third + 1) : POLL + " " + after(3)};
+      uint32_t triedMs[3] = {0, 0, 0};
+      for (int tries = 0; tries < 3; ++tries) {
+        if (tries == 0 || (tries == 2 && failed)) {
+          gWire.replyMsOf[(size_t)(tries == 0 ? first : third)] = SunSaverWire::NEVER;
+        }
+        const uint32_t givenUpMs = gGivenUpMs;
+        bool over = false;
+        while (gWire.requests.empty()) {
+          over = loopPass(hostMillis);
+          CHECK(over || !gSolarManager.lastPollClean());
+          hostMillis += gWire.requests.empty() ? TICK_MS : 0;
+        }
+        triedMs[tries] = gWire.requests[0].atMs;
+        // Each try after the first as soon as the line is quiet, and no sooner.
+        CHECK(tries == 0 || (triedMs[tries] - givenUpMs >= SOLAR_LATE_REPLY_MS &&
+                             triedMs[tries] - givenUpMs < SOLAR_LATE_REPLY_MS + TICK_MS));
+        CHECK(over == (tries == 2));
+        if (!over) {
+          CHECK(fabsf(gSolarManager.getData().batteryVoltage - 12.50f) < 0.01f);
+          CHECK(gSolarManager.getData().lastPollOk && gSolarManager.isCommunicationOk());
+        }
+        CHECK_TEXT(asked(), texts[tries]);
+      }
+      // The third try begins two time-outs and two rests after the first, and what the first try was
+      // answered before its lost reply: 12 seconds and up to 0.18.
+      CHECK_NUM(triedMs[0], startMs);
+      CHECK(triedMs[2] - startMs >= 2 * (1000 + SOLAR_LATE_REPLY_MS) + 60u * (uint32_t)first &&
+            triedMs[2] - startMs < 2 * (1000 + SOLAR_LATE_REPLY_MS) + 60u * (uint32_t)first + 2 * TICK_MS);
+      CHECK(gSolarManager.getData().lastPollOk == !failed && gSolarManager.lastPollClean() == !failed);
+      CHECK(fabsf(gSolarManager.getData().batteryVoltage - (failed ? 12.50f : 12.90f)) < 0.01f);
+      // The next poll comes an interval after this one began, by function 3.
+      while (gWire.requests.empty()) {
+        CHECK(loopPass(hostMillis) == !gWire.requests.empty());
+        hostMillis += TICK_MS;
+      }
+      CHECK(gWire.requests[0].atMs - startMs >= POLL_MS && gWire.requests[0].atMs - startMs < POLL_MS + TICK_MS);
+      CHECK_TEXT(asked(), POLL + " " + after(failed ? 3 : 4));
+      CHECK(gSolarManager.lastPollClean());
+      CHECK(fabsf(gSolarManager.getData().batteryVoltage - 12.90f) < 0.01f);
+    }
+  }
+}
+
+// Nothing beside the poll's own registers after a poll that failed.
+static void testOnlyAfterACleanPoll() {
+  // A line that is down.
+  startClient();
+  beginCharger();
+  nextPolls(6);
+  const std::string before = block(false);
+  asked();
+  gWire.replyMs = SunSaverWire::NEVER;
+  nextPolls(charger::FRESH_POLLS);
+  CHECK(asked().find("1A") == std::string::npos);
+  CHECK(!gChargerWatch.stateKnown());
+  CHECK_TEXT(block(false), before);  // what the day had brought, and nothing of now
+  CHECK_TEXT(before, "{\"chg\":{\"flt\":[0,64,192],\"fltp\":1,\"ta\":[19,19],\"th\":33,\"tb\":[17,17]}}");
+  // From the start on, too: no function was found that the charger answers.
+  startClient();
+  gWire.slave = 7;
+  beginCharger();
+  nextPolls(20);
+  CHECK(asked().find("1A") == std::string::npos);
+  CHECK_TEXT(block(), "{\"chg\":{}}");
+  uint16_t word = 0;
+  CHECK_NUM(gSolarManager.readExtra(0x1A, &word), SolarManager::EXTRA_READ_NOT_ASKED);
+  CHECK_TEXT(asked(), "");
+
+  // A battery voltage that cannot be one: the poll failed, though all of it was answered. The line is
+  // quiet, and the reader itself asks for nothing beside such a poll, whoever calls it.
+  startClient();
+  beginCharger();
+  gWire.registers[0x08] = 100;
+  for (int poll = 0; poll < 3; ++poll) {
+    nextPoll();
+    CHECK(!gSolarManager.lastPollClean());
+    CHECK_TEXT(asked(), POLL);
+    word = 7;
+    CHECK_NUM(gSolarManager.readExtra(0x1A, &word), SolarManager::EXTRA_READ_NOT_ASKED);
+    CHECK_NUM(word, 7);
+    CHECK_TEXT(asked(), "");
+  }
+  // The next one that succeeds goes on with the group whose turn it was.
+  gWire.registers[0x08] = 4236;
+  nextPoll();
+  CHECK_TEXT(asked(), POLL + " " + after(1));
+
+  // A poll that is under way. Its first try ended with a refusal, after which the line is quiet at
+  // once, and until the poll is over the data are those of the poll before it, a good one: nothing
+  // is asked for beside it either, at once or later.
+  for (uint32_t laterMs : {0u, 100u, (uint32_t)SOLAR_LATE_REPLY_MS, 30000u}) {
+    startClient();
+    beginCharger();
+    nextPolls(2);
+    asked();
+    gWire.registers.erase(0x0B);
+    hostMillis = (hostMillis / POLL_MS + 1) * POLL_MS;
+    CHECK(!loopPass(hostMillis));
+    CHECK_TEXT(asked(), "08 09 0B 04:0B");
+    hostMillis += laterMs;
+    CHECK(gSolarManager.pollUnderWay() && gSolarManager.getData().lastPollOk);
+    CHECK(!gSolarManager.lastPollClean());
+    word = 7;
+    CHECK_NUM(gSolarManager.readExtra(0x1A, &word), SolarManager::EXTRA_READ_NOT_ASKED);
+    CHECK_NUM(word, 7);
+    CHECK_TEXT(asked(), "");
+    // The poll goes on in the next pass, and the others follow once it has succeeded.
+    gWire.registers[0x0B] = 911;
+    hostMillis += TICK_MS;
+    CHECK(loopPass(hostMillis));
+    CHECK_TEXT(asked(), "04:08 " + POLL + " " + after(3));
+    CHECK(gSolarManager.lastPollClean());
+    checkPollIsTrue();
+  }
+}
+
+// The first of the other registers that gets no answer is the last one of its poll. The poll itself
+// succeeded, and the reader's counts of errors are the polls' alone.
+static void testStopsAtAMiss() {
+  for (int round = 1; round <= charger::Rounds::GROUPS; ++round) {
+    const std::string all = POLL + " " + after(round);
+    const size_t firstExtra = 4, count = (all.size() + 1) / 3;
+    for (size_t lost = firstExtra; lost < count; ++lost) {
+      startClient();
+      beginCharger();
+      nextPolls(round - 1);
+      asked();
+      const uint32_t errors = gSolarManager.getModbusErrorCount(), timeouts = gSolarManager.getModbusErrTimeout();
+      gWire.replyMsOf[lost] = SunSaverWire::NEVER;
+      nextPoll();
+      CHECK_TEXT(asked(), all.substr(0, POLL.size() + (lost - firstExtra + 1) * 3));
+      CHECK(gSolarManager.getData().lastPollOk && gSolarManager.isCommunicationOk() && !gSolarManager.lastPollClean());
+      CHECK_NUM(gSolarManager.getModbusErrorCount(), errors);
+      CHECK_NUM(gSolarManager.getModbusErrTimeout(), timeouts);
+      CHECK_TEXT(gSolarManager.getLastModbusError(), "");  // no poll had one
+      CHECK_NUM(gSolarManager.getLastModbusFailAddress(), 0);
+      CHECK(gSolarManager.getLastModbusResponseMs() < 100);
+      nextPoll();
+      CHECK_TEXT(asked(), POLL + " " + after(round + (lost < firstExtra + 2 ? 0 : 1)));
+    }
+  }
+}
+
+// A register that this controller does not have costs its own figure, and no more.
+static void testRefusals() {
+  startClient();
+  gWire.registers.erase(0x1B);
+  gWire.registers.erase(0x1C);
+  gWire.registers.erase(0x2A);
+  gWire.registers.erase(0x0F);
+  beginCharger();
+  nextPolls(6);
+  CHECK_TEXT(asked(), POLL + " 1A 1C 2F 30 31 32 " + POLL + " 1A 1C 28 29 2A " + POLL + " 1A 1C 0D 0F 10 " + POLL + " 1A 1C 17 18 17 " +
+                          POLL + " 1A 1C 1F 20 1F " + POLL + " 1A 1C 1B 23 24 12");
+  CHECK_TEXT(block(), "{\"chg\":{\"ls\":1,\"flt\":[0,64,192],\"fltp\":1,\"th\":33,\"tb\":[17,17]}}");
+  CHECK_NUM(gChargerWatch.totals, 2);
+  // A fault is seen beside one: here an overload, of the controller's day alone.
+  gWire.registers.erase(0x31);
+  gWire.registers[0x30] = SS_LOAD_FAULT_OVERCURRENT;
+  nextPolls(6);
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK(gNotes[0].json.find("\"alert\":\"charger_fault\",\"flt\":[0,2,") != std::string::npos);
+}
+
+// The four texts of the library's that say that the controller refused; every other error is a
+// request that went without an answer.
+static void testWhatIsARefusal() {
+  struct Case {
+    const char *text;
+    bool refusal;
+  };
+  static const Case CASES[] = {{"Illegal function", true},
+                               {"Illegal data address", true},
+                               {"Illegal data value", true},
+                               {"Slave device or server failure", true},
+                               {"Slave device or server is busy", false},
+                               {"Connection timed out", false},
+                               {"Invalid CRC", false},
+                               {"Invalid data", false},
+                               {"", false},
+                               {"Illegal", false}};
+  for (const Case &c : CASES) {
+    startClient();
+    gWire.refusal = c.text;
+    beginCharger();
+    // After a refusal the next register can be asked for, and after no answer none is: the reader
+    // says that it made no request, which is another thing than a request without an answer.
+    uint16_t word = 0;
+    CHECK_NUM(gSolarManager.readExtra(0x1D, &word), c.refusal ? SolarManager::EXTRA_READ_REFUSED : SolarManager::EXTRA_READ_MISSED);
+    CHECK_NUM(gSolarManager.readExtra(0x1C, &word), c.refusal ? SolarManager::EXTRA_READ_OK : SolarManager::EXTRA_READ_NOT_ASKED);
+    CHECK_TEXT(asked(), c.refusal ? "1D 1C" : "1D");
+    // One of the poll's own: the other function follows at once after a refusal, or with the next try.
+    gWire.registers.erase(0x09);
+    nextPoll();
+    CHECK_TEXT(firstOf(asked(), 3), c.refusal ? "08 09 04:09" : "08 09 04:08");
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Late replies
+// ---------------------------------------------------------------------------------------------
+
+// The hazard itself, without the reader: a reply that comes after its request was given up answers the
+// next one, and is taken for the other register's. The reader does not ask for the next one.
+static void testWhatALateReplyDoes() {
+  startClient();
+  beginCharger();
+  nextPolls(2);
+  asked();
+  gWire.replyMsOf[0] = 1500;
+  gWire.replyMsOf[1] = 1500;
+  CHECK_NUM(ModbusRTUClient.requestFrom(1, HOLDING_REGISTERS, 0x1C, 1), 0);
+  CHECK_NUM(ModbusRTUClient.requestFrom(1, HOLDING_REGISTERS, 0x1A, 1), 1);
+  CHECK_NUM(ModbusRTUClient.read(), 3768);  // the cut-off, for LOAD's state
+  gWire.requests.clear();
+  gWire.replyMsOf.clear();
+  // What lies on the line, LOAD's state, is cleared away before a request of the reader's.
+  hostMillis += 1000;
+  uint16_t word = 0;
+  CHECK_NUM(gSolarManager.readExtra(0x1C, &word), SolarManager::EXTRA_READ_OK);
+  CHECK_NUM(word, 3768);
+  asked();
+  gWire.replyMsOf[0] = 1500;
+  word = 7;
+  CHECK_NUM(gSolarManager.readExtra(0x1C, &word), SolarManager::EXTRA_READ_MISSED);
+  CHECK_NUM(gSolarManager.readExtra(0x1A, &word), SolarManager::EXTRA_READ_NOT_ASKED);
+  hostMillis += 60000;
+  CHECK_NUM(gSolarManager.readExtra(0x1A, &word), SolarManager::EXTRA_READ_NOT_ASKED);  // not before the next poll
+  CHECK_NUM(word, 7);
+  CHECK_TEXT(asked(), "1C");
+  nextPoll();
+  CHECK_TEXT(asked(), POLL + " 1A 1C " + ofRound(3));
+}
+
+// The simulated line itself where millis() starts over, which it does every 49.7 days: it keeps its
+// times across that point as the reader counts its waits, by the time since a request. A request whose
+// time-out ends after that point, with its reply before the point, after it, in the time-out's last
+// millisecond and after that; a late reply and the request after it on both sides; and what lay on
+// the line from before.
+static void testTheWireAcrossTheWrap() {
+  const auto before = [](uint32_t ms) { return (uint32_t)(0u - ms); };  // so long before millis() starts over
+  startClient();
+  ModbusRTUClient.setTimeout(1000);
+
+  // The reply comes before that point, and the time-out would end after it: taken, when it comes.
+  hostMillis = before(300);
+  CHECK_NUM(ModbusRTUClient.requestFrom(1, HOLDING_REGISTERS, 0x1C, 1), 1);
+  CHECK_NUM(ModbusRTUClient.read(), 3768);
+  CHECK_NUM(hostMillis, before(240));
+  CHECK(!gWire.requests.back().givenUp);
+  // After it, in time: taken, and the time has gone on to it. Also in the first millisecond of all.
+  for (uint32_t ahead : {30u, 60u}) {
+    hostMillis = before(ahead);
+    CHECK_NUM(ModbusRTUClient.requestFrom(1, HOLDING_REGISTERS, 0x1A, 1), 1);
+    CHECK_NUM(ModbusRTUClient.read(), 1);
+    CHECK_NUM(hostMillis, 60 - ahead);
+    CHECK(!gWire.requests.back().givenUp);
+  }
+  // In the time-out's last millisecond, and in the one after that: that request is given up when the
+  // time-out ends, and its reply lies on the line from its own millisecond on, not before.
+  for (uint32_t takes : {1000u, 1001u}) {
+    hostMillis = before(400);
+    gWire.replyMsOf[gWire.requests.size()] = takes;
+    CHECK_NUM(ModbusRTUClient.requestFrom(1, HOLDING_REGISTERS, 0x1C, 1), takes == 1000 ? 1 : 0);
+    CHECK_NUM(hostMillis, 600);
+    CHECK(gWire.requests.back().givenUp == (takes != 1000));
+    if (takes != 1000) {
+      CHECK_NUM(gWire.requests.back().givenUpMs, 600);
+      CHECK_TEXT(ModbusRTUClient.lastError(), "Connection timed out");
+      CHECK_NUM(sSolarRS485.available(), 0);
+      CHECK_NUM(sSolarRS485.read(), -1);
+      hostMillis = 601;
+      CHECK_NUM(sSolarRS485.available(), 1);
+      CHECK_NUM(sSolarRS485.read(), 3768 & 0xFF);
+      CHECK_NUM(sSolarRS485.available(), 0);
+    }
+  }
+  CHECK(gWire.underWay.empty());
+
+  // A reply that was given up before that point and comes after it is not on the line until it
+  // comes, and a request in between has its own reply, which comes first.
+  hostMillis = before(1300);
+  gWire.replyMsOf[gWire.requests.size()] = 1500;
+  CHECK_NUM(ModbusRTUClient.requestFrom(1, HOLDING_REGISTERS, 0x1C, 1), 0);
+  CHECK_NUM(hostMillis, before(300));
+  CHECK_NUM(sSolarRS485.available(), 0);
+  CHECK_NUM(ModbusRTUClient.requestFrom(1, HOLDING_REGISTERS, 0x1A, 1), 1);
+  CHECK_NUM(ModbusRTUClient.read(), 1);
+  CHECK_NUM(hostMillis, before(240));
+  hostMillis = 199;
+  CHECK_NUM(sSolarRS485.available(), 0);
+  hostMillis = 200;
+  CHECK_NUM(sSolarRS485.available(), 1);
+  drainRS485Rx();
+  CHECK(gWire.underWay.empty());
+
+  // The hazard itself across that point (testWhatALateReplyDoes() has it away from it): the late
+  // reply is the answer to the next request of its function, whose own reply is still to come.
+  hostMillis = before(1300);
+  gWire.replyMsOf[gWire.requests.size()] = 1500;
+  gWire.replyMsOf[gWire.requests.size() + 1] = 1500;
+  CHECK_NUM(ModbusRTUClient.requestFrom(1, HOLDING_REGISTERS, 0x1C, 1), 0);
+  hostMillis = before(100);
+  CHECK_NUM(ModbusRTUClient.requestFrom(1, HOLDING_REGISTERS, 0x1A, 1), 1);
+  CHECK_NUM(ModbusRTUClient.read(), 3768);  // the cut-off, for LOAD's state
+  CHECK_NUM(hostMillis, 200);
+  hostMillis = 1399;
+  CHECK_NUM(sSolarRS485.available(), 0);
+  hostMillis = 1400;
+  CHECK_NUM(sSolarRS485.available(), 1);
+  CHECK_NUM(sSolarRS485.read(), 1);  // LOAD's state, which nobody asks for any more
+  CHECK(gWire.underWay.empty());
+
+  // What came before that point and was not taken lies on the line after it, and the reader clears it
+  // away before its next request. Of two that lie there, the one that came first is read first.
+  hostMillis = before(5000);
+  gWire.replyMsOf[gWire.requests.size()] = 2500;
+  gWire.replyMsOf[gWire.requests.size() + 1] = 6500;
+  CHECK_NUM(ModbusRTUClient.requestFrom(1, HOLDING_REGISTERS, 0x1C, 1), 0);  // its reply comes 2.5 s before that point
+  CHECK_NUM(ModbusRTUClient.requestFrom(1, HOLDING_REGISTERS, 0x1A, 1), 0);  // and this one's 2.5 s after it
+  CHECK_NUM(hostMillis, before(3000));
+  CHECK_NUM(sSolarRS485.available(), 0);
+  hostMillis = before(2500);
+  CHECK_NUM(sSolarRS485.available(), 1);
+  for (uint32_t after : {0u, 2000u, 2499u}) {
+    hostMillis = after;
+    CHECK_NUM(sSolarRS485.available(), 1);
+    CHECK_NUM(gWire.underWay.size(), 2);
+  }
+  hostMillis = 3000;
+  CHECK_NUM(sSolarRS485.read(), 3768 & 0xFF);
+  CHECK_NUM(sSolarRS485.read(), 1);
+  CHECK_NUM(sSolarRS485.available(), 0);
+  // One that lies there from before that point is the answer to a request after it at once: the time
+  // stays, and does not go back to when the reply came. The request's own reply is under way then.
+  hostMillis = before(5000);
+  gWire.replyMsOf[gWire.requests.size()] = 2500;
+  CHECK_NUM(ModbusRTUClient.requestFrom(1, HOLDING_REGISTERS, 0x1C, 1), 0);
+  hostMillis = 2000;
+  CHECK_NUM(ModbusRTUClient.requestFrom(1, HOLDING_REGISTERS, 0x1A, 1), 1);
+  CHECK_NUM(ModbusRTUClient.read(), 3768);
+  CHECK_NUM(hostMillis, 2000);
+  CHECK(!gWire.requests.back().givenUp);
+  CHECK_NUM(sSolarRS485.available(), 0);
+  hostMillis = 2060;
+  CHECK_NUM(sSolarRS485.read(), 1);
+  // The reader's own clearing, of one from before that point.
+  hostMillis = before(5000);
+  gWire.replyMsOf[gWire.requests.size()] = 2500;
+  CHECK_NUM(ModbusRTUClient.requestFrom(1, HOLDING_REGISTERS, 0x1C, 1), 0);
+  hostMillis = 2000;
+  CHECK_NUM(gWire.underWay.size(), 1);
+  drainRS485Rx();
+  CHECK(gWire.underWay.empty());
+
+  // A reply says which function it answers, and no more: one of function 3 that comes late is no
+  // answer to a request by function 4, which is given up when it comes, across that point too.
+  gWire.input = true;
+  hostMillis = before(1300);
+  gWire.replyMsOf[gWire.requests.size()] = 1500;
+  gWire.replyMsOf[gWire.requests.size() + 1] = 1500;
+  CHECK_NUM(ModbusRTUClient.requestFrom(1, HOLDING_REGISTERS, 0x1C, 1), 0);
+  hostMillis = before(100);
+  CHECK_NUM(ModbusRTUClient.requestFrom(1, INPUT_REGISTERS, 0x1A, 1), 0);
+  CHECK_TEXT(ModbusRTUClient.lastError(), "Invalid data");
+  CHECK_NUM(hostMillis, 200);
+  CHECK(gWire.requests.back().givenUp);
+  CHECK_NUM(gWire.requests.back().givenUpMs, 200);
+  CHECK_NUM(gWire.underWay.size(), 1);  // its own reply, which nobody asks for any more
+  hostMillis = 1400;
+  drainRS485Rx();
+  CHECK(gWire.underWay.empty());
+  gWire.requests.clear();
+  gWire.replyMsOf.clear();
+}
+
+// What the block says is what the charger holds, whatever parts of it there are. Its totals stand still.
+// It names LOAD's cut-off only after a poll that succeeded: one that failed has no current of LOAD's
+// by which the cut-off would stand. Returns whether it names one.
+static bool checkBlockIsTrue() {
+  JsonDocument truth, doc;
+  deserializeJson(truth, "{\"ls\":1,\"lvd\":11.12,\"ai\":0,\"ao\":0,\"ta\":[19,19],\"th\":33,\"tb\":[17,17]}");
+  gChargerWatch.writeDay(doc.to<JsonObject>(), true);
+  const bool cutoffNamed = !doc["chg"]["lvd"].isNull();
+  CHECK(!cutoffNamed || gSolarManager.getData().lastPollOk);
+  for (JsonPairConst part : doc["chg"].as<JsonObjectConst>()) {
+    if (strcmp(part.key().c_str(), "fltp") == 0) {
+      CHECK_NUM(part.value().as<uint32_t>(), 1);
+    } else if (strcmp(part.key().c_str(), "aih") == 0 || strcmp(part.key().c_str(), "aoh") == 0) {
+      const uint32_t hours = part.value().as<uint32_t>();
+      CHECK(hours >= 1 && hours * 3600000ull <= (uint32_t)(hostMillis - gStartedMs) + 1800000ull);
+    } else if (strcmp(part.key().c_str(), "flt") == 0) {
+      // Seen so far: of the two words that hold something, none, one or both.
+      CHECK_NUM(part.value()[0].as<uint32_t>(), 0);
+      CHECK_NUM(part.value()[1].as<uint32_t>() & ~0x0040ul, 0);
+      CHECK_NUM(part.value()[2].as<uint32_t>() & ~0x00C0ul, 0);
+    } else {
+      CHECK_TEXT(jsonOf(part.value()), jsonOf(truth[part.key()]));
+    }
+  }
+  return cutoffNamed;
+}
+
+static void testLateReplies() {
+  // Each request of the reader's start and of eleven polls in turn, those of the poll's own among
+  // them: late by a little, by most of a time-out, and up to the last moment that is waited for.
+  for (uint32_t takes : {1001u, 1090u, 1500u, 1999u, 2600u, 5990u}) {
+    for (size_t late = 0; late < 11 * 11; ++late) {
+      startClient();
+      gWire.replyMsOf[late] = takes;
+      CHECK(gSolarManager.begin(gConfig.solarCharger));
+      checkPollIsTrue();
+      for (int poll = 0; poll < 16; ++poll) {
+        nextPoll();
+        CHECK(gSolarManager.getData().lastPollOk);
+        checkPollIsTrue();
+        checkBlockIsTrue();
+      }
+      CHECK(gWire.requests.size() > late && gWire.requests[late].givenUp);
+      CHECK(gNotes.empty());
+      CHECK(gChargerWatch.stateKnown());
+      asked();
+    }
+  }
+
+  // And a poor line: a request in ten late, lost or slow, by a fixed pseudo-random sequence.
+  uint32_t seed = 7;
+  const auto below = [&seed](uint32_t n) {
+    seed = seed * 1664525u + 1013904223u;
+    return (seed >> 8) % n;
+  };
+  unsigned long clean = 0, polls = 0, failed = 0, totals = 0, unnamed = 0;
+  unsigned long overTheWrap = 0;
+  for (int run = 0; run < 1500; ++run) {
+    startClient();
+    // Every fifth of them starts one to thirty-nine minutes before millis() starts over, each at a
+    // place of its own: its forty polls go across that point. (Not in the last minute before it: the
+    // reader's first poll after its start comes once millis() is a minute, which is at once but for a
+    // start that no client has, with millis() right before that point.)
+    const bool nearTheWrap = run % 5 == 4;
+    if (nearTheWrap) {
+      hostMillis = gStartedMs = 0u - (POLL_MS + 1u + ((uint32_t)run * 7919u) % (38u * POLL_MS));
+    }
+    beginCharger();
+    gWire.input = run % 2 != 0;  // every second charger answers both functions
+    for (size_t i = 0; i < 1000; ++i) {
+      const uint32_t what = below(40);
+      if (what < 4) {
+        gWire.replyMsOf[i] = what == 0 ? SunSaverWire::NEVER : what == 1 ? 990 : 1000 + below(4000);
+      }
+    }
+    bool cutoffKnown = false;
+    for (int poll = 0; poll < 40; ++poll) {
+      nextPoll();
+      checkPollIsTrue();
+      // The cut-off that was read once is in the block after every poll that succeeded, as LOAD's
+      // current is the same throughout, and after none that failed.
+      const bool ok = gSolarManager.getData().lastPollOk;
+      const bool named = checkBlockIsTrue();
+      CHECK(named || !ok || !cutoffKnown);
+      unnamed += cutoffKnown && !named ? 1 : 0;
+      cutoffKnown = cutoffKnown || named;
+      ++polls;
+      clean += gSolarManager.lastPollClean() ? 1 : 0;
+      failed += ok ? 0 : 1;
+    }
+    CHECK(gNotes.empty());
+    totals += gChargerWatch.totals;
+    asked();
+    overTheWrap += nearTheWrap && hostMillis < 0x80000000ul ? 1 : 0;
+  }
+  CHECK_NUM(overTheWrap, 300);
+  CHECK(clean * 4 > polls && clean * 10 < polls * 9);  // the line was neither good nor dead
+  CHECK(failed * 1000 > polls && totals > 10000 && unnamed * 2 > failed);
+  if (clean * 4 <= polls || clean * 10 >= polls * 9 || failed * 1000 <= polls || totals <= 10000 || unnamed * 2 <= failed) {
+    printf("poor line: %lu polls, %lu clean, %lu failed, %lu totals, %lu without the cut-off\n", polls, clean, failed, totals, unnamed);
+  }
+}
+
+// The reader's polls where millis() starts over: a poll's requests on both sides of that point, with
+// each of its ten in turn the one whose reply crosses it, or only its time-out, or the wait after it.
+// Once with every reply in time, and with each request in turn slow, late by a little, late until the
+// last moment that is waited for, or lost. Each poll has what the charger holds, nothing is asked
+// while a late reply can still come (asked()), and what came late is cleared off the line. With every
+// reply in time no request is given up and a poll asks what a poll asks, once; with one late or lost,
+// that one is given up and no other.
+static void testPollsAcrossTheWrap() {
+  const auto before = [](uint32_t ms) { return (uint32_t)(0u - ms); };  // so long before millis() starts over
+  unsigned long cases = 0, straddled = 0;
+  for (uint32_t ahead : {1u, 30u, 60u, 90u, 150u, 210u, 270u, 330u, 390u, 450u, 510u, 570u, 640u, 1000u, 1700u, 4100u, 5900u}) {
+    for (uint32_t takes : {60u, 990u, 1001u, 1500u, 5990u, SunSaverWire::NEVER}) {
+      for (size_t late = 0; late < (takes == 60 ? 1 : 10); ++late) {
+        startClient();
+        // The client starts more than a poll's interval before that point, and its first poll begins
+        // `ahead` before it.
+        hostMillis = before(ahead + POLL_MS + 5000);
+        gStartedMs = hostMillis;
+        beginCharger();
+        hostMillis = before(ahead);
+        gWire.replyMsOf[late] = takes;
+        size_t givenUp = 0;
+        for (int poll = 1; poll <= 3; ++poll) {
+          int passes = 0;
+          for (; !loopPass(hostMillis) && passes < 1500; ++passes) {
+            hostMillis += TICK_MS;
+          }
+          CHECK(passes < 1500);
+          CHECK(gSolarManager.getData().lastPollOk);
+          checkPollIsTrue();
+          checkBlockIsTrue();
+          if (poll == 1 && !gWire.requests.empty() && gWire.requests.front().atMs > 0x80000000ul && hostMillis < 0x80000000ul) {
+            ++straddled;
+          }
+          for (const SunSaverWire::Request &r : gWire.requests) {
+            givenUp += r.givenUp ? 1 : 0;
+          }
+          const std::string registers = asked();
+          if (takes <= 1000) {
+            CHECK_TEXT(registers, POLL + " " + after(poll));
+          }
+          hostMillis += TICK_MS;
+        }
+        CHECK_NUM(givenUp, takes <= 1000 ? 0 : 1);
+        CHECK(gWire.underWay.empty());
+        CHECK(gNotes.empty());
+        ++cases;
+      }
+    }
+  }
+  // The first poll's own requests were on both sides of that point in most of the cases; in the others
+  // it was the wait after a slow or late reply.
+  CHECK(cases > 800 && straddled * 5 > cases * 4);
+  if (cases <= 800 || straddled * 5 <= cases * 4) {
+    printf("polls where millis() starts over: %lu cases, the first poll on both sides of that point in %lu\n", cases, straddled);
+  }
+}
+
+// The next poll does not take the reply to the last request before it for the battery's voltage,
+// however short the interval is: it waits after a request that got no answer, and only then.
+static void testNextPollAfterAMiss() {
+  const uint32_t TICK_MS = 100;  // from one pass of loop() to the next
+  for (uint32_t intervalSec : {5u, 7u, 60u}) {
+    for (uint32_t timeoutMs : {500u, 1000u, 4000u}) {
+      startClient(timeoutMs);
+      gConfig.solarCharger.pollIntervalSec = (uint16_t)intervalSec;
+      beginCharger();
+      // Without a miss the polls come at the interval.
+      uint32_t last = 0;
+      for (int polls = 0; polls < 12;) {
+        const uint32_t now = hostMillis;
+        if (loopPass(now)) {
+          CHECK(polls == 0 || now - last < intervalSec * 1000 + TICK_MS);
+          last = now;
+          ++polls;
+        }
+        hostMillis += TICK_MS;
+      }
+      // One of the reads beside a poll gets no answer in time, and its reply comes later: at once, up
+      // to just before the next poll, or not at all.
+      for (size_t lost = 0; lost < 6 * 6; ++lost) {
+        for (uint32_t late : {1u, 60u, 700u, 2500u, 4000u, 4990u, SunSaverWire::NEVER}) {
+          asked();
+          gWire.underWay.clear();
+          const size_t extra = lost % 6;  // of the poll after some others, so that each group has its turn
+          for (size_t skip = 0; skip < lost / 6;) {
+            skip += loopPass(hostMillis) ? 1 : 0;
+            hostMillis += TICK_MS;
+          }
+          asked();
+          gWire.replyMsOf[4 + extra] = late == SunSaverWire::NEVER ? late : timeoutMs + late;
+          uint32_t missedMs = 0, polls = 0;
+          for (uint32_t until = hostMillis + 3 * std::max(intervalSec * 1000, 10000u) + 4 * timeoutMs; hostMillis < until;) {
+            const size_t before = gWire.requests.size();
+            if (loopPass(hostMillis)) {
+              ++polls;
+              checkPollIsTrue();
+              checkBlockIsTrue();
+              if (missedMs != 0) {
+                CHECK(gWire.requests[before].atMs - missedMs >= SOLAR_LATE_REPLY_MS);
+                missedMs = 0;
+              }
+              if (before <= 4 + extra && gWire.requests.size() == 5 + extra) {
+                missedMs = hostMillis;  // that request was the last of its poll
+              }
+            }
+            hostMillis += TICK_MS;
+          }
+          CHECK(polls >= 2 && missedMs == 0);
+          CHECK(gNotes.empty());
+        }
+      }
+    }
+  }
+
+  // The wait ends by the clock, also across the wrap of millis().
+  startClient();
+  gConfig.solarCharger.pollIntervalSec = 5;
+  beginCharger();
+  hostMillis = 0xFFFFFFFFul - 3000;
+  gSolarManager.forcePollSoon();
+  gWire.replyMsOf[4] = SunSaverWire::NEVER;
+  CHECK(loopPass(hostMillis));
+  const uint32_t missedMs = hostMillis;
+  uint32_t waited = 0;
+  while (!loopPass(hostMillis) && waited < 20000) {
+    hostMillis += TICK_MS;
+    waited += TICK_MS;
+  }
+  CHECK_NUM(waited, SOLAR_LATE_REPLY_MS);
+  CHECK(missedMs > 0xFFFF0000ul && hostMillis < 20000);
+}
+
+// A start of the reader (new settings) right after a request that got no answer waits for it too,
+// and kicks the watchdog meanwhile.
+static void testStartAfterAMiss() {
+  for (uint32_t late : {1u, 900u, 3000u, 4990u}) {
+    for (uint32_t after : {0u, 1500u, 6000u}) {
+      startClient();
+      beginCharger();
+      nextPolls(3);
+      asked();
+      gWire.replyMsOf[4] = 1000 + late;
+      nextPoll();
+      const uint32_t missedMs = hostMillis;
+      hostMillis += after;
+      asked();
+      Watchdog::get_instance().kick();
+      Watchdog::get_instance().longestMs = 0;
+      gSolarManager.end();
+      CHECK(gSolarManager.begin(gConfig.solarCharger));
+      CHECK_NUM(gWire.requests[0].atMs - missedMs, std::max((uint32_t)SOLAR_LATE_REPLY_MS, after));
+      CHECK(Watchdog::get_instance().longestMs <= 1000);
+      CHECK_TEXT(asked(), POLL);
+      checkPollIsTrue();
+      CHECK(gSolarManager.isCommunicationOk());
+    }
+  }
+
+  // And one in the middle of a poll, between two of its tries: that poll is given up, and the next
+  // one comes when it would have.
+  startClient();
+  beginCharger();
+  nextPolls(3);
+  asked();
+  gWire.replyMsOf[1] = 1500;
+  hostMillis += POLL_MS;
+  const uint32_t startMs = hostMillis;
+  CHECK(!loopPass(hostMillis));
+  hostMillis += 1000;
+  gSolarManager.end();
+  CHECK(!gSolarManager.poll(hostMillis));
+  CHECK(gSolarManager.begin(gConfig.solarCharger));
+  CHECK_TEXT(asked(), "08 09 " + POLL);
+  checkPollIsTrue();
+  CHECK(!loopPass(hostMillis));
+  CHECK_TEXT(asked(), after(4));  // for the start's reading, in place of that poll's
+  gWire.replyMsOf[0] = SunSaverWire::NEVER;
+  while (gWire.requests.empty()) {
+    CHECK(!loopPass(hostMillis));  // its first try
+    hostMillis += TICK_MS;
+  }
+  CHECK(gWire.requests[0].atMs - startMs >= POLL_MS && gWire.requests[0].atMs - startMs < POLL_MS + TICK_MS);
+}
+
+// A charger whose answers are slow holds the loop for each of them. The poll's four are asked for all
+// the same, as they always were. The other registers are asked for until they have taken two seconds
+// together since the poll (SOLAR_EXTRA_BUDGET_MS), LOAD's state first, so they hold the pass for those
+// two seconds and one request more at the most. What was not asked for has its turn at a later poll,
+// or goes without: the faults' and the temperatures' groups begin with another register each time, and
+// the sweep and the totals count only whole. A SunSaver answers within some tens of milliseconds, and
+// all of them are read.
+static void testSlowAnswers() {
+  struct Case {
+    uint32_t timeoutMs, replyMs;
+    size_t most;        // of the other registers, in one pass
+    const char *block;  // what the daily report has after twelve times round the groups
+  };
+  static const char *const HEAD = "{\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[0,64,192]";
+  static const char *const TOTALS = ",\"ai\":6,\"aih\":1,\"ao\":2,\"aoh\":1";
+  static const char *const SWEEP = ",\"pm\":48.3,\"vmp\":16.8,\"voc\":21.2";
+  static const char *const TEMPS = ",\"ta\":[19,19],\"th\":33,\"tb\":[17,17]}}";
+  const std::string all = std::string(HEAD) + TOTALS + SWEEP + TEMPS, noSweep = std::string(HEAD) + TOTALS + TEMPS;
+  const std::string noTotals = std::string(HEAD) + TEMPS;
+  // The alarms' two halves count only together, and one register in a round never reads both.
+  const std::string oneInARound = std::string("{\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[0,64,0],\"fltp\":1") + TEMPS;
+  for (const Case &c : {Case{1000, 60, 8, all.c_str()}, Case{1000, 250, 8, all.c_str()}, Case{1000, 285, 8, all.c_str()},
+                        Case{1000, 286, 7, noSweep.c_str()}, Case{1000, 400, 5, noSweep.c_str()},
+                        Case{1000, 500, 4, noTotals.c_str()}, Case{1000, 990, 3, oneInARound.c_str()},
+                        Case{4000, 1000, 2, "{\"chg\":{\"ls\":1,\"lvd\":11.12}}"},
+                        Case{4000, 1999, 2, "{\"chg\":{\"ls\":1,\"lvd\":11.12}}"}, Case{4000, 2000, 1, "{\"chg\":{\"ls\":1}}"},
+                        Case{4000, 3900, 1, "{\"chg\":{\"ls\":1}}"}}) {
+    startClient(c.timeoutMs);
+    gWire.replyMs = c.replyMs;
+    beginCharger();
+    for (int poll = 1; poll <= 12 * charger::Rounds::GROUPS; ++poll) {
+      hostMillis = (hostMillis / POLL_MS + 1) * POLL_MS;
+      const uint32_t startMs = hostMillis;
+      CHECK(loopPass(hostMillis));
+      const std::string others = firstOf(after(poll), c.most);
+      const uint32_t requests = 4 + (uint32_t)(others.size() + 1) / 3;
+      CHECK_NUM(hostMillis - startMs, requests * c.replyMs);
+      CHECK(hostMillis - startMs < 4 * c.replyMs + SOLAR_EXTRA_BUDGET_MS + c.replyMs);
+      CHECK_TEXT(asked(), POLL + " " + others);
+      CHECK(gSolarManager.lastPollClean());
+      gWire.registers[0x18] = (uint16_t)(0x1234 + poll / 10);
+      gWire.registers[0x20] = (uint16_t)(0x4321 + poll / 30);
+      gWire.registers[0x29] = (uint16_t)(poll < 36 ? 2980 : 3200);
+    }
+    CHECK(gNotes.empty());
+    CHECK_TEXT(block(), c.block);
+  }
+
+  // A refusal takes its time as an answer does, and counts with them: of a charger that does not give
+  // LOAD's cut-off, two seconds are over with the first register of the group.
+  startClient();
+  gWire.registers.erase(0x1C);
+  gWire.replyMs = 990;
+  beginCharger();
+  for (int poll = 1; poll <= 2 * charger::Rounds::GROUPS; ++poll) {
+    nextPoll();
+    CHECK_TEXT(asked(), POLL + " " + firstOf(after(poll), 3));
+  }
+  // One register of a group in a round: after two times round, the second fault word of the day's and
+  // two of the temperatures.
+  CHECK_TEXT(block(), "{\"chg\":{\"ls\":1,\"flt\":[0,64,0],\"fltp\":1,\"ta\":[19,19],\"th\":33}}");
+
+  // Answers that take long for a while, and then come at once again. In those polls the time was over
+  // after LOAD's state, or after its cut-off: what follows was not asked for, which says nothing of
+  // those registers. So the first poll after them asks for all of them, the cut-off too (three rounds
+  // in which it gave no answer would leave it out of the next five), and for the group whose turn it
+  // was when the answers began to take long.
+  for (uint32_t replyMs : {1000u, 2000u, 3900u}) {
+    for (int slow : {1, 2, 3, 4, 10}) {
+      startClient(4000);
+      beginCharger();
+      nextPolls(2);
+      asked();
+      gWire.replyMs = replyMs;
+      for (int poll = 0; poll < slow; ++poll) {
+        nextPoll();
+        CHECK_TEXT(asked(), POLL + (replyMs == 1000 ? " 1A 1C" : " 1A"));
+        CHECK(gSolarManager.lastPollClean());
+        CHECK(gChargerWatch.stateKnown());
+      }
+      gWire.replyMs = 60;
+      for (int poll = 3; poll <= 3 + charger::Rounds::GROUPS; ++poll) {
+        nextPoll();
+        CHECK_TEXT(asked(), POLL + " " + after(poll));
+        checkPollIsTrue();
+      }
+      CHECK(gNotes.empty());
+    }
+  }
+}
+
+// The longest that the reader leaves the watchdog are two requests, for a register that is asked for by
+// both functions.
+static void testWatchdogIsKicked() {
+  startClient(4000);
+  beginCharger();
+  Watchdog::get_instance().longestMs = 0;
+  uint32_t longestPassMs = 0;
+  for (int polls = 0; polls < 60; hostMillis += TICK_MS) {
+    for (size_t i = 0; i < 20; ++i) {
+      gWire.replyMsOf[i] = (i + (size_t)polls) % 4 == 0 && polls % 3 == 0 ? SunSaverWire::NEVER : 3900;
+    }
+    const uint32_t startMs = hostMillis;
+    polls += loopPass(hostMillis) ? 1 : 0;
+    Watchdog::get_instance().kick();
+    longestPassMs = std::max(longestPassMs, hostMillis - startMs);
+    asked();
+  }
+  CHECK(Watchdog::get_instance().longestMs > 4000 && Watchdog::get_instance().longestMs <= 2 * 4000);
+  // A pass is held for the poll's four, and beside them for what begins within the two seconds
+  // (testSlowAnswers()): less than the watchdog waits, though it is not for that.
+  CHECK(longestPassMs > 4 * 3900 && longestPassMs <= 4 * 4000 + SOLAR_EXTRA_BUDGET_MS + 4000);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The alarm notes
+// ---------------------------------------------------------------------------------------------
+
+static void testAlarmNotes() {
+  startClient();
+  gWire.registers[0x1C] = rawVolts(11.5f);
+  beginCharger();
+  nextPolls(3);
+  CHECK(gNotes.empty());
+  Serial.printed.clear();
+  gWire.registers[0x08] = rawVolts(11.68f);
+  nextPoll();
+  CHECK(gNotes.empty());
+  nextPoll();
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK_TEXT(gNotes[0].file, "alarm.qo");
+  CHECK(gNotes[0].sync);
+  CHECK_TEXT(lessRun(gNotes[0].json), "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":1798000342,\"alert\":\"load_cut_near\","
+                                      "\"lvd\":11.5,\"bv\":11.68,\"se\":true}");
+  // With how long the client had run at the poll that showed it, and the mark of this run: of the
+  // microseconds that it had run when it made this note, the first alarm of its run, of its clock's
+  // second then, which is the poll's, and of the run's number (charger::runMark()).
+  CHECK(gRunCount != 0 && gChargerRunNumber == gRunCount);
+  const std::string run = "\"run\":" + std::to_string(charger::runMark((uint32_t)(gNotes[0].atMs * 1000UL), 1798000342UL, gRunCount)) +
+                          ",\"rn\":" + std::to_string(gRunCount) + ",";
+  CHECK(gNotes[0].json.find(",\"t\":1798000342,\"up\":300," + run + "\"alert\":") != std::string::npos);
+  CHECK(gNotes[0].atMs >= 300000UL && gNotes[0].atMs < 301000UL);
+  CHECK(!gKickOwed);
+  const std::string text = "Silas: battery 11.7V; at 11.5V the solar charger switches its LOAD output off, and this TankAlarm with it if LOAD feeds it.";
+  CHECK_NUM(gLog.size(), 1);
+  CHECK_TEXT(gLog[0], text);
+  CHECK(Serial.printed.find(text + "\n") != std::string::npos);
+  nextPolls(20);
+  CHECK_NUM(gNotes.size(), 1);
+
+  // With the setting for a low battery off, the note goes without the word that asks for a text;
+  // the faults go by a setting of their own.
+  gConfig.solarCharger.alertOnLowBattery = false;
+  gNotes.clear();
+  gWire.registers[0x1A] = LOAD_STATE_LVD;
+  gWire.registers[0x1B] = SS_LOAD_FAULT_OVERCURRENT;
+  nextPolls(6);
+  CHECK_NUM(gNotes.size(), 2);
+  CHECK_TEXT(lessRun(gNotes[0].json), "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":1798001602,\"alert\":\"load_cut\",\"lvd\":11.5,"
+                             "\"bv\":11.68}");
+  CHECK_TEXT(lessRun(gNotes[1].json), "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":1798001842,\"alert\":\"charger_fault\","
+                             "\"flt\":[0,2,0],\"bv\":11.68,\"se\":true}");
+  CHECK_TEXT(gLog.back(), "Silas: the solar charger reports: overload on LOAD (battery 11.7V).");
+  gConfig.solarCharger.alertOnLowBattery = true;
+  gConfig.solarCharger.alertOnFault = false;
+  gNotes.clear();
+  gWire.registers[0x1A] = LOAD_STATE_ON;
+  gWire.registers[0x08] = rawVolts(12.8f);
+  gWire.registers[0x12] = SS_ARRAY_FAULT_ARRAY_HVD;
+  gClockAtStart = 0.0;
+  nextPolls(6);
+  // The one of LOAD's was told, and the others raise no alarm. The report has them all.
+  CHECK_NUM(gNotes.size(), 1);
+  // Without a time, the note has both as well: this run's mark is the one of its first alarm.
+  CHECK_TEXT(gNotes[0].json, "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":0,\"up\":2160," + run + "\"alert\":\"charger_fault\","
+                             "\"flt\":[16,0,0],\"bv\":12.8}");
+  CHECK(gNotes[0].atMs >= 2160000UL && gNotes[0].atMs < 2161000UL);
+  CHECK(block().find("\"flt\":[16,66,192],") != std::string::npos);
+  // That LOAD is on again is told once it has lasted an hour.
+  nextPolls(54);
+  CHECK_NUM(gNotes.size(), 1);
+  nextPoll();
+  CHECK_NUM(gNotes.size(), 2);
+  CHECK_TEXT(gNotes[1].json, "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":0,\"up\":5520," + run + "\"alert\":\"load_on\",\"lvd\":11.5,"
+                             "\"bv\":12.8,\"se\":true}");
+
+  // Nothing on LOAD: the faults alone.
+  startClient();
+  gWire.registers[0x0C] = 0xFFF0;  // a little under zero, as the bench read it
+  gWire.registers[0x1A] = LOAD_STATE_LVD_WARNING;
+  gWire.registers[0x2F] = SS_ARRAY_FAULT_FETS_SHORTED;
+  beginCharger();
+  nextPolls(12);
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK(gNotes[0].json.find("\"charger_fault\"") != std::string::npos);
+}
+
+// A client whose clock is not set: its alarms have no time, and two that say the same of the same
+// voltages would be one note, word for word, which the server takes once (charger::Undated). A
+// warning, its all-clear and the warning again are three notes all the same: each has how long the
+// client had run at the poll that showed it, and the two warnings differ in that alone. They have the
+// same mark of the client's run, which is of the time at which the first of them was made. With a
+// clock the time tells them apart as well, and the note has both figures all the same: the server puts
+// a run's alarms in the order of how long the run had gone (charger::runTime()), also one with a time
+// and one without.
+static void testAlarmsWithoutAClock() {
+  uint32_t madeMs[2] = {0, 0}, marks[2] = {0, 0};
+  for (bool clock : {false, true}) {
+    startClient();
+    hostMicrosIn = 617;
+    gClockAtStart = clock ? T0 : 0.0;
+    gWire.registers[0x1C] = rawVolts(11.5f);
+    // (The client's count of its runs, as if it went on from the same run with each of the two: the
+    // same number. The forty-first run of a counting whose tag is 0x2B5C.)
+    const uint32_t BEFORE = 0x2B5C0028UL;
+    gRunCount = BEFORE;
+    const int reads = gBackupReads, writes = gBackupWrites;
+    beginCharger();
+    nextPolls(3);
+    CHECK(gChargerRun == 0 && gChargerRunNumber == 0);
+    // No mark yet, and no run counted: the count goes with the mark.
+    CHECK(gRunCount == BEFORE && gBackupReads == reads && gBackupWrites == writes);
+    std::string warnings[2], without[2], run;
+    for (int time = 0; time < 2; ++time) {
+      gNotes.clear();
+      gWire.registers[0x08] = rawVolts(11.68f);
+      nextPolls(2);
+      CHECK_NUM(gNotes.size(), 1);
+      if (gNotes.size() != 1) {
+        return;
+      }
+      // The poll's time: it began with a whole minute, and the note went out within the second.
+      const unsigned ran = (unsigned)(hostMillis / 1000);
+      CHECK_NUM(ran % 60, 0);
+      char when[64];
+      snprintf(when, sizeof(when), "\"t\":%u,\"up\":%u,", clock ? (unsigned)T0 + ran : 0u, ran);
+      if (time == 0) {
+        // The first note of the run: the mark is of its making, and never 0. It is of the
+        // microseconds that the client had run by then and of the run's number, the next in the
+        // client's count, and with a clock of the clock's second too. The note has the number as well.
+        const uint32_t ranMicros = (uint32_t)(gNotes[0].atMs * 1000UL + 617);
+        CHECK_NUM(gRunCount, BEFORE + 1);
+        CHECK_NUM(gChargerRunNumber, BEFORE + 1);
+        CHECK_NUM(gChargerRun, charger::runMark(ranMicros, clock ? (uint32_t)T0 + ran : 0, BEFORE + 1));
+        CHECK(gChargerRun != 0 && (gChargerRun & 1) == 1);
+        CHECK_NUM((uint32_t)(gNotes[0].atMs / 1000), ran);
+        madeMs[clock ? 1 : 0] = gNotes[0].atMs;
+        marks[clock ? 1 : 0] = gChargerRun;
+        run = "\"run\":" + std::to_string(gChargerRun) + ",\"rn\":727449641,";
+      }
+      // The run is counted once, with its mark: the count's register is read once and written once,
+      // with the RTC's handle.
+      CHECK(gRunCount == BEFORE + 1 && gChargerRunNumber == BEFORE + 1 && gBackupReads == reads + 1 && gBackupWrites == writes + 1 &&
+            gBackupBadHandles == 0);
+      CHECK_TEXT(gNotes[0].json, std::string("{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",") + when + run +
+                                     "\"alert\":\"load_cut_near\",\"lvd\":11.5,\"bv\":11.68,\"se\":true}");
+      warnings[time] = gNotes[0].json;
+      without[time] = gNotes[0].json;
+      if (without[time].find(when) != std::string::npos) {
+        without[time].erase(without[time].find(when), strlen(when));
+      }
+      // An hour at half a volt above the cut-off, and it is over.
+      gNotes.clear();
+      gWire.registers[0x08] = rawVolts(12.1f);
+      hostMicrosIn = 100 + (uint32_t)time;  // the time within the millisecond is another by now
+      nextPolls(62);
+      CHECK_NUM(gNotes.size(), 1);
+      CHECK(gNotes.size() == 1 && gNotes[0].json.find("\"alert\":\"load_cut_clear\"") != std::string::npos);
+      // With the time of its own poll, an hour or more after the warning's, and the same mark.
+      const unsigned cleared = gNotes.size() == 1 ? (unsigned)(gNotes[0].atMs / 1000) : 0;
+      snprintf(when, sizeof(when), "\"t\":%u,\"up\":%u,", clock ? (unsigned)T0 + cleared : 0u, cleared);
+      CHECK(cleared >= ran + 3600 && cleared % 60 == 0);
+      CHECK(gNotes.size() == 1 && gNotes[0].json.find(std::string(",\"y\":\"solar\",") + when + run + "\"alert\"") != std::string::npos);
+    }
+    CHECK(warnings[0] != warnings[1]);
+    CHECK_TEXT(without[0], without[1]);
+  }
+  // The two runs made that note at the same microsecond of their own time, and had the same number
+  // here: the clock tells them apart.
+  CHECK_NUM(madeMs[1], madeMs[0]);
+  CHECK(marks[0] != 0 && marks[1] != 0 && marks[0] != marks[1]);
+}
+
+// The time that a client had run starts over with the client, and one that runs from LOAD starts
+// again after every cut-off. Before its clock is set, it can find the controller's warning in the
+// reading of its start, as the run before did: at the same second, with the same voltages. The two
+// notes differ in the run's mark and its number alone. Without a clock the mark is of the microsecond
+// at which each run made its first such note and of the run's number in the client's count of its
+// runs. So they differ also where both runs came to it at the same microsecond. (A client whose count
+// began anew, after more days without power than the count's register lasts, makes the tag of its new
+// counting of that microsecond and of its clock: without a clock and at the same microsecond it has
+// the first run's number a second time, and its note is the same then.
+// testRestartsAtTheSameMicrosecond() has more of this.)
+static void testAlarmsWithoutAClockAfterARestart() {
+  std::string notes[4], without[4];
+  const uint32_t within[4] = {250, 252, 250, 250};
+  uint32_t tags[4] = {};
+  gRunCount = 0;
+  for (int run = 0; run < 4; ++run) {
+    startClient();
+    hostMicrosIn = within[run];
+    gClockAtStart = 0.0;
+    if (run == 3) {
+      gRunCount = 0;  // the register lost its value: the count begins anew
+    }
+    gWire.registers[0x1A] = LOAD_STATE_LVD_WARNING;
+    gWire.registers[0x08] = rawVolts(11.3f);
+    beginCharger();
+    CHECK_NUM(gNotes.size(), 1);
+    if (gNotes.size() != 1) {
+      return;
+    }
+    notes[run] = gNotes[0].json;
+    // The count in the number's lower half, and the tag of the counting that the first run began in
+    // its upper one.
+    CHECK_NUM(gRunCount & 0xFFFFUL, run == 3 ? 1 : run + 1);
+    CHECK((gRunCount >> 16) != 0 && gChargerRunNumber == gRunCount);
+    tags[run] = gRunCount >> 16;
+    const std::string mark = "\"run\":" + std::to_string(charger::runMark((uint32_t)(gNotes[0].atMs * 1000UL + within[run]), 0, gRunCount)) +
+                             ",\"rn\":" + std::to_string(gRunCount) + ",";
+    CHECK_TEXT(notes[run], "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":0,\"up\":5," + mark +
+                               "\"alert\":\"load_cut_near\",\"bv\":11.3,\"se\":true}");
+    without[run] = notes[run];
+    if (without[run].find(mark) != std::string::npos) {
+      without[run].erase(without[run].find(mark), mark.size());
+    }
+  }
+  CHECK(notes[0] != notes[1]);
+  CHECK_TEXT(without[0], without[1]);
+  CHECK_TEXT(without[1], "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":0,\"up\":5,\"alert\":\"load_cut_near\",\"bv\":11.3,"
+                         "\"se\":true}");
+  // The same microsecond in a later run: another note, by the run's number alone,
+  CHECK(notes[0] != notes[2]);
+  CHECK_TEXT(without[0], without[2]);
+  // ... and the same note where the number is the same too.
+  CHECK_TEXT(notes[0], notes[3]);
+  CHECK(tags[0] == tags[1] && tags[1] == tags[2] && tags[2] == tags[3]);
+
+  // A note that is lost and made again has the mark of the first time, so that it is the same note
+  // where the same poll showed its alarm: if the first one reached the server after all, the server
+  // takes the two for one. The fault here was read once, and is over at the polls after it.
+  startClient();
+  hostMicrosIn = 333;
+  gClockAtStart = 0.0;
+  beginCharger();
+  nextPolls(6);  // every group of registers was read once
+  CHECK(gNotes.empty());
+  gWire.registers[0x12] = SS_ARRAY_FAULT_ARRAY_HVD;
+  notecard.answer = FakeNotecard::NO_ANSWER;
+  gBufferTakesIt = false;
+  int polls = 0;
+  while (notecard.requests == 0 && polls < 8) {
+    nextPoll();
+    ++polls;
+  }
+  CHECK_NUM(notecard.requests, 1);
+  const std::string first = notecard.lastBody;
+  const uint32_t mark = gChargerRun;
+  CHECK_NUM(mark, charger::runMark((uint32_t)(hostMillis * 1000UL + 333), 0, gRunCount));
+  const uint32_t number = gChargerRunNumber;
+  CHECK(number != 0 && number == gRunCount);
+  CHECK(first.find("\"t\":0,\"up\":" + std::to_string(hostMillis / 1000) + ",\"run\":" + std::to_string(mark) + ",\"rn\":" +
+                   std::to_string(number) + ",\"alert\":\"charger_fault\"") != std::string::npos);
+  gWire.registers[0x12] = 0;
+  hostMicrosIn = 777;
+  nextPolls(3);
+  CHECK(gNotes.empty());
+  CHECK(notecard.requests >= 3);
+  CHECK_TEXT(notecard.lastBody, first);
+  notecard.answer = FakeNotecard::TAKES_IT;
+  nextPoll();
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK(gNotes.size() == 1 && gNotes[0].json == first);
+  CHECK_NUM(gChargerRun, mark);
+  CHECK(gChargerRunNumber == number && gRunCount == number);
+}
+
+// A number of a note, by the text before it ("\"t\":").
+static uint32_t numberAfter(const std::string &json, const char *before) {
+  const size_t at = json.find(before);
+  return at == std::string::npos ? 0 : (uint32_t)strtoul(json.c_str() + at + strlen(before), nullptr, 10);
+}
+
+// A client that starts again goes the same way to a note that it makes as it starts, and can come to
+// it at the very microsecond of its own time at which the run before did. With that count alone for
+// the mark, as it was, the two runs were one to the server (charger::runTime()): it put the new run's
+// warning into the old run's order, before what the old run had said later, and as the older word the
+// warning got no text. The mark is also of the run's number in the client's count of its runs, which
+// a register keeps through restarts and through days without power, and of the clock's second, which
+// a client whose Notecard has the time knows before it reads its charger (charger::runMark()). Either
+// tells two such runs apart. (The review's twenty-sixth round.)
+static void testRestartsAtTheSameMicrosecond() {
+  // The first run, and others that started so much later: seconds after it (a watchdog's restart),
+  // an hour, a day, days, and more than the week within which the server holds a run's notes together.
+  const uint32_t laters[] = {0, 9, 40, 4000, 90000, 172800, 432000, 700000};
+  const size_t RUNS = sizeof(laters) / sizeof(laters[0]);
+  // With the clock set and the count kept, with either alone, and with neither: a client that was
+  // without power for longer than the count's register lasts, and whose Notecard has no time yet.
+  uint32_t marks[2][2][RUNS] = {}, numbers[2][2][RUNS] = {}, times[RUNS] = {};
+  uint32_t madeMs = 0;
+  for (const bool clock : {true, false}) {
+    for (const bool counted : {true, false}) {
+      gRunCount = 0;
+      for (size_t run = 0; run < RUNS; ++run) {
+        startClient();
+        hostMicrosIn = 250;
+        gClockAtStart = clock ? T0 + laters[run] : 0.0;
+        if (!counted) {
+          gRunCount = 0;
+        }
+        gWire.registers[0x1A] = LOAD_STATE_LVD_WARNING;
+        gWire.registers[0x08] = rawVolts(11.3f);
+        CHECK(gChargerRun == 0 && gChargerRunNumber == 0);
+        beginCharger();
+        CHECK_NUM(gNotes.size(), 1);
+        if (gNotes.size() != 1) {
+          return;
+        }
+        // Each run made its note at the same moment of its own time, to the microsecond, and each says
+        // the same of that time: five seconds.
+        madeMs = madeMs == 0 ? gNotes[0].atMs : madeMs;
+        CHECK_NUM(gNotes[0].atMs, madeMs);
+        const uint32_t ranMicros = (uint32_t)(madeMs * 1000UL + 250);
+        const uint32_t mark = marks[clock ? 1 : 0][counted ? 1 : 0][run] = gChargerRun;
+        const uint32_t time = clock ? (uint32_t)T0 + laters[run] + 5 : 0;
+        // The run's number: with the count kept the next of the counting that the first of these runs
+        // began, and without it the first of a counting of its own, whose tag is of the microseconds
+        // and the clock's second (charger::nextRunNumber()).
+        const uint32_t number = numbers[clock ? 1 : 0][counted ? 1 : 0][run] = gChargerRunNumber;
+        const uint32_t second = clock ? (uint32_t)T0 + laters[run] + madeMs / 1000 : 0;
+        CHECK_NUM(gRunCount, number);
+        CHECK_NUM(number & 0xFFFFUL, counted ? run + 1 : 1);
+        CHECK((number >> 16) != 0);
+        if (counted && run > 0) {
+          CHECK_NUM(number, numbers[clock ? 1 : 0][1][run - 1] + 1);
+        } else {
+          CHECK_NUM(number, charger::nextRunNumber(0, ranMicros, second));
+        }
+        CHECK_NUM(mark, charger::runMark(ranMicros, second, number));
+        CHECK(mark != (ranMicros | 1UL) && (mark & 1UL) == 1);
+        CHECK_TEXT(gNotes[0].json, "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":" + std::to_string(time) +
+                                       ",\"up\":5,\"run\":" + std::to_string(mark) + ",\"rn\":" + std::to_string(number) +
+                                       ",\"alert\":\"load_cut_near\",\"bv\":11.3,\"se\":true}");
+        CHECK_NUM(numberAfter(gNotes[0].json, "\"t\":"), time);
+        if (clock) {
+          times[run] = time;
+        }
+        // No two of them have the same mark, but with neither a clock nor a count: there all have.
+        for (size_t other = 0; other < run; ++other) {
+          CHECK((mark == marks[clock ? 1 : 0][counted ? 1 : 0][other]) == (!clock && !counted));
+        }
+      }
+    }
+  }
+  CHECK(madeMs >= 5000 && madeMs < 6000);
+  // What the clock alone gives is another mark than what the count alone gives, and than what both
+  // give. (The first run has the number 1 with the count kept or not.)
+  for (size_t run = 0; run < RUNS; ++run) {
+    CHECK((marks[1][1][run] == marks[1][0][run]) == (run == 0) && (marks[0][1][run] == marks[0][0][run]) == (run == 0));
+    CHECK(marks[1][1][run] != marks[0][1][run] && marks[1][0][run] != marks[0][1][run] && marks[1][0][run] != marks[0][0][run]);
+  }
+
+  // At the server. The first run said more after its warning: the all-clear an hour later, and the
+  // charger's part of its daily report where it ran for a day. With the client's clock set, each has
+  // its time. Without, each goes by the time at which its note reached Notehub, a minute after it was
+  // made.
+  for (const bool clock : {true, false}) {
+    const uint32_t late = clock ? 0 : 60;
+    const uint32_t *const own = marks[clock ? 1 : 0][1];
+    for (size_t run = 1; run < RUNS; ++run) {
+      for (const bool shared : {false, true}) {
+        charger::RunClocks runs = charger::RunClocks();
+        const uint32_t warned = times[0] + late, came = times[run] + late;
+        CHECK_NUM(charger::runTime(own[0], 5, warned, clock, &runs), warned);
+        uint32_t last = warned;  // the time of the first run's last word
+        if (laters[run] > 3700) {
+          last = warned + 3660;
+          CHECK_NUM(charger::runTime(own[0], 3665, last, clock, &runs), last);
+        }
+        if (laters[run] > 86400) {
+          last = warned + 86395;
+          CHECK_NUM(charger::runTime(own[0], 86400, last, clock, &runs), last);
+        }
+        CHECK(came > last);
+        // The next run's warning, under its own mark: by its own time, or its note's, which makes it
+        // the newest word. Under the first run's mark, as the microseconds alone made it: as the older
+        // word beside that run's all-clear, since both warnings say that their run had gone for five
+        // seconds. With a time of its own by the second before that all-clear, and without one by the
+        // time of the first run's warning. Not so where the first run said nothing after its warning
+        // and the new one has a time, or where it would be put more than a week from its time.
+        const uint32_t at = charger::runTime(shared ? own[0] : own[run], 5, came, clock, &runs);
+        const uint32_t held = clock ? warned + 3659 : warned;
+        if (!shared || (clock && last == warned) || came - held > charger::RUN_BACK_SEC) {
+          CHECK_NUM(at, came);
+        } else {
+          CHECK_NUM(at, held);
+          CHECK(at <= last && (at < last || last == warned));
+        }
+        CHECK(shared || at > last);
+      }
+    }
+  }
+}
+
+// Which of two runs came first (the review's thirtieth round). A note that the Notecard did not take
+// waits in the client's flash, and after a restart it goes out behind the new run's first note. The
+// server never heard of its run then, and a note without a time of its own went by the time at which
+// it came: a warning from before the restart was the newer word after what the new run said. Each
+// note of the charger says its run's number in the client's count of its runs, "rn", after the run's
+// mark: the next run has the next number, and the server puts what a run said before the beginning
+// of the run after it (charger::runTime(), charger::ranBefore()).
+static void testAWarningFromTheRunBefore() {
+  // The first run of a client whose register holds nothing: the controller's warning in the reading of
+  // its start, before the clock is set.
+  gRunCount = 0;
+  startClient();
+  hostMicrosIn = 250;
+  gClockAtStart = 0.0;
+  gWire.registers[0x1A] = LOAD_STATE_LVD_WARNING;
+  gWire.registers[0x08] = rawVolts(11.3f);
+  beginCharger();
+  CHECK_NUM(gNotes.size(), 1);
+  if (gNotes.size() != 1) {
+    return;
+  }
+  const std::string before = gNotes[0].json;
+  const uint32_t markBefore = gChargerRun, numberBefore = gChargerRunNumber;
+  // The client starts again, forty seconds on by the clock that it has by then, and finds the same.
+  startClient();
+  hostMicrosIn = 250;
+  gClockAtStart = T0 + 40;
+  gWire.registers[0x1A] = LOAD_STATE_LVD_WARNING;
+  gWire.registers[0x08] = rawVolts(11.3f);
+  beginCharger();
+  CHECK_NUM(gNotes.size(), 1);
+  if (gNotes.size() != 1) {
+    return;
+  }
+  const std::string after = gNotes[0].json;
+  // The first run began a counting, and the next run has the next number of it. Each note says its own.
+  CHECK((numberBefore & 0xFFFFUL) == 1 && (numberBefore >> 16) != 0);
+  CHECK(gChargerRunNumber == numberBefore + 1 && gRunCount == numberBefore + 1 && gChargerRun != markBefore);
+  CHECK_NUM(numberAfter(before, "\"rn\":"), numberBefore);
+  CHECK_NUM(numberAfter(after, "\"rn\":"), numberBefore + 1);
+  CHECK(numberAfter(before, "\"run\":") == markBefore && numberAfter(after, "\"run\":") == gChargerRun);
+  CHECK(numberAfter(before, "\"t\":") == 0 && numberAfter(after, "\"t\":") == (uint32_t)T0 + 45);
+  CHECK(numberAfter(before, "\"up\":") == 5 && numberAfter(after, "\"up\":") == 5);
+  CHECK(charger::ranBefore(numberAfter(before, "\"rn\":"), numberAfter(after, "\"rn\":")));
+  // At the server. The new run's warning reached it at once. The old run's waited in the client's
+  // flash and comes a minute later: it goes by the second before the new run began, the older word.
+  // Without the numbers, as it was, by its note's time: the newer one.
+  for (const bool numbered : {true, false}) {
+    charger::RunClocks runs = charger::RunClocks();
+    CHECK_NUM(charger::runTime(numberAfter(after, "\"run\":"), numberAfter(after, "\"up\":"), numberAfter(after, "\"t\":"), true, &runs,
+                               numbered ? numberAfter(after, "\"rn\":") : 0),
+              (uint32_t)T0 + 45);
+    CHECK_NUM(charger::runTime(numberAfter(before, "\"run\":"), numberAfter(before, "\"up\":"), (uint32_t)T0 + 105, false, &runs,
+                               numbered ? numberAfter(before, "\"rn\":") : 0),
+              numbered ? (uint32_t)T0 + 39 : (uint32_t)T0 + 105);
+  }
+
+  // A count at its end, a register that holds a count without a tag, and one that holds nothing: the
+  // run begins a counting, with a tag of its own that is not the one before, and says that number. Of
+  // the run before and this one, the numbers say nothing.
+  for (const uint32_t held : {(uint32_t)0x2B5CFFFFUL, (uint32_t)(numberBefore | 0xFFFFUL), (uint32_t)40, (uint32_t)0xFFFFUL, (uint32_t)0}) {
+    gRunCount = held;
+    startClient();
+    hostMicrosIn = 250;
+    gClockAtStart = T0 + 80;
+    gWire.registers[0x1A] = LOAD_STATE_LVD_WARNING;
+    gWire.registers[0x08] = rawVolts(11.3f);
+    beginCharger();
+    CHECK_NUM(gNotes.size(), 1);
+    if (gNotes.size() != 1) {
+      return;
+    }
+    const uint32_t ranMicros = (uint32_t)(gNotes[0].atMs * 1000UL + 250), second = (uint32_t)T0 + 80 + (uint32_t)(gNotes[0].atMs / 1000);
+    const uint32_t number = gChargerRunNumber;
+    CHECK_NUM(number, charger::nextRunNumber(held, ranMicros, second));
+    CHECK((number & 0xFFFFUL) == 1 && (number >> 16) != 0 && (number >> 16) != (held >> 16));
+    CHECK_NUM(gRunCount, number);
+    CHECK_NUM(numberAfter(gNotes[0].json, "\"rn\":"), number);
+    CHECK_NUM(gChargerRun, charger::runMark(ranMicros, second, number));
+    CHECK(!charger::ranBefore(held, number) && !charger::ranBefore(number, held));
+  }
+
+  // A board that keeps no count of its runs, as any but the Opta, has its mark without a number, and
+  // its notes say none: they are as they were, and the server puts its runs in no order.
+  startClient();
+  hostMicrosIn = 250;
+  gClockAtStart = 0.0;
+  gChargerRun = charger::runMark(5000250UL, 0, 0);
+  gWire.registers[0x1A] = LOAD_STATE_LVD_WARNING;
+  gWire.registers[0x08] = rawVolts(11.3f);
+  const int reads = gBackupReads, writes = gBackupWrites;
+  beginCharger();
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK_TEXT(gNotes.size() == 1 ? gNotes[0].json : "",
+             "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":0,\"up\":5,\"run\":5000251,\"alert\":\"load_cut_near\","
+             "\"bv\":11.3,\"se\":true}");
+  CHECK(gChargerRunNumber == 0 && gBackupReads == reads && gBackupWrites == writes);
+}
+
+// A client that has run for 49.7 days: millis() starts over, and how long the client had run counts on
+// in what it says of its charger (runMillis(), which loop() looks at with its clock in every pass, and
+// charger::upSeconds()). The server puts a run's alarms in the order of that figure
+// (charger::runTime()): LOAD that goes off right after millis() started over would else be the older
+// word beside the warning from right before, by 49.7 days, also with a time of its own, and the server
+// would leave its text out.
+static void testAlarmsPastTheWrap() {
+  const uint64_t WRAP_MS = 4294967296ull;
+  for (bool clock : {false, true}) {
+    startClient();
+    // Ten minutes before millis() starts over.
+    hostMillis = (uint32_t)(WRAP_MS - 600000ull);
+    CHECK(runMillis() == WRAP_MS - 600000ull);
+    hostMicrosIn = 411;
+    gClockAtStart = clock ? T0 : 0.0;
+    gWire.registers[0x1C] = rawVolts(11.5f);
+    beginCharger();
+    nextPolls(3);
+    CHECK(gNotes.empty());
+    gWire.registers[0x08] = rawVolts(11.68f);
+    nextPolls(2);
+    CHECK_NUM(gNotes.size(), 1);
+    if (gNotes.size() != 1) {
+      return;
+    }
+    // The warning, of a poll from before: its `up` is millis() in seconds, as in any other run.
+    const uint32_t warnedMs = gChargerWatch.sightOf(charger::EVENT_NEAR).ms;
+    CHECK(warnedMs > 0xFFFFFFFFul - 600000ul && hostMillis >= warnedMs && hostMillis - warnedMs < 1000);
+    const uint32_t mark = gChargerRun;
+    char warning[200];
+    const uint32_t number = gChargerRunNumber;
+    CHECK(number != 0);
+    snprintf(warning, sizeof(warning), "\"t\":%u,\"up\":%u,\"run\":%u,\"rn\":%u,\"alert\":\"load_cut_near\"",
+             clock ? (unsigned)(T0 + hostMillis / 1000.0 - (hostMillis - warnedMs) / 1000.0) : 0u, (unsigned)(warnedMs / 1000),
+             (unsigned)mark, (unsigned)number);
+    CHECK(gNotes[0].json.find(warning) != std::string::npos);
+    CHECK(warnedMs / 1000 > 4294367 && warnedMs / 1000 < 4294967);
+    const std::string warned = gNotes[0].json;
+
+    // millis() starts over, and loop() looks on. (This test's clock goes by millis() alone, so it is set
+    // on by hand; the client's own counts on, see panel_client's testClockPastTheWrap().)
+    gNotes.clear();
+    while (hostMillis > 0xFFFFFFFFul - 600000ul) {
+      nextPoll();
+      runMillis();
+    }
+    gClockAtStart = clock ? T0 + WRAP_MS / 1000.0 : 0.0;
+    CHECK(gNotes.empty());
+    CHECK(hostMillis < 120000);
+    CHECK(runMillis() == WRAP_MS + hostMillis);
+    // LOAD goes off.
+    gWire.registers[0x1A] = LOAD_STATE_LVD;
+    nextPoll();
+    CHECK_NUM(gNotes.size(), 1);
+    if (gNotes.size() != 1) {
+      return;
+    }
+    const uint32_t cutMs = gChargerWatch.sightOf(charger::EVENT_CUT).ms;
+    CHECK(cutMs < 180000 && hostMillis >= cutMs && hostMillis - cutMs < 1000);
+    // Its `up` counts on: 49.7 days and the seconds since.
+    const uint32_t cutUp = (uint32_t)((WRAP_MS + cutMs) / 1000);
+    CHECK(cutUp > 4294967 && cutUp - warnedMs / 1000 < 600);
+    char cut[200];
+    snprintf(cut, sizeof(cut), "\"t\":%u,\"up\":%u,\"run\":%u,\"rn\":%u,\"alert\":\"load_cut\"",
+             clock ? (unsigned)(T0 + (WRAP_MS + cutMs) / 1000.0) : 0u, (unsigned)cutUp, (unsigned)mark, (unsigned)number);
+    CHECK(gNotes[0].json.find(cut) != std::string::npos);
+    CHECK_NUM(gChargerRun, mark);
+    CHECK_NUM(gChargerRunNumber, number);
+
+    // At the server the cut is the newer word of the two, in either order of arrival. (With millis()
+    // in seconds for `up`, as it was, the cut with a time went by the second before the warning's.)
+    for (bool cutFirst : {false, true}) {
+      charger::RunClocks runs = charger::RunClocks();
+      const uint32_t reached = (uint32_t)T0 + 5000000;  // where an alarm has no time: its note's
+      const uint32_t warnedAt = clock ? (uint32_t)(T0 + warnedMs / 1000.0) : reached;
+      const uint32_t cutAt = clock ? (uint32_t)(T0 + (WRAP_MS + cutMs) / 1000.0) : reached + 2;
+      uint32_t at[2];
+      for (int n = 0; n < 2; ++n) {
+        const bool isCut = (n == 0) == cutFirst;
+        at[isCut ? 1 : 0] = charger::runTime(mark, isCut ? cutUp : warnedMs / 1000, isCut ? cutAt : warnedAt, clock, &runs);
+      }
+      CHECK(at[1] > at[0]);
+      CHECK(!clock || (at[0] == warnedAt && at[1] == cutAt));
+      charger::RunClocks before = charger::RunClocks();
+      charger::runTime(mark, warnedMs / 1000, warnedAt, clock, &before);
+      CHECK(!clock || charger::runTime(mark, cutMs / 1000, cutAt, clock, &before) == warnedAt - 1);
+    }
+  }
+}
+
+// The reading that the reader takes as it starts goes to the watch as a poll's does, once, in setup().
+// The first poll comes a minute later, or an hour.
+static void testTheStartsReading() {
+  // The controller's own warning is on: it is told once LOAD's state is read, before the next request
+  // is made.
+  const std::string all = POLL + " " + after(0);
+  for (size_t lost = 4; lost <= 10; ++lost) {
+    startClient(4000);
+    gWire.registers[0x1A] = LOAD_STATE_LVD_WARNING;
+    gWire.replyMsOf[lost] = SunSaverWire::NEVER;  // 10: none of them
+    CHECK(gSolarManager.begin(gConfig.solarCharger));
+    CHECK_NUM(gWire.requests.size(), 4);
+    const uint32_t startedMs = hostMillis;
+    noteChargerStartRead();
+    CHECK_NUM(gNotes.size(), lost == 4 ? 0 : 1);  // 4: the state itself
+    if (lost > 4) {
+      CHECK_NUM(gNotes[0].requests, 5);
+      CHECK(gNotes[0].atMs - startedMs < 200);
+      CHECK_TEXT(lessRun(gNotes[0].json), "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":" +
+                                     std::to_string((uint32_t)(T0 + gNotes[0].atMs / 1000.0)) +
+                                     ",\"alert\":\"load_cut_near\",\"bv\":12.5,\"se\":true}");
+    }
+    CHECK_TEXT(asked(), firstOf(all, lost + 1));
+    // Not again before the first poll, which goes on where this one left off.
+    while (hostMillis < POLL_MS) {
+      CHECK(!loopPass(hostMillis));
+      hostMillis += TICK_MS;
+    }
+    CHECK_TEXT(asked(), "");
+    nextPoll();
+    CHECK_TEXT(asked(), POLL + " " + after(lost <= 5 ? 0 : 1));
+    CHECK_NUM(gNotes.size(), 1);
+  }
+  // A battery that is close to the cut-off: the start's reading is the first of the two that it takes,
+  // and a poll that is due right after it, as where the start came late, shows the same moment.
+  for (uint32_t atMs : {5000u, 70000u}) {
+    startClient();
+    hostMillis = atMs;
+    gWire.registers[0x08] = (uint16_t)(3768 + rawVolts(0.1f));
+    beginCharger();
+    CHECK(loopPass(hostMillis) == (atMs > POLL_MS));
+    CHECK(gNotes.empty());
+    nextPoll();
+    CHECK_NUM(gNotes.size(), 1);
+  }
+  // A start without a reading: the first poll that has one is the first of all.
+  startClient();
+  gWire.replyMs = SunSaverWire::NEVER;
+  beginCharger();
+  gWire.replyMs = 60;
+  while (hostMillis < POLL_MS) {
+    CHECK(!loopPass(hostMillis));
+    hostMillis += TICK_MS;
+  }
+  CHECK_TEXT(asked(), "");
+  nextPoll();
+  CHECK_TEXT(asked(), POLL + " " + after(0));
+  // And the reader is started again, for new settings: that reading goes to the watch as well, once.
+  nextPolls(2);
+  asked();
+  gSolarManager.end();
+  CHECK(gSolarManager.begin(gConfig.solarCharger));
+  CHECK(!loopPass(hostMillis));
+  CHECK_TEXT(asked(), POLL + " " + after(3));
+  hostMillis += TICK_MS;
+  CHECK(!loopPass(hostMillis));
+  CHECK_TEXT(asked(), "");
+}
+
+// A client that runs from LOAD may not have the seconds that a request without an answer takes: an
+// alarm of LOAD's goes out as soon as its two registers are read. One of the faults, whose registers
+// come after them, goes out at the end of the same poll.
+static void testLoadsAlarmGoesFirst() {
+  for (int round = 1; round <= charger::Rounds::GROUPS; ++round) {
+    for (bool lost : {false, true}) {
+      startClient(4000);
+      beginCharger();
+      nextPolls(round - 1);
+      asked();
+      gWire.registers[0x1A] = LOAD_STATE_LVD;
+      gWire.registers[0x12] = SS_ARRAY_FAULT_ARRAY_HVD;
+      gWire.registers[0x2F] = SS_ARRAY_FAULT_FETS_SHORTED;
+      if (lost) {
+        gWire.replyMsOf[6] = SunSaverWire::NEVER;  // the group's first
+      }
+      nextPoll();
+      const bool faultsRead = !lost && round % charger::Rounds::GROUPS <= 1;
+      CHECK_NUM(gNotes.size(), faultsRead ? 2 : 1);
+      CHECK(gNotes[0].json.find("\"alert\":\"load_cut\"") != std::string::npos);
+      CHECK_NUM(gNotes[0].requests, 6);  // the poll's four, and LOAD's two
+      CHECK(gNotes[0].atMs - gWire.requests[0].atMs < 500);
+      if (faultsRead) {
+        CHECK(gNotes[1].json.find("\"alert\":\"charger_fault\"") != std::string::npos);
+        CHECK_NUM(gNotes[1].requests, gWire.requests.size());
+      }
+      CHECK_TEXT(asked(), POLL + " 1A 1C " + (lost ? firstOf(ofRound(round), 1) : ofRound(round)));
+    }
+  }
+  // The controller's own warning does not wait for the cut-off either, which is read after it. The
+  // alarm has the one that is known, where LOAD's current is what it was then.
+  for (bool known : {true, false}) {
+    for (int round = 1; round <= charger::Rounds::GROUPS; ++round) {
+      startClient(4000);
+      beginCharger();
+      nextPolls(round - 1);
+      asked();
+      gWire.registers[0x1A] = LOAD_STATE_LVD_WARNING;
+      gWire.registers[0x0C] = (uint16_t)((known ? 1.0f : 1.2f) * SS_SCALE_DIVISOR / SS_SCALE_CURRENT_12V);
+      gWire.registers[0x1C] = rawVolts(11.0f);
+      gWire.replyMsOf[5] = SunSaverWire::NEVER;
+      nextPoll();
+      CHECK_NUM(gNotes.size(), 1);
+      CHECK_NUM(gNotes[0].requests, 5);
+      CHECK(gNotes[0].atMs - gWire.requests[0].atMs < 500);
+      CHECK(gNotes[0].json.find(known ? ",\"alert\":\"load_cut_near\",\"lvd\":11.12,\"bv\":12.5," : ",\"alert\":\"load_cut_near\",\"bv\":12.5,") !=
+            std::string::npos);
+      CHECK_TEXT(asked(), POLL + " 1A 1C");
+      nextPoll();  // the group kept its turn
+      CHECK_TEXT(asked(), POLL + " " + after(round));
+      CHECK(block().find("\"lvd\":11,") != std::string::npos);
+      CHECK_NUM(gNotes.size(), 1);
+    }
+  }
+
+  // A note that is lost is tried again after the next poll, and not at the end of the same one: each
+  // try can hold the loop for most of the watchdog's time. The other registers are read all the same.
+  for (bool ofLoad : {true, false}) {
+    startClient();
+    beginCharger();
+    notecard.answer = FakeNotecard::NO_ANSWER;
+    notecard.takesMs = 29000;
+    gBufferTakesIt = false;
+    gWire.registers[0x1A] = ofLoad ? LOAD_STATE_LVD : LOAD_STATE_ON;
+    gWire.registers[0x12] = SS_ARRAY_FAULT_ARRAY_HVD;  // read after the sixth poll
+    for (int poll = 1; poll <= 10; ++poll) {
+      nextPoll();
+      CHECK_NUM(notecard.requests, ofLoad ? poll : std::max(poll - 5, 0));
+      CHECK_TEXT(asked(), POLL + " 1A 1C " + ofRound(poll));
+    }
+    CHECK(gNotes.empty());
+    notecard.answer = FakeNotecard::TAKES_IT;
+    nextPoll();
+    CHECK_NUM(gNotes.size(), ofLoad ? 2 : 1);
+  }
+
+  // One that is still owed goes out after a poll that failed, and after one whose first other request
+  // got no answer. Nothing is read then, however long the note holds the loop: the next poll goes on
+  // where the one before left off.
+  for (bool failed : {true, false}) {
+    for (uint32_t takesMs : {100ul, 2 * SOLAR_LATE_REPLY_MS}) {
+      startClient();
+      beginCharger();
+      nextPolls(3);
+      gWire.registers[0x1A] = LOAD_STATE_LVD;
+      gNotecardAvailable = gBufferTakesIt = false;
+      nextPoll();
+      CHECK_NUM(gChargerWatch.owed(), charger::EVENT_CUT);
+      asked();
+      gNotecardAvailable = true;
+      notecard.takesMs = takesMs;
+      gWire.registers[0x08] = failed ? 100 : 4236;  // no battery's voltage
+      gWire.replyMsOf[4] = SunSaverWire::NEVER;
+      nextPoll();
+      CHECK_NUM(gNotes.size(), 1);
+      CHECK_TEXT(asked(), POLL + (failed ? "" : " 1A"));
+      gWire.registers[0x08] = 4236;
+      nextPoll();
+      CHECK_TEXT(asked(), POLL + " " + after(5));
+      CHECK_NUM(gNotes.size(), 1);
+    }
+  }
+}
+
+// How close is close goes by the battery that the settings name, and by a cut-off that is of LOAD's
+// present current: 0.15 V above it is near for a lead-acid battery, and not for a lithium one. With a
+// cut-off as high as a lithium battery's, the battery is taken for one where the settings do not
+// tell: they say AGM where nobody entered a type, and some types are no bank at a SunSaver. Flooded,
+// gel and sealed are there only where somebody chose them, and keep a lead-acid battery's margin.
+static void testAlarmByTheBattery() {
+  struct Case {
+    BatteryType type;
+    float above;   // of the cut-off
+    bool near;
+    float cutoff;  // 0: the 11.12 V that the charger has here
+  };
+  for (const Case &c : {Case{BATTERY_TYPE_AGM, 0.15f, true, 0.0f},      Case{BATTERY_TYPE_NONE, 0.15f, true, 0.0f},
+                        Case{BATTERY_TYPE_CUSTOM, 0.15f, true, 0.0f},   Case{BATTERY_TYPE_LIPO, 0.15f, true, 0.0f},
+                        Case{BATTERY_TYPE_FLOODED, 0.15f, true, 0.0f},  Case{BATTERY_TYPE_GEL, 0.15f, true, 0.0f},
+                        Case{BATTERY_TYPE_SLA, 0.15f, true, 0.0f},      Case{BATTERY_TYPE_LIFEPO4, 0.15f, false, 0.0f},
+                        Case{BATTERY_TYPE_LI_ION, 0.15f, false, 0.0f},  Case{BATTERY_TYPE_LIFEPO4, 0.05f, true, 0.0f},
+                        Case{BATTERY_TYPE_AGM, 0.25f, false, 0.0f},     Case{BATTERY_TYPE_AGM, 0.15f, false, 12.5f},
+                        Case{BATTERY_TYPE_NONE, 0.15f, false, 12.5f},   Case{BATTERY_TYPE_CUSTOM, 0.15f, false, 12.5f},
+                        Case{BATTERY_TYPE_LIPO, 0.15f, false, 12.5f},   Case{BATTERY_TYPE_AGM, 0.05f, true, 12.5f},
+                        Case{BATTERY_TYPE_FLOODED, 0.15f, true, 12.5f}, Case{BATTERY_TYPE_GEL, 0.15f, true, 12.5f},
+                        Case{BATTERY_TYPE_SLA, 0.15f, true, 12.5f},     Case{BATTERY_TYPE_FLOODED, 0.25f, false, 12.5f},
+                        Case{BATTERY_TYPE_LIFEPO4, 0.15f, false, 12.5f}, Case{BATTERY_TYPE_LI_ION, 0.05f, true, 12.5f}}) {
+    startClient();
+    gConfig.batteryMonitor.batteryType = c.type;
+    if (c.cutoff > 0.0f) {
+      gWire.registers[0x1C] = rawVolts(c.cutoff);
+    }
+    gWire.registers[0x08] = (uint16_t)(gWire.registers[0x1C] + rawVolts(c.above));
+    beginCharger();
+    nextPolls(5);
+    CHECK_NUM(gNotes.size(), c.near ? 1 : 0);
+    CHECK(gNotes.empty() || gNotes[0].json.find("\"alert\":\"load_cut_near\"") != std::string::npos);
+  }
+  // The register of the cut-off falls silent, and a pump draws 3 A from LOAD: whether the battery is
+  // near it is not known then, and the controller's own warning, which counts, goes without it.
+  startClient();
+  beginCharger();
+  nextPoll();
+  gWire.silent.insert(0x1C);
+  gWire.registers[0x0C] = (uint16_t)(3.0f * SS_SCALE_DIVISOR / SS_SCALE_CURRENT_12V);
+  gWire.registers[0x08] = (uint16_t)(3768 + rawVolts(0.1f));
+  nextPolls(20);
+  CHECK(gNotes.empty());
+  CHECK(fabsf(gSolarManager.getData().loadCurrent - 3.0f) < 0.01f);
+  gWire.registers[0x1A] = LOAD_STATE_LVD_WARNING;
+  nextPoll();
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK(gNotes[0].json.find("\"load_cut_near\",\"bv\"") != std::string::npos);
+  // The pump off again, it is known.
+  startClient();
+  beginCharger();
+  nextPoll();
+  gWire.silent.insert(0x1C);
+  gWire.registers[0x08] = (uint16_t)(3768 + rawVolts(0.1f));
+  nextPolls(20);
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK(gNotes[0].json.find("\"load_cut_near\",\"lvd\":11.12,") != std::string::npos);
+
+  // The controller is put on a bank of 12 V after one of 24 V while the client goes on, and the
+  // register of the cut-off is silent after that. The cut-off of the bank before, which every voltage
+  // of the new battery is below, is not what that battery is held against, and no report names it.
+  // Once the register answers, the battery is held against the new bank's.
+  startClient();
+  gWire.registers[0x08] = rawVolts(25.6f);
+  gWire.registers[0x1C] = rawVolts(23.0f);
+  beginCharger();
+  nextPolls(3);
+  CHECK(gNotes.empty());
+  CHECK(block().rfind("{\"chg\":{\"ls\":1,\"lvd\":23,", 0) == 0);
+  gWire.registers[0x08] = rawVolts(12.6f);
+  gWire.registers[0x1C] = rawVolts(11.5f);
+  gWire.silent.insert(0x1C);
+  for (int poll = 0; poll < 20; ++poll) {
+    nextPoll();
+    CHECK(gNotes.empty());
+    CHECK(gChargerWatch.stateKnown() && gChargerWatch.cutoffVolts() == 0.0f);
+    CHECK(block().rfind("{\"chg\":{\"ls\":1,\"flt\":", 0) == 0);
+  }
+  gWire.silent.clear();
+  nextPolls(20);
+  CHECK(gNotes.empty());
+  CHECK(block().rfind("{\"chg\":{\"ls\":1,\"lvd\":11.5,", 0) == 0);
+  gWire.registers[0x08] = rawVolts(11.6f);
+  nextPolls(2);
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK(gNotes[0].json.find("\"load_cut_near\",\"lvd\":11.5,") != std::string::npos);
+}
+
+// The passes of loop() up to the end of the next poll, at whatever interval the polls come. Returns
+// when the poll's reading was taken.
+static uint32_t pollWhenDue() {
+  for (int pass = 0; pass < 40000 && !loopPass(hostMillis); ++pass) {
+    hostMillis += TICK_MS;
+  }
+  CHECK(gSolarManager.getData().lastPollOk);
+  return gSolarManager.getData().lastReadMillis;
+}
+
+// The 30 seconds that a warning waits for are between two readings of the battery. The watch goes by
+// the time at which a poll's reading comes to it, which is taken before LOAD's own registers are read:
+// an answer of theirs that takes seconds is no time between two readings, and the note has the time
+// of the poll.
+static void testWarningGoesByThePollsTimes() {
+  const std::string head = "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":";
+  const std::string near = ",\"alert\":\"load_cut_near\",\"lvd\":11.5,\"bv\":11.68,\"se\":true}";
+  // What a slow answer is of: LOAD's state, its cut-off, or neither.
+  enum { NONE = 0, STATE = 4, CUTOFF = 5 };  // the requests' numbers in a pass, after the poll's four
+  for (int slow : {NONE, STATE, CUTOFF}) {
+    // Polls 28 seconds apart, and a slow answer after the second that shows the battery near the
+    // cut-off: the pass ends over 30 seconds after the first of them, and the readings are 28 apart.
+    startClient(4000);
+    gConfig.solarCharger.pollIntervalSec = 28;
+    gWire.registers[0x1C] = rawVolts(11.5f);
+    beginCharger();
+    pollWhenDue();
+    gWire.registers[0x08] = rawVolts(11.68f);
+    asked();
+    const uint32_t firstMs = pollWhenDue();
+    CHECK(gNotes.empty());
+    asked();
+    if (slow != NONE) {
+      gWire.replyMsOf[(size_t)slow] = slow == STATE ? 3000 : 2500;
+    }
+    const uint32_t secondMs = pollWhenDue();
+    CHECK(secondMs - firstMs >= 28000 && secondMs - firstMs < 28000 + TICK_MS);
+    CHECK((hostMillis - firstMs > 30000) == (slow != NONE));
+    CHECK(gNotes.empty());
+    // The third is 56 seconds after the first, and its note has the time of the poll though the
+    // answers after it took 2 seconds and more.
+    asked();
+    gWire.replyMsOf[STATE] = 1990;
+    gWire.replyMsOf[CUTOFF] = 2500;
+    const uint32_t thirdMs = pollWhenDue();
+    CHECK_NUM(gNotes.size(), 1);
+    CHECK(gNotes[0].atMs - thirdMs >= 4490);
+    CHECK_TEXT(lessRun(gNotes[0].json), head + std::to_string((uint32_t)(T0 + thirdMs / 1000.0)) + near);
+    CHECK((uint32_t)(T0 + gNotes[0].atMs / 1000.0) - (uint32_t)(T0 + thirdMs / 1000.0) >= 4);
+
+    // Polls 30 seconds apart, and a slow answer after the first of the two: the warning comes with the
+    // second all the same.
+    startClient(4000);
+    gConfig.solarCharger.pollIntervalSec = 30;
+    gWire.registers[0x1C] = rawVolts(11.5f);
+    beginCharger();
+    pollWhenDue();
+    gWire.registers[0x08] = rawVolts(11.68f);
+    asked();
+    if (slow != NONE) {
+      gWire.replyMsOf[(size_t)slow] = slow == STATE ? 1990 : 2500;
+    }
+    const uint32_t oneMs = pollWhenDue();
+    CHECK(gNotes.empty());
+    const uint32_t twoMs = pollWhenDue();
+    CHECK(twoMs - oneMs >= 30000 && twoMs - oneMs < 30000 + TICK_MS);
+    CHECK_NUM(gNotes.size(), 1);
+    if (gNotes.size() == 1) {
+      CHECK_TEXT(lessRun(gNotes[0].json), head + std::to_string((uint32_t)(T0 + twoMs / 1000.0)) + near);
+    }
+  }
+
+  // A reading of the reader's start can come to the watch a while after it was taken: after a firmware
+  // staging that failed it comes with the next pass, and a daily report can be written in between,
+  // without it. An alarm of it has the time at which it came, which is after that report's: by the
+  // reading's own the server would take the report for the newer word.
+  startClient();
+  beginCharger();
+  nextPolls(2);
+  gSolarManager.end();
+  gWire.registers[0x1A] = LOAD_STATE_LVD_WARNING;
+  CHECK(gSolarManager.begin(gConfig.solarCharger));
+  const uint32_t readMs = gSolarManager.getData().lastReadMillis;
+  hostMillis += 20000;
+  const std::string report = block();
+  CHECK(report.find("\"ls\":1,") != std::string::npos);
+  const uint32_t passMs = hostMillis;
+  CHECK(passMs - readMs == 20000);
+  CHECK(!loopPass(hostMillis));
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK_TEXT(lessRun(gNotes[0].json),
+             head + std::to_string((uint32_t)(T0 + passMs / 1000.0)) + ",\"alert\":\"load_cut_near\",\"lvd\":11.12,\"bv\":12.5,\"se\":true}");
+}
+
+// publishNote() says whether the note is safe: with the Notecard, or else in the note buffer, and which
+// of the two to one who asks. For a note that fits its own buffer, and for a longer one, which takes
+// memory from the heap; with `sync` and without. A request that there was not the memory to make whole
+// does not go out, and does not count against the Notecard. Whichever way a note comes to the note
+// buffer, the buffer is asked to keep it before other notes where its sender asked for that (`keep`),
+// and only there.
+static void testWhetherANoteIsSafe() {
+  for (size_t size : {20u, 3000u}) {
+    for (int combination = 0; combination < FakeNotecard::ANSWERS * 16; ++combination) {
+      const int answer = combination / 16;
+      const bool available = (combination & 1) != 0, buffer = (combination & 2) != 0, sync = (combination & 4) != 0;
+      const bool keep = (combination & 8) != 0;
+      startClient();
+      notecard.answer = (FakeNotecard::Answer)answer;
+      gNotecardAvailable = available;
+      gBufferTakesIt = buffer;
+      JsonDocument doc;
+      doc["text"] = std::string(size, 'x');
+      const std::string json = jsonOf(doc);
+      const bool taken = available && (answer == FakeNotecard::TAKES_IT || (answer == FakeNotecard::NO_SYNC && !sync));
+      bool sent = !taken;
+      CHECK(publishNote("alarm.qo", doc, sync, &sent, keep) == (taken || buffer) && sent == taken);
+      CHECK_NUM(gNotes.size(), taken || buffer ? 1 : 0);
+      if (!gNotes.empty()) {
+        CHECK_TEXT(gNotes[0].json, json);
+        CHECK(gNotes[0].buffered == !taken && gNotes[0].sync == sync && gNotes[0].file == "alarm.qo");
+        CHECK(gNotes[0].kept == (keep && !taken));
+      }
+      const bool refused = available && (answer == FakeNotecard::AN_ERROR || answer == FakeNotecard::NO_ANSWER);
+      CHECK_NUM(notecard.requests, taken || refused ? 1 : 0);
+      CHECK_NUM(gFlushes, taken ? 1 : 0);
+      CHECK_NUM(gNotecardFailureCount, refused || (available && answer == FakeNotecard::NO_REQUEST) ? 1 : 0);
+    }
+    // No memory for its buffer.
+    startClient();
+    gHeapIsEmpty = true;
+    JsonDocument doc;
+    doc["text"] = std::string(size, 'x');
+    bool sent = size >= 2000;
+    CHECK(publishNote("alarm.qo", doc, true, &sent) == (size < 2000) && sent == (size < 2000));
+    CHECK_NUM(gNotes.size(), size < 2000 ? 1 : 0);
+    // ... nor does it go to the note buffer, whose keeping was asked for.
+    startClient();
+    gHeapIsEmpty = true;
+    gNotecardAvailable = false;
+    CHECK(publishNote("alarm.qo", doc, true, nullptr, true) == (size < 2000));
+    CHECK_NUM(gNotes.size(), size < 2000 ? 1 : 0);
+    CHECK(gNotes.empty() || (gNotes[0].buffered && gNotes[0].kept));
+    // A sender that does not say is not kept before others.
+    startClient();
+    gNotecardAvailable = false;
+    CHECK(publishNote("alarm.qo", doc, true));
+    CHECK(gNotes.size() == 1 && gNotes[0].buffered && !gNotes[0].kept);
+  }
+  // Notes that just fit its own buffer of 2048 characters, or just do not.
+  for (size_t whole = 2045; whole <= 2050; ++whole) {
+    startClient();
+    JsonDocument doc;
+    doc["text"] = "";
+    doc["text"] = std::string(whole - (jsonOf(doc).size() - 1 + STAMPS.size()), 'x');
+    const std::string json = jsonOf(doc);
+    CHECK(publishNote("alarm.qo", doc, true));
+    CHECK_NUM(measureJson(doc), whole);
+    CHECK(gNotes.size() == 1 && gNotes[0].json == json);
+  }
+}
+
+// An alarm that neither the Notecard nor the note buffer took is still owed: it goes out after a
+// later poll, once. One of LOAD's says what is true by then. One of a fault that is over by then, by
+// the controller's words of now and of the day, tells of it all the same.
+static void testAlarmUntilItIsSafe() {
+  for (int one = 0; one < 2 * FakeNotecard::ANSWERS; ++one) {
+    const int answer = one / 2;
+    const bool over = one % 2 != 0;
+    for (uint8_t later : {LOAD_STATE_LVD_WARNING, LOAD_STATE_LVD}) {
+      startClient();
+      beginCharger();
+      nextPolls(3);
+      notecard.answer = (FakeNotecard::Answer)answer;
+      gNotecardAvailable = answer != FakeNotecard::TAKES_IT;
+      gBufferTakesIt = false;
+      notecard.takesMs = 29000;
+      gWire.registers[0x1A] = LOAD_STATE_LVD_WARNING;
+      gWire.registers[0x2F] = SS_ARRAY_FAULT_FETS_SHORTED;
+      Watchdog::get_instance().longestMs = 0;
+      nextPolls(6);
+      CHECK(gNotes.empty() && gLog.empty());
+      CHECK_NUM(gChargerWatch.owed(), charger::EVENT_NEAR);
+      CHECK(!gKickOwed && Watchdog::get_instance().longestMs <= 29000);
+      if (over) {
+        gWire.registers[0x2F] = 0;
+        nextPolls(charger::Rounds::GROUPS);
+        CHECK_NUM(charger::conditionsOf(gChargerWatch.faultsNow(), true), 0);
+      }
+      gWire.registers[0x1A] = later;
+      const bool buffer = answer != FakeNotecard::TAKES_IT;
+      gBufferTakesIt = buffer;
+      gNotecardAvailable = true;
+      nextPolls(12);
+      CHECK_NUM(gNotes.size(), 2);
+      CHECK_NUM(gLog.size(), 2);
+      if (gNotes.size() == 2) {
+        CHECK(gNotes[0].json.find(later == LOAD_STATE_LVD ? "\"load_cut\"" : "\"load_cut_near\"") != std::string::npos);
+        CHECK(gNotes[0].json.find(over ? "\"t\":1798001002," : "\"t\":1798000642,") != std::string::npos);  // of that poll, the tenth
+        CHECK(gNotes[1].json.find("\"alert\":\"charger_fault\",\"flt\":[2,0,0],") != std::string::npos);
+        CHECK(gNotes[1].json.find("\"t\":1798000462,") != std::string::npos);  // the seventh, which read its word
+        CHECK(gNotes[0].buffered == buffer && gNotes[1].buffered == buffer);
+        // The charger's alarms are told once, and count as told once the note buffer has them: they
+        // ask it to keep them where readings that come later fill it.
+        CHECK(gNotes[0].kept == buffer && gNotes[1].kept == buffer);
+      }
+    }
+  }
+}
+
+// The server takes no note of a client that goes by its label, or files it as another client's: an
+// alarm is owed until the client has its UID. Each try at it asks the Notecard for that, where there
+// is one.
+static void testAlarmWaitsForTheUid() {
+  for (int one = 0; one < 6; ++one) {
+    const int uidAnswer = FakeNotecard::HAS_NONE + one % 3;
+    const char *label = one < 3 ? "Silas tank" : "dev:860000000000009";
+    startClient();
+    strcpy(gDeviceUID, label);
+    gConfig.deviceUid[0] = '\0';
+    notecard.uid = "dev:860000000000002";
+    notecard.uidAnswer = (FakeNotecard::UidAnswer)uidAnswer;
+    beginCharger();
+    nextPolls(3);
+    CHECK_NUM(notecard.lookUps, 0);  // nothing to send
+    gWire.registers[0x1A] = LOAD_STATE_LVD_WARNING;
+    gWire.registers[0x2F] = SS_ARRAY_FAULT_FETS_SHORTED;  // read after the seventh poll
+    nextPolls(5);
+    CHECK_NUM(notecard.lookUps, 5);
+    gNotecardAvailable = false;
+    nextPolls(2);
+    CHECK_NUM(notecard.lookUps, 5);
+    CHECK(gNotes.empty() && gLog.empty() && notecard.tries == 0);
+    CHECK_NUM(gChargerWatch.owed(), charger::EVENT_NEAR);
+    CHECK(!lookUpDeviceUid());
+    CHECK_TEXT(gDeviceUID, label);
+    CHECK(gConfig.deviceUid[0] == '\0' && !gConfigDirty);
+    notecard.lookUps = 5;
+    gNotecardAvailable = true;
+    notecard.uidAnswer = FakeNotecard::GIVES_UID;
+    nextPolls(3);
+    CHECK_NUM(notecard.lookUps, 6);
+    CHECK_NUM(gNotes.size(), 2);
+    CHECK_TEXT(lessRun(gNotes[0].json), "{\"c\":\"dev:860000000000002\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":1798000702,\"alert\":\"load_cut_near\","
+                               "\"lvd\":11.12,\"bv\":12.5,\"se\":true}");
+    CHECK(gNotes[1].json.find("{\"c\":\"dev:860000000000002\",") == 0 && gNotes[1].json.find("\"charger_fault\"") != std::string::npos);
+    CHECK_TEXT(gDeviceUID, "dev:860000000000002");
+    CHECK_TEXT(gConfig.deviceUid, "dev:860000000000002");
+    CHECK(gConfigDirty);
+  }
+  // A UID that is known, from this start or an earlier one, is not asked for again.
+  startClient();
+  notecard.uidAnswer = FakeNotecard::NO_UID_ANSWER;
+  gWire.registers[0x1A] = LOAD_STATE_LVD_WARNING;
+  beginCharger();
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK_NUM(notecard.lookUps, 0);
+  CHECK(!lookUpDeviceUid());  // which says so
+  CHECK_TEXT(gDeviceUID, UID);
+  // The settings are saved for a UID that they do not have.
+  for (const char *stored : {"", "dev:860000000000001", "dev:860000000000003", "Silas tank"}) {
+    startClient();
+    gDeviceUID[0] = '\0';
+    strcpy(gConfig.deviceUid, stored);
+    CHECK(lookUpDeviceUid() && haveDeviceUid());
+    CHECK_TEXT(gDeviceUID, UID);
+    CHECK_TEXT(gConfig.deviceUid, UID);
+    CHECK(gConfigDirty == (strcmp(stored, UID) != 0));
+  }
+  // The settings keep 31 characters of one. It is known by them in this start, and in the next.
+  startClient();
+  gDeviceUID[0] = gConfig.deviceUid[0] = '\0';
+  notecard.uid = "dev:860000000000001-longer-than-any";
+  CHECK(!haveDeviceUid());
+  CHECK(lookUpDeviceUid() && haveDeviceUid());
+  CHECK_TEXT(gDeviceUID, notecard.uid);
+  CHECK_TEXT(gConfig.deviceUid, notecard.uid.substr(0, 31));
+  strcpy(gDeviceUID, gConfig.deviceUid);
+  CHECK(haveDeviceUid());
+  // What stands in for one until then, whatever it looks like.
+  for (const char *label : {"", "Silas", "dev:860000000000001"}) {
+    startClient();
+    gConfig.deviceUid[0] = '\0';
+    strcpy(gDeviceUID, label);
+    CHECK(!haveDeviceUid());
+  }
+}
+
+// One that goes out late has the time and the voltages of the last poll that showed what it says, so
+// that the server does not take it for news: where LOAD's registers are silent by then, or the line is
+// down, that is the one that raised it.
+static void testLateAlarmKeepsItsTime() {
+  enum { LOAD_IS_SILENT, LINE_IS_DOWN, SEEN_AGAIN };
+  const std::string head = "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":";
+  for (int then : {LOAD_IS_SILENT, LINE_IS_DOWN, SEEN_AGAIN}) {
+    startClient();
+    gClockAtStart = 0.0;  // the clock is set only before the last poll
+    beginCharger();
+    nextPolls(3);
+    gWire.registers[0x1A] = LOAD_STATE_LVD_WARNING;
+    gWire.registers[0x1C] = rawVolts(11.5f);
+    gWire.registers[0x08] = rawVolts(11.9f);
+    gNotecardAvailable = gBufferTakesIt = false;
+    nextPoll();
+    if (then == LOAD_IS_SILENT) {
+      gWire.silent = {0x1A, 0x1C};
+    } else if (then == LINE_IS_DOWN) {
+      gWire.replyMs = SunSaverWire::NEVER;
+    }
+    gWire.registers[0x08] = rawVolts(12.1f);
+    gWire.registers[0x1C] = rawVolts(11.4f);
+    nextPolls(5);
+    CHECK(gNotes.empty());
+    gNotecardAvailable = true;
+    gClockAtStart = T0;
+    nextPoll();
+    CHECK_NUM(gNotes.size(), 1);
+    CHECK_TEXT(lessRun(gNotes[0].json), head + (then == SEEN_AGAIN ? "1798000642,\"alert\":\"load_cut_near\",\"lvd\":11.4,\"bv\":12.1,\"se\":true}"
+                                                          : "1798000282,\"alert\":\"load_cut_near\",\"lvd\":11.5,\"bv\":11.9,\"se\":true}"));
+  }
+  // A fault: its register comes round again six polls later.
+  startClient();
+  beginCharger();
+  nextPolls(5);
+  gWire.registers[0x12] = SS_ARRAY_FAULT_ARRAY_HVD;
+  gWire.registers[0x08] = rawVolts(12.9f);
+  gNotecardAvailable = gBufferTakesIt = false;
+  nextPoll();
+  gWire.registers[0x08] = rawVolts(13.4f);
+  nextPolls(3);
+  CHECK(gNotes.empty());
+  gNotecardAvailable = true;
+  nextPoll();
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK_TEXT(lessRun(gNotes[0].json), head + "1798000402,\"alert\":\"charger_fault\",\"flt\":[16,0,0],\"bv\":12.9,\"se\":true}");
+}
+
+// Without memory for the whole note none goes out, and it is sent after a later poll.
+static void testNoteWithoutMemory() {
+  long needed = 0;
+  for (long left = 0; left < 40; ++left) {
+    startClient();
+    beginCharger();
+    nextPolls(3);
+    gWire.registers[0x1A] = LOAD_STATE_LVD_WARNING;
+    heapLeft(left);
+    nextPoll();
+    const bool failed = gAlloc.failed > 0;
+    heapLeft(-1);
+    if (!failed) {
+      needed = left;
+      CHECK_NUM(gNotes.size(), 1);
+      break;
+    }
+    CHECK(gNotes.empty() && gLog.empty());
+    CHECK_NUM(gChargerWatch.owed(), charger::EVENT_NEAR);
+    nextPoll();
+    CHECK_NUM(gNotes.size(), 1);
+    CHECK_TEXT(lessRun(gNotes[0].json), "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":1798000342,\"alert\":\"load_cut_near\","
+                               "\"lvd\":11.12,\"bv\":12.5,\"se\":true}");
+  }
+  CHECK(needed > 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The sketch's loop()
+// ---------------------------------------------------------------------------------------------
+
+// A whole pass of loop(), as far as the charger and the power state go: testLoop() holds this against
+// the sketch. Returns the sleep at its end.
+static uint32_t wholePass() {
+  loopPass(millis());
+  updatePowerState();
+  const uint32_t sleepMs = (uint32_t)loopSleepMs();
+  hostMillis += sleepMs;
+  return sleepMs;
+}
+static const uint32_t STATE_SLEEP_MS[] = {100, 5000, 30000, 300000};
+static const float STATE_VOLTS[] = {12.60f, 12.05f, 11.90f, 11.40f};  // at which the state stays as it is
+
+static void startInState(uint8_t state) {
+  startClient();
+  // Far from LOAD's cut-off at all of them: no alarm of it.
+  gWire.registers[0x1C] = rawVolts(10.8f);
+  gWire.registers[0x08] = rawVolts(STATE_VOLTS[state]);
+  gConfig.solarOnlyConfig.batteryFailureFallback = true;
+  gConfig.solarOnlyConfig.batteryFailureThreshold = 10;
+  gPowerState = (PowerState)state;
+  gPowerStateDebounce = gSolarOnlyBatFailCount = 0;
+  gSolarOnlyBatteryFailed = false;
+  gStates.clear();
+  beginCharger();
+}
+
+// The client sleeps for up to 5 minutes at the end of a pass, and the poll of the charger is made in
+// a pass. One whose try got no answer goes on SOLAR_LATE_REPLY_MS later all the same.
+static void testSleepWhileAPollGoesOn() {
+  for (uint8_t state = POWER_STATE_NORMAL; state <= POWER_STATE_CRITICAL_HIBERNATE; ++state) {
+    const uint32_t stateMs = STATE_SLEEP_MS[state];
+    CHECK_NUM(getPowerStateSleepMs((PowerState)state), stateMs);
+    for (int lost = 0; lost <= 3; ++lost) {
+      startInState(state);
+      // The passes before the poll that loses its first requests, each with the state's own sleep.
+      nextPolls(3);
+      asked();
+      for (int i = 0; i < lost; ++i) {
+        gWire.replyMsOf[(size_t)i] = SunSaverWire::NEVER;
+      }
+      while (gWire.requests.empty()) {
+        const uint32_t startMs = hostMillis;
+        const uint32_t sleepMs = wholePass();
+        CHECK_NUM(sleepMs, gWire.requests.empty() || lost == 0 ? stateMs : std::min(stateMs, (uint32_t)SOLAR_LATE_REPLY_MS));
+        CHECK(hostMillis - startMs >= sleepMs);
+      }
+      const uint32_t startMs = gWire.requests[0].atMs;
+      while (gSolarManager.pollUnderWay()) {
+        wholePass();
+      }
+      // "08", then "04:08" (which is lost, or refused) and "08" again.
+      CHECK_NUM(std::count_if(gWire.requests.begin(), gWire.requests.end(), [](const SunSaverWire::Request &r) { return r.address == 0x08; }),
+                lost == 0 ? 1 : 3);
+      CHECK(gSolarManager.lastPollClean() == (lost < 3));
+      // Three tries at the most, with one time-out and one wait after each, and what is read at last.
+      CHECK(gWire.requests.back().atMs - startMs < std::min(lost, 2) * (1000 + SOLAR_LATE_REPLY_MS + TICK_MS) + 1500);
+      asked();
+      CHECK_NUM(wholePass(), stateMs);
+      CHECK_NUM(gPowerState, state);
+      CHECK(gStates.empty() && gNotes.empty());
+    }
+  }
+
+  // With the charger switched off in the settings in the middle of a poll, nothing goes on.
+  startInState(POWER_STATE_CRITICAL_HIBERNATE);
+  gWire.replyMs = SunSaverWire::NEVER;
+  hostMillis += POLL_MS;
+  CHECK_NUM(wholePass(), SOLAR_LATE_REPLY_MS);
+  gConfig.solarCharger.enabled = false;
+  gSolarManager.setConfig(gConfig.solarCharger);
+  CHECK_NUM(loopSleepMs(), 300000);
+}
+
+// updatePowerState() counts passes, which stand for time. The short ones, while a poll goes on, are
+// not counted: by them a battery would be taken for failed in a part of the time.
+static void testShortPassesAreNotCounted() {
+  // The battery stays critical, and every poll loses its first try: ten passes of 5 minutes.
+  for (bool lossy : {false, true}) {
+    startInState(POWER_STATE_CRITICAL_HIBERNATE);
+    hostMillis += POLL_MS;
+    const uint32_t startMs = hostMillis;
+    int passes = 0, whole = 0;
+    while (gNotes.empty() && passes < 100) {
+      asked();
+      if (lossy && !gSolarManager.pollUnderWay()) {
+        gWire.replyMsOf[0] = SunSaverWire::NEVER;
+      }
+      const uint8_t before = gSolarOnlyBatFailCount;
+      const bool full = wholePass() == 300000;
+      CHECK_NUM(gSolarOnlyBatFailCount - before, full ? 1 : 0);
+      whole += full ? 1 : 0;
+      ++passes;
+    }
+    CHECK_NUM(whole, 10);
+    CHECK_NUM(passes, lossy ? 20 : 10);
+    CHECK(hostMillis - startMs >= 10 * 300000u && hostMillis - startMs < 10 * 310000u);
+    CHECK_NUM(gNotes.size(), 1);
+    CHECK(gNotes[0].json.find("\"y\":\"battery_failure\"") != std::string::npos);
+    CHECK(gNotes[0].json.find("\"failCount\":10,") != std::string::npos);
+  }
+
+  // It recovers: seen seconds after a poll's first try got no answer, and believed after three passes
+  // of the state's own length, as ever.
+  for (int lost = 0; lost < 3; ++lost) {
+    startInState(POWER_STATE_CRITICAL_HIBERNATE);
+    hostMillis += POLL_MS;
+    wholePass();
+    asked();
+    gWire.registers[0x08] = rawVolts(12.8f);
+    for (int i = 0; i < lost; ++i) {
+      gWire.replyMsOf[(size_t)i] = SunSaverWire::NEVER;
+    }
+    const uint32_t startMs = hostMillis;
+    while (gSolarManager.getData().batteryVoltage < 12.0f && hostMillis - startMs < 3000000) {
+      CHECK_NUM(gPowerStateDebounce, 0);
+      loopPass(millis());
+      if (gSolarManager.pollUnderWay()) {
+        updatePowerState();
+        hostMillis += (uint32_t)loopSleepMs();
+      }
+    }
+    CHECK(hostMillis - startMs < (uint32_t)lost * 7000 + 1000);
+    updatePowerState();
+    CHECK_NUM(gPowerStateDebounce, 1);
+    hostMillis += (uint32_t)loopSleepMs();
+    wholePass();
+    CHECK_NUM(gPowerStateDebounce, 2);
+    CHECK(gStates.empty());
+    wholePass();
+    CHECK_TEXT(gStates, "2");
+    CHECK_NUM(gPowerState, POWER_STATE_LOW_POWER);
+  }
+
+  // On a poor line, by chance: a pass is counted where it sleeps for the state's time, and only then.
+  uint32_t seed = 11;
+  const auto below = [&seed](uint32_t n) {
+    seed = seed * 1664525u + 1013904223u;
+    return (seed >> 8) % n;
+  };
+  unsigned long shorts = 0, fulls = 0;
+  for (int run = 0; run < 300; ++run) {
+    const uint8_t state = run % 2 == 0 ? POWER_STATE_CRITICAL_HIBERNATE : POWER_STATE_LOW_POWER;
+    startInState(state);
+    gConfig.solarOnlyConfig.batteryFailureThreshold = 255;
+    for (int pass = 0; pass < 200; ++pass) {
+      asked();
+      for (size_t i = 0; i < 12; ++i) {
+        if (below(12) == 0) {
+          gWire.replyMsOf[i] = SunSaverWire::NEVER;
+        }
+      }
+      const uint8_t before = gSolarOnlyBatFailCount;
+      const bool goesOn = gSolarManager.pollUnderWay();
+      const uint32_t sleepMs = wholePass();
+      if (!gSolarManager.isCommunicationOk()) {
+        break;  // five polls in a row failed: there is no voltage to go by any more
+      }
+      const bool full = sleepMs == STATE_SLEEP_MS[state];
+      CHECK(full || sleepMs == SOLAR_LATE_REPLY_MS);
+      CHECK(full == !gSolarManager.pollUnderWay());
+      CHECK(!goesOn || !gWire.requests.empty());  // a short sleep is long enough for the next try
+      CHECK_NUM((uint8_t)(gSolarOnlyBatFailCount - before), state == POWER_STATE_CRITICAL_HIBERNATE && full ? 1 : 0);
+      shorts += full ? 0 : 1;
+      fulls += full ? 1 : 0;
+    }
+    CHECK(!gSolarManager.isCommunicationOk() || gPowerState == state);
+  }
+  CHECK(shorts > 5000 && fulls > 20000);
+  if (shorts <= 5000 || fulls <= 20000) {
+    printf("sleeps: %lu short, %lu full\n", shorts, fulls);
+  }
+}
+
+// loop() calls noteChargerPoll() once, after every poll that is over, in any power state: in
+// the block of poll(), at its first level, ahead of the solar alarms that can hold the loop and of the
+// panel's watch.
+static void testLoop() {
+  std::ifstream file(CLIENT_SKETCH);
+  std::stringstream all;
+  all << file.rdbuf();
+  const std::string sketch = all.str();
+  const std::string call = "\n      noteChargerPoll();\n";
+  const size_t at = sketch.find(call);
+  CHECK(at != std::string::npos);
+  CHECK(sketch.find(call, at + 1) == std::string::npos);
+  const size_t poll = sketch.rfind("\n  if (gSolarManager.isEnabled()) {\n    if (gSolarManager.poll(now)) {\n", at);
+  CHECK(poll != std::string::npos);
+  CHECK(sketch.find("\n    }\n", poll) > at);
+  const size_t panel = sketch.find("\n      notePanelPoll();\n", poll);
+  CHECK(panel != std::string::npos && panel > at && panel < sketch.find("\n    }\n", poll));
+  for (const char *later : {"gSolarManager.checkAlerts()", "sendSolarAlarm(", "publishNote("}) {
+    const size_t first = sketch.find(later, poll);
+    CHECK(first != std::string::npos && first > at);
+  }
+  size_t calls = 0;
+  for (size_t from = 0; (from = sketch.find("noteChargerPoll()", from)) != std::string::npos; ++from) {
+    ++calls;
+  }
+  CHECK_NUM(calls, 4);  // its declaration, the call, itself, and noteChargerStartRead()'s call
+
+  // The start's reading: in setup() once the reader has started, before anything else of the start;
+  // and in every pass of loop() with the charger on, before the panel's watch and the poll.
+  const size_t setup = sketch.find("\nvoid setup() {\n"), setupEnd = sketch.find("\n}\n", setup);
+  const size_t begin = sketch.find("\n    if (gSolarManager.begin(gConfig.solarCharger)) {\n", setup);
+  const size_t inSetup = sketch.find("\n      noteChargerStartRead();\n    } else {\n", begin);
+  CHECK(setup != std::string::npos && begin != std::string::npos && inSetup != std::string::npos && inSetup < setupEnd);
+  CHECK(sketch.find("\n    }", begin) > inSetup);  // in the block of begin()'s success
+  const size_t loop = sketch.find("\nvoid loop() {\n"), end = sketch.find("\n}\n", loop);
+  CHECK(loop != std::string::npos && end != std::string::npos && loop < poll);
+  const size_t inLoop = sketch.find("\n  if (!gSolarManager.isEnabled()) {\n    gPanelWatch.pollsStopped();\n  } else {\n"
+                                    "    noteChargerStartRead();\n    notePanelStartRead();\n  }\n", loop);
+  CHECK(inLoop != std::string::npos && inLoop < poll);
+  size_t startCalls = 0;
+  for (size_t from = 0; (from = sketch.find("noteChargerStartRead();", from)) != std::string::npos; ++from) {
+    ++startCalls;
+  }
+  CHECK_NUM(startCalls, 3);  // its declaration and these two
+
+  // And after the poll, whatever it brought, the power state; and it ends with the sleep.
+  const size_t state = sketch.find("\n  updatePowerState();\n", loop);
+  CHECK(state != std::string::npos && state > at && state < end);
+  const std::string sleep = "\n  safeSleep(loopSleepMs());";
+  CHECK(sketch.compare(end - sleep.size(), sleep.size(), sleep) == 0);
+  CHECK(sketch.find("safeSleep(", loop) == end - sleep.size() + 3);
+}
+
+// Where else the client asks for its UID: as it starts, before the one in its settings or its label can
+// stand in for it, and once the Notecard answers again, where the settings have none. (And before a daily
+// report, which tests/host/panel_client runs.)
+static void testWhereTheUidIsAskedFor() {
+  std::ifstream file(CLIENT_SKETCH);
+  std::stringstream all;
+  all << file.rdbuf();
+  const std::string sketch = all.str();
+  const size_t start = sketch.find("\nstatic void initializeNotecard() {\n"), startEnd = sketch.find("\n}\n", start);
+  const size_t asked = sketch.find("\n  lookUpDeviceUid();\n", start);
+  const size_t instead = sketch.find("\n  if (gDeviceUID[0] == '\\0' && gConfig.deviceUid[0] != '\\0') {\n", start);
+  CHECK(start != std::string::npos && asked != std::string::npos && instead != std::string::npos && asked < instead && instead < startEnd);
+  const size_t health = sketch.find("\nstatic bool checkNotecardHealth() {\n"), healthEnd = sketch.find("\n}\n", health);
+  const size_t again = sketch.find("\n  if (gConfig.deviceUid[0] == '\\0' && lookUpDeviceUid()) {\n", health);
+  CHECK(health != std::string::npos && again != std::string::npos && again < healthEnd);
+}
+
+int main() {
+  // As the sketch starts, before startClient() stands in for a start: no mark of the run yet, and no
+  // number.
+  CHECK(gChargerRun == 0 && gChargerRunNumber == 0);
+  testFirstStart();
+  testWhatIsAsked();
+  testNoCharge();
+  testInputRegisters();
+  testTries();
+  testTriesAtAChargerSilentToFunction4();
+  testOnlyAfterACleanPoll();
+  testStopsAtAMiss();
+  testRefusals();
+  testWhatIsARefusal();
+  testWhatALateReplyDoes();
+  testTheWireAcrossTheWrap();
+  testLateReplies();
+  testPollsAcrossTheWrap();
+  testNextPollAfterAMiss();
+  testStartAfterAMiss();
+  testSlowAnswers();
+  testWatchdogIsKicked();
+  testAlarmNotes();
+  testAlarmsWithoutAClock();
+  testAlarmsWithoutAClockAfterARestart();
+  testRestartsAtTheSameMicrosecond();
+  testAWarningFromTheRunBefore();
+  testAlarmsPastTheWrap();
+  testTheStartsReading();
+  testLoadsAlarmGoesFirst();
+  testAlarmByTheBattery();
+  testWarningGoesByThePollsTimes();
+  testWhetherANoteIsSafe();
+  testAlarmUntilItIsSafe();
+  testAlarmWaitsForTheUid();
+  testLateAlarmKeepsItsTime();
+  testNoteWithoutMemory();
+  testSleepWhileAPollGoesOn();
+  testShortPassesAreNotCounted();
+  testLoop();
+  testWhereTheUidIsAskedFor();
+  printf("charger_client: %lu checks, %lu failures\n", gChecks, gFailures);
+  return gFailures == 0 ? 0 : 1;
+}

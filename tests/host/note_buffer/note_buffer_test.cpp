@@ -1,7 +1,8 @@
 // Host tests for the client's note buffer, in the client sketch: bufferNoteForRetry(),
 // flushBufferedNotes() with loop()'s flush once a wait is over or the retry is due
 // (flushBufferedNotesAfterWait(), and the retry's helpers), and pruneNoteBufferIfNeeded(), with
-// what a start does for the buffer (recoverOrphanedTmpFiles()). See README.md.
+// the request that a note goes out in (fillNoteRequest(), noteTextBroken()) and what a start does
+// for the buffer (recoverOrphanedTmpFiles()). See README.md.
 //
 // The code under test is the sketch's own text: ../tools/lift_from_sketch.py copies it, by name,
 // into the build folder, and this file includes that copy with the Common library's
@@ -26,6 +27,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <map>
@@ -34,6 +36,8 @@
 #include <vector>
 
 #include "Arduino.h"  // the suite's stub: F(), a Serial that keeps what is printed, millis()
+#include <ArduinoJson.h>
+#include "../panel_client/failing_alloc.h"
 
 #define P_LOG "/cfg/pending_notes.log"
 #define P_TMP "/cfg/pending_notes.tmp"
@@ -140,6 +144,8 @@ static int gStatFailsTimes = -1;  // ... so many times, then it goes through aga
 static int gStatFailsAfter = 0;  // ... after so many looks at that path that still go through
 static int gStats = 0;  // stat() calls: the looks at the folder
 static bool gAppendsFail = false;  // fopen(..., "a") fails with EIO
+static bool gAppendWritesFail = false;  // a write to the buffer (a note's append) fails for no room
+static size_t gAppendPart = 0;  // ... after so many bytes of the note, which the close puts on the flash
 // The close of a note's append says no after the note reached the flash: LittleFS wrote the
 // buffer's entry in the folder, and its read of what it wrote failed. The next file call is then
 // shown the folder as it was before (gOlderViewNext): to it the buffer is without that note.
@@ -186,12 +192,20 @@ static std::set<FILE *> gTmpReadHandles;
 // The buffer, open to read.
 static int gLogReadsFailAfter = -1;  // fgets()/fread() of the buffer fail once so many went through
 static bool gLookAfterReadFails = false;  // ... and so does the stat() of the buffer after it
+// The reads of the buffer come to an end before the size that was told of it, with no error: so
+// many go through first. No file system does that; a prune does not rest on it.
+static int gLogEndsAfterReads = -1;
+// ... or at a place in it: a read across that place brings the part before it, and the reads from
+// there on bring nothing.
+static long gLogEndsAt = -1;
+static int gLogReadCalls = 0;  // fread() of the buffer, as often as it was called
 // The read that fails hands on a part of what was asked, as the Opta's C library does: see
 // h_fgets().
 static bool gLogFailedReadGivesAPart = false;
 // A seek in the buffer says 0 and leaves a read error behind: see h_fseek().
 static bool gLogSeekToEndLeavesError = false;
 static bool gLogSeekToPlaceLeavesError = false;
+static bool gLogSeekToPlaceFails = false;  // such a seek says no itself, and ferror() says nothing
 static FILE *gLogHandle = nullptr;
 static bool gLogReadError = false;
 static int gLogReads = 0;  // times the buffer was opened to be read
@@ -366,6 +380,17 @@ __attribute__((format(printf, 2, 3))) static int h_fprintf(FILE *fp, const char 
   if (tmpWriteFails(fp)) return -1;
   va_list args;
   va_start(args, format);
+  if (fp == gAppendHandle && gAppendWritesFail) {
+    char *text = nullptr;
+    if (vasprintf(&text, format, args) >= 0) {
+      fwrite(text, 1, std::min(gAppendPart, strlen(text)), fp);
+      free(text);
+    }
+    va_end(args);
+    errno = ENOSPC;
+    dataCallFailed();
+    return -1;
+  }
   const int n = vfprintf(fp, format, args);
   va_end(args);
   if (fp == gTmpWriteHandle && n > 0) gTmpGotBytes = true;
@@ -421,6 +446,17 @@ static char *h_fgets(char *buf, int size, FILE *fp) {
 static size_t h_fread(void *buf, size_t size, size_t n, FILE *fp) {
   watchRead(fp, "fread");
   watchLogRead(fp, "fread");
+  if (fp == gLogHandle) ++gLogReadCalls;
+  if (fp == gLogHandle && gLogEndsAfterReads >= 0) {
+    if (gLogEndsAfterReads == 0) return 0;
+    --gLogEndsAfterReads;
+  }
+  if (fp == gLogHandle && gLogEndsAt >= 0) {
+    const long at = ftell(fp);
+    const long left = at < gLogEndsAt ? gLogEndsAt - at : 0;
+    if ((long)(size * n) > left) n = (size_t)left / size;
+    if (n == 0) return 0;
+  }
   if (!logReadFails(fp)) return fread(buf, size, n, fp);
   return gLogFailedReadGivesAPart ? fread(buf, size, n / 2, fp) : 0;  // the bytes it had
 }
@@ -430,9 +466,15 @@ static int h_fgetc(FILE *fp) {
   return logReadFails(fp) ? EOF : fgetc(fp);
 }
 // The C library reads the file to make a seek (it fills its buffer from the block the new place
-// is in). When that read fails the seek still says 0, and only ferror() tells.
+// is in). When that read fails the seek still says 0, and only ferror() tells. A seek that the
+// file system itself refuses says so, and leaves the stream without an error.
 static int h_fseek(FILE *fp, long offset, int whence) {
   watchLogRead(fp, "fseek");
+  if (fp == gLogHandle && gLogSeekToPlaceFails && whence == SEEK_SET && offset != 0) {
+    errno = EIO;
+    dataCallFailed(true);
+    return -1;
+  }
   const int rc = fseek(fp, offset, whence);
   if (fp == gLogHandle && rc == 0 &&
       ((gLogSeekToEndLeavesError && whence == SEEK_END) ||
@@ -553,7 +595,8 @@ static int h_stat(const char *path, struct stat *st) {
 }
 
 // The Notecard: it takes `accept` notes. After that each note.add gets no answer (as when the I2C
-// bus fails), or an answer that names an error, or no request can be made for it (no memory).
+// bus fails), or an answer that names an error; or there is no memory for the request, or for a part
+// of it: its file, its sync, its body, or the body's place in it.
 struct J {
   std::map<std::string, std::string> s;
   bool sync = false;
@@ -561,45 +604,22 @@ struct J {
   std::string text;
   ~J() { delete body; }
 };
-static J *JParse(const char *text) {
-  const size_t n = strlen(text);
-  if (n < 2 || text[0] != '{' || text[n - 1] != '}') return nullptr;
-  J *j = new J;
-  j->text = text;
-  return j;
-}
-// Each of these has the result type of note-c's own: what was added (here the object it went into),
-// or nullptr; JAddItemToObject() gives nothing back.
-static J *JAddStringToObject(J *j, const char *k, const char *v) {
-  j->s[k] = v;
-  return j;
-}
-static J *JAddBoolToObject(J *j, const char *k, bool v) {
-  if (strcmp(k, "sync") == 0) j->sync = v;
-  return j;
-}
-static void JAddItemToObject(J *j, const char *, J *item) {
-  delete j->body;
-  j->body = item;
-}
-static void JDelete(J *j) { delete j; }
-static const char *JGetString(J *j, const char *k) {
-  auto it = j->s.find(k);
-  return it == j->s.end() ? "" : it->second.c_str();
-}
 struct FakeNotecard {
-  enum Refusal { NO_ANSWER, ERROR_ANSWER, NO_REQUEST };
+  enum Refusal { NO_ANSWER, ERROR_ANSWER, NO_REQUEST, NO_FILE, NO_SYNC, NO_PARSE, NO_BODY };
   std::vector<std::string> sent;  // "file body", with " sync" after it for a note sent with sync
   int accept = 1000000;
   Refusal refusal = NO_ANSWER;
   std::string refusedFile;  // where named: every note to this file is refused
+  bool lacks(Refusal part) const { return accept <= 0 && refusal == part; }
   J *newRequest(const char *) {
-    if (accept <= 0 && refusal == NO_REQUEST) return nullptr;
+    if (lacks(NO_REQUEST)) return nullptr;
     return new J;
   }
   J *requestAndResponse(J *req) {
+    // The Notecard may answer a request that lacks a part as if all were well.
+    if (req->s["file"].empty() || !req->body) bad("a request goes out without its file or its body");
     J *rsp = nullptr;
-    if (accept > 0 && req->s["file"] != refusedFile) {
+    if ((accept > 0 || refusal >= NO_REQUEST) && req->s["file"] != refusedFile) {
       --accept;
       sent.push_back(req->s["file"] + " " + (req->body ? req->body->text : "") +
                      (req->sync ? " sync" : ""));
@@ -613,6 +633,43 @@ struct FakeNotecard {
   }
   void deleteResponse(J *rsp) { delete rsp; }
 } notecard;
+static const FakeNotecard::Refusal REFUSALS[] = {FakeNotecard::NO_ANSWER, FakeNotecard::ERROR_ANSWER, FakeNotecard::NO_REQUEST,
+                                                 FakeNotecard::NO_FILE,   FakeNotecard::NO_SYNC,      FakeNotecard::NO_PARSE,
+                                                 FakeNotecard::NO_BODY};
+// What the firmware uses of note-c for a request, each with note-c's own type of result: what was
+// parsed or added (here the object it went into), or nullptr. JAddItemToObject() gives nothing back,
+// and frees an item that it has no memory to add.
+static J *JParse(const char *text) {
+  JsonDocument doc;
+  if (notecard.lacks(FakeNotecard::NO_PARSE) || deserializeJson(doc, text)) return nullptr;
+  J *j = new J;
+  j->text = text;
+  return j;
+}
+static J *JAddStringToObject(J *j, const char *k, const char *v) {
+  if (notecard.lacks(FakeNotecard::NO_FILE)) return nullptr;
+  j->s[k] = v;
+  return j;
+}
+static J *JAddBoolToObject(J *j, const char *k, bool v) {
+  if (notecard.lacks(FakeNotecard::NO_SYNC)) return nullptr;
+  if (strcmp(k, "sync") == 0) j->sync = v;
+  return j;
+}
+static void JDelete(J *j) { delete j; }
+static void JAddItemToObject(J *j, const char *, J *item) {
+  if (notecard.lacks(FakeNotecard::NO_BODY)) {
+    JDelete(item);
+    return;
+  }
+  delete j->body;
+  j->body = item;
+}
+static J *JGetObjectItem(J *j, const char *k) { return strcmp(k, "body") == 0 ? j->body : nullptr; }
+static const char *JGetString(J *j, const char *k) {
+  auto it = j->s.find(k);
+  return it == j->s.end() ? "" : it->second.c_str();
+}
 
 // The code under test, with the file calls it makes sent through the wrappers above. The sketch's
 // own names that it uses and that are not lifted with it are these few.
@@ -642,7 +699,9 @@ static int *mbedFS = &gFsToken;
 #include "TankAlarm_Platform.h"
 #define ARDUINO_ARCH_MBED  // the Opta's branch of each function; after the header, which then
                            // looks for no Mbed watchdog
+#define JsonDocument TestJsonDocument  // whose memory can run out
 #include <note_buffer_lifted.inc>  // made by ../tools/lift_from_sketch.py, in the build folder
+#undef JsonDocument
 #undef fopen
 #undef fclose
 #undef fprintf
@@ -730,6 +789,8 @@ static void clean(const char *name) {
   gLookAfterWriteFails = false;
   gLookAfterReadFails = false;
   gAppendsFail = false;
+  gAppendWritesFail = false;
+  gAppendPart = 0;
   gAppendCloseFails = false;
   gLookAfterAppendCloseFails = false;
   gOlderViewIsWithoutTheBuffer = false;
@@ -754,7 +815,11 @@ static void clean(const char *name) {
   gLogReadsFailAfter = -1;
   gLogFailedReadGivesAPart = false;
   gLogSeekToEndLeavesError = false;
+  gLogEndsAfterReads = -1;
+  gLogEndsAt = -1;
+  gLogReadCalls = 0;
   gLogSeekToPlaceLeavesError = false;
+  gLogSeekToPlaceFails = false;
   notecard.sent.clear();
   notecard.accept = 1000000;
   notecard.refusal = FakeNotecard::NO_ANSWER;
@@ -776,12 +841,22 @@ static void clean(const char *name) {
   gNoteFlushRetryMs = 0;
   gNoteFlushRetryMovedByNote = false;
   gNoteFlushRetrySoonPaused = false;
+  gNoteBufferEndsWhole = true;  // ... and the last it had went in whole
   later(1000);
 }
 static std::string line(int i) { return "alarm.qo\t1\t{\"n\":" + std::to_string(i) + "}\n"; }
 // A buffered note of `size` bytes, its line end among them, with `i` in it.
 static std::string noteOfSize(int i, size_t size) {
   const std::string head = "alarm.qo\t1\t{\"n\":" + std::to_string(i) + ",\"p\":\"";
+  const std::string tail = "\"}\n";
+  return head + std::string(size - head.size() - tail.size(), 'x') + tail;
+}
+// A buffered note that its sender asked the buffer to keep before others (publishNote()'s `keep`,
+// as an alarm of the solar charger asks): the mark follows the sync flag.
+static std::string keptLine(int i) { return "alarm.qo\t1k\t{\"n\":" + std::to_string(i) + "}\n"; }
+// ... one of `size` bytes, its line end among them, with `i` in it.
+static std::string keptOfSize(int i, size_t size) {
+  const std::string head = "alarm.qo\t1k\t{\"n\":" + std::to_string(i) + ",\"p\":\"";
   const std::string tail = "\"}\n";
   return head + std::string(size - head.size() - tail.size(), 'x') + tail;
 }
@@ -797,14 +872,29 @@ static void noneOpen(const char *call) {
   gTmpWriteHandle = nullptr;
   gTmpReadHandles.clear();
 }
-static void note(int i) {
-  bufferNoteForRetry("alarm.qo", payload(i).c_str(), true);
+static bool endsWith(const std::string &text, const std::string &end) {
+  return text.size() >= end.size() && text.compare(text.size() - end.size(), std::string::npos, end) == 0;
+}
+// Its caller is told that the note is in the buffer only where it is, as the newest one; and that it
+// is lost where it is not, or where its write or the close after it failed.
+static bool note(int i) {
+  const bool buffered = bufferNoteForRetry("alarm.qo", payload(i).c_str(), true, false);
   noneOpen("a note");
+  const bool there = endsWith(contents(LOG), line(i));
+  CHECK(buffered ? there : !there || gAppendWritesFail || gAppendCloseFails);
+  return buffered;
+}
+// A note that asks the buffer to keep it, and how the buffer holds it.
+static bool keptNote(int i) {
+  const bool buffered = bufferNoteForRetry("alarm.qo", payload(i).c_str(), true, true);
+  noneOpen("a note");
+  CHECK(buffered == endsWith(contents(LOG), keptLine(i)));
+  return buffered;
 }
 // A note the Notecard refuses for ever, and how the buffer holds it.
 static void refusedNote(int i) {
   notecard.refusedFile = "refused.qo";
-  bufferNoteForRetry("refused.qo", payload(i).c_str(), true);
+  bufferNoteForRetry("refused.qo", payload(i).c_str(), true, false);
   noneOpen("a note");
 }
 static std::string refusedLine(int i) { return "refused.qo\t1\t{\"n\":" + std::to_string(i) + "}\n"; }
@@ -839,9 +929,6 @@ static void appendWhoseCloseFails(int i, bool lookFailsOnce = false) {
   gAppendCloseFails = false;
   gLookAfterAppendCloseFails = false;
 }
-static bool endsWith(const std::string &text, const std::string &end) {
-  return text.size() >= end.size() && text.compare(text.size() - end.size(), std::string::npos, end) == 0;
-}
 // What a start is for the note buffer: the client's memory is new, so no wait is left, and
 // recoverOrphanedTmpFiles() runs.
 static void start() {
@@ -854,6 +941,7 @@ static void start() {
   gNoteFlushRetryMs = NOTE_FLUSH_RETRY_START_MS;
   gNoteFlushRetryMovedByNote = false;
   gNoteFlushRetrySoonPaused = true;  // notes bring no pass forward until a pass sends one, or no note waits
+  gNoteBufferEndsWhole = false;  // how the buffer ends is not known: a start does not read it
   gInStart = true;
   recoverOrphanedTmpFiles();
   gInStart = false;
@@ -922,6 +1010,774 @@ static void threeNotesAtTheLongestWait() {
   gRenamesFail = false;
 }
 
+// A note's write failed, and left the first part of its line in the buffer: the next note begins on
+// a line of its own, so that it is not lost with that one.
+static void notesAfterAPartOfALine() {
+  // However long the part is. It is no note, and a flush passes over it, or sends it where it lacks
+  // its line end alone (its caller was told that it is lost: twice rather than never).
+  for (size_t part = 0; part <= line(2).size(); ++part) {
+    clean("1 a note's write fails partway");
+    CHECK(note(1));
+    gAppendWritesFail = true;
+    gAppendPart = part;
+    CHECK(!note(2) && files(line(1) + line(2).substr(0, part), NONE));
+    gAppendWritesFail = false;
+    CHECK(note(3) && note(4));
+    CHECK(files(line(1) + line(2).substr(0, part) + "\n" + line(3) + line(4), NONE));
+    flush();
+    CHECK(order() == (part + 1 >= line(2).size() ? "1 2 3 4" : "1 3 4") && files(NONE, NONE));
+  }
+  // Two of them in a row.
+  clean("1 two notes' writes fail partway");
+  CHECK(note(1));
+  gAppendWritesFail = true;
+  gAppendPart = 12;
+  CHECK(!note(2) && !note(3));
+  gAppendWritesFail = false;
+  CHECK(note(4));
+  CHECK(files(line(1) + line(2).substr(0, 12) + "\n" + line(3).substr(0, 11) + "\n" + line(4), NONE));
+  flush();
+  CHECK(order() == "1 4" && files(NONE, NONE));
+  // The client started in between: a start does not read how the buffer ends. (Where it ended with a
+  // whole note, that is one empty line, which a flush passes over.)
+  for (bool fails : {true, false}) {
+    clean(fails ? "1 a note's write fails partway, then a start" : "1 the first notes after a start");
+    CHECK(note(1));
+    gAppendWritesFail = fails;
+    gAppendPart = 12;
+    if (fails) CHECK(!note(2));
+    gAppendWritesFail = false;
+    start();
+    CHECK(note(3) && note(4));
+    CHECK(files(line(1) + (fails ? line(2).substr(0, 12) : "") + "\n" + line(3) + line(4), NONE));
+    flush();
+    CHECK(order() == "1 3 4" && files(NONE, NONE));
+  }
+}
+
+// Which texts are known to be broken (noteTextBroken()): one that a failed write cut short is, wherever
+// the cut is. A whole one never is, however little memory there is to look at it.
+static void whichTextsAreBroken() {
+  clean("2 which texts are broken");
+  const std::string alarm =
+      "{\"c\":\"dev:860000000000001\",\"s\":\"Site \\\"A\\\" \\u00e9\",\"t\":1798000342,\"flt\":[0,-64,null],\"bv\":11.68,\"se\":true,\"e\":{}}";
+  const std::string report = "{\"p\":0,\"x\":\"" + std::string(3000, 'x') + "\",\"n\":1}";
+  for (const std::string &whole : {std::string("{}"), payload(1), alarm, report}) {
+    for (size_t part = 0; part < whole.size(); ++part) {
+      CHECK(noteTextBroken(whole.substr(0, part).c_str()));
+    }
+    long memory = 0;
+    do {
+      heapLeft(memory);
+      CHECK(!noteTextBroken(whole.c_str()));
+    } while (gAlloc.failed != 0 && ++memory < 100);
+    CHECK(gAlloc.failed == 0);
+    heapLeft(-1);
+  }
+  for (const char *text : {"not json", "{\"n\":1]", "{\"n\" 1}", "{\"n\":1alarm.qo", "}", " "}) {
+    CHECK(noteTextBroken(text));
+  }
+  // Deeper than it looks: not known to be broken.
+  CHECK(!noteTextBroken("{\"a\":[[[[[[[[[[[[1]]]]]]]]]]]]}"));
+}
+
+// Where there is not the memory for a note's request, or for a part of it, the note stays: none goes
+// out without one of its parts (13), and it goes out once there is memory again.
+static void notesWithoutMemoryForTheirRequest() {
+  for (int lack = FakeNotecard::NO_REQUEST; lack <= FakeNotecard::NO_BODY; ++lack) {
+    clean("2 a note for whose request there is no memory");
+    for (int i = 1; i <= 3; ++i) note(i);
+    notecard.accept = 1;
+    notecard.refusal = (FakeNotecard::Refusal)lack;
+    flush();
+    CHECK(order() == "1" && files(line(2) + line(3), NONE));
+    notecard.accept = 2;
+    flush();
+    CHECK(order() == "1 2 3" && files(NONE, NONE));
+  }
+  // ... (one that was queued without "sync" needs no memory for it).
+  clean("2 a note without sync, and no memory for one");
+  CHECK(bufferNoteForRetry("daily.qo", "{\"d\":1}", false, false));
+  notecard.accept = 0;
+  notecard.refusal = FakeNotecard::NO_SYNC;
+  flush();
+  CHECK(notecard.sent.size() == 1 && notecard.sent[0] == "daily.qo {\"d\":1}" && files(NONE, NONE));
+}
+
+// A line that is no note is dropped while no note can go out, too, and the notes beside it stay.
+static void linesThatAreNoNotesWhileNoneGoesOut() {
+  for (FakeNotecard::Refusal refusal : REFUSALS) {
+    for (const char *body : {"not json", "{\"n\":7,\"p\":\"abc", ""}) {
+      clean("2 a line that is no note, while the notes are refused");
+      put(LOG, line(1) + "alarm.qo\t1\t" + body + "\n" + line(2));
+      notecard.accept = 0;
+      notecard.refusal = refusal;
+      flush();
+      CHECK(notecard.sent.empty() && files(line(1) + line(2), NONE));
+    }
+  }
+  // ... but not without the memory to see that it is none: it stays then, until a flush that has it.
+  clean("2 a line that is no note, and no memory to see it");
+  put(LOG, line(1) + "alarm.qo\t1\t{\"n\":7,\n" + line(2));
+  notecard.accept = 0;
+  notecard.refusal = FakeNotecard::NO_PARSE;
+  heapLeft(0);
+  flush();
+  CHECK(gAlloc.failed == 3 && notecard.sent.empty());
+  CHECK(files(line(1) + "alarm.qo\t1\t{\"n\":7,\n" + line(2), NONE));
+  heapLeft(-1);
+  notecard.accept = 1000000;
+  flush();
+  CHECK(order() == "1 2" && files(NONE, NONE));
+}
+
+// ---------------------------------------------------------------------------------------------
+// 11b. Notes that the buffer is asked to keep before others (NOTE_BUFFER_KEEP_MARK)
+// ---------------------------------------------------------------------------------------------
+
+// The lines of a buffer, each with its end; a last one that has none is the last of them.
+static std::vector<std::string> linesOf(const std::string &buffer) {
+  std::vector<std::string> lines;
+  for (size_t at = 0; at < buffer.size();) {
+    const size_t end = buffer.find('\n', at);
+    const size_t next = end == std::string::npos ? buffer.size() : end + 1;
+    lines.push_back(buffer.substr(at, next - at));
+    at = next;
+  }
+  return lines;
+}
+// Whether a line of the buffer is one that a prune keeps before others: the mark right after the
+// sync flag, which follows the line's first tab, and nothing more in that field; a whole line; and
+// no longer than all the room there is for such notes.
+static bool lineIsKept(const std::string &l) {
+  const size_t tab = l.find('\t');
+  return tab != std::string::npos && l.size() > tab + 4 && l[tab + 2] == NOTE_BUFFER_KEEP_MARK &&
+         l[tab + 3] == '\t' && l.back() == '\n' && l.size() <= (size_t)NOTE_BUFFER_KEPT_BYTES;
+}
+// What a prune leaves of a buffer, worked out another way than the client does it (which reads the
+// buffer once, a byte at a time, and lets the oldest kept note go as soon as a newer one takes its
+// room): the lines as a list, and for each number of lines that go, from none, what stays with it.
+static std::string prunedAsWorkedOut(const std::string &buffer) {
+  if (buffer.size() <= NOTE_BUFFER_MAX_BYTES) return buffer;
+  const size_t room = NOTE_BUFFER_MAX_BYTES - NOTE_BUFFER_MIN_HEADROOM;
+  const std::vector<std::string> lines = linesOf(buffer);
+  for (size_t gone = 0;; ++gone) {
+    // Of the lines that go, the newest kept ones stay after all, as many as there is room for.
+    std::vector<std::string> kept;
+    size_t keptBytes = 0;
+    for (size_t i = gone; i-- > 0;) {
+      if (!lineIsKept(lines[i])) continue;
+      if (kept.size() == NOTE_BUFFER_KEPT_NOTES) break;
+      if (keptBytes + lines[i].size() > NOTE_BUFFER_KEPT_BYTES) break;
+      kept.insert(kept.begin(), lines[i]);
+      keptBytes += lines[i].size();
+    }
+    size_t rest = 0;
+    for (size_t i = gone; i < lines.size(); ++i) rest += lines[i].size();
+    if (rest + keptBytes <= room || gone == lines.size()) {
+      std::string left;
+      for (const std::string &k : kept) left += k;
+      for (size_t i = gone; i < lines.size(); ++i) left += lines[i];
+      return left;
+    }
+  }
+}
+// Numbers for the buffers of any kind: the same at every run.
+static uint32_t gDice = 2463534242u;
+static uint32_t dice(uint32_t sides) {
+  gDice ^= gDice << 13;
+  gDice ^= gDice >> 17;
+  gDice ^= gDice << 5;
+  return gDice % sides;
+}
+// A line for a buffer of any kind: a note, of which so many in a hundred ask to be kept, or now and
+// then a line that is no note, whose mark is not in its place, or that is too long to be kept.
+static std::string anyLine(int i, uint32_t keptOf100, bool large) {
+  static const char *const odd[] = {"\n", "no tab in it\n", "alarm.qo\tk\t{}\n", "alarm.qo\t1kk\t{}\n",
+                                    "alarm.qo\t1k\n", "alarm.qo\t1\tk\t{}\n", "alarm.qo\t1K\t{}\n",
+                                    "\t1k\t{}\n", "a\t\tk\t{}\n", "k\t1\t{}\n", "alarm.qo\t1k\t\n",
+                                    "alarm.qo\t1\n", "\t\n", "\t\t\n", "\t\tk\n", "\t\tk\t\n", "k\n",
+                                    "daily.qo\t0\tx\t1k\t{}\n", "1k\t{}\n", "alarm.qo\t1\t1k\t{}\n"};
+  const uint32_t kind = dice(100);
+  if (kind < 3) return odd[dice(sizeof(odd) / sizeof(odd[0]))];
+  if (kind == 3) return keptOfSize(i, NOTE_BUFFER_KEPT_BYTES - 2 + dice(5));  // about all the room
+  const size_t size = 40 + dice(large ? 2200 : 360);
+  return dice(100) < keptOf100 ? keptOfSize(i, size) : noteOfSize(i, size);
+}
+
+static void testKeptNotes() {
+  const size_t ROOM = NOTE_BUFFER_MAX_BYTES - NOTE_BUFFER_MIN_HEADROOM;  // what a prune leaves, at most
+  CHECK(NOTE_BUFFER_MAX_BYTES == 16 * 1024 && ROOM == 14 * 1024);  // as these cases take them,
+  CHECK(NOTE_BUFFER_KEPT_BYTES == 4096 && NOTE_BUFFER_KEPT_NOTES == 16 && NOTE_BUFFER_KEEP_MARK == 'k');
+  // ... and every note that a flush can read back (NOTE_REPLAY_LINE_MAX) has room among the kept.
+  CHECK(NOTE_BUFFER_KEPT_BYTES >= NOTE_REPLAY_LINE_MAX && NOTE_BUFFER_KEPT_BYTES * 2 <= (int)ROOM);
+  CHECK(keptLine(100).size() == 22 && line(100).size() == 21);
+  std::string notes;  // 17 notes of 1024 bytes
+  std::vector<std::string> n;
+  for (int i = 0; i < 17; ++i) {
+    n.push_back(noteOfSize(i, 1024));
+    notes += n.back();
+  }
+  auto from = [&](int first) { return notes.substr(first * 1024); };
+
+  // The note is written with the mark after its sync flag, and nothing else of the line changes:
+  // with `sync` and without, and on a new line after a note that went in broken.
+  clean("11b a kept note's line");
+  CHECK(bufferNoteForRetry("alarm.qo", "{\"a\":1}", true, true));
+  CHECK(bufferNoteForRetry("daily.qo", "{\"d\":2}", false, true));
+  CHECK(bufferNoteForRetry("alarm.qo", "{\"a\":3}", true, false));
+  const std::string three = "alarm.qo\t1k\t{\"a\":1}\ndaily.qo\t0k\t{\"d\":2}\nalarm.qo\t1\t{\"a\":3}\n";
+  CHECK(files(three, NONE));
+  gNoteBufferEndsWhole = false;
+  CHECK(keptNote(4));
+  CHECK(files(three + "\n" + keptLine(4), NONE));
+  // A flush sends it as any other note, to its file, with its sync, and without the mark,
+  flush();
+  CHECK(notecard.sent.size() == 4 && notecard.sent[0] == "alarm.qo {\"a\":1} sync" &&
+        notecard.sent[1] == "daily.qo {\"d\":2}" && notecard.sent[2] == "alarm.qo {\"a\":3} sync" &&
+        notecard.sent[3] == sent(4));
+  CHECK(files(NONE, NONE));
+  // ... and one that the Notecard does not take stays in the buffer with its mark,
+  clean("11b a kept note that the Notecard does not take");
+  CHECK(keptNote(1) && note(2) && keptNote(3));
+  notecard.accept = 0;
+  flush();
+  CHECK(notecard.sent.empty() && contents(LOG) == keptLine(1) + line(2) + keptLine(3));
+  later(NOTE_FLUSH_RETRY_MAX_MS);
+  notecard.accept = 1;
+  flush();
+  CHECK(order() == "1" && contents(LOG) == line(2) + keptLine(3));
+  // ... also where a pass stops at its limit of 20 notes and copies the rest as it is.
+  clean("11b kept notes past a pass's limit");
+  for (int i = 1; i <= 23; ++i) CHECK(keptNote(i));
+  flush();
+  CHECK(notecard.sent.size() == 20 && contents(LOG) == keptLine(21) + keptLine(22) + keptLine(23));
+  later(NOTE_FLUSH_RETRY_MAX_MS);
+  flush();
+  CHECK(notecard.sent.size() == 23 && notecard.sent[22] == sent(23) && files(NONE, NONE));
+
+  // A kept note stays where newer notes fill the buffer. Without the mark it goes with the three
+  // oldest: 21 + 17 * 1024 bytes less 14 KiB is 21 + 3 * 1024, the first byte of the fourth note.
+  clean("11b a note that is not kept goes with the oldest");
+  put(LOG, line(100) + notes);
+  prune();
+  CHECK(files(from(3), NONE) && printed("Note buffer pruned"));
+  // With it, it stays, before the others, and the newest notes give up its room: one more of them
+  // goes, as 22 + 14 * 1024 bytes are more than a prune leaves.
+  clean("11b a kept note stays");
+  put(LOG, keptLine(100) + notes);
+  gStats = 0;
+  prune();
+  CHECK(files(keptLine(100) + from(4), NONE) && printed("Note buffer pruned") && gRenames == 1);
+  CHECK(gStats == 1 && gLogReads == 1 && gRewriteOpens == 1);  // one look, one open of each file
+  // ... and no more than its room: where the newest notes and the kept one are just what a prune
+  // leaves, they all stay (the fourth note 22 bytes shorter), and with one byte more the fourth goes.
+  clean("11b a kept note and the newest notes are just what a prune leaves");
+  put(LOG, keptLine(100) + notes.substr(0, 3 * 1024) + noteOfSize(3, 1002) + from(4));
+  prune();
+  CHECK(files(keptLine(100) + noteOfSize(3, 1002) + from(4), NONE) && contents(LOG).size() == ROOM);
+  clean("11b a kept note and the newest notes are a byte more than a prune leaves");
+  put(LOG, keptLine(100) + notes.substr(0, 3 * 1024) + noteOfSize(3, 1003) + from(4));
+  prune();
+  CHECK(files(keptLine(100) + from(4), NONE));
+  // A kept note among the newest stays where it is, once,
+  clean("11b a kept note among the newest");
+  put(LOG, notes.substr(0, 8 * 1024) + keptLine(100) + from(8));
+  gLogSeekToPlaceFails = true;  // (no note is carried forward, so no place is sought: see below)
+  prune();
+  CHECK(files(notes.substr(4 * 1024, 4 * 1024) + keptLine(100) + from(8), NONE));
+  // ... also as the first of them: the note before it is the last that goes.
+  clean("11b a kept note that is the first of the newest");
+  put(LOG, notes.substr(0, 4 * 1024) + keptLine(100) + from(4));
+  gLogSeekToPlaceFails = true;
+  prune();
+  CHECK(files(keptLine(100) + from(4), NONE));
+  // A buffer with no kept note is pruned without a seek as well, so that nothing a seek can do
+  // comes between such a buffer and its prune.
+  clean("11b no kept note, no seek");
+  put(LOG, line(100) + notes);
+  gLogSeekToPlaceFails = true;
+  gLogSeekToPlaceLeavesError = true;
+  prune();
+  CHECK(files(from(3), NONE) && printed("Note buffer pruned"));
+
+  // Several of them stay in their order, and the notes between them go.
+  clean("11b kept notes between others");
+  put(LOG, keptLine(101) + n[0] + n[1] + keptLine(102) + n[2] + keptLine(103) + from(3));
+  prune();
+  CHECK(files(keptLine(101) + keptLine(102) + keptLine(103) + from(4), NONE));
+  // ... each time a prune comes: a second and a third one find them at the buffer's start.
+  for (int more = 0; more < 2; ++more) {
+    const std::string before = contents(LOG);
+    std::string added;
+    for (int i = 0; i < 3; ++i) added += noteOfSize(50 + 3 * more + i, 1024);
+    put(LOG, before + added);
+    prune();
+    CHECK(files(before.substr(0, 3 * 22) + (before + added).substr(3 * 22 + 3 * 1024), NONE));
+  }
+
+  // Their room is NOTE_BUFFER_KEPT_BYTES: of six kept notes of 1000 bytes the newest four stay,
+  // and ten of the sixteen others (4000 + 10 * 1024 bytes).
+  clean("11b more kept notes than their room");
+  std::string six;
+  for (int i = 0; i < 6; ++i) six += keptOfSize(100 + i, 1000);
+  put(LOG, six + notes.substr(0, 16 * 1024));
+  prune();
+  CHECK(files(six.substr(2 * 1000) + notes.substr(6 * 1024, 10 * 1024), NONE));
+  // Four of 1024 bytes are just their room, and all stay, with ten others: just what a prune leaves.
+  clean("11b kept notes of just their room");
+  std::string four;
+  for (int i = 0; i < 4; ++i) four += keptOfSize(100 + i, 1024);
+  put(LOG, four + notes.substr(0, 16 * 1024));
+  prune();
+  CHECK(files(four + notes.substr(6 * 1024, 10 * 1024), NONE) && contents(LOG).size() == ROOM);
+  // ... and with a byte more in the oldest of them, that one goes: eleven others have room then.
+  clean("11b kept notes of a byte more than their room");
+  put(LOG, keptOfSize(100, 1025) + four.substr(1024) + notes.substr(0, 16 * 1024));
+  prune();
+  CHECK(files(four.substr(1024) + notes.substr(5 * 1024, 11 * 1024), NONE));
+  // ... or NOTE_BUFFER_KEPT_NOTES of them: sixteen short ones all stay,
+  clean("11b sixteen kept notes");
+  std::string twenty;
+  for (int i = 0; i < 20; ++i) twenty += keptLine(100 + i);
+  put(LOG, twenty.substr(4 * 22) + notes);
+  prune();
+  CHECK(files(twenty.substr(4 * 22) + from(4), NONE));
+  // ... and of twenty the newest sixteen.
+  clean("11b twenty kept notes");
+  put(LOG, twenty + notes);
+  prune();
+  CHECK(files(twenty.substr(4 * 22) + from(4), NONE));
+  // The oldest kept note goes for a newer one, and with that the newest notes fit: the last kept
+  // note is the last byte before them. (Two notes, seventeen kept ones, and 13972 bytes of others:
+  // with sixteen kept notes of 22 bytes that is 14324 bytes, and with seventeen it is 14346.)
+  clean("11b the last kept note right before the newest");
+  put(LOG, n[0] + n[1] + twenty.substr(0, 17 * 22) + noteOfSize(3, 660) + from(4));
+  prune();
+  CHECK(files(twenty.substr(22, 16 * 22) + noteOfSize(3, 660) + from(4), NONE));
+
+  // The mark counts in its place alone: right after the sync flag, which follows the line's first
+  // tab, with the field's end after it. Of these lines, the four at the end are kept. (The first
+  // has the letter as the buffer's second byte, before any tab.)
+  clean("11b where the mark counts");
+  std::string noMark, marked;
+  for (const char *one :
+       {"1k\t\n", "alarm.qo\tk\t{\"n\":1}\n", "alarm.qo\t1kk\t{\"n\":2}\n", "alarm.qo\t1k\n", "alarm.qo\t1\tk\t{\"n\":3}\n",
+        "alarm.qo\t1x\t{\"n\":4}\n", "alarm.qo\t1K\t{\"n\":5}\n", "k\t1\t{\"n\":6}\n", "alarm.qok\t1\t{\"n\":7}\n",
+        "daily.qo\t0\tx\t1k\t{}\n", "1k\t{\"n\":8}\n", "k\n", "kkkk\n", "\n", "alarm.qo\t1\t1k\t{}\n", "\tk\t{}\n",
+        "alarm.qo\t11k\t{}\n", "alarm.qo\t1\n", "alarm.qo\n"}) {
+    noMark += one;
+  }
+  for (const char *one :
+       {"alarm.qo\t1k\t{\"n\":9}\n", "daily.qo\t0k\t{\"n\":10}\n", "\t1k\t{}\n", "a\t\tk\t{}\n"}) {
+    marked += one;
+  }
+  put(LOG, noMark + marked + notes);
+  prune();
+  CHECK(files(marked + from(4), NONE));
+  // ... in whatever order they come.
+  clean("11b where the mark counts, the kept lines first");
+  put(LOG, marked + noMark + notes);
+  prune();
+  CHECK(files(marked + from(4), NONE));
+  // A kept note that went in broken (its write was cut short, and the next note began on a new
+  // line) is kept like a whole one, and the flush drops it as it drops any broken note.
+  clean("11b a kept note that went in broken");
+  put(LOG, std::string("alarm.qo\t1k\t{\"n\":7,\"p\":\"xx\n") + keptLine(8) + notes);
+  prune();
+  CHECK(files(std::string("alarm.qo\t1k\t{\"n\":7,\"p\":\"xx\n") + keptLine(8) + from(4), NONE));
+  notecard.accept = 1;
+  flush();
+  CHECK(order() == "8");
+  // A line that is longer than all their room is none of them, and pushes none out: the kept notes
+  // before it and after it stay. (No note is that long: a flush reads back NOTE_REPLAY_LINE_MAX.)
+  clean("11b a marked line longer than the room");
+  put(LOG, keptLine(101) + keptOfSize(102, NOTE_BUFFER_KEPT_BYTES + 1) + keptLine(103) + notes);
+  prune();
+  CHECK(files(keptLine(101) + keptLine(103) + from(4), NONE));
+  // ... one of just their room is one, and takes all of it.
+  clean("11b a kept note of all the room");
+  put(LOG, keptLine(101) + keptOfSize(102, NOTE_BUFFER_KEPT_BYTES) + notes);
+  prune();
+  CHECK(files(keptOfSize(102, NOTE_BUFFER_KEPT_BYTES) + from(7), NONE) && contents(LOG).size() == ROOM);
+  // A last line with no end is no kept note either: where it is all that could stay, and is longer
+  // than that, the kept notes before it are what is left.
+  clean("11b a last line without its end");
+  put(LOG, keptLine(101) + n[0] + "alarm.qo\t1k\t{\"n\":5,\"p\":\"" + std::string(16000, 'x'));
+  prune();
+  CHECK(files(keptLine(101), NONE) && printed("Note buffer pruned"));
+  // The read that finds the buffer's end there fails: the buffer stays as it is, and no place is
+  // sought in it after that read (the watch on the file calls holds every case to that).
+  clean("11b a last line without its end, and the read at the buffer's end fails");
+  put(LOG, keptLine(101) + n[0] + "alarm.qo\t1k\t{\"n\":5,\"p\":\"" + std::string(16000, 'x'));
+  gLogReadsFailAfter = 22 + 1024 + 24 + 16000;
+  prune();
+  CHECK(contents(LOG).size() == 22 + 1024 + 24 + 16000 && !exists(TMP) && gRewriteOpens == 0 &&
+        printed("Failed to copy note buffer"));
+  CHECK(gLogReadsFailAfter == 0 && gLogReadCalls == 22 + 1024 + 24 + 16000 + 1);  // it was that read
+  // ... or the buffer ends, with no error, where the kept note is read again to be copied: in the
+  // note, or after it in what goes. The kept notes are all that stays here, and the rewrite is
+  // no more whole for that: the buffer stays as it is.
+  for (int through : {10, 22 + 500}) {
+    clean("11b a last line without its end, and the buffer ends before it in the copy");
+    put(LOG, keptLine(101) + n[0] + "alarm.qo\t1k\t{\"n\":5,\"p\":\"" + std::string(16000, 'x'));
+    gLogEndsAfterReads = 22 + 1024 + 24 + 16000 + 1 + through;
+    prune();
+    CHECK(contents(LOG).size() == 22 + 1024 + 24 + 16000 && !exists(TMP) && gRenames == 0 &&
+          gRemoves == 1 && printed("Failed to copy note buffer"));
+    gLogEndsAfterReads = -1;
+  }
+  // ... and one that has room stays as the last of the newest, as it did before.
+  clean("11b a last line without its end that has room");
+  put(LOG, keptLine(101) + notes + "alarm.qo\t1k\t{\"n\":5");
+  prune();
+  CHECK(files(keptLine(101) + from(4) + "alarm.qo\t1k\t{\"n\":5", NONE));
+
+  // The charger's alarms of a first day, and readings for days after it while the Notecard is
+  // away: the alarms are there after every prune, first and in their order, and go out first once
+  // the Notecard is back.
+  clean("11b alarms, and readings for days");
+  std::string alarms;
+  for (int i = 1; i <= 5; ++i) {
+    CHECK(keptNote(i));
+    alarms += keptLine(i);
+  }
+  int prunes = 0;
+  std::string reading;
+  for (int i = 6; i <= 2000; ++i) {
+    reading = "{\"n\":" + std::to_string(i) + ",\"p\":\"" + std::string(100 + i % 50, 'x') + "\"}";
+    Serial.printed.clear();
+    CHECK(bufferNoteForRetry("telemetry.qo", reading.c_str(), false, false));
+    noneOpen("a note");
+    prunes += printed("Note buffer pruned");
+    const std::string now = contents(LOG);
+    CHECK(now.compare(0, alarms.size(), alarms) == 0 && now.size() <= NOTE_BUFFER_MAX_BYTES &&
+          endsWith(now, "telemetry.qo\t0\t" + reading + "\n"));
+    CHECK(now.find("alarm.qo", alarms.size()) == std::string::npos);  // each of them once
+  }
+  CHECK(prunes > 100 && !exists(TMP));
+  // (as many prunes as without them: each leaves the buffer at what a prune leaves, or less)
+  flush();  // (a pass reads twenty lines, of which one or two are the empty ones that follow a prune)
+  CHECK(notecard.sent.size() >= 15 && order().compare(0, 10, "1 2 3 4 5 ") == 0);
+  // The same with notes that do not ask for it: they are gone, as an alarm of the charger was.
+  clean("11b notes that are not kept, and readings for days");
+  for (int i = 1; i <= 5; ++i) CHECK(note(i));
+  for (int i = 6; i <= 2000; ++i) {
+    reading = "{\"n\":" + std::to_string(i) + ",\"p\":\"" + std::string(100 + i % 50, 'x') + "\"}";
+    CHECK(bufferNoteForRetry("telemetry.qo", reading.c_str(), false, false));
+    noneOpen("a note");
+  }
+  CHECK(contents(LOG).find("alarm.qo") == std::string::npos);
+  CHECK(contents(LOG).size() <= NOTE_BUFFER_MAX_BYTES && contents(LOG).size() > NOTE_BUFFER_MAX_BYTES / 2);
+
+  // What can fail in a prune that carries a kept note forward. The buffer: twelve notes of 1526
+  // and 1527 bytes, and a kept one after the first of them. The prune reads the buffer from its
+  // start to the first note that stays, a byte at a time (4600 bytes: three notes and the kept
+  // one), goes back to the kept note (at 1526), reads on from there to the same place (3074
+  // bytes), of which it writes the kept note's 22, and copies the rest in larger reads.
+  std::string big;
+  for (int i = 0; i < 12; ++i) {
+    big += "alarm.qo\t1\t{\"n\":" + std::to_string(i) + ",\"p\":\"" + std::string(1500, 'x') + "\"}\n";
+  }
+  const std::string bigKept = big.substr(0, 1526) + keptLine(100) + big.substr(1526);
+  const std::string bigLeft = keptLine(100) + big.substr(3 * 1526);
+  const int toTheSeek = 3 * 1526 + 22, toTheCopy = toTheSeek + 2 * 1526 + 22;
+  clean("11b a prune with a kept note");
+  put(LOG, bigKept);
+  prune();
+  CHECK(files(bigLeft, NONE) && printed("Note buffer pruned"));
+  // A read that fails while the first note that stays is looked for, in the kept note or after it:
+  // the buffer stays as it is, and no rewrite is begun.
+  clean("11b a prune with a kept note: a read fails before the seek");
+  put(LOG, bigKept);
+  for (int through : {0, 1526, 1526 + 10, 1526 + 22, toTheSeek - 1}) {
+    gLogReadsFailAfter = through;
+    Serial.printed.clear();
+    prune();
+    CHECK(files(bigKept, NONE) && gRewriteOpens == 0 && gRemoves == 0 && gRenames == 0 &&
+          printed("Failed to copy note buffer"));
+  }
+  gLogReadsFailAfter = -1;
+  // ... so it is where the buffer ends before the size that was told of it, with no error,
+  for (int through : {0, 1526 + 10, toTheSeek - 1}) {
+    gLogEndsAfterReads = through;
+    Serial.printed.clear();
+    prune();
+    CHECK(files(bigKept, NONE) && gRewriteOpens == 0 && gRemoves == 0 && gRenames == 0 &&
+          printed("Failed to copy note buffer"));
+  }
+  gLogEndsAfterReads = -1;
+  // ... where the seek back to the kept note leaves an error behind (the C library reads the
+  // block of the new place, and says 0 when that read fails),
+  gLogSeekToPlaceLeavesError = true;
+  Serial.printed.clear();
+  prune();
+  CHECK(files(bigKept, NONE) && gRewriteOpens == 0 && gRemoves == 0 && gRenames == 0 &&
+        printed("Failed to copy note buffer"));
+  gLogSeekToPlaceLeavesError = false;
+  // ... and where that seek says no itself, and ferror() says nothing.
+  gLogSeekToPlaceFails = true;
+  Serial.printed.clear();
+  prune();
+  CHECK(files(bigKept, NONE) && gRewriteOpens == 0 && gRemoves == 0 && gRenames == 0 &&
+        printed("Failed to copy note buffer"));
+  gLogSeekToPlaceFails = false;
+  // The rewrite cannot be made: the buffer stays.
+  gFopenFails = P_TMP;
+  prune();
+  CHECK(files(bigKept, NONE) && gRenames == 0);
+  gFopenFails.clear();
+  // The first read after the seek fails: nothing is copied yet, so the rewrite is closed at once,
+  // and the folder is looked at after the close, before the .tmp is removed (as in 11).
+  clean("11b a prune with a kept note: the first read after the seek fails");
+  put(LOG, bigKept);
+  gLogReadsFailAfter = toTheSeek;
+  gStats = 0;
+  prune();
+  CHECK(files(bigKept, NONE) && gRenames == 0 && printed("Failed to copy note buffer"));
+  CHECK(gRewriteOpens == 1 && gStatsAtRewriteClose == 1 && gStats == 2 && gRemoves == 1);
+  // A read fails in the kept note, with a part of it copied, or after it among the notes that go:
+  // the folder is looked at before the close, and the .tmp is removed with no further look.
+  for (int more : {1, 10, 21, 22, 1000, 2 * 1526 + 22 - 1}) {
+    const int through = toTheSeek + more;
+    clean("11b a prune with a kept note: a later read after the seek fails");
+    put(LOG, bigKept);
+    gLogReadsFailAfter = through;
+    gStats = 0;
+    prune();
+    CHECK(files(bigKept, NONE) && gRenames == 0 && printed("Failed to copy note buffer"));
+    CHECK(gStatsAtRewriteClose == 2 && gStats == 2 && gRemoves == 1);
+    // Where the looks fail too, the .tmp stays as the close left it: the kept note as far as it
+    // was copied, and nothing of the newest notes behind such a part.
+    gLogReadsFailAfter = through;
+    gLookAfterReadFails = true;
+    gStatFailsTimes = -1;
+    gRemoves = 0;
+    prune();
+    CHECK(contents(LOG) == bigKept && gRemoves == 0 && gRenames == 0 &&
+          contents(TMP) == keptLine(100).substr(0, std::min(through - toTheSeek, 22)));
+    gLookAfterReadFails = false;
+    gStatFails.clear();
+    gStatFailsTimes = -1;
+    gLogReadsFailAfter = -1;
+  }
+  // The buffer ends there before its size, with no error: it stays as it is as well, and the
+  // newest notes are not copied behind what was read.
+  for (int through : {toTheSeek, toTheSeek + 10, toTheSeek + 22, toTheCopy - 1}) {
+    clean("11b a prune with a kept note: the buffer ends after the seek");
+    put(LOG, bigKept);
+    gLogEndsAfterReads = through;
+    prune();
+    CHECK(files(bigKept, NONE) && gRenames == 0 && gRemoves == 1 && printed("Failed to copy note buffer"));
+    gLogEndsAfterReads = -1;
+  }
+  // The copy of the newest notes behind the kept one: its first read fails, or a later one.
+  for (int through : {toTheCopy, toTheCopy + 10}) {
+    clean("11b a prune with a kept note: a read of the copy fails");
+    put(LOG, bigKept);
+    gLogReadsFailAfter = through;
+    gStats = 0;
+    prune();
+    CHECK(files(bigKept, NONE) && gRenames == 0 && printed("Failed to copy note buffer"));
+    CHECK(gStatsAtRewriteClose == 2 && gStats == 2 && gRemoves == 1);
+    gLogReadsFailAfter = -1;
+  }
+  // The buffer ends in that copy before the size that was told of it, with no error: at the
+  // copy's first read, when the rewrite has the kept note alone, or at a later one, down to its
+  // last. The rewrite would lack the buffer's end, which is the newest notes, and among them the
+  // one that was just called safe: it does not take the buffer's place. (Something was copied
+  // each time, so the folder is looked at before the rewrite's close, as after a read that
+  // failed.) Nothing is read after such an end.
+  const int copyReads = (int)((bigKept.size() - (3 * 1526 + 22) + 255) / 256);  // those that bring bytes
+  for (int through : {toTheCopy, toTheCopy + 1, toTheCopy + 10, toTheCopy + copyReads - 1}) {
+    clean("11b a prune with a kept note: the buffer ends in the copy");
+    put(LOG, bigKept);
+    gLogEndsAfterReads = through;
+    gStats = 0;
+    prune();
+    CHECK(files(bigKept, NONE) && gRenames == 0 && printed("Failed to copy note buffer"));
+    CHECK(gStatsAtRewriteClose == 2 && gStats == 2 && gRemoves == 1);
+    CHECK(gLogReadCalls == through + 1);
+    gLogEndsAfterReads = -1;
+  }
+  // ... and the read after all of them, which brings nothing, is the buffer's end as its size
+  // said: the prune is made.
+  clean("11b a prune with a kept note: the buffer ends where its size says");
+  put(LOG, bigKept);
+  gLogEndsAfterReads = toTheCopy + copyReads;
+  prune();
+  CHECK(files(bigLeft, NONE) && printed("Note buffer pruned"));
+  CHECK(gLogReadCalls == toTheCopy + copyReads + 1);
+  gLogEndsAfterReads = -1;
+  // Where all that the rewrite would lack is the buffer's last byte, the buffer stays too: with
+  // a note of 89 bytes more, the copy's last read is one of a single byte, and it is that read
+  // which brings nothing.
+  clean("11b a prune with a kept note: the buffer ends a byte early");
+  const std::string byteMore = bigKept + noteOfSize(77, 89);
+  CHECK((byteMore.size() - (3 * 1526 + 22)) % 256 == 1);
+  put(LOG, byteMore);
+  gLogEndsAfterReads = toTheCopy + copyReads;
+  prune();
+  CHECK(files(byteMore, NONE) && gRenames == 0 && printed("Failed to copy note buffer"));
+  gLogEndsAfterReads = -1;
+  prune();
+  CHECK(files(keptLine(100) + byteMore.substr(3 * 1526 + 22), NONE));
+  // The same by the place where the buffer ends, and not by the count of its reads: a read
+  // across that place brings the part before it, and the reads from there on bring nothing.
+  // Wherever the buffer ends short of its size, it stays as it is: before the first note that
+  // stays (the reads that look for it end there, and no rewrite is begun), or in the copy, at its
+  // start, in the middle of one of its reads or a byte before the end.
+  const long keepFromPlace = 3 * 1526 + 22;
+  std::vector<long> ends = {keepFromPlace - 1, keepFromPlace};
+  for (long end = 0; end < (long)bigKept.size(); end += 127) ends.push_back(end);
+  for (long lacks = 3; lacks >= 1; --lacks) ends.push_back((long)bigKept.size() - lacks);
+  for (long end : ends) {
+    clean("11b a prune with a kept note: the buffer ends at a place");
+    put(LOG, bigKept);
+    gLogEndsAt = end;
+    prune();
+    CHECK(files(bigKept, NONE) && gRenames == 0 && printed("Failed to copy note buffer"));
+    CHECK(gRewriteOpens == (end < keepFromPlace ? 0 : 1));
+    gLogEndsAt = -1;
+  }
+  // ... and at its size the prune is made.
+  clean("11b a prune with a kept note: the buffer ends at its size");
+  put(LOG, bigKept);
+  gLogEndsAt = (long)bigKept.size();
+  prune();
+  CHECK(files(bigLeft, NONE) && printed("Note buffer pruned"));
+  gLogEndsAt = -1;
+  // The read that would find the buffer's end fails, after all of the buffer was read and copied:
+  // a buffer whose read failed is not held to be whole, as before.
+  clean("11b a prune with a kept note: the read at the buffer's end fails");
+  put(LOG, bigKept);
+  gLogReadsFailAfter = toTheCopy + copyReads;
+  prune();
+  CHECK(files(bigKept, NONE) && gRenames == 0 && printed("Failed to copy note buffer"));
+  CHECK(gLogReadsFailAfter == 0 && gLogReadCalls == toTheCopy + copyReads + 1);  // it was that read
+  gLogReadsFailAfter = -1;
+  // A write of the kept note fails, the first or a later one, or a write of the copy behind it:
+  // the folder is looked at before the close, as after any write that failed, and the buffer stays.
+  for (int through : {0, 1, 10, 21, 22, 25}) {
+    clean("11b a prune with a kept note: a write fails");
+    put(LOG, bigKept);
+    gTmpWritesFail = true;
+    gTmpWriteErrno = EIO;
+    gTmpWritesGoThroughFirst = through;
+    gStats = 0;
+    prune();
+    CHECK(files(bigKept, NONE) && gRemoves == 1 && gRenames == 0 && printed("Failed to copy note buffer"));
+    CHECK(gStatsAtRewriteClose == 2 && gStats == 2);
+    // ... and nothing more is read of the buffer after it: a byte at a write for the kept note,
+    // and after its 22 the notes that go and a read of 256 at a write for the copy.
+    CHECK(gLogReadCalls == (through < 22 ? toTheSeek + through + 1 : toTheCopy + through - 22 + 1));
+    // Where every look fails as well, the .tmp stays as the close left it.
+    gTmpWritesGoThroughFirst = through;
+    gLookAfterWriteFails = true;
+    gStatFailsTimes = -1;
+    gRemoves = 0;
+    prune();
+    CHECK(files(bigKept, "") && gRemoves == 0 && gRenames == 0);
+    gStatFails.clear();
+  }
+  // The rewrite's close fails, or the rename: the buffer stays, with its kept note where it was.
+  clean("11b a prune with a kept note: the close of the rewrite fails");
+  put(LOG, bigKept);
+  gTmpCloseFails = true;
+  prune();
+  CHECK(files(bigKept, NONE) && gRenames == 0 && printed("Failed to copy note buffer"));
+  gTmpCloseFails = false;
+  gRenamesFail = true;
+  prune();
+  CHECK(contents(LOG) == bigKept && contents(TMP) == bigLeft && printed("note prune rename failed"));
+  gRenamesFail = false;
+  prune();
+  CHECK(files(bigLeft, NONE));
+
+  // Buffers of any kind, each held against what was worked out for it the other way: notes of
+  // which none, a few, many or all ask to be kept, short and long, lines that are no notes, and a
+  // last line without its end; from a little under the buffer's size to far over it.
+  clean("11b buffers of any kind");
+  static const uint32_t keptOf100[] = {0, 2, 10, 50, 100};
+  int pruned = 0, carried = 0, wentForRoom = 0;
+  for (int round = 0; round < 3000; ++round) {
+    const uint32_t share = keptOf100[dice(5)];
+    const bool large = dice(3) == 0;
+    const size_t size = NOTE_BUFFER_MAX_BYTES - 200 + dice(dice(4) == 0 ? 30000 : 3000);
+    std::string buffer;
+    for (int i = 0; buffer.size() < size; ++i) buffer += anyLine(i, share, large);
+    if (dice(8) == 0) buffer.erase(buffer.size() - 1 - dice(20));  // the last note's write was cut short
+    put(LOG, buffer);
+    Serial.printed.clear();
+    prune();
+    const std::string left = contents(LOG), want = prunedAsWorkedOut(buffer);
+    CHECK(left == want);
+    if (left != want) {
+      fprintf(stderr, "  round %d: a buffer of %zu bytes, %zu left, %zu worked out\n", round, buffer.size(),
+              left.size(), want.size());
+    }
+    CHECK(!exists(TMP));
+    if (buffer.size() <= NOTE_BUFFER_MAX_BYTES) {
+      CHECK(left == buffer && !printed("Note buffer pruned"));
+      continue;
+    }
+    ++pruned;
+    CHECK(left.size() <= ROOM && printed("Note buffer pruned"));
+    // What is left is lines of the buffer, in their order: kept notes first, and then the buffer's
+    // end from the start of a line on. The newest note that asked to be kept is among them, and no
+    // kept note went while a note that did not ask stayed before it.
+    const std::vector<std::string> was = linesOf(buffer), is = linesOf(left);
+    size_t tail = 0;  // lines at the end of both
+    while (tail < is.size() && tail < was.size() &&
+           is[is.size() - 1 - tail] == was[was.size() - 1 - tail]) {
+      ++tail;
+    }
+    // ... and the lines before those: each a kept one of the buffer, later there than the one before
+    size_t at = 0, head = 0;
+    for (; head < is.size() - tail; ++head) {
+      while (at < was.size() - tail && was[at] != is[head]) ++at;
+      if (at == was.size() - tail || !lineIsKept(is[head])) break;
+      ++at;
+    }
+    CHECK(head == is.size() - tail);
+    carried += head > 0;
+    int newest = -1;
+    for (size_t i = 0; i < was.size(); ++i) {
+      if (lineIsKept(was[i])) newest = (int)i;
+    }
+    if (newest >= 0) {
+      bool there = false;
+      for (const std::string &l : is) there = there || l == was[newest];
+      CHECK(there);
+    }
+    // (how often a kept note went because the room for them was full)
+    size_t keptWas = 0, keptIs = 0;
+    for (const std::string &l : was) keptWas += lineIsKept(l);
+    for (const std::string &l : is) keptIs += lineIsKept(l);
+    wentForRoom += keptIs < keptWas;
+  }
+  CHECK(pruned > 2500 && carried > 1000 && wentForRoom > 500 && pruned - carried > 500);
+
+  // ... and an outage that goes on: notes come one by one, a few of them ask to be kept, and each
+  // is buffered and pruned by the client's own calls. After each one the buffer is what was worked
+  // out for it.
+  clean("11b notes of any kind, one by one");
+  for (int i = 0, prunesNow = 0; i < 4000; ++i) {
+    const bool keep = dice(100) < (i < 2000 ? 3u : 30u);
+    const std::string body = "{\"n\":" + std::to_string(i) + ",\"p\":\"" +
+                             std::string(dice(dice(10) == 0 ? 1500 : 300), 'x') + "\"}";
+    const std::string before = exists(LOG) ? contents(LOG) : "";
+    const std::string added = std::string(gNoteBufferEndsWhole ? "" : "\n") +
+                              (keep ? "alarm.qo\t1k\t" : "telemetry.qo\t0\t") + body + "\n";
+    Serial.printed.clear();
+    CHECK(bufferNoteForRetry(keep ? "alarm.qo" : "telemetry.qo", body.c_str(), keep, keep));
+    noneOpen("a note");
+    prunesNow += printed("Note buffer pruned");
+    CHECK(contents(LOG) == prunedAsWorkedOut(before + added) && !exists(TMP));
+    if (i == 3999) CHECK(prunesNow > 150);
+  }
+}
+
 int main(int argc, char **argv) {
   if (argc != 2) {
     fprintf(stderr, "usage: note_buffer_test <folder>\n");
@@ -938,6 +1794,8 @@ int main(int argc, char **argv) {
   CHECK(gNoteFlushHoldMs == 0);
   CHECK(gNoteFlushRetryMs == NOTE_FLUSH_RETRY_START_MS && gNoteFlushRetryFromMillis == 0);
   CHECK(gNoteFlushRetrySoonPaused && !gNoteFlushRetryMovedByNote);
+  // ... and the first note begins on a new line, as a start does not read how the buffer ends.
+  CHECK(!gNoteBufferEndsWhole);
 
   // 1. Notes go into the buffer, and a flush sends them and leaves no file.
   clean("1 notes buffered and sent");
@@ -956,12 +1814,51 @@ int main(int argc, char **argv) {
   CHECK(gStats == 2);
   // ... a note goes out to the file it was for, and with "sync" only when it was queued so.
   clean("1 a note's file and sync");
-  bufferNoteForRetry("daily.qo", "{\"d\":1}", false);
-  bufferNoteForRetry("alarm.qo", "{\"a\":2}", true);
+  CHECK(bufferNoteForRetry("daily.qo", "{\"d\":1}", false, false));
+  CHECK(bufferNoteForRetry("alarm.qo", "{\"a\":2}", true, false));
   CHECK(files("daily.qo\t0\t{\"d\":1}\nalarm.qo\t1\t{\"a\":2}\n", NONE));
   flush();
   CHECK(notecard.sent.size() == 2 && notecard.sent[0] == "daily.qo {\"d\":1}" &&
         notecard.sent[1] == "alarm.qo {\"a\":2} sync");
+
+  // ... and who buffers a note is told whether it is there, as an alarm that is told once goes by
+  // it (publishNote()): a long note is, by the size of the C library's own buffer and beyond it,
+  clean("1 a note is in the buffer");
+  CHECK(note(1));
+  for (size_t size : {1000u, 1024u, 1025u, 2100u}) {
+    const std::string body = "{\"p\":\"" + std::string(size, 'x') + "\"}";
+    CHECK(bufferNoteForRetry("daily.qo", body.c_str(), true, false));
+    CHECK(endsWith(contents(LOG), "daily.qo\t1\t" + body + "\n"));
+  }
+  // ... one whose write fails is not, nor does it hide the notes before it,
+  clean("1 a note's write fails");
+  CHECK(note(1));
+  Serial.printed.clear();
+  gAppendWritesFail = true;
+  CHECK(!note(2) && files(line(1), NONE));
+  CHECK(printed("Note buffer failed to take the payload") && !printed("Note buffered for retry"));
+  gAppendWritesFail = false;
+  CHECK(note(3) && files(line(1) + "\n" + line(3), NONE));
+  // ... nor the notes after it, where the write left the first part of its line in the buffer,
+  notesAfterAPartOfALine();
+  // ... one whose close fails counts as lost, though it can be there: its caller then sends it
+  // twice, and not never; and the next note begins on a line of its own,
+  clean("1 a note's close fails");
+  gAppendCloseFails = true;
+  CHECK(!note(1) && files(line(1), NONE));
+  CHECK(printed("Note buffer failed to take the payload") && !printed("Note buffered for retry"));
+  gAppendCloseFails = false;
+  CHECK(note(2) && files(line(1) + "\n" + line(2), NONE));
+  flush();
+  CHECK(order() == "1 2" && files(NONE, NONE));
+  // ... and so does one for which the buffer does not open, or is not to be written now.
+  clean("1 a note's buffer does not open");
+  gAppendsFail = true;
+  CHECK(!note(1) && files(NONE, NONE) && printed("Failed to open note buffer; dropping payload"));
+  clean("1 a note's buffer cannot be written now");
+  put(TMP, line(1));
+  gRenamesFail = true;
+  CHECK(!note(2) && files(NONE, line(1)));
 
   // 2. A flush that sends some keeps the rest. Its rewrite goes through pending_notes.tmp, which
   //    takes the buffer's place in one rename.
@@ -980,13 +1877,8 @@ int main(int argc, char **argv) {
   notecard.refusal = FakeNotecard::ERROR_ANSWER;
   flush();
   CHECK(order() == "1" && files(line(2) + line(3), NONE));
-  // ... or when no request can be made for it.
-  clean("2 a note for which no request can be made");
-  for (int i = 1; i <= 3; ++i) note(i);
-  notecard.accept = 1;
-  notecard.refusal = FakeNotecard::NO_REQUEST;
-  flush();
-  CHECK(order() == "1" && files(line(2) + line(3), NONE));
+  // ... or when there is not the memory for its request, or for a part of it.
+  notesWithoutMemoryForTheirRequest();
   // ... a flush with no buffer does nothing, and writes nothing.
   clean("2 flush with no buffer");
   flush();
@@ -1006,6 +1898,9 @@ int main(int argc, char **argv) {
   put(LOG, line(1) + "no tabs here\n" + "alarm.qo\t1\tnot json\n" + "\n" + line(2));
   flush();
   CHECK(order() == "1 2" && files(NONE, NONE));
+  // ... also while no note can go out, so that it does not wait for ever.
+  whichTextsAreBroken();
+  linesThatAreNoNotesWhileNoneGoesOut();
 
   // ... a line too long to be a note is passed over to its end, and the notes after it are sent.
   clean("2 a line too long to be a note");
@@ -1421,8 +2316,8 @@ int main(int argc, char **argv) {
   CHECK(order() == "1 2 1" && gRewriteOpens == 2);
   CHECK(files(line(1) + line(2) + line(3) + line(4), line(2) + line(3) + line(4)));
   gRenamesFail = false;
-  note(5);  // joins the buffer; the .tmp beside it is no part of this
-  CHECK(files(line(1) + line(2) + line(3) + line(4) + line(5), line(2) + line(3) + line(4)));
+  note(5);  // joins the buffer, on a new line after a flush; the .tmp beside it is no part of this
+  CHECK(files(line(1) + line(2) + line(3) + line(4) + "\n" + line(5), line(2) + line(3) + line(4)));
   notecard.accept = 100;
   later(2 * NOTE_FLUSH_RETRY_MS);
   flush();
@@ -1486,7 +2381,7 @@ int main(int argc, char **argv) {
   }
   // ... a note is buffered meanwhile as ever,
   note(4);
-  CHECK(files(line(1) + line(2) + line(3) + line(4), NONE));
+  CHECK(files(line(1) + line(2) + line(3) + "\n" + line(4), NONE));
   // ... and when it is over the notes go out, the one that went before a second time.
   later(1);
   flush();
@@ -2570,6 +3465,11 @@ int main(int argc, char **argv) {
     big += "alarm.qo\t1\t{\"n\":" + std::to_string(i) + ",\"p\":\"" + std::string(1500, 'x') + "\"}\n";
   }
   put(LOG, big);  // more than the buffer may hold
+  // A prune reads the buffer from its start, a byte at a time, as far as the first note that stays
+  // (on its way it finds the notes that are kept before others: see 11b), and copies the rest in
+  // larger reads. The cut falls into the third of these twelve notes of 1526 and 1527 bytes, so
+  // the copy's first read is the one after 3 * 1526 of them.
+  const int toTheCopy = 3 * 1526;
   gTmpCloseFails = true;
   prune();
   CHECK(files(big, NONE) && gRenames == 0 && printed("Failed to copy note buffer"));
@@ -2592,9 +3492,8 @@ int main(int argc, char **argv) {
   // close that went through.
   CHECK(gStats == 2 && gStatsAtRewriteClose == 2);
   gTmpWritesFail = false;
-  // Past the 601 reads that find the start of a whole note (from the byte before the cut through
-  // the end of the note that holds it), into the copy.
-  gLogReadsFailAfter = 611;
+  // Past the reads that find the first note that stays, into the copy.
+  gLogReadsFailAfter = toTheCopy + 10;
   gStats = 0;
   gRemoves = 0;
   Serial.printed.clear();
@@ -2606,7 +3505,7 @@ int main(int argc, char **argv) {
   CHECK(gStatsAtRewriteClose == 2 && gStats == 2 && gRemoves == 1);
   // A rewrite that nothing was copied to (the copy's first read fails) is closed at once, and the
   // folder is looked at after the close, before the .tmp is removed.
-  gLogReadsFailAfter = 601;
+  gLogReadsFailAfter = toTheCopy;
   gStats = 0;
   gRemoves = 0;
   Serial.printed.clear();
@@ -2615,13 +3514,43 @@ int main(int argc, char **argv) {
   CHECK(gStatsAtRewriteClose == 1 && gStats == 2 && gRemoves == 1);
   gLogReadsFailAfter = -1;
   // ... also when that read hands on a part of what was asked: the part is the last that is read.
-  gLogReadsFailAfter = 611;
+  gLogReadsFailAfter = toTheCopy + 10;
   gLogFailedReadGivesAPart = true;
   Serial.printed.clear();
   prune();
   CHECK(files(big, NONE) && gRenames == 0 && printed("Failed to copy note buffer"));
   gLogReadsFailAfter = -1;
   gLogFailedReadGivesAPart = false;
+  // The buffer ends in the copy before the size that was told of it, with no error (11b has the
+  // same with a kept note): the rewrite would lack the buffer's end, the newest notes, and does
+  // not take the buffer's place. After a part was copied the folder is looked at before the
+  // rewrite's close, and where nothing was, the rewrite is closed at once and the folder is
+  // looked at after it: as after a read that failed.
+  gLogEndsAfterReads = toTheCopy + 10;
+  gStats = 0;
+  gRemoves = 0;
+  Serial.printed.clear();
+  prune();
+  CHECK(files(big, NONE) && gRenames == 0 && printed("Failed to copy note buffer"));
+  CHECK(gStatsAtRewriteClose == 2 && gStats == 2 && gRemoves == 1);
+  gLogEndsAfterReads = toTheCopy;
+  gStats = 0;
+  gRemoves = 0;
+  Serial.printed.clear();
+  prune();
+  CHECK(files(big, NONE) && gRenames == 0 && printed("Failed to copy note buffer"));
+  CHECK(gStatsAtRewriteClose == 1 && gStats == 2 && gRemoves == 1);
+  gLogEndsAfterReads = -1;
+  // ... or by the place where the buffer ends: in the copy's first read, in a later one, or a byte
+  // before the size.
+  for (long end : {3 * 1526L + 1, 3 * 1526L + 300, (long)big.size() - 1}) {
+    gLogEndsAt = end;
+    gRemoves = 0;
+    Serial.printed.clear();
+    prune();
+    CHECK(files(big, NONE) && gRenames == 0 && gRemoves == 1 && printed("Failed to copy note buffer"));
+    gLogEndsAt = -1;
+  }
   // As in a flush (10), the folder is looked at before the rewrite's close after a write that
   // failed (the watch on the file calls holds the cases above to it). Where that look fails and
   // the one after the close goes through, the .tmp is removed,
@@ -2645,7 +3574,7 @@ int main(int argc, char **argv) {
   gStatFails.clear();
   // ... after a read that failed in the copy, with a part copied: where the look before the close
   // fails, the rewrite is closed all the same, and the .tmp is removed after a second look,
-  gLogReadsFailAfter = 611;
+  gLogReadsFailAfter = toTheCopy + 10;
   gLookAfterReadFails = true;
   gStatFailsTimes = 1;
   gRemoves = 0;
@@ -2656,7 +3585,7 @@ int main(int argc, char **argv) {
   CHECK(gStatsAtRewriteClose == 2 && gStats == 3 && gStatFails.empty());
   // ... and stays where that one fails too: the close went through, and the .tmp holds the part
   // that was copied.
-  gLogReadsFailAfter = 611;
+  gLogReadsFailAfter = toTheCopy + 10;
   gStatFailsTimes = -1;
   gRemoves = 0;
   gStats = 0;
@@ -2668,7 +3597,7 @@ int main(int argc, char **argv) {
   gStatFails.clear();
   // With nothing copied, the .tmp stays where the look after the close fails. One look that fails
   // is enough for that,
-  gLogReadsFailAfter = 601;
+  gLogReadsFailAfter = toTheCopy;
   gStatFailsTimes = 1;
   gRemoves = 0;
   gStats = 0;
@@ -2679,7 +3608,7 @@ int main(int argc, char **argv) {
   CHECK(gStatsAtRewriteClose == 1 && gStats == 2 && gStatFails.empty());
   // ... and the next prune writes over it, and removes it once its own look goes through.
   gLookAfterReadFails = false;
-  gLogReadsFailAfter = 611;
+  gLogReadsFailAfter = toTheCopy + 10;
   Serial.printed.clear();
   prune();
   CHECK(files(big, NONE) && gRemoves == 1 && gRenames == 0 && printed("Failed to copy note buffer"));
@@ -2695,20 +3624,17 @@ int main(int argc, char **argv) {
   prune();
   CHECK(files(big, NONE) && gRewriteOpens == 0 && gRemoves == 0 && gRenames == 0);
   gLogSeekToEndLeavesError = false;
-  // ... in the seek to where the notes that stay begin,
-  gLogSeekToPlaceLeavesError = true;
-  Serial.printed.clear();
-  prune();
-  CHECK(files(big, NONE) && gRewriteOpens == 0 && gRemoves == 0 &&
-        printed("Failed to copy note buffer"));
-  gLogSeekToPlaceLeavesError = false;
-  // ... or while the start of a whole note is looked for.
-  gLogReadsFailAfter = 5;
-  Serial.printed.clear();
-  prune();
-  CHECK(files(big, NONE) && gRewriteOpens == 0 && gRemoves == 0 &&
-        printed("Failed to copy note buffer"));
+  // ... or while the first note that stays is looked for: in the first of those reads, a later
+  // one, or the last. (The buffer was removed there, with every note in it.)
+  for (int through : {0, 5, toTheCopy - 1}) {
+    gLogReadsFailAfter = through;
+    Serial.printed.clear();
+    prune();
+    CHECK(files(big, NONE) && gRewriteOpens == 0 && gRemoves == 0 && gRenames == 0 &&
+          printed("Failed to copy note buffer"));
+  }
   gLogReadsFailAfter = -1;
+  // (A prune seeks only where it carries a kept note forward: 11b has that seek, and how it fails.)
   gFopenFails = P_TMP;  // the rewrite cannot be made
   prune();
   CHECK(files(big, NONE) && gRenames == 0);
@@ -2732,6 +3658,35 @@ int main(int argc, char **argv) {
   // cases take it). With 17 notes of 1024 bytes it falls on the first byte of the fourth note,
   // which stays,
   CHECK(NOTE_BUFFER_MAX_BYTES - NOTE_BUFFER_MIN_HEADROOM == 14 * 1024);
+  // A note that is added to a buffer over its size, where the prune that follows cannot find the
+  // notes that stay: the note is in the buffer, its sender is told so, and the buffer is whole.
+  // (The buffer was removed there, with the note whose sender had just been told that it is safe:
+  // an alarm of the solar charger is not tried again after that.) After a read that failed,
+  clean("11 a note whose prune cannot read");
+  put(LOG, big);
+  gLogReadsFailAfter = 5;
+  CHECK(note(1));
+  CHECK(files(big + line(1), NONE) && gRemoves == 0 && gRenames == 0 && gRewriteOpens == 0 &&
+        printed("Failed to copy note buffer"));
+  gLogReadsFailAfter = -1;
+  // The next note's prune can: it trims the buffer, and both notes are among those that stay (the
+  // cut falls into the third of the buffer's twelve notes of 1526 and 1527 bytes).
+  CHECK(note(2));
+  CHECK(files(big.substr(3 * 1526) + line(1) + line(2), NONE) && gRemoves == 0 && gRenames == 1 &&
+        printed("Note buffer pruned"));
+  // ... and after a seek that says no. A prune seeks where it carries a kept note forward (11b):
+  // back to that note, here the buffer's second, once it has found the first of the others that
+  // stays.
+  clean("11 a note whose prune cannot seek");
+  put(LOG, big.substr(0, 1526) + keptLine(100) + big.substr(1526));
+  gLogSeekToPlaceFails = true;
+  CHECK(note(1));
+  CHECK(files(big.substr(0, 1526) + keptLine(100) + big.substr(1526) + line(1), NONE) && gRemoves == 0 &&
+        gRenames == 0 && gRewriteOpens == 0 && printed("Failed to copy note buffer"));
+  gLogSeekToPlaceFails = false;
+  CHECK(note(2));
+  CHECK(files(keptLine(100) + big.substr(3 * 1526) + line(1) + line(2), NONE) && gRemoves == 0 &&
+        gRenames == 1 && printed("Note buffer pruned"));
   std::string notes;
   for (int i = 0; i < 16; ++i) notes += noteOfSize(i, 1024);
   clean("11 a prune: the cut on a note's first byte");
@@ -2753,14 +3708,14 @@ int main(int argc, char **argv) {
   // as well: the look comes after the close, and the .tmp is removed once it went through,
   clean("11 a prune's rewrite: nothing copied, and its close fails");
   put(LOG, big);
-  gLogReadsFailAfter = 601;
+  gLogReadsFailAfter = toTheCopy;
   gTmpCloseFails = true;
   gStats = 0;
   prune();
   CHECK(files(big, NONE) && gRemoves == 1 && gRenames == 0 && printed("Failed to copy note buffer"));
   CHECK(gStatsAtRewriteClose == 1 && gStats == 2);
   // ... and stays where that look fails.
-  gLogReadsFailAfter = 601;
+  gLogReadsFailAfter = toTheCopy;
   gLookAfterCloseFails = true;
   gRemoves = 0;
   gStats = 0;
@@ -2793,7 +3748,7 @@ int main(int argc, char **argv) {
   // folder is looked at before the close, as after any write that failed.
   clean("11 a prune's rewrite: a read hands on a part, and its write fails");
   put(LOG, big);
-  gLogReadsFailAfter = 601;
+  gLogReadsFailAfter = toTheCopy;
   gLogFailedReadGivesAPart = true;
   gTmpWritesFail = true;
   gTmpWriteErrno = EIO;
@@ -2815,7 +3770,7 @@ int main(int argc, char **argv) {
   // ... and with a read that fails and hands on a part, whose write is the one that fails.
   clean("11 a prune's rewrite: after a part was copied a read hands on a part, and its write fails");
   put(LOG, big);
-  gLogReadsFailAfter = 611;
+  gLogReadsFailAfter = toTheCopy + 10;
   gLogFailedReadGivesAPart = true;
   gTmpWritesFail = true;
   gTmpWriteErrno = EIO;
@@ -2832,6 +3787,8 @@ int main(int argc, char **argv) {
   CHECK(after.size() <= NOTE_BUFFER_MAX_BYTES && after.size() > 8000 && !exists(TMP));
   CHECK(after.size() >= line(777).size() &&
         after.compare(after.size() - line(777).size(), std::string::npos, line(777)) == 0);
+  // ... and the note after a prune begins on a new line.
+  CHECK(note(778) && files(after + "\n" + line(778), NONE));
   // The close of a note's append can fail after the note reached the flash (see
   // gAppendCloseFails). On LittleFS the file call right after it is then shown the folder as it
   // was one change earlier: an open of the buffer would read it without that note, with no error,
@@ -2965,7 +3922,7 @@ int main(int argc, char **argv) {
   mbedFS = nullptr;
   {
     const int callsBefore = gFileCalls;
-    note(2);
+    CHECK(!note(2));
     flush();
     prune();
     CHECK(gFileCalls == callsBefore && files(line(1), NONE) && notecard.sent.empty());
@@ -2974,6 +3931,9 @@ int main(int argc, char **argv) {
   mbedFS = &gFsToken;
   flush();
   CHECK(order() == "1" && files(NONE, NONE));
+
+  // 11b. Notes that the buffer is asked to keep before others.
+  testKeptNotes();
 
   // 12. The retry. Notes also wait where no pass failed: a note was buffered, a pass left some (more
   //     than one pass sends, or the Notecard refused them), a flush could not make its pass, or
@@ -3262,20 +4222,18 @@ int main(int argc, char **argv) {
   }
   // ... but where the Notecard took none of them, whichever way it refused them, the pass sent none:
   // the next is due twice as long after (the notes it did not get to are no note that went),
-  for (int how = 0; how < 3; ++how) {
-    clean(how == 0 ? "12 more notes than one pass sends, none taken"
-                   : how == 1 ? "12 more notes than one pass sends, each answered with an error"
-                              : "12 more notes than one pass sends, no request made for any");
+  for (FakeNotecard::Refusal refusal : REFUSALS) {
+    clean("12 more notes than one pass sends, none taken");
     for (int i = 1; i <= 25; ++i) note(i);
     notecard.accept = 0;
-    notecard.refusal = how == 0 ? FakeNotecard::NO_ANSWER
-                                : how == 1 ? FakeNotecard::ERROR_ANSWER : FakeNotecard::NO_REQUEST;
+    notecard.refusal = refusal;
     later(NOTE_FLUSH_RETRY_MS);
     loopPass();
     CHECK(gRenames == 1 && notecard.sent.empty() && gNoteFlushRetryMs == 2 * NOTE_FLUSH_RETRY_MS);
   }
   // ... and where it took some, the next is due NOTE_FLUSH_RETRY_MS after, and the time it doubles
-  // from stays as it is (here a note it refuses is the first, and the retry has grown).
+  // from stays as it is (here a note it refuses is the first, and the retry has grown; the empty
+  // line that the first note after a pass begins with is one of the 20 lines that a pass takes).
   clean("12 a pass that sends notes and stops at its limit");
   refusedNote(1);
   later(NOTE_FLUSH_RETRY_MS);
@@ -3288,7 +4246,7 @@ int main(int argc, char **argv) {
   loopPass();
   {
     std::string first;
-    for (int i = 2; i <= 20; ++i) first += (i > 2 ? " " : "") + std::to_string(i);
+    for (int i = 2; i <= 19; ++i) first += (i > 2 ? " " : "") + std::to_string(i);
     CHECK(order() == first && gRenames == 3 && gNoteFlushRetryMs == 4 * NOTE_FLUSH_RETRY_MS &&
           millis() - gNoteFlushRetryFromMillis == 3 * NOTE_FLUSH_RETRY_MS);
   }
@@ -3363,14 +4321,13 @@ int main(int argc, char **argv) {
   later(1);
   loopPass();
   CHECK(order() == "1 2" && files(NONE, NONE) && gNoteFlushRetryMs == 0);
-  // The Notecard refuses a note in its other ways as well (an answer that names an error, or no
-  // request for it): the next pass is due twice as long after, as for a note with no answer.
-  for (int how = 0; how < 2; ++how) {
-    clean(how == 0 ? "12 a note answered with an error, again and again"
-                   : "12 a note for which no request can be made, again and again");
+  // A note is refused in its other ways as well (an answer that names an error, or no memory for its
+  // request): the next pass is due twice as long after, as for a note with no answer.
+  for (FakeNotecard::Refusal refusal : REFUSALS) {
+    clean("12 a note refused again and again");
     note(1);
     notecard.accept = 0;
-    notecard.refusal = how == 0 ? FakeNotecard::ERROR_ANSWER : FakeNotecard::NO_REQUEST;
+    notecard.refusal = refusal;
     later(NOTE_FLUSH_RETRY_MS);
     loopPass();
     CHECK(gRenames == 1 && notecard.sent.empty() && gNoteFlushRetryMs == 2 * NOTE_FLUSH_RETRY_MS);
@@ -3802,18 +4759,19 @@ int main(int argc, char **argv) {
     loopPass();
     CHECK(order() == "2" && gRenames == 3 && files(refusedLine(1), NONE));
   }
-  // So they do after a pass that sends notes: here one that stops at its limit, also where the
-  // pass after it sends none.
+  // So they do after a pass that sends notes: here one that stops at its limit (of 20 lines, the
+  // first of them the empty one that a note begins with after a start), also where the pass after
+  // it sends none.
   clean("12 a start whose pass stops at its limit: notes bring passes forward again");
   start();
   for (int i = 1; i <= 25; ++i) note(i);
   later(NOTE_FLUSH_RETRY_START_MS);
   loopPass();
-  CHECK(notecard.sent.size() == 20 && gNoteFlushRetryMs == NOTE_FLUSH_RETRY_START_MS);
+  CHECK(notecard.sent.size() == 19 && gNoteFlushRetryMs == NOTE_FLUSH_RETRY_START_MS);
   notecard.accept = 0;
   later(NOTE_FLUSH_RETRY_MS);
   loopPass();
-  CHECK(notecard.sent.size() == 20 && gNoteFlushRetryMs == 2 * NOTE_FLUSH_RETRY_START_MS);
+  CHECK(notecard.sent.size() == 19 && gNoteFlushRetryMs == 2 * NOTE_FLUSH_RETRY_START_MS);
   notecard.accept = 1000000;
   later(NOTE_FLUSH_RETRY_MS);
   note(26);

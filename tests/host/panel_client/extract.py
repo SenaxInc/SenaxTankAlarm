@@ -240,7 +240,7 @@ once(loop_code, 'sampleMonitors();', 'loop()')
 assert loop_code.index('unsigned long now = millis();') < loop_code.index('sampleMonitors();') < loop_code.index(solar_head.split('\n')[0]), 'loop() samples the sensors after the solar block'
 assert code.count('gSolarManager.poll(') == 1, code.count('gSolarManager.poll(')
 # The block is lifted as loop() has it, with what it does for the charger's other alarms left
-# out (the chemistry check, checkAlerts() and sendSolarAlarm(), the serial snapshot): the poll,
+# out (noteChargerPoll(), checkAlerts() and sendSolarAlarm(), the serial snapshot): the poll,
 # the call for the panel's watch, their order and their conditions are the sketch's. What is left
 # out may not leave the block, nor touch anything of the panel's. (The pieces are looked for in
 # loop()'s code without its comments, code_of(), so that those can be worded anew.)
@@ -251,9 +251,7 @@ head_at = loop.index(solar_head)
 note_at2 = loop.index(solar_note, head_at)
 # (Read as code, as_code(): a word or a brace in a comment or a literal counts for nothing.)
 left_code = as_code(loop)[head_at + len(solar_head):note_at2]
-# (The chemistry check's switch has a break for each of its four cases, and no other is there.)
-assert left_code.count('break;') == left_code.count('case SolarManager::CHEMISTRY_CHECK_') == 4, left_code.count('break;')
-for word in ['return', 'continue', 'goto', 'gPanel', 'gSolarTry', 'notePanel', 'timeSolarPoll', 'panelPollSpacing',
+for word in ['return', 'continue', 'break', 'goto', 'gPanel', 'gSolarTry', 'notePanel', 'timeSolarPoll', 'panelPollSpacing',
              'gSolarManager.poll', 'gSolarManager.begin', 'gSolarManager.end', 'millis()']:
     assert word not in left_code, (word, 'in what the block does between the two calls')
 assert left_code.count('{') == left_code.count('}'), 'what the block does between the two calls is not whole'
@@ -272,10 +270,11 @@ once(report, '  const uint32_t reportEpoch = noteEpochMinute(currentEpoch());\n'
 once(report, '    doc["t"] = reportEpoch;\n', 'sendDailyReport()')
 assert as_code(report).count('reportEpoch') == 3, as_code(report).count('reportEpoch')  # taken, "t", the call
 assert report.index('  const uint32_t reportEpoch = ') < report.index('  while (monitorCursor < eligibleCount || part == 0) {\n')
-solar_at = report.index('      appendSolarDataToDaily(doc')
+solar_at = report.index('appendSolarDataToDaily(doc)')
 # In the first part: all that master builds, the list of latched alarms last; then the document
 # is asked whether it ran out of memory, and a report that did is given up before anything is
-# published; then the panel's day; then the sensors.
+# published; then the panel's day, and the charger's, neither of which the report waits for; then
+# the sensors.
 once(report, '        JsonArray alarmsArr = doc["alarms"].to<JsonArray>();\n', 'sendDailyReport()')
 give_up = ('      if (doc.overflowed()) {\n'
            '        Serial.println(F("Daily report not sent: out of memory for its first part"));\n'
@@ -293,8 +292,41 @@ assert report.count('doc.overflowed()') == 2, report.count('doc.overflowed()')
 alarms_at = report.index('        JsonArray alarmsArr = doc["alarms"].to<JsonArray>();\n')
 check_at = report.index(give_up)
 panel_at = report.index('      appendPanelDayToDaily(doc, reportEpoch);\n')
+once(report, '      chargerDayHeldOver = !appendChargerDayToDaily(doc, second, up);\n', 'sendDailyReport()')
+charger_at = report.index('      chargerDayHeldOver = !appendChargerDayToDaily(doc, second, up);\n')
 sensors_at = report.index('    JsonArray sensors = doc["sensors"].to<JsonArray>();\n')
-assert solar_at < alarms_at < check_at < panel_at < sensors_at, 'the order of the first part'
+assert solar_at < alarms_at < check_at < panel_at < charger_at < sensors_at, 'the order of the first part'
+# The charger's day ("chg", with its time "at", and with the run's "up", "run" and "rn") is written in
+# that one place and nowhere before the check: the solar block's own function has none of it, and the
+# day of a report with a solar block ends only where it was carried. The time and the run's time are of
+# one moment, taken together before the block is made.
+assert code.count('appendChargerDayToDaily(') == 2, code.count('appendChargerDayToDaily(')  # the definition and the call
+assert code.count('gChargerWatch.writeDay(') == 1 and 'gChargerWatch.writeDay(' in function('appendChargerDayToDaily')
+assert code.count('["at"]') == 1 and code.count('solar["up"]') == 1 and code.count('    noteChargerRun(solar);\n') == 1
+# The run's mark and, where the run has one, its number: written in one place, for the report and for
+# the charger's alarms, and taken out of a report that had no memory for all of its charger's part.
+assert code.count('noteChargerRun(') == 3, code.count('noteChargerRun(')  # the definition, the report, the alarms
+assert code.count('["run"]') == 1 and code.count('["rn"]') == 1
+once(function('noteChargerRun'), '  out["run"] = chargerRun();\n  if (gChargerRunNumber != 0) {\n    out["rn"] = gChargerRunNumber;\n  }\n',
+     'noteChargerRun()')
+once(function('appendChargerDayToDaily'), '    solar.remove("rn");\n    solar.remove("run");\n    solar.remove("up");\n    solar.remove("at");\n'
+                                          '    solar.remove("chg");\n', 'appendChargerDayToDaily()')
+once(code_of(report), '      const uint32_t second = panelEpochAgo(0);\n      const uint32_t up = (uint32_t)(runMillis() / 1000ULL);\n'
+                      '      appendSolarDataToDaily(doc);\n', 'sendDailyReport()')
+assert code.count('gChargerWatch.finishDay()') == 2, code.count('gChargerWatch.finishDay()')  # and of a report with nothing in it
+# What a report said of LOAD counts only where the report carried it: the day is held over where the
+# first part had no memory for it, whether it was written and taken out again or not tried, and where
+# that part is lost or went out under the label (daily_harness.cpp runs all of them).
+assert code.count('gChargerWatch.holdDayOver()') == 2, code.count('gChargerWatch.holdDayOver()')
+once(function('appendChargerDayToDaily'),
+     '    solar.remove("at");\n    solar.remove("chg");\n  }\n  gChargerWatch.holdDayOver();\n', 'appendChargerDayToDaily()')
+# The day ends where the first part carried it under the UID, and where the report has no solar block
+# that could carry it; "link" goes by the first of the two alone.
+ending = ('  const bool taken = firstPartSafe && haveDeviceUid();\n  if (taken) {\n    gNotecardLink.gapTold();\n  }\n'
+          '  if (!solarBlockInDailyReport() || (taken && !chargerDayHeldOver)) {\n    gChargerWatch.finishDay();\n'
+          '  } else if (!taken) {\n    gChargerWatch.holdDayOver();\n  }\n}')
+once(code_of(report), ending, 'sendDailyReport()')
+assert code_of(report).rstrip().endswith(ending), 'the end of sendDailyReport()'
 for earlier in ['      appendBatteryDataToDaily(doc);\n', '        JsonObject powerObj = doc["power"].to<JsonObject>();\n',
                 '        JsonObject sigObj = doc["sig"].to<JsonObject>();\n',
                 '        JsonObject linkObj = doc["link"].to<JsonObject>();\n', '    doc["p"] = part;',
@@ -305,14 +337,17 @@ for earlier in ['      appendBatteryDataToDaily(doc);\n', '        JsonObject po
 # that place as the part goes out (daily_harness.cpp runs it with memory that fails).
 assert report.index('    doc["p"] = part;') < report.index('    doc["m"] = false;\n') < solar_at
 assert report.count('doc["m"] = ') == 2, report.count('doc["m"] = ')
-# Between the check and the panel's day there is nothing but comment, and the day is the last
-# of the block: the block ends right after it, and the sensors follow.
+# Between the check and the panel's day there is nothing but comment, and the two days are the last
+# of the block, the charger's after the panel's: the block ends right after them, and the sensors
+# follow.
 between_them = report[check_at + len(give_up):panel_at]
 assert all(line.lstrip().startswith('//') for line in between_them.split('\n') if line.strip()), between_them
-once(report, '      appendPanelDayToDaily(doc, reportEpoch);\n    }\n\n    JsonArray sensors = doc["sensors"].to<JsonArray>();\n',
+once(report, '      appendPanelDayToDaily(doc, reportEpoch);\n      chargerDayHeldOver = !appendChargerDayToDaily(doc, second, up);\n'
+             '    }\n\n    JsonArray sensors = doc["sensors"].to<JsonArray>();\n',
      'sendDailyReport()')
 # Nothing is published, counted or started over before the check.
-for later in ['    publishNote(DAILY_FILE, doc, syncNow);\n', '  gCurrentLoopI2cErrors = 0;\n', '  gSolarManager.resetModbusErrorStats();\n',
+for later in ['    const bool safe = publishNote(DAILY_FILE, doc, syncNow, &sent);\n', '  gCurrentLoopI2cErrors = 0;\n',
+              '  gSolarManager.resetModbusErrorStats();\n',
               '    publishNote(ALARM_FILE, doc, true);\n']:
     once(report, later, 'sendDailyReport()')
     assert report.index(later) > check_at, later
@@ -359,9 +394,11 @@ assert sorted(writes) == sorted(['0.0f'] * 3 + ['readVinDividerVoltage()'] * 3 +
 _cfg = function('applyConfigUpdate')
 _vin = _cfg[_cfg.index('  if (!doc["vinMonitor"].isNull()) {\n'):]
 assert _vin[:_vin.index('\n  }\n')].count('gVinVoltage = 0.0f;') == 2, 'the config update\'s divider block'
-# A report without a monitor in it is given up only when it has no solar block either, and its
-# first part is always made (daily_harness.cpp runs the function whole).
-once(report, '  if (eligibleCount == 0 && !solarBlockInDailyReport()) {\n    return;\n  }\n', 'sendDailyReport()')
+# A report without a monitor in it is given up only when it has no solar block either, which ends
+# the day of the charger's own watch all the same, and its first part is always made
+# (daily_harness.cpp runs the function whole).
+once(code_of(report), '  if (eligibleCount == 0 && !solarBlockInDailyReport()) {\n    gChargerWatch.finishDay();\n'
+                      '    return;\n  }\n', 'sendDailyReport()')
 once(report, '  while (monitorCursor < eligibleCount || part == 0) {\n', 'sendDailyReport()')
 assert report.count('return;') == 2, report.count('return;')  # that, and a report given up for lack of memory
 # A report that is given up says so (gDailyReportGivenUp), and every other call takes that back:
@@ -417,11 +454,17 @@ assert code.count('sendDailyReport();') == 2, code.count('sendDailyReport();')  
 assert code.count('scheduleNextDailyReport();') == 5, code.count('scheduleNextDailyReport();')
 assert loop.count('saveSolarStateToFlash();') == loop_code.count('saveSolarStateToFlash();')
 # The block's function asks the same question first of all (its comment lines aside), and the
-# question is asked nowhere else: the prototype, the definition and these two calls.
+# question is asked nowhere else but in sendDailyReport(), three times: for a report with nothing in
+# it, before the Notecard is asked for its UID (which a report without the block does not ask for),
+# and where the charger's day ends. So the prototype, the definition and these four calls.
 append_code = '\n'.join(line for line in function('appendSolarDataToDaily').split('\n') if not line.lstrip().startswith('//'))
 assert append_code.startswith('static bool appendSolarDataToDaily(JsonDocument &doc) {\n  if (!solarBlockInDailyReport()) {\n    return false;\n  }\n'), \
     'appendSolarDataToDaily() does not begin with the question'
-assert code.count('solarBlockInDailyReport()') == 4, code.count('solarBlockInDailyReport()')
+assert code.count('solarBlockInDailyReport()') == 6, code.count('solarBlockInDailyReport()')
+assert code_of(report).count('solarBlockInDailyReport()') == 3, code_of(report).count('solarBlockInDailyReport()')
+once(code_of(report), '  if (solarBlockInDailyReport() && !haveDeviceUid() && gNotecardAvailable) {\n    lookUpDeviceUid();\n  }\n'
+                      '  const uint32_t reportEpoch = noteEpochMinute(currentEpoch());\n', 'sendDailyReport()')
+assert code_of(report).count('lookUpDeviceUid()') == 1, code_of(report).count('lookUpDeviceUid()')
 reads = re.findall(r'gConfig\.solarCharger\.includeInDailyReport(?! *=[^=])', code)
 assert len(reads) == 1, ('the report flag is read in', len(reads), 'places')
 once(function('solarBlockInDailyReport'), '  return gConfig.solarCharger.enabled && gConfig.solarCharger.includeInDailyReport;\n',
@@ -439,18 +482,22 @@ once(report_code, '        } else if (doc.overflowed()) {\n'
                   '          Serial.println(F("Daily report entry skipped; out of memory"));\n'
                   '          ++leftOutForMemory;\n          ++monitorCursor;\n        } else {\n', 'sendDailyReport()')
 assert report_code.count('leftOutForMemory') == 4, report_code.count('leftOutForMemory')  # defined, counted, asked, told
-# The report's last part asks the Notecard for the sync. Whether the last part that went out
-# did is kept at the one place that publishes a part, and asked once, after the parts and before
-# the report's end: when it did not, the client asks the Notecard itself, if that takes notes.
+# The report's last part asks the Notecard for the sync. Whether the Notecard took it, and so was
+# asked, is kept at the one place that publishes a part, and looked at once, after the parts and before
+# the report's end: when it did not, and has another part, the client asks for the sync by itself.
 # The watchdog is kicked before that request and right after it, answered or not (Copilot's
 # twenty-ninth review): the Notecard library waits up to 30 seconds for its answer, and the pass
 # can then go on to safeSleep() with no other kick. Every kick of the report is dfuKickWatchdog(),
 # which daily_harness.cpp traces (testSyncWhenTheLastIsLeftOut() runs the request slow).
-once(report_code, '    bool syncNow = (monitorCursor >= eligibleCount);\n    publishNote(DAILY_FILE, doc, syncNow);\n'
-                  '    queuedAny = true;\n    lastPartSynced = syncNow;\n    ++part;\n  }\n', 'sendDailyReport()')
+once(report_code, '    bool syncNow = (monitorCursor >= eligibleCount);\n'
+                  '    bool sent = false;\n'
+                  '    const bool safe = publishNote(DAILY_FILE, doc, syncNow, &sent);\n'
+                  '    if (part == 0) {\n      firstPartSafe = safe;\n    }\n'
+                  '    queuedAny = queuedAny || safe;\n    sentAny = sentAny || sent;\n'
+                  '    lastPartSynced = syncNow && sent;\n    ++part;\n  }\n', 'sendDailyReport()')
 once(report_code, '  bool lastPartSynced = false;', 'sendDailyReport()')
 assert report_code.count('lastPartSynced') == 3, report_code.count('lastPartSynced')  # defined, set, asked
-sync_code = ('  if (!lastPartSynced && gNotecardAvailable) {\n'
+sync_code = ('  if (sentAny && !lastPartSynced) {\n'
              '    dfuKickWatchdog();\n'
              '    J *syncReq = notecard.newRequest("hub.sync");\n'
              '    if (syncReq == nullptr || !notecard.sendRequest(syncReq)) {\n'
@@ -459,7 +506,7 @@ sync_code = ('  if (!lastPartSynced && gNotecardAvailable) {\n'
              '    dfuKickWatchdog();\n'
              '  }\n')
 once(report_code, sync_code, 'sendDailyReport()')
-assert report_code.index('    lastPartSynced = syncNow;\n') < report_code.index(sync_code) \
+assert report_code.index('    lastPartSynced = syncNow && sent;\n') < report_code.index(sync_code) \
     < report_code.index('    publishNote(ALARM_FILE, doc, true);\n'), 'where the sync is asked for'
 assert report_code.count('notecard.') == 2, report_code.count('notecard.')
 assert report_code.count('dfuKickWatchdog();') == 2, report_code.count('dfuKickWatchdog();')
@@ -485,8 +532,11 @@ once(note, '  const uint32_t readEpoch = panelEpochAgo((uint32_t)millis() - (uin
      'notePanelPoll()')
 # The clock goes to the watch in two places: the time of a poll's read, and the report's time
 # that the half hours are turned to before the profile is written (the only call of each), which
-# sendDailyReport() took (above), not a reading of the clock as the profile is made.
-assert code.count('panelEpochAgo(') == 3, code.count('panelEpochAgo(')  # prototype, definition, the poll's
+# sendDailyReport() took (above), not a reading of the clock as the profile is made. (The charger's
+# own alarms ask for the time of what they tell too, sendChargerAlarm(), and the report for the second
+# of its solar block: those go to no watch.)
+assert code.count('panelEpochAgo(') == 5, code.count('panelEpochAgo(')  # prototype, definition, the poll's, those two
+assert function('sendChargerAlarm').count('panelEpochAgo(') == 1, 'sendChargerAlarm()'
 assert code.count('gPanelWatch.turnTo(') == 1 and code.count('writeProfile(') == 1 and code.count('gPanelWatch.slots()') == 1
 assert code.count('gPanelWatch.addPoll(') == 1, code.count('gPanelWatch.addPoll(')
 once(function('finishPanelDay'), '  gPanelWatch.finishDay((uint32_t)millis());\n  savePanelDay();\n', 'finishPanelDay()')
@@ -500,15 +550,18 @@ assert code.count('gSolarManager.end();') == 3, code.count('gSolarManager.end();
 assert code.count('gSolarManager.begin(') == 3, code.count('gSolarManager.begin(')
 # While it is polled, the reading that the reader took as it started goes to the watch at the
 # same place: ahead of the poll's block, with nothing but that block's comment between the two.
-stopped = ('  if (!gSolarManager.isEnabled()) {\n    gPanelWatch.pollsStopped();\n  } else {\n'
+# The charger's own watch gets it there too, and first (noteChargerStartRead()).
+charger_first = '    noteChargerStartRead();\n'
+stopped = ('  if (!gSolarManager.isEnabled()) {\n    gPanelWatch.pollsStopped();\n  } else {\n' + charger_first +
            '    notePanelStartRead();\n  }\n')
 once(loop, stopped, 'loop()')
 assert loop.index(stopped) < loop.index(solar_head), 'told after the poll'
 between_the_two = loop[loop.index(stopped) + len(stopped):loop.index(solar_head)]
 assert all(line.lstrip().startswith('//') for line in between_the_two.split('\n') if line.strip()), between_the_two
-# ... lifted as loop() has it: that code, with nothing but comments after it up to the poll's block.
-parts.append('// What loop() does in every pass before it polls the charger.\n'
-             'static void passBeforePoll() {\n' + stopped + '}\n')
+# ... lifted as loop() has it, with the charger's own watch left out (tests/host/charger_watch has
+# that one): that code, with nothing but comments after it up to the poll's block.
+parts.append('// What loop() does in every pass before it polls the charger, with the charger\'s own watch left out.\n'
+             'static void passBeforePoll() {\n' + stopped.replace(charger_first, '') + '}\n')
 dfu = function('enableDfuMode')
 once(dfu, '  gPanelWatch.pollsStopped();\n', 'enableDfuMode()')
 assert dfu.index('    savePanelDay();\n  }\n') < dfu.index('  gPanelWatch.pollsStopped();\n') < dfu.index('    gSolarManager.end();\n') \
@@ -521,6 +574,9 @@ block = s[block_at:body_end(block_at)]
 once(code_of(block), '      gSolarManager.end();\n      gPanelWatch.pollsStopped();\n'
                      '      if (gSolarManager.begin(gConfig.solarCharger)) {\n', 'the config update: the restart')
 assert block.count('gSolarManager.end();') == 2 and block.count('gSolarManager.begin(') == 1, 'the config update\'s stops'
+# There too, and nowhere else, the charger's own watch starts over (testChargerWatchStartsOver()).
+for fresh in ['        gChargerWatch = charger::Watch();\n', '        gChargerRounds = charger::Rounds();\n']:
+    assert block.count(fresh) == 1 and code.count(fresh.strip()) == 1, fresh
 # ... and where a config update sets the polls to another interval, without a stop of the reader.
 block_code = '\n'.join(line for line in block.split('\n') if not line.lstrip().startswith('//'))
 once(block_code, '      if (prevPoll != gConfig.solarCharger.pollIntervalSec) {\n        gSolarManager.forcePollSoon();\n'
@@ -546,11 +602,20 @@ assert solar_h.count('  bool isEnabled() const { return _config.enabled && _init
 assert solar.count('bool SolarManager::poll(unsigned long nowMillis) {\n  if (!_config.enabled || !_initialized) {\n    return false;') == 1, \
     'SolarManager::poll() and what it needs'
 # When the reader polls: at the first call that is an interval after the last poll's, from which
-# the next interval then counts. solarPollSpacingMs() in the sketch goes by this.
+# the next interval then counts. solarPollSpacingMs() in the sketch goes by this. (A poll that gets
+# no answer goes on at a later call, SOLAR_LATE_REPLY_MS, 5 seconds, after that request or in the
+# next pass, up to twice, and poll() says that there was one when it is over: timeSolarPoll() then
+# times it.)
 assert solar.count('  unsigned long intervalMs = (unsigned long)_config.pollIntervalSec * 1000UL;\n'
-                   '  if (nowMillis - _lastPollMillis < intervalMs) {\n') == 1, 'SolarManager::poll() and its interval'
-assert solar.count('  _lastPollMillis = nowMillis;\n  readRegisters();\n') == 1, 'SolarManager::poll() and its time'
-once(loop, '  unsigned long sleepMs = getPowerStateSleepMs(gPowerState);\n  safeSleep(sleepMs);\n', 'loop()')
+                   '  if (_pollTries == 0 && nowMillis - _lastPollMillis < intervalMs) {\n') == 1, 'SolarManager::poll() and its interval'
+assert solar.count('  if (_pollTries == 0) {\n    _lastPollMillis = nowMillis;\n  }\n  return readRegisters();\n') == 1, \
+    'SolarManager::poll() and its time'
+# A pass ends with the power state's sleep, which solarPollSpacingMs() goes by, or with a shorter one
+# while a poll waits for its next try.
+once(loop, '  safeSleep(loopSleepMs());\n', 'loop()')
+once(function('loopSleepMs'), '  const unsigned long sleepMs = getPowerStateSleepMs(gPowerState);\n'
+     '  return gSolarManager.pollUnderWay() && sleepMs > SOLAR_LATE_REPLY_MS ? SOLAR_LATE_REPLY_MS : sleepMs;\n',
+     'loopSleepMs()')
 # What a read of the charger leaves (SolarManager::readRegisters()), which timeSolarPoll() and
 # notePanelStartRead() go by: the time and the mark of a read that succeeded, the mark alone of
 # one that failed. The reader reads in two places, as it starts and at a poll, and begin() reads
@@ -559,14 +624,29 @@ solar_code = '\n'.join(line for line in solar.split('\n') if not line.lstrip().s
 assert solar.count('  if (success) {\n    _data = nextData;\n    _data.communicationOk = true;\n'
                    '    _data.lastReadMillis = millis();\n') == 1, 'the time of a read that succeeded'
 assert solar_code.count('    _data.lastPollOk = true;\n') == 1 and solar_code.count('    _data.lastPollOk = false;') == 1, 'lastPollOk'
-assert solar_code.count('lastPollOk') == 2 and solar_code.count('lastReadMillis = ') == 1, 'who sets lastPollOk and lastReadMillis'
+assert solar_code.count('lastPollOk = ') == 2 and solar_code.count('lastReadMillis = ') == 1, 'who sets lastPollOk and lastReadMillis'
+# ... and lastPollClean() and readExtra() alone read the mark there. noteChargerPoll(), which loop()
+# calls between a poll, or a start's reading, and the panel's watch, goes by the first, and what it
+# then reads (readExtra()) leaves the poll's data as they are: it looks at the mark and at nothing
+# else of them.
+once(solar_code, 'bool SolarManager::lastPollClean() const { return _data.lastPollOk && _pollTries == 0 && solarLineQuiet(); }\n',
+     'the solar reader')
+assert solar_code.count('  if (_data.lastPollOk) {\n    Serial.println(') == 1  # begin() says how its read went
+assert solar_code.count('lastPollOk') == 5, solar_code.count('lastPollOk')
+extra_at = solar_code.index('SolarManager::ExtraRead SolarManager::readExtra(uint16_t address, uint16_t *word) {\n')
+extra_code = solar_code[extra_at:solar_code.index('\n}\n', extra_at)]
+once(extra_code, '  if (!_initialized || !_data.lastPollOk || _pollTries != 0) {\n    return EXTRA_READ_NOT_ASKED;\n  }\n', 'readExtra()')
+assert extra_code.count('_data') == 1, 'readExtra() touches the poll\'s data'
 assert solar_code.count('    _data.firstReadMillis = _data.lastReadMillis;\n') == 1
 assert solar_code.count('readRegisters()') == 4, solar_code.count('readRegisters()')  # two definitions (one a stub), two calls
-assert solar_code.count('  if (!readRegisters()) {\n') == 1 and solar_code.count('  readRegisters();\n') == 1
+assert solar_code.count('  } while (!readRegisters());\n') == 1 and solar_code.count('  return readRegisters();\n') == 1
+# It leaves its data as they are, and says so, only while the poll has another try.
+once(solar_code, '  if (!realtimeOk && _pollTries + 1 < maxTries) {\n    ++_pollTries;\n    return false;\n  }\n  _pollTries = 0;\n',
+     'a try of a poll')
 begin_at = solar.index('bool SolarManager::begin(const SolarConfig& config) {\n')
 begin_text = solar[begin_at:solar.index('\nvoid SolarManager::end() {\n')]
 assert begin_text.index('    _initialized = false;\n    return false;\n') < begin_text.index('  _initialized = true;\n') \
-    < begin_text.index('  if (!readRegisters()) {\n'), 'SolarManager::begin(): the read comes after the library has started'
+    < begin_text.index('  } while (!readRegisters());\n'), 'SolarManager::begin(): the read comes after the library has started'
 assert begin_text.count('return false;') == 1, 'SolarManager::begin() fails in one place'
 reader = []
 for define in ['#define SS_SCALE_VOLTAGE_12V', '#define SS_SCALE_CURRENT_12V', '#define SS_SCALE_DIVISOR',
@@ -619,7 +699,8 @@ reader.append('// What SolarManager::readRegisters() makes of the four registers
 # nothing by a sync, added to by keepClock() alone, and read by currentEpoch() and
 # ensureTimeSync(), which look first: nothing else of the sketch touches it.
 clock_globals = between('static unsigned long gLastConfigCheckMillis = 0;\n', 'static double gLastSyncedEpoch = 0.0;')
-for line in ['static unsigned long gClockLookMillis = 0;\n', 'static uint64_t gSinceSyncMs = 0;\n']:
+for line in ['static unsigned long gClockLookMillis = 0;\n', 'static uint64_t gSinceSyncMs = 0;\n',
+             'static uint32_t gRunLookMillis = 0;\n', 'static uint64_t gRunMs = 0;\n']:
     once(clock_globals, line, 'the clock\'s globals')
 assert code.count('gSinceSyncMs') == 5, code.count('gSinceSyncMs')  # defined, a sync, keepClock(), two reads
 assert code.count('gClockLookMillis') == 4, code.count('gClockLookMillis')  # defined, a sync, two in keepClock()
@@ -627,6 +708,13 @@ assert code.count('gLastSyncedEpoch = ') == 2, code.count('gLastSyncedEpoch = ')
 once(function('syncTimeFromNotecard'), '    gLastSyncedEpoch = time;\n    gClockLookMillis = millis();\n'
                                        '    gSinceSyncMs = 0;\n', 'syncTimeFromNotecard()')
 assert function('keepClock').count('gSinceSyncMs') == 1 and function('keepClock').count('gClockLookMillis') == 2
+# How long the client has run (runMillis()) is counted on by the same looks, and by its own where it
+# is asked for: for the charger's alarms and for the daily report. Nothing else touches it, a sync
+# neither: defined, added to and returned; defined and twice in the look.
+once(function('keepClock'), '  runMillis();\n', 'keepClock()')
+assert code.count('gRunMs') == 3 and function('runMillis').count('gRunMs') == 2, code.count('gRunMs')
+assert code.count('gRunLookMillis') == 3 and function('runMillis').count('gRunLookMillis') == 2, code.count('gRunLookMillis')
+assert code.count('runMillis()') == 4, code.count('runMillis()')  # the definition, the look, the alarm, the report
 for name in ['currentEpoch', 'ensureTimeSync']:
     body = '\n'.join(l for l in function(name).split('\n') if not l.lstrip().startswith('//'))
     assert body.count('keepClock();') == 1 and body.index('keepClock();') < body.index('gSinceSyncMs'), name
@@ -641,7 +729,8 @@ for word in ['return', 'gPowerState', 'ensureTimeSync', 'currentEpoch']:
     assert word not in look_head, (word, 'in loop() before its look at the clock')
 parts.append('// The clock, in a namespace of its own (client_harness.cpp, testClockPastTheWrap()).\n'
              'namespace clockcase {\n#define long int\n' + clock_globals + '\n'
-             + function('syncTimeFromNotecard') + '\n' + function('keepClock') + '\n' + function('currentEpoch') + '\n'
+             + function('syncTimeFromNotecard') + '\n' + function('runMillis') + '\n' + function('keepClock') + '\n'
+             + function('currentEpoch') + '\n'
              + function('ensureTimeSync') + '\n'
              + '// What loop() does first in every pass (above).\nstatic void loopLook() {\n  keepClock();\n}\n'
              + '#undef long\n}  // namespace clockcase\n')

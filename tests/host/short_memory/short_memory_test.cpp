@@ -221,7 +221,6 @@ static TankAlarmStored readContactsConfig(JsonDocument &doc) {
   doc.clear();
   return (err == DeserializationError::NoMemory) ? TANKALARM_STORED_UNREAD : TANKALARM_STORED_DAMAGED;
 }
-static bool loadContactsConfig(JsonDocument &doc) { return readContactsConfig(doc) == TANKALARM_STORED_READ; }
 static int8_t heldOptOut(const char *, bool) { return -1; }
 static void addContactChoices(JsonDocument &doc) {
   doc["sites"].add("North field");
@@ -275,12 +274,19 @@ static J *JParse(const char *body) {
   }
   return object;
 }
-static void JAddStringToObject(J *object, const char *name, const char *value) { object->doc[name] = value; }
-static void JAddBoolToObject(J *object, const char *name, bool value) { object->doc[name] = value; }
+static J *JAddStringToObject(J *object, const char *name, const char *value) {
+  object->doc[name] = value;
+  return object;
+}
+static J *JAddBoolToObject(J *object, const char *name, bool value) {
+  object->doc[name] = value;
+  return object;
+}
 static void JAddItemToObject(J *object, const char *name, J *item) {
   object->doc[name] = item->doc;
   delete item;
 }
+static J *JGetObjectItem(J *object, const char *name) { return object->doc[name].isNull() ? nullptr : object; }
 static const char *JGetString(J *object, const char *name) { return object->doc[name] | ""; }
 static void stampSchemaVersion(J *) {}
 struct Notecard {
@@ -311,6 +317,7 @@ struct IPAddress {
 static IPAddress gStaticIp = {{192, 168, 1, 200}}, gStaticGateway = {{192, 168, 1, 1}};
 static IPAddress gStaticSubnet = {{255, 255, 255, 0}}, gStaticDns = {{8, 8, 4, 4}};
 
+#include "TankAlarm_ChargerWatch.h"  // charger::Texted: who has a text that is owed
 #include <short_memory_blocks.inc>
 static ServerConfig gConfig;
 static bool samePhoneNumber(const char *a, const char *b);
@@ -679,19 +686,24 @@ static void testTexts() {
   };
   start();
   files[CONTACTS_PATH] = CONTACTS;
-  CHECK(sendSmsAlert(MESSAGE, "dev:1_1", "smsAlertRecipients") == 2);  // Ben has replied STOP
+  bool failed = true;
+  charger::Texted texted = {};
+  CHECK(sendSmsAlert(MESSAGE, "dev:1_1", "smsAlertRecipients", &failed, &texted) == 2);  // Ben has replied STOP
+  CHECK(!failed && texted.count == 2);
   CHECK(notecard.texts.size() == 2);
   CHECK_TEXT(notecard.texts[0], textTo("+19185550101"));
   CHECK_TEXT(notecard.texts[1], textTo("+19185550102"));
-  // One without its words, or without its number, was handed to the Notecard and counted as sent.
+  // One without its words, or without its number, was handed to the Notecard and counted as sent. What
+  // was left out for want of memory goes with the next try, and to nobody a second time.
   int all = 0, fewer = 0, told = 0, others = 0;
   uint8_t sent = 0;
   withEachRefused(
       [&]() {
         start();
         files[CONTACTS_PATH] = CONTACTS;
+        texted = charger::Texted();
       },
-      [&]() { sent = sendSmsAlert(MESSAGE, "dev:1_1", "smsAlertRecipients"); },
+      [&]() { sent = sendSmsAlert(MESSAGE, "dev:1_1", "smsAlertRecipients", &failed, &texted); },
       [&](bool wasRefused) {
         CHECK(sent == notecard.texts.size());
         for (const std::string &one : notecard.texts) {
@@ -699,6 +711,7 @@ static void testTexts() {
           CHECK(one == textTo("+19185550101") || one == textTo("+19185550102") || one == textTo("+19185550109"));
         }
         CHECK(sent == 2 || wasRefused);
+        CHECK(failed == (sent < 2));
         ++(sent == 2 ? all : fewer);
         int leftOut = 0;
         for (const std::string &line : transmissions) {
@@ -707,8 +720,27 @@ static void testTexts() {
         told += leftOut;
         // Without memory for the first one, the second goes out all the same.
         if (leftOut == 1 && sent == 1 && notecard.texts[0] == textTo("+19185550102")) ++others;
+        sendSmsAlert(MESSAGE, "dev:1_1", "smsAlertRecipients", &failed, &texted);
+        CHECK(!failed);
+        for (const char *number : {"+19185550101", "+19185550102"}) {
+          CHECK(std::count(notecard.texts.begin(), notecard.texts.end(), textTo(number)) == 1);
+        }
       });
   CHECK(all >= 2 && fewer >= 5 && told >= 3 && others >= 2);
+  // Who has the text is known by the number, however it is written by the next try.
+  for (const char *phone : {"(918) 555-0101", "1 918 555 0101", "918.555.0101", "+19185550111", "+9185550101"}) {
+    start();
+    files[CONTACTS_PATH] = CONTACTS;
+    texted = charger::Texted();
+    CHECK(sendSmsAlert(MESSAGE, "dev:1_1", "smsAlertRecipients", &failed, &texted) == 2);
+    std::string rewritten = CONTACTS;
+    rewritten.replace(rewritten.find("+19185550101"), 12, phone);
+    files[CONTACTS_PATH] = rewritten;
+    const uint8_t again = samePhoneNumber(phone, "+19185550101") ? 0 : 1;
+    CHECK(sendSmsAlert(MESSAGE, "dev:1_1", "smsAlertRecipients", &failed, &texted) == again && !failed);
+    CHECK(notecard.texts.size() == 2U + again && (again == 0 || notecard.texts[2] == textTo(phone)));
+    CHECK(again == (phone[0] == '+' ? 1 : 0));
+  }
 
   int one = 0, none = 0;
   bool said = false;

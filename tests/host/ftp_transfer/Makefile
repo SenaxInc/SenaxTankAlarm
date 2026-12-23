@@ -22,7 +22,9 @@ REPO_ROOT := $(abspath $(SUITE_DIR)/../../..)
 SERVER    ?= $(REPO_ROOT)/TankAlarm-112025-Server-BluesOpta/TankAlarm-112025-Server-BluesOpta.ino
 # The folder of WarmTierStore.h, whose rows and readings the archives are made of.
 WARM_DIR  ?= $(REPO_ROOT)/TankAlarm-112025-Server-BluesOpta
-UTILS_H   ?= $(REPO_ROOT)/TankAlarm-112025-Common/src/TankAlarm_Utils.h
+# TankAlarm_ChargerWatch.h: a client's record has what is known of its solar charger.
+COMMON_DIR := $(REPO_ROOT)/TankAlarm-112025-Common/src
+UTILS_H   ?= $(COMMON_DIR)/TankAlarm_Utils.h
 BUILD_DIR ?= $(SUITE_DIR)/build
 
 ARDUINOJSON_DIR ?=
@@ -32,7 +34,7 @@ PYTHON   ?= python3
 CXXFLAGS := -std=gnu++14 -Wall -Wextra
 # The lifted code is found in the build folder alone (the test includes it with <>), so a copy
 # left beside the test cannot be built in its place.
-CPPFLAGS  = -I$(SUITE_DIR)/stub -I$(BUILD_DIR) -I$(WARM_DIR) -isystem $(ARDUINOJSON_DIR)
+CPPFLAGS  = -I$(SUITE_DIR)/stub -I$(BUILD_DIR) -I$(WARM_DIR) -I$(COMMON_DIR) -isystem $(ARDUINOJSON_DIR)
 # Only the plain build uses -Werror, as in warm_store: the sanitizers' instrumentation makes GCC
 # warn falsely in ArduinoJson (maybe-uninitialized), which that build leaves out.
 SANITIZE := -O1 -g -fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all \
@@ -114,7 +116,7 @@ LIFTED  := $(BUILD_DIR)/ftp_transfer_lifted.inc
 UTILS   := $(BUILD_DIR)/ftp_transfer_utils.inc
 SRC     := $(SUITE_DIR)/ftp_transfer_test.cpp
 DEPS    := $(SRC) $(DEFINED) $(BLOCKS) $(LIFTED) $(UTILS) $(SUITE_DIR)/stub/Arduino.h $(SUITE_DIR)/stub/FtpsErrors.h \
-           $(WARM_DIR)/WarmTierStore.h
+           $(WARM_DIR)/WarmTierStore.h $(COMMON_DIR)/TankAlarm_ChargerWatch.h $(COMMON_DIR)/TankAlarm_Solar.h
 
 TEST_SAN := $(BUILD_DIR)/ftp_transfer_test_san
 TEST_O2  := $(BUILD_DIR)/ftp_transfer_test_o2

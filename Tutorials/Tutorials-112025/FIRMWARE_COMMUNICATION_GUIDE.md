@@ -107,7 +107,7 @@ Telemetry, alarms and the entries of the daily report describe a sensor in the s
 | `c`, `s` | Device UID and site name of the Client |
 | `r` | Why it was sent: `sample` or `ondemand`; `boot` and `heartbeat` in a registration (below) |
 | `v`, `vs` | Supply voltage, and where it was read: `mppt` (over the charger's RS-485 line) or `vin-divider`. Left out when the Client reads neither. |
-| `scInit`, `scOk`, `scLast`, `scSpv`, `scOkEver` | With a SunSaver set up, 1 or 0: the RS-485 port works, the charger answers, the last poll was answered, its settings were read, it has answered since the start |
+| `scInit`, `scOk`, `scLast`, `scSpv`, `scOkEver` | With a SunSaver set up, 1 or 0: the RS-485 port works, the charger answers, the last poll was answered, its settings were read (`scSpv` goes away after v2.4.0: they were read at wrong register numbers, and the Server's pages do not show it any more), it has answered since the start |
 | `scErr`, `scResMs`, `scMaddr`, `scLastOkS`, `scImpl` | Only while it does not answer: kind of error (`to` no answer, `crc`, `ida`, `ifu`, `?`), time of the last answer in ms, register, seconds since the last good poll, 1 when it answered with values that cannot be |
 
 **Registration.** A Client without any sensor sends a short note into the same file, at its start and every six hours: `c`, `s`, `r`, `t`, and `"mc": 0`. It has no `k`. The Server then lists the Client.
@@ -130,14 +130,15 @@ For the Client as a whole there is no `k`:
 
 | `y` | Other fields |
 |-----|--------------|
-| `solar` | `alert` (`battery_low`, `battery_critical`, `battery_high`, `no_charge`, `comm_fail`, `fault`, `alarm`, `heatsink_temp`, `panel_dark`, `panel_ok`), and the charger's voltages and current (`bv`, `av`, `ic`) |
+| `solar` | `alert` (`battery_low`, `battery_critical`, `battery_high`, `no_charge`, `comm_fail`, `panel_dark`, `panel_ok`), and the charger's voltages and current (`bv`, `av`, `ic`) |
+| `solar` (after v2.4.0) | `alert` (`load_cut_near`, `load_cut`, `load_cut_clear`, `load_on`, `charger_fault`), the battery's voltage `bv`, and `lvd`, the voltage at which the charger switches its LOAD output off (where the Client knows it), or for `charger_fault` the faults that are new, `flt`. Also `up`, the seconds that the Client had run when it found the alarm (counted on where its `millis()` starts over after 49.7 days), and `run`, a mark of that run of the Client (made of the microseconds that it had run when it first said it, in an alarm of the charger or in a daily report, of its clock's second then where the clock was set, and of the run's number in the Client's count of its runs), and `rn`, that number itself where the Client keeps a count (the count in its lower 16 bits, a tag of the counting in its upper 16): of one run the Server takes the alarm with the greater `up` as the newer, whichever note reached it last and whether or not the Client's clock was set (`t` is 0 where it was not), and of two runs with numbers of one counting it takes all that the earlier one said as older than what the later one says |
 | `battery` | `alert` (`low`, `critical`, `high`, `declining`, `recovered`), `v` |
 | `battery_failure` | The battery stays empty, and the Client goes on as one without a battery: `v`, `failCount` |
 | `power` | A new power state: `from`, `to` (`NORMAL`, `ECO`, `LOW_POWER`, `CRITICAL_HIBERNATE`), `v`, `dur` (seconds in the old state) |
 | `solar_sunset` | A Client that runs only by day goes to sleep |
 | `i2c-error-rate` | Many errors on the way to the expansion module: `errs`, `recs`, `ok`, `or` |
 
-`fault`, `alarm` and `heatsink_temp` do not occur up to v2.4.0: the firmware does not read the charger's status registers.
+The last five of the solar alerts are the charger's own. Their `t` is to the second, as one of them can follow another within a minute; that of the Client's other alarms is of the full minute. When each is sent, and the three numbers of `flt`, are in the [Client's README](../../TankAlarm-112025-Client-BluesOpta/README.md#the-chargers-own-alarms-and-figures). A solar alert with `"se": true` asks for a text and an email.
 
 ### daily.qo
 
@@ -155,7 +156,7 @@ For the Client as a whole there is no `k`:
 | Field | Meaning |
 |-------|---------|
 | `p`, `m` | The part of the report, from 0, and whether more follow. A part is at most 960 bytes; the sensors that do not fit go into the next one. |
-| `solar` | The charger, with `panel`: the solar panel's day (its fields are described at the top of `TankAlarm_PanelDay.h`). While the charger does not answer it holds `"commOk": 0` and error counts. |
+| `solar` | The charger, with `panel`: the solar panel's day (its fields are described at the top of `TankAlarm_PanelDay.h`). While the charger does not answer it holds `"commOk": 0` and error counts. After v2.4.0 also `chg`, what the charger says of itself ([its fields](../../TankAlarm-112025-Client-BluesOpta/README.md#the-chargers-own-alarms-and-figures)), and with it `at`, the report's time to the second, `up`, the seconds that the Client had run at that time, `run`, the mark of that run, and `rn`, the run's number where the Client counts its runs, as the charger's alarms have them: by `run` and `up` the Server gives the report its place among the alarms of that run, and by `rn` among the Client's runs. A block without `chg` says nothing of the charger: a Client that had no memory for it sends the day's figures with its next report. |
 | `battery` | Voltage now, and the lowest and highest since the last report |
 | `power` | Only outside the state `NORMAL`: `state`, `v`, `sleepMs`, `stateDurSec` |
 | `sig` | From v2.4.0 on, and only while the cellular signal is very weak (1 of 4 bars): `bars`, `rssi`, `rsrp`, `rsrq` and `rat` from the Notecard's `card.wireless`. A report without it means that the signal is better, or not known. |
@@ -249,7 +250,7 @@ The summary goes over the route **ServerToViewerRelay**, the Viewer's two files 
 
 1. It adds `_sv` and `fv`, and writes the JSON text.
 2. It asks the Notecard to add the note (`note.add`), with `"sync": true` for one that should go at once.
-3. If the Notecard does not answer or refuses, it keeps the note in flash (`/cfg/pending_notes.log`, up to 16 KB) and tries again later. So an alarm is not lost while the Notecard is stuck.
+3. If the Notecard does not answer or refuses, it keeps the note in flash (`/cfg/pending_notes.log`, up to 16 KB) and tries again later. So an alarm is not lost while the Notecard is stuck. When that file is full, the oldest notes go first. The solar charger's alarms stay before the others then (up to 4 KB and 16 of them), as each is sent only once.
 
 The answers to the Server's requests and `relay_forward.qo` are not kept: when the Notecard does not take one, it is lost. A configuration's answer is tried again.
 
