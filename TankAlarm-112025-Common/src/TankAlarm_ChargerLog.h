@@ -17,9 +17,10 @@
  *   - all of them when the server asks ("Read charger log" on the server's page).
  *
  * The server (Copy) keeps what came of each client's log in RAM, and nothing of it in flash: the
- * controller has it. After a start of its own it asks a client for the whole log at the first note
- * that brings a part of it. It gives the records their dates and makes figures of them, for its page,
- * and for a line in the daily email after a time without daily reports (describeGap()).
+ * controller has it. Each note with a part of the log names the one before it. Where the server has
+ * not had that one, after a start of its own or because the note was lost, it asks the client for the
+ * whole log. It gives the records their dates and makes figures of them, for its page, and for a line
+ * in the daily email after a time without daily reports (describeGap()).
  *
  * The records travel in notes of their own in the daily reports' file, which every installation's
  * route already carries, marked with "y" (NOTE_TYPE):
@@ -30,6 +31,7 @@
  *   ago  how many seconds before the note that was: with the note's own time ("t", to the second here)
  *        it dates the records
  *   all  1: these are all the records that the log has
+ *   prev where they are not: the time ("t") of the client's last note with records before this one
  *   n    which of the 32 places in the log they are from, a bit for each, place 0 the lowest
  *   b    the records in the order of those bits, 32 bytes each in base64 (textOf())
  *   no   instead of n and b: why there is none (NoLog)
@@ -248,7 +250,7 @@ class Reader {
   // Writes the records of `places` into a note's "log", or why there is none. `nowSec`: as in read().
   // Where the document has no memory for all of it, it says so itself.
   void write(JsonObject log, uint32_t places, uint32_t nowSec) const {
-    if (_s.held == 0 && !_s.whole) {
+    if (none()) {
       log["no"] = (uint8_t)(_s.no != NO_LOG_NONE ? _s.no : NO_LOG_SILENT);
       return;
     }
@@ -259,6 +261,8 @@ class Reader {
     places &= _s.held;
     if (isAll(places)) {
       log["all"] = 1;
+    } else if (_s.sentAt != 0) {
+      log["prev"] = _s.sentAt;
     }
     log["n"] = places;
     JsonArray texts = log["b"].to<JsonArray>();
@@ -271,10 +275,14 @@ class Reader {
     }
   }
 
-  // They are on their way to the server.
-  void sent(uint32_t places) {
+  // They are on their way to the server, in a note of the time `at` (its "t").
+  void sent(uint32_t places, uint32_t at) {
+    if (none()) {
+      return;  // it said why there are no records
+    }
     _s.unsent &= ~places;
     _s.wholeSent = _s.wholeSent || isAll(places);
+    _s.sentAt = at;
   }
 
  private:
@@ -287,6 +295,8 @@ class Reader {
 
   // A note with the records of these places has all that there are.
   bool isAll(uint32_t places) const { return _s.whole && (_s.held & ~places) == 0; }
+  // There are no records to tell of, and it is not known that the log has none.
+  bool none() const { return _s.held == 0 && !_s.whole; }
 
   uint16_t address() const {
     if (_s.place == RECORDS) {
@@ -411,6 +421,7 @@ class Reader {
     uint32_t hours;     // the controller's hourmeter, 0 until it was read ...
     uint32_t hoursSec;  // ... and when that was
     uint32_t passSec;   // when the last pass ended
+    uint32_t sentAt;    // the time of the last note with records, 0: there was none
     uint8_t place, step;  // the next request
     uint8_t silent;     // polls in a row at which it got no answer
     bool underWay, passed, whole;
@@ -512,6 +523,12 @@ class Copy {
       }
     }
     const bool all = log["all"].as<uint8_t>() == 1;
+    // One that comes late changes nothing here: where it was missed, the server asks for the whole log.
+    if (all ? when >= _s.last : when > _s.last) {
+      const uint32_t before = log["prev"].is<uint32_t>() ? log["prev"].as<uint32_t>() : 0ul;
+      _s.whole = all || (_s.whole && before == _s.last);
+      _s.last = when;
+    }
     JsonArrayConst::iterator text = texts.begin();
     for (uint8_t i = 0; i < RECORDS; ++i) {
       const bool there = ((places >> i) & 1u) != 0;
@@ -524,7 +541,6 @@ class Copy {
         put(i, there ? &record : nullptr);
       }
     }
-    _s.whole = _s.whole || all;
     const uint32_t hours = settled(log["h"].is<uint32_t>() ? log["h"].as<uint32_t>() : 0ul);
     const uint32_t ago = log["ago"].is<uint32_t>() ? log["ago"].as<uint32_t>() : 0ul;
     const uint32_t read = when > ago ? when - ago : 0ul;
@@ -538,7 +554,8 @@ class Copy {
     return true;
   }
 
-  // All of the client's log has come, once at least.
+  // All of the client's log is here, as its newest note left it: a whole one came, and of the notes after
+  // that none is missing.
   bool whole() const { return _s.whole; }
   bool empty() const { return _s.held == 0; }
   NoLog no() const { return _s.no; }
@@ -698,6 +715,7 @@ class Copy {
     uint32_t held;           // the places at which there is a record
     uint32_t when;           // the time of the newest note, ...
     uint32_t hours, read;    // ... the hourmeter in it, and when that was read
+    uint32_t last;           // the time of the newest note with records
     bool whole;
     NoLog no;
   } _s;

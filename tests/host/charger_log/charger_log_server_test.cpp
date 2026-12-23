@@ -328,9 +328,10 @@ struct Client {
     PlainJsonDocument doc;
     doc["c"] = uid;
     doc["y"] = chargerlog::NOTE_TYPE;
-    doc["t"] = T0 + day * DAY + 12000;
+    const uint32_t at = T0 + day * DAY + 12000;
+    doc["t"] = at;
     reader.write(doc["log"].to<JsonObject>(), places, 100000 + day * DAY + 12000);
-    reader.sent(places);
+    reader.sent(places, at);
     std::string text;
     serializeJson(doc, text);
     return text;
@@ -655,7 +656,10 @@ static void testLateLog() {
   CHECK(daysOf(page()).size() == 3 && page().find("\"whole\":false") != std::string::npos);
   arrives(start, T0 + 3 * DAY + 20000);
   const std::vector<std::string> days = daysOf(page());
-  CHECK(days.size() == 32 && page().find("\"whole\":true") != std::string::npos);
+  CHECK(days.size() == 32);
+  // The server does not say that this is all of it: it has asked for the whole log by then, on each of these days.
+  CHECK(page().find("\"whole\":false") != std::string::npos && page().find("\"open\":true") != std::string::npos);
+  CHECK(gCardNotes.size() == 3);
   // They are those of the charger, as all of the log that was read on the last day has them.
   const std::string last = client.note(3, true);
   freshServer();
@@ -672,6 +676,56 @@ static void testLateLog() {
   CHECK(daysOf(page()).size() == 32 && daysOf(page()) != days);
   arrives(last, T0 + 3 * DAY + 20000);
   CHECK(days == daysOf(page()));
+}
+
+// The whole log of the client's start comes late, or once more, after a restart of the server: that had notes since,
+// and has them no more. The next one names the last of them, so the server knows, and asks for the whole log. As
+// it does after a note that was lost.
+static void testLateLogAfterARestart() {
+  Client client(kSilas);
+  client.live(0);
+  const std::string start = client.note(0, true);
+  freshServer();
+  arrives(start, T0 + 12010);
+  uint32_t day = 1;
+  const auto oneDay = [&](bool comes) {
+    client.live(day);
+    const std::string note = client.note(day, false);
+    if (comes) {
+      arrives(note, T0 + day * DAY + 12010);
+    }
+    ++day;
+  };
+  const std::string whole = "\"whole\":true", part = "\"whole\":false", open = "\"open\":true";
+  // All that the charger has, as of the last day.
+  const auto answered = [&] {
+    CHECK(page().find(part) != std::string::npos && page().find(open) != std::string::npos);
+    arrives(client.note(day - 1, true), T0 + (day - 1) * DAY + 15610);
+    CHECK(page().find(whole) != std::string::npos && page().find(open) == std::string::npos);
+    const std::vector<std::string> days = daysOf(page());
+    CHECK(days.size() == 32);
+    for (uint32_t i = 0; i < days.size(); ++i) {
+      CHECK_TEXT(days[i].substr(0, 6), std::to_string(20000 + 24 * (day - 1 - i)) + ":");
+    }
+  };
+  while (day <= 5) {
+    oneDay(true);
+  }
+  CHECK(page().find(whole) != std::string::npos && gCardNotes.empty());
+  restartServer();
+  arrives(start, T0 + 5 * DAY + 20000);
+  CHECK(daysOf(page()).size() == 32 && gCardNotes.empty());
+  oneDay(true);
+  CHECK(gCardNotes.size() == 1);
+  answered();
+  oneDay(true);
+  oneDay(true);
+  CHECK(page().find(whole) != std::string::npos && gCardNotes.size() == 1);
+  oneDay(false);
+  CHECK(page().find(whole) != std::string::npos && gCardNotes.size() == 1);  // nobody can know yet
+  oneDay(true);
+  CHECK(gCardNotes.size() == 2);
+  answered();
 }
 
 // A request is open until the client answers it. What the client made before it, all of the log after a
@@ -728,6 +782,7 @@ int main() {
   testPost();
   testDaysOfAClient();
   testLateLog();
+  testLateLogAfterARestart();
   testAnswerFromBeforeTheRequest();
   restartServer();
   CHECK(gLiveJ == 0);

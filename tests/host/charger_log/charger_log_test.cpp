@@ -357,10 +357,10 @@ static void testFirstPass() {
     CHECK_NUM(c.asked[n + 1].address, 0x0022);
     CHECK_NUM(c.asked[n + 2].address, 0x0021);
 
-    reader.sent(0x0000FFFFul);
+    reader.sent(0x0000FFFFul, 0);
     CHECK_NUM(reader.unsent(), 0xFFFF0000ul);
     CHECK_NUM(reader.held(), ALL);
-    reader.sent(ALL);
+    reader.sent(ALL, 0);
     CHECK_NUM(reader.unsent(), 0);
 
     reader.reset();
@@ -380,7 +380,7 @@ static void testLaterPasses() {
   Reader reader;
   uint32_t now = 100;
   pass(&reader, &c, &now);
-  reader.sent(ALL);
+  reader.sent(ALL, 0);
 
   // Nothing for three hours after the end of a pass, by the client's time.
   const uint32_t ended = 100 + 36 * 60;
@@ -422,7 +422,7 @@ static void testLaterPasses() {
   now += 10800;
   pass(&reader, &c, &now);
   CHECK_NUM(reader.unsent(), 1ul << 5);
-  reader.sent(1ul << 5);
+  reader.sent(1ul << 5, 0);
 
   // The newest gets other figures at the same hours, and so does the one before it, whose last ones can
   // have come after a pass. Of the older ones such a change is not looked for.
@@ -435,14 +435,14 @@ static void testLaterPasses() {
   pass(&reader, &c, &now);
   CHECK_NUM(reader.unsent(), 3ul << 4);
   CHECK(heldBy(reader) == heldByCharger(c));
-  reader.sent(ALL);
+  reader.sent(ALL, 0);
   // By their hours, not by their place: the newest two around the ring's end.
   fillLog(&c, 21000, 1);  // the newest at place 0, the one before it at 31
   now += 10800;
   pass(&reader, &c, &now);
   CHECK_NUM(reader.unsent(), ALL);
   CHECK(heldBy(reader) == heldByCharger(c));
-  reader.sent(ALL);
+  reader.sent(ALL, 0);
   c.log[0].w[2] ^= 0x0100;
   c.log[31].w[14] ^= 0x8000;
   now += 10800;
@@ -451,7 +451,7 @@ static void testLaterPasses() {
   CHECK(heldBy(reader) == heldByCharger(c));
 
   // A new head alone is enough: its second word has eight bits of the alarms.
-  reader.sent(ALL);
+  reader.sent(ALL, 0);
   c.log[12].w[1] ^= 0x0001;
   now += 10800;
   pass(&reader, &c, &now);
@@ -490,11 +490,11 @@ static void testEmptyPlaces() {
   CHECK(reader.whole());
   CHECK(heldBy(reader) == heldByCharger(c));
   // All of them went out only where none is left out.
-  reader.sent(5);
+  reader.sent(5, 0);
   CHECK(reader.wholeOwed());
   CHECK_NUM(reader.unsent(), 2);
   // Passes go on in the same way, and find the next one.
-  reader.sent(7);
+  reader.sent(7, 0);
   CHECK(!reader.wholeOwed());
   c.write(someDay(84));
   c.asked.clear();
@@ -503,7 +503,7 @@ static void testEmptyPlaces() {
   CHECK_NUM(c.asked.size(), 32 * 2 + 3 * 16 + 3);
   CHECK_NUM(reader.unsent(), 8);
   CHECK(!reader.wholeOwed());
-  reader.sent(8);
+  reader.sent(8, 0);
   CHECK(!reader.wholeOwed());
 
   // One that has none.
@@ -517,7 +517,7 @@ static void testEmptyPlaces() {
   CHECK_NUM(empty.held(), 0);
   CHECK_NUM(empty.unsent(), 0);
   CHECK(empty.wholeOwed());
-  empty.sent(0);
+  empty.sent(0, 0);
   CHECK(!empty.wholeOwed());
 }
 
@@ -528,7 +528,7 @@ static void testClearedLog() {
   Reader reader;
   uint32_t now = 0;
   pass(&reader, &c, &now);
-  reader.sent(ALL);
+  reader.sent(ALL, 0);
   for (int i = 10; i < RECORDS; ++i) {
     memset(&c.log[i], 0, sizeof(Record));
   }
@@ -542,7 +542,7 @@ static void testClearedLog() {
   reader.write(doc.to<JsonObject>(), reader.unsent(), 0);
   CHECK_NUM(doc["all"] | 0, 1);
   // Once: the places that stay empty change nothing.
-  reader.sent(ALL);
+  reader.sent(ALL, 0);
   now += 10800;
   pass(&reader, &c, &now);
   CHECK_NUM(reader.unsent(), 0);
@@ -557,7 +557,7 @@ static void testClearedLog() {
   CHECK(owes.wholeOwed());
   pass(&owes, &wiped, &now);
   CHECK(owes.wholeOwed());
-  owes.sent(ALL);
+  owes.sent(ALL, 0);
   CHECK(!owes.wholeOwed());
   memset(wiped.log, 0xFF, sizeof(wiped.log));
   now += 10800;
@@ -568,7 +568,7 @@ static void testClearedLog() {
   owes.write(doc.to<JsonObject>(), owes.held(), now);
   CHECK_NUM(doc["all"] | 0, 1);
   CHECK(doc["n"].is<uint32_t>() && doc["n"] == 0 && doc["b"].size() == 0);
-  owes.sent(owes.held());
+  owes.sent(owes.held(), 0);
   CHECK(!owes.wholeOwed());
   // And so it is of another charger from the start.
   owes.reset();
@@ -582,7 +582,7 @@ static void testClearedLog() {
   CHECK_NUM(reader.unsent(), 3);
   CHECK(heldBy(reader) == heldByCharger(other));
   // Its newest two are read whole at each pass, though those of before had higher hours.
-  reader.sent(ALL);
+  reader.sent(ALL, 0);
   ++other.log[0].w[6];
   ++other.log[1].w[5];
   now += 10800;
@@ -601,7 +601,7 @@ static void testClearedLog() {
   now += 10800;
   pass(&r, &back, &now);
   CHECK_NUM(r.held(), ALL & ~(1ul << 5));
-  r.sent(ALL);
+  r.sent(ALL, 0);
   back.log[5] = kept;
   now += 10800;
   pass(&r, &back, &now);
@@ -647,7 +647,7 @@ static void testWrittenMeanwhile() {
     Reader reader;
     uint32_t now = 0;
     pass(&reader, &c, &now);
-    reader.sent(ALL);
+    reader.sent(ALL, 0);
     const std::map<int, std::string> before = heldByCharger(c);
     c.asked.clear();
     c.writtenBefore[at] = someDay(20365, 1);
@@ -1152,6 +1152,7 @@ static void testDay() {
 struct Note {
   uint32_t hours = 0, ago = 0;
   bool all = false;
+  uint32_t prev = 0;
   std::map<int, Record> records;
 
   std::string json() const {
@@ -1162,6 +1163,9 @@ struct Note {
     }
     if (all) {
       doc["all"] = 1;
+    }
+    if (prev != 0) {
+      doc["prev"] = prev;
     }
     uint32_t places = 0;
     JsonArray texts = doc["b"].to<JsonArray>();
@@ -1375,7 +1379,7 @@ static void testLateNotes() {
   CHECK(!copy.whole());
   CHECK_TEXT(placesOf(copy), "8:1024 7:1000 20:970");
   CHECK(take(&copy, whole, at + 18000));
-  CHECK(copy.whole());
+  CHECK(!copy.whole());  // the notes between the two can have been lost
   CHECK_TEXT(placesOf(copy), "8:1024 7:1000 6:976");
   CHECK_TEXT(heldBy(copy)[1].words, wordsOf(someDay(1000, 1)));
   // Its time does not take the newest note's place.
@@ -1400,6 +1404,105 @@ static void testLateNotes() {
   CHECK(take(&same, second, at));
   CHECK_TEXT(heldBy(same)[0].words, wordsOf(someDay(1000, 9)));
   CHECK(pageOf(same).find("\"hours\":1006,") != std::string::npos);
+}
+
+// Each note with a part of the log names the last one before it, ...
+static void testNamingTheNoteBefore() {
+  Charger c;
+  fillLog(&c, 20340, 0, 3);
+  Reader reader;
+  const auto prev = [&](uint32_t places) {
+    JsonDocument doc;
+    reader.write(doc.to<JsonObject>(), places, 0);
+    CHECK(doc["all"].isNull() || doc["prev"].isNull());
+    return doc["prev"].isNull() ? std::string("none") : jsonOf(doc["prev"]);
+  };
+  // Before the first pass is over. A note without records is none that the next one names.
+  CHECK_TEXT(prev(0), "none");
+  reader.sent(0, T0);
+  reader.read(c, 0);
+  reader.read(c, 60);
+  CHECK_NUM(reader.held(), 1);
+  CHECK_TEXT(prev(1), "none");
+  reader.sent(1, T0 + 100);
+  CHECK_TEXT(prev(1), std::to_string(T0 + 100));
+  uint32_t now = 120;
+  pass(&reader, &c, &now);
+  CHECK_TEXT(prev(7), "none");  // all of it
+  CHECK_TEXT(prev(6), std::to_string(T0 + 100));
+  reader.sent(7, T0 + 200);
+  CHECK_TEXT(prev(6), std::to_string(T0 + 200));
+  reader.sent(4, T0 + 300);
+  CHECK_TEXT(prev(6), std::to_string(T0 + 300));
+  reader.reset();  // another charger
+  reader.read(c, 0);
+  reader.read(c, 60);
+  CHECK_TEXT(prev(1), "none");
+}
+
+// ... so the server knows where one is missing: it does not have all of the log then, until a whole one comes.
+static void testMissingNotes() {
+  for (const uint32_t t0 : {T0, 0x80000000u}) {  // the second one is in the year 2038
+    const uint32_t t1 = t0 + 86400, t2 = t1 + 86400, t3 = t2 + 86400;
+    const auto part = [](int place, uint32_t hours, uint32_t before) {
+      Note note;
+      note.hours = hours + 5;
+      note.prev = before;
+      note.records[place] = someDay(hours);
+      return note;
+    };
+    const Note one = part(8, 1024, t0), two = part(9, 1048, t1), three = part(10, 1072, t2);
+    Note start;
+    start.hours = 1005;
+    start.all = true;
+    start.records[7] = someDay(1000);
+    Note again = start;  // the whole log on the third day
+    again.hours = 1077;
+    again.records[8] = someDay(1024);
+    again.records[9] = someDay(1048);
+    again.records[10] = someDay(1072);
+    const auto whole = [](const std::vector<std::pair<const Note *, uint32_t>> &notes) {
+      Copy copy;
+      for (const auto &note : notes) {
+        CHECK(take(&copy, *note.first, note.second));
+      }
+      return copy.whole();
+    };
+    CHECK(whole({{&start, t0}}));
+    CHECK(whole({{&start, t0}, {&one, t1}, {&two, t2}, {&three, t3}}));
+    // Notes that come twice.
+    CHECK(whole({{&start, t0}, {&start, t0}, {&one, t1}, {&one, t1}, {&start, t0}, {&two, t2}, {&one, t1}, {&three, t3}}));
+    // One is lost: the next one shows it. Also where that is the whole log.
+    CHECK(!whole({{&start, t0}, {&two, t2}}));
+    CHECK(!whole({{&start, t0}, {&two, t2}, {&three, t3}}));
+    CHECK(!whole({{&start, t0}, {&one, t1}, {&three, t3}}));
+    CHECK(!whole({{&one, t1}, {&two, t2}, {&three, t3}}));
+    // One with all of the log makes up for it, but not where it is an old one that comes late.
+    CHECK(whole({{&start, t0}, {&two, t2}, {&again, t3}}));
+    CHECK(!whole({{&two, t2}, {&start, t0}}));
+    CHECK(!whole({{&two, t2}, {&start, t0}, {&three, t3}}));
+    // What else comes late then changes nothing.
+    CHECK(whole({{&start, t0}, {&two, t2}, {&again, t3}, {&one, t1}, {&start, t0}}));
+    CHECK(whole({{&three, t3}, {&again, t3}}));  // in the same second
+    CHECK(whole({{&again, t3}, {&three, t3}}));
+    // One that names none is of a client that was started again, and has not read all of its log yet.
+    const Note first = part(9, 1048, 0);
+    CHECK(!whole({{&start, t0}, {&one, t1}, {&first, t2}}));
+    // A note that says why there are no records is none of them.
+    Copy copy;
+    CHECK(take(&copy, start, t0));
+    CHECK(take(&copy, "{\"no\":2}", t0 + 100));
+    CHECK(copy.whole());
+    CHECK(take(&copy, one, t1));
+    CHECK(copy.whole());
+    // And a text is no time.
+    std::string odd = two.json();
+    const std::string name = "\"prev\":" + std::to_string(t1);
+    CHECK(odd.find(name) != std::string::npos);
+    odd.replace(odd.find(name), name.size(), "\"prev\":\"" + std::to_string(t1) + "\"");
+    CHECK(take(&copy, odd, t2));
+    CHECK(!copy.whole() && placesOf(copy) == "9:1048 8:1024 7:1000");
+  }
 }
 
 static void testDates() {
@@ -1822,6 +1925,7 @@ static void testDescribeGap() {
 // notes come late, or twice, or are lost; and the server is started again.
 static void testMonths() {
   unsigned long wholes = 0, restarts = 0, late = 0, lost = 0, compared = 0, closed = 0, gone = 0;
+  unsigned long hours = 0, wholeHours = 0, missed = 0;
   for (uint32_t site = 0; site < 60; ++site) {
     gSeed = 1000 + site;
     Charger c;
@@ -1846,18 +1950,25 @@ static void testMonths() {
       uint32_t due;  // the hour in which it reaches the server
     };
     std::vector<Sent> underWay;
-    uint32_t notes = 0, lastLost = 0, lastWhole = 0;  // by their numbers
+    uint32_t notes = 0;  // each has its number
+    // What the server has to say of its copy: whether it has had all notes from a whole one on up to
+    // `newest`, the newest of those that it took.
+    uint32_t newest = 0;
+    bool all = false;
+    std::map<uint32_t, bool> first;  // whether a note is the client's first after a start
 
+    bool sentSinceStart = false;
     const auto send = [&](uint32_t places, uint32_t hour) {
       const uint32_t second = hour * 3600 + 3599;
       JsonDocument doc;
       reader.write(doc.to<JsonObject>(), places, second - clientStart * 3600);
-      reader.sent(places);
+      reader.sent(places, T0 + second);
       ++notes;
+      first[notes] = !sentSinceStart;
+      sentSinceStart = true;
       const uint32_t roll = randomBelow(100);
       if (roll < 8) {
         ++lost;
-        lastLost = notes;
         return;
       }
       const uint32_t delay = roll < 25 ? 1 + randomBelow(60) : 0;
@@ -1907,6 +2018,7 @@ static void testMonths() {
       if (randomBelow(24 * 25) == 0) {
         reader.reset();
         clientStart = hour;
+        sentSinceStart = false;
         ++restarts;
       }
       bool ended = false;
@@ -1935,7 +2047,8 @@ static void testMonths() {
       // The server.
       if (randomBelow(24 * 30) == 0) {
         server = Copy();
-        lastWhole = 0;
+        newest = 0;
+        all = false;
       }
       for (size_t i = 0; i < underWay.size();) {
         if (underWay[i].due > hour) {
@@ -1945,12 +2058,18 @@ static void testMonths() {
         const Sent note = underWay[i];
         underWay.erase(underWay.begin() + (long)i);
         CHECK(take(&server, note.json, note.when));
-        ask = ask || !server.whole();
-        if (note.json.find("\"all\":1") != std::string::npos) {
-          lastWhole = std::max(lastWhole, note.number);
-          ++wholes;
+        const bool whole = note.json.find("\"all\":1") != std::string::npos;
+        if (note.number > newest) {
+          missed += all && !whole && note.number != newest + 1;
+          all = whole || (all && note.number == newest + 1 && !first[note.number]);
+          newest = note.number;
         }
+        wholes += whole;
+        CHECK(server.whole() == all);
+        ask = ask || !server.whole();
       }
+      ++hours;
+      wholeHours += server.whole();
 
       // Each record at the client and at the server is one that the controller had, and the server has
       // the date right to an hour, as the hourmeter counts whole ones, and to the few polls that the
@@ -1988,9 +2107,9 @@ static void testMonths() {
           }
         }
       }
-      // Where no note was lost since a whole log came, and none is under way, the server has what the client
-      // has, but for what is still to be sent, and nothing else.
-      if (lastWhole > lastLost && underWay.empty()) {
+      // Where the server says that it has the whole log, and the newest note has come, it has what the client
+      // has, but for what is still to be sent, and nothing else. That is, whatever was lost before.
+      if (server.whole() && newest == notes) {
         for (const auto &r : there) {
           CHECK(client.count(r.first) != 0 || reader.wholeOwed());
         }
@@ -2005,6 +2124,7 @@ static void testMonths() {
     }
   }
   CHECK(wholes > 100 && restarts > 100 && late > 100 && lost > 100 && closed > 10000 && compared > 100000 && gone > 100);
+  CHECK(missed > 100 && wholeHours > hours / 100 * 85);
 }
 
 int main() {
@@ -2024,6 +2144,8 @@ int main() {
   testPage();
   testTake();
   testLateNotes();
+  testNamingTheNoteBefore();
+  testMissingNotes();
   testDates();
   testNoLog();
   testNotesThatAreNone();

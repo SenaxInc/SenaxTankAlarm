@@ -172,7 +172,7 @@ After v2.4.0 a Client that reads a SunSaver MPPT also sends the log that the cha
 
 ```json
 {"c": "dev:860000000000001", "s": "North Lease", "y": "chglog", "t": 1781506791, "p": 8, "m": true,
- "log": {"h": 20345, "ago": 620, "n": 16, "b": ["AE9zAAAAEJQTCwCwAKsAAAAAGwMAXAAAAIwAAAAAAAA"]},
+ "log": {"h": 20345, "ago": 620, "prev": 1781420391, "n": 16, "b": ["AE9zAAAAEJQTCwCwAKsAAAAAGwMAXAAAAIwAAAAAAAA"]},
  "_sv": 1, "fv": "2.4.1"}
 ```
 
@@ -184,6 +184,7 @@ After v2.4.0 a Client that reads a SunSaver MPPT also sends the log that the cha
 | `log.n` | Which of the log's 32 places the records are from: a bit for each, place 0 the lowest |
 | `log.b` | Those records, in the order of the bits: the 16 registers of each as the charger gave them, the higher byte of each first, in base64 |
 | `log.all` | 1 when these are all the records that the log has |
+| `log.prev` | When they are not: the `t` of the Client's last note with records before this one, if there was one since its start. Where the Server does not have that one, it asks for all of the log |
 | `log.no` | In place of `n` and `b`, when the Server asked and the Client has no log to send: 1 the charger answers that it has none, 2 the charger does not answer, or the Client does not read one |
 | `p`, `m` | Always 8 and `true`. A Server with firmware up to v2.4.0 takes such a note for a late part of a daily report. It finds nothing in it, and changes nothing |
 

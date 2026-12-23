@@ -8662,8 +8662,9 @@ static bool sendChargerLog(bool all, bool syncNow) {
   doc["s"] = gConfig.siteName;
   doc["y"] = chargerlog::NOTE_TYPE;
   // To the second, unlike the daily report's: the newest note decides at the server, and two of these
-  // can be made within a minute.
-  doc["t"] = panelEpochAgo(0);
+  // can be made within a minute. The next one names this one by it (chargerlog::Reader::sent()).
+  const uint32_t at = panelEpochAgo(0);
+  doc["t"] = at;
   // The note is in the daily reports' file, which every installation's route carries, and a server up to
   // v2.4.0 takes it for a part of a daily report. As a late part, with more to follow, it changes
   // nothing there: such a server looks for alarms and voltages in the first part alone, and counts the
@@ -8681,7 +8682,7 @@ static bool sendChargerLog(bool all, bool syncNow) {
   if (!safe) {
     return false;
   }
-  gChargerLog.sent(records);
+  gChargerLog.sent(records, at);
   if (all && gChargerLog.whole()) {
     gChargerLogAsked = false;
   }

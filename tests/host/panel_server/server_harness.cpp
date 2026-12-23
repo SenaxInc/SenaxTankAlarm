@@ -16963,16 +16963,18 @@ static std::string logRecord(int day) {
   return text;
 }
 // A note's "log" with the records of the days `first` to `last`, each day at the place of its number, as
-// the client sends it with the report of day `last`; `all`: as all that the log has.
-static std::string logJson(int first, int last, bool all) {
+// the client sends it with the report of day `last`; `all`: as all that the log has. Where it is not that, the
+// note names the client's last one before it, which was written at `before` (seconds after the report of day 0).
+static std::string logJson(int first, int last, bool all, uint32_t before = 0) {
   uint32_t places = 0;
   std::string records;
   for (int day = first; day <= last; ++day) {
     places |= 1u << day;
     records += (records.empty() ? "\"" : ",\"") + logRecord(day) + "\"";
   }
-  return "{\"h\":" + std::to_string(kLogHours0 + (uint32_t)last * 24) + ",\"ago\":0" + (all ? ",\"all\":1" : "") +
-         ",\"n\":" + std::to_string(places) + ",\"b\":[" + records + "]}";
+  return "{\"h\":" + std::to_string(kLogHours0 + (uint32_t)last * 24) + ",\"ago\":0" +
+         (all ? ",\"all\":1" : ",\"prev\":" + std::to_string(kDay0 + before)) + ",\"n\":" + std::to_string(places) +
+         ",\"b\":[" + records + "]}";
 }
 // The note, with `more` in it, written at `at` (seconds after the report of day 0).
 static void logNote(const std::string &log, uint32_t at, const char *uid = kSilas, const char *more = "",
@@ -16983,7 +16985,7 @@ static void logNote(const std::string &log, uint32_t at, const char *uid = kSila
   if (gNow > 0.0) gNow = (double)kDay0 + at + 40.0;
   dailyNote(json.c_str(), (double)kDay0 + at + 30.0);
 }
-// Which days' records the server has of a client's log: "3 4 5", with "all" before them once all of it came,
+// Which days' records the server has of a client's log: "3 4 5", with "all" before them where that is all of it,
 // and "none" of a client without an entry.
 static std::string logDays(const char *uid = kSilas) {
   const ChargerLog *log = findChargerLog(uid);
@@ -17020,7 +17022,7 @@ static void testChargerLogIsNoReport() {
     CHECK_TEXT(chargerJson(), "{\"at\":1796803200,\"ls\":1,\"flt\":\"\"}");
     CHECK(gPanelClientCount == 1 && panelOf(kSilas).strip.size() == 1 && gFirmwareNotes == 2);
     const std::string page = pageJson(kSilas);
-    logNote(logJson(5, 5, false), 5 * kDaySec + 60, kSilas, more);
+    logNote(logJson(5, 5, false, 5 * kDaySec), 5 * kDaySec + 60, kSilas, more);
     CHECK_TEXT(logDays(), "all 1 2 3 4 5");
     CHECK_TEXT(pageJson(kSilas), page);
     CHECK_TEXT(chargerJson(), "{\"at\":1796803200,\"ls\":1,\"flt\":\"\"}");
@@ -17053,47 +17055,63 @@ static void testChargerLogIsNoReport() {
   CHECK_TEXT(pageJson(kSilas), "{}");
 }
 
-// A part of a log of which the server does not have the rest: it was started since the client sent it all.
-// It asks the client for all of it, once in 24 hours until it has it.
-static void testChargerLogAskedForAfterAStart() {
+// A part of a log of which the server does not have the rest: it was started since the client sent that, or a
+// note before this one did not come. It asks the client for all of it, once in 24 hours until it has it.
+static void testChargerLogAskedForWhereAPartIsMissing() {
   const std::string asked = std::string(kSilas) + ": charger_log";
   freshServer();
   gNow = kDay0;
   logNote(logJson(1, 4, true), 4 * kDaySec);
-  logNote(logJson(5, 5, false), 5 * kDaySec);
+  logNote(logJson(5, 5, false, 4 * kDaySec), 5 * kDaySec);
   CHECK_TEXT(logDays(), "all 1 2 3 4 5");
   CHECK(gRequests.empty());
 
   restartServer({kSilas});
   CHECK_TEXT(logDays(), "none");
-  logNote(logJson(6, 6, false), 6 * kDaySec);
+  logNote(logJson(6, 6, false, 5 * kDaySec), 6 * kDaySec);
   CHECK_TEXT(logDays(), "6");
   CHECK(gRequests == std::vector<std::string>({asked}));
   CHECK(findChargerLog(kSilas)->open && findChargerLog(kSilas)->askedAt == kDay0 + 6 * kDaySec + 40);
   // Not again within 24 hours, whatever comes. (The report of the next day is made 24 hours later: the
   // moment is one of its own here.)
-  logNote(logJson(6, 6, false), 6 * kDaySec + 3600);
-  logNote(logJson(7, 7, false), 7 * kDaySec - 1);
+  logNote(logJson(6, 6, false, 6 * kDaySec), 6 * kDaySec + 3600);
+  logNote(logJson(7, 7, false, 6 * kDaySec + 3600), 7 * kDaySec - 1);
   CHECK(gRequests.size() == 1);
-  logNote(logJson(7, 7, false), 7 * kDaySec);
+  logNote(logJson(7, 7, false, 7 * kDaySec - 1), 7 * kDaySec);
   CHECK(gRequests.size() == 2);
   // What it asked for: it asks no more.
   logNote(logJson(1, 7, true), 7 * kDaySec + 7200);
   CHECK_TEXT(logDays(), "all 1 2 3 4 5 6 7");
   CHECK(!findChargerLog(kSilas)->open);
-  logNote(logJson(8, 8, false), 8 * kDaySec + 7200);
-  logNote(logJson(9, 9, false), 9 * kDaySec + 7200);
+  logNote(logJson(8, 8, false, 7 * kDaySec + 7200), 8 * kDaySec + 7200);
+  logNote(logJson(9, 9, false, 8 * kDaySec + 7200), 9 * kDaySec + 7200);
   CHECK(gRequests.size() == 2);
   CHECK_TEXT(logDays(), "all 1 2 3 4 5 6 7 8 9");
+  // The note of day 10 is lost, and the next one shows it.
+  logNote(logJson(11, 11, false, 10 * kDaySec + 7200), 11 * kDaySec + 7200);
+  CHECK(gRequests.size() == 3);
+  CHECK_TEXT(logDays(), "1 2 3 4 5 6 7 8 9 11");
+  logNote(logJson(1, 11, true), 11 * kDaySec + 14400);
+  CHECK_TEXT(logDays(), "all 1 2 3 4 5 6 7 8 9 10 11");
+
+  // A whole log from before the server's start that comes after it: the server had days since, and has them no
+  // more. The next note shows that too.
+  restartServer({kSilas});
+  logNote(logJson(1, 7, true), 7 * kDaySec + 7200);
+  CHECK_TEXT(logDays(), "all 1 2 3 4 5 6 7");
+  CHECK(gRequests.size() == 3);
+  logNote(logJson(12, 12, false, 11 * kDaySec + 14400), 12 * kDaySec + 7200);
+  CHECK(gRequests.size() == 4 && findChargerLog(kSilas)->open);
+  CHECK_TEXT(logDays(), "1 2 3 4 5 6 7 12");
 
   // A request that did not go out is tried again at the next note.
   restartServer({kSilas});
   gRequests.clear();
   gRequestRefused = true;
-  logNote(logJson(10, 10, false), 10 * kDaySec);
+  logNote(logJson(10, 10, false, 9 * kDaySec), 10 * kDaySec);
   CHECK(gRequests.empty() && !findChargerLog(kSilas)->open && findChargerLog(kSilas)->askedAt == 0);
   gRequestRefused = false;
-  logNote(logJson(11, 11, false), 10 * kDaySec + 60);
+  logNote(logJson(11, 11, false, 10 * kDaySec), 10 * kDaySec + 60);
   CHECK(gRequests.size() == 1 && findChargerLog(kSilas)->open);
   // The client has no log to send: that is an answer too, and the next part is asked about a day later.
   logNote("{\"no\":2}", 10 * kDaySec + 7200);
@@ -17104,13 +17122,13 @@ static void testChargerLogAskedForAfterAStart() {
   restartServer({kSilas});
   gRequests.clear();
   gNow = 0.0;
-  logNote(logJson(12, 12, false), 12 * kDaySec);
+  logNote(logJson(12, 12, false, 11 * kDaySec), 12 * kDaySec);
   CHECK_TEXT(logDays(), "12");
   CHECK(gRequests.empty());
   // Each client by itself.
   gNow = kDay0;
-  logNote(logJson(12, 12, false), 12 * kDaySec + 60);
-  logNote(logJson(12, 12, false), 12 * kDaySec + 70, "dev:860000000000002");
+  logNote(logJson(12, 12, false, 12 * kDaySec), 12 * kDaySec + 60);
+  logNote(logJson(12, 12, false, 11 * kDaySec), 12 * kDaySec + 70, "dev:860000000000002");
   CHECK(gRequests == std::vector<std::string>({asked, "dev:860000000000002: charger_log"}));
 }
 
@@ -17162,7 +17180,7 @@ static void testChargerLogInDailyEmail() {
   CHECK_TEXT(logEmailLines((double)(kDay0 + 3 * kDaySec) + 3600.0), "null");
   dailyReport(kSilas, "", kDay0 + 6 * kDaySec, 700);
   CHECK_TEXT(logEmailLines(sixth + 3600.0), "null");  // the log has not come yet
-  logNote(logJson(3, 6, false), 6 * kDaySec);
+  logNote(logJson(3, 6, false, 2 * kDaySec), 6 * kDaySec);
   CHECK_TEXT(logEmailLines(sixth + 3600.0), "{\"panels\":[" + line(kSilas, fourDays) + "]}");
   // On the clock of the server's settings, and without a clock.
   gConfig.dailyTzOffsetMinutes = -9 * 60;
@@ -17285,7 +17303,7 @@ static void testChargerLogLineComesOnce() {
   CHECK_TEXT(outagesTold(6, 26), "");
   // ... but the next days without a report are.
   dailyReport(kSilas, "", kDay0 + 9 * kDaySec, 700);
-  logNote(logJson(7, 9, false), 9 * kDaySec);
+  logNote(logJson(7, 9, false, 6 * kDaySec), 9 * kDaySec);
   CHECK_TEXT(outagesTold(9, 1), "Silas Dec 10 and Dec 13; ");
   CHECK_TEXT(outagesTold(9, 25), "");
 
@@ -17500,7 +17518,7 @@ int main() {
   testChargerReportToTheSecond();
   testChargerReportTwice();
   testChargerLogIsNoReport();
-  testChargerLogAskedForAfterAStart();
+  testChargerLogAskedForWhereAPartIsMissing();
   testChargerLogOfARemovedClient();
   testChargerLogInDailyEmail();
   testChargerLogLineComesOnce();

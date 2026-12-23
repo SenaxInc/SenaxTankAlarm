@@ -327,7 +327,7 @@ test('site page: what stands above the days of the log', async () => {
   checkEq('a charger without a log', await said({ no: 1 }), 'The charger answers that it keeps no log.');
   checkEq('one that is silent', await said({ no: 2 }), 'The client gets no answer from its charger, or does not read one.');
   checkEq('an empty one', await said({ whole: true }), 'The log is empty.');
-  checkEq('a part', await said({ read: NOW - HOUR, days: [logDay()] }), 'Last read 6/15/2026, 9:00 AM. Only the newest days are here yet.');
+  checkEq('a part', await said({ read: NOW - HOUR, days: [logDay()] }), 'Last read 6/15/2026, 9:00 AM. Not all of the log is here yet.');
   checkEq('all, read at a time that is not known', await said({ whole: true, days: [logDay()] }), '');
   checkEq('days, and a charger that is silent since', await said({ whole: true, read: NOW - HOUR, no: 2, days: [logDay()] }),
     'The client gets no answer from its charger, or does not read one. Last read 6/15/2026, 9:00 AM.');
@@ -465,6 +465,23 @@ test('site page: of the answers for one client the newest counts, in whatever or
   checkEq('waits for its own', shows(), ['Loading...', []]);
   await answer(13, 14);
   checkEq('and has it', shows(), ['', ['Hour 14']]);
+
+  // What went wrong with the newest stays told when an older one is answered after that, well or not.
+  for (const wrong of [{ status: 500, text: 'busy' }, { lost: true }]) {
+    const first = waiting.length;
+    await page.run(MINUTE * 1.5 * 1000);
+    checkEq('three on their way', waiting.length, first + 3);
+    await answer(first + 2, 0, wrong);
+    const told = shows();
+    checkHas('the newest is lost', told[0], 'The log could not be loaded.');
+    await answer(first + 1, 20);
+    checkEq('an older one has days', shows(), told);
+    await answer(first, 0, { status: 500, text: 'busy before' });
+    checkEq('or none', shows(), told);
+    await page.run(MINUTE / 2 * 1000);
+    await answer(first + 3, 14);
+    checkEq('the next one is shown', shows(), ['', ['Hour 14']]);
+  }
   checkEq('no script errors', page.errors, []);
   page.close();
 });

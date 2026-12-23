@@ -3072,12 +3072,24 @@ static void startClientWithLog(uint8_t days, uint32_t timeoutMs = 1000) {
   setHours(20000u + 24u * days - 19u);
 }
 static uint32_t runSeconds() { return hostMillis / 1000; }
-// The note of the log that the client would make now, of some of the records that it holds.
-static std::string logNote(uint32_t places) {
+// The note of the log that the client has just made, of some of the records that it holds. `before`: the time of
+// the note that it names as the one before it, 0: it names none.
+static std::string logNote(uint32_t places, uint32_t before = 0) {
   JsonDocument log;
   gChargerLog.write(log.to<JsonObject>(), places, runSeconds());
+  if (before != 0) {
+    CHECK(log["prev"] == (uint32_t)currentEpoch());  // the next one would name this one
+    log["prev"] = before;
+  } else {
+    log.remove("prev");
+  }
   return "{\"c\":\"" + std::string(UID) + "\",\"s\":\"Silas\",\"y\":\"chglog\",\"t\":" + std::to_string((uint32_t)currentEpoch()) +
          ",\"p\":8,\"m\":true,\"log\":" + jsonOf(log) + "}";
+}
+static uint32_t timeOf(const Note &note) {
+  JsonDocument doc;
+  CHECK(deserializeJson(doc, note.json) == DeserializationError::Ok);
+  return doc["t"].as<uint32_t>();
 }
 // The polls until the pass through the log that is on, or that comes next, has ended.
 static int pollsToTheEnd() {
@@ -3197,11 +3209,38 @@ static void testLogAfterAStartAndWithTheReport() {
   CHECK_NUM(gNotes.size(), 2);
   CHECK_TEXT(gNotes[1].file, DAILY_FILE);
   CHECK(!gNotes[1].sync);  // the report asks for it
-  CHECK_TEXT(gNotes[1].json, logNote(0x80000001ul));
-  CHECK(gNotes[1].json.find("\"log\":{\"h\":20770,\"ago\":125,\"n\":2147483649,\"b\":[\"") != std::string::npos);
+  CHECK_TEXT(gNotes[1].json, logNote(0x80000001ul, timeOf(gNotes[0])));
+  CHECK(gNotes[1].json.find("\"log\":{\"h\":20770,\"ago\":125,\"prev\":" + std::to_string(timeOf(gNotes[0])) +
+                            ",\"n\":2147483649,\"b\":[\"") != std::string::npos);
   CHECK_TEXT(gLog.back(), "Charger log: 2 of the 32 records read were sent");
   sendChargerLogNews(true);
   CHECK_NUM(gNotes.size(), 2);
+  // And the next day. Each such note names the one before it, not a try that came to nothing.
+  writeRecord(1, 20792);
+  setHours(20794);
+  pollsToTheEnd();
+  notecard.answer = FakeNotecard::AN_ERROR;
+  gBufferTakesIt = false;
+  sendChargerLogNews(true);
+  CHECK_NUM(gNotes.size(), 2);
+  notecard.answer = FakeNotecard::TAKES_IT;
+  hostMillis += 60000;
+  sendChargerLogNews(true);
+  CHECK_NUM(gNotes.size(), 3);
+  CHECK(timeOf(gNotes[1]) > timeOf(gNotes[0]) && timeOf(gNotes[2]) > timeOf(gNotes[1]));
+  CHECK_TEXT(gNotes[2].json, logNote(2, timeOf(gNotes[1])));
+  // By the time that is in it, also where the Notecard takes a while to take it.
+  notecard.takesMs = 5000;
+  for (uint8_t place = 2; place < 4; ++place) {
+    writeRecord(place, 20768u + 24u * place);
+    setHours(20770u + 24u * place);
+    pollsToTheEnd();
+    const uint32_t before = timeOf(gNotes.back()), now = (uint32_t)currentEpoch();
+    sendChargerLogNews(true);
+    CHECK_NUM(gNotes.size(), place + 2);
+    CHECK(timeOf(gNotes.back()) == now && (uint32_t)currentEpoch() >= now + 5);
+    CHECK(gNotes.back().json.find(",\"prev\":" + std::to_string(before) + ",\"n\":" + std::to_string(1u << place) + ",") != std::string::npos);
+  }
 
   // An empty log goes too, once: that there is nothing in it.
   startClientWithLog(0);
@@ -3530,7 +3569,7 @@ static void testLogUntilItIsSafe() {
   notecard.answer = FakeNotecard::TAKES_IT;
   sendChargerLogNews(true);
   CHECK(gNotes.size() == 2 && gChargerLogAsked);
-  CHECK_TEXT(gNotes[1].json, logNote(16));
+  CHECK_TEXT(gNotes[1].json, logNote(16, timeOf(gNotes[0])));
   pollForTelemetryRequests();
   CHECK(gNotes.size() == 3 && !gChargerLogAsked);
   CHECK_TEXT(gNotes[2].json, logNote(31));
