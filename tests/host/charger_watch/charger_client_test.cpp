@@ -783,6 +783,68 @@ static void testTries() {
   }
 }
 
+// A charger that says nothing to function 4, where the SunSaver answers it and the charger of
+// testTries() refuses it. After a reply that was lost, the second try's one request, by function 4,
+// gets no answer either, and the third try has the reading by function 3 again: one time-out and
+// one rest later than at the other two, and with one try by function 3 less. The next poll comes an
+// interval after the poll's first try all the same, and the reader stays with function 3.
+static void testTriesAtAChargerSilentToFunction4() {
+  for (int first = 0; first < 4; ++first) {
+    for (int third = -1; third < 4; ++third) {
+      startClient();
+      gWire.ignores = true;
+      beginCharger();
+      nextPolls(2);
+      asked();
+      gWire.registers[0x08] = rawVolts(12.9f);
+      hostMillis = (hostMillis / POLL_MS + 1) * POLL_MS;
+      const uint32_t startMs = hostMillis;
+      const bool failed = third >= 0;
+      const std::string texts[3] = {firstOf(POLL, (size_t)first + 1), "04:08",
+                                    failed ? firstOf(POLL, (size_t)third + 1) : POLL + " " + after(3)};
+      uint32_t triedMs[3] = {0, 0, 0};
+      for (int tries = 0; tries < 3; ++tries) {
+        if (tries == 0 || (tries == 2 && failed)) {
+          gWire.replyMsOf[(size_t)(tries == 0 ? first : third)] = SunSaverWire::NEVER;
+        }
+        const uint32_t givenUpMs = gGivenUpMs;
+        bool over = false;
+        while (gWire.requests.empty()) {
+          over = loopPass(hostMillis);
+          CHECK(over || !gSolarManager.lastPollClean());
+          hostMillis += gWire.requests.empty() ? TICK_MS : 0;
+        }
+        triedMs[tries] = gWire.requests[0].atMs;
+        // Each try after the first as soon as the line is quiet, and no sooner.
+        CHECK(tries == 0 || (triedMs[tries] - givenUpMs >= SOLAR_LATE_REPLY_MS &&
+                             triedMs[tries] - givenUpMs < SOLAR_LATE_REPLY_MS + TICK_MS));
+        CHECK(over == (tries == 2));
+        if (!over) {
+          CHECK(fabsf(gSolarManager.getData().batteryVoltage - 12.50f) < 0.01f);
+          CHECK(gSolarManager.getData().lastPollOk && gSolarManager.isCommunicationOk());
+        }
+        CHECK_TEXT(asked(), texts[tries]);
+      }
+      // The third try begins two time-outs and two rests after the first, and what the first try was
+      // answered before its lost reply: 12 seconds and up to 0.18.
+      CHECK_NUM(triedMs[0], startMs);
+      CHECK(triedMs[2] - startMs >= 2 * (1000 + SOLAR_LATE_REPLY_MS) + 60u * (uint32_t)first &&
+            triedMs[2] - startMs < 2 * (1000 + SOLAR_LATE_REPLY_MS) + 60u * (uint32_t)first + 2 * TICK_MS);
+      CHECK(gSolarManager.getData().lastPollOk == !failed && gSolarManager.lastPollClean() == !failed);
+      CHECK(fabsf(gSolarManager.getData().batteryVoltage - (failed ? 12.50f : 12.90f)) < 0.01f);
+      // The next poll comes an interval after this one began, by function 3.
+      while (gWire.requests.empty()) {
+        CHECK(loopPass(hostMillis) == !gWire.requests.empty());
+        hostMillis += TICK_MS;
+      }
+      CHECK(gWire.requests[0].atMs - startMs >= POLL_MS && gWire.requests[0].atMs - startMs < POLL_MS + TICK_MS);
+      CHECK_TEXT(asked(), POLL + " " + after(failed ? 3 : 4));
+      CHECK(gSolarManager.lastPollClean());
+      CHECK(fabsf(gSolarManager.getData().batteryVoltage - 12.90f) < 0.01f);
+    }
+  }
+}
+
 // Nothing beside the poll's own registers after a poll that failed.
 static void testOnlyAfterACleanPoll() {
   // A line that is down.
@@ -2196,6 +2258,35 @@ static void testAlarmByTheBattery() {
   nextPolls(20);
   CHECK_NUM(gNotes.size(), 1);
   CHECK(gNotes[0].json.find("\"load_cut_near\",\"lvd\":11.12,") != std::string::npos);
+
+  // The controller is put on a bank of 12 V after one of 24 V while the client goes on, and the
+  // register of the cut-off is silent after that. The cut-off of the bank before, which every voltage
+  // of the new battery is below, is not what that battery is held against, and no report names it.
+  // Once the register answers, the battery is held against the new bank's.
+  startClient();
+  gWire.registers[0x08] = rawVolts(25.6f);
+  gWire.registers[0x1C] = rawVolts(23.0f);
+  beginCharger();
+  nextPolls(3);
+  CHECK(gNotes.empty());
+  CHECK(block().rfind("{\"chg\":{\"ls\":1,\"lvd\":23,", 0) == 0);
+  gWire.registers[0x08] = rawVolts(12.6f);
+  gWire.registers[0x1C] = rawVolts(11.5f);
+  gWire.silent.insert(0x1C);
+  for (int poll = 0; poll < 20; ++poll) {
+    nextPoll();
+    CHECK(gNotes.empty());
+    CHECK(gChargerWatch.stateKnown() && gChargerWatch.cutoffVolts() == 0.0f);
+    CHECK(block().rfind("{\"chg\":{\"ls\":1,\"flt\":", 0) == 0);
+  }
+  gWire.silent.clear();
+  nextPolls(20);
+  CHECK(gNotes.empty());
+  CHECK(block().rfind("{\"chg\":{\"ls\":1,\"lvd\":11.5,", 0) == 0);
+  gWire.registers[0x08] = rawVolts(11.6f);
+  nextPolls(2);
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK(gNotes[0].json.find("\"load_cut_near\",\"lvd\":11.5,") != std::string::npos);
 }
 
 // The passes of loop() up to the end of the next poll, at whatever interval the polls come. Returns
@@ -2797,6 +2888,7 @@ int main() {
   testNoCharge();
   testInputRegisters();
   testTries();
+  testTriesAtAChargerSilentToFunction4();
   testOnlyAfterACleanPoll();
   testStopsAtAMiss();
   testRefusals();

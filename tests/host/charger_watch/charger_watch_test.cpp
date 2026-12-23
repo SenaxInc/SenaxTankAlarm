@@ -1693,13 +1693,6 @@ static void testCutoffTaken() {
     polls(&kept, 1, 12.1f);
     CHECK_TEXT(kept.take(), "load_cut_clear ");
   }
-  // A battery of 24 V so far down that it reads as one of 12 V.
-  Bench low;
-  low.poll(25.6f, ON, 23.0f);
-  low.polls(5, 16.9f, ON, 23.5f);
-  CHECK(fabsf(low.watch.cutoffVolts() - 23.0f) < 0.01f);
-  CHECK_TEXT(low.take(), "load_cut_near ");
-
   // The charger stops to give it. The warning still comes by the last one, and is not over while the
   // battery is as low as before, whatever the time.
   Bench silent;
@@ -1741,6 +1734,99 @@ static void testCutoffTaken() {
     CHECK(old.watch.cutoffVolts() > 0.0f);
   }
   CHECK(!Watch().stateKnown());
+}
+
+// A cut-off that was read stands only for a battery of its own bank, of 12 V or of 24 V: the
+// controller can be put on the other one while the client goes on, and the cut-off is not read at
+// every poll. Until it is read again the battery is neither near the one from before nor clear of it,
+// and that one is not told as LOAD's cut-off. The controller's own word counts all the same.
+static void testCutoffOfAnotherBank() {
+  // From 24 V to 12 V: every voltage of the new battery is below the old cut-off, and two polls of a
+  // battery that is well would be a warning.
+  Bench down;
+  down.poll(25.6f, ON, 23.0f);
+  CHECK(fabsf(down.watch.cutoffVolts() - 23.0f) < 0.01f);
+  CHECK_TEXT(blockOf(down), "{\"chg\":{\"ls\":1,\"lvd\":23}}");
+  for (float battery : {12.6f, 14.4f, 11.6f, 16.9f, 17.0f}) {
+    down.polls(5, battery, ON, 0.0f);
+    CHECK_TEXT(down.take(), "");
+    CHECK(down.watch.cutoffVolts() == 0.0f);
+    CHECK_NUM(down.watch.cut(), CUT_NONE);
+    CHECK_TEXT(blockOf(down), "{\"chg\":{\"ls\":1}}");
+  }
+  // Once the new bank's cut-off is read, the battery is held against that one.
+  down.polls(5, 12.6f, ON, 11.5f);
+  CHECK_TEXT(down.take(), "");
+  CHECK(fabsf(down.watch.cutoffVolts() - 11.5f) < 0.003f);
+  CHECK_TEXT(blockOf(down), "{\"chg\":{\"ls\":1,\"lvd\":11.5}}");
+  down.poll(11.6f, ON, 0.0f);
+  CHECK_TEXT(down.take(), "");
+  down.poll(11.6f, ON, 0.0f);
+  CHECK_TEXT(down.take(), "load_cut_near ");
+
+  // From 12 V to 24 V while a warning stands: every voltage of the new battery is far above the old
+  // cut-off, and an hour of polls would be the all-clear, also of a battery that is within the
+  // margin of its own bank's cut-off.
+  Bench up;
+  up.poll(12.6f, ON, 11.5f);
+  up.polls(2, 11.6f, ON, 0.0f);
+  CHECK_TEXT(up.take(), "load_cut_near ");
+  up.polls(LASTS + 5, 23.1f, ON, 0.0f);
+  CHECK_TEXT(up.take(), "");
+  CHECK_NUM(up.watch.cut(), CUT_NEAR);
+  CHECK(up.watch.cutoffVolts() == 0.0f);
+  CHECK_TEXT(blockOf(up), "{\"chg\":{\"ls\":1,\"cut\":1}}");
+  // Its own cut-off is read: 0.1 V above that the warning stands, and an hour 1.1 V above it is over.
+  up.polls(LASTS + 5, 23.1f, ON, 23.0f);
+  CHECK_TEXT(up.take(), "");
+  CHECK_NUM(up.watch.cut(), CUT_NEAR);
+  up.polls(LASTS - 1, 24.1f, ON, 0.0f);
+  CHECK_TEXT(up.take(), "");
+  up.poll(24.1f, ON, 0.0f);
+  CHECK_TEXT(up.take(), "load_cut_clear ");
+
+  // The bank is that of the poll's own battery voltage, with the mark where a cut-off that a poll
+  // reads is held against it (testCutoffTaken()). At a later poll of its own bank the cut-off stands
+  // again: it is the last one that was read.
+  struct Bound {
+    float cutoff, battery;
+    bool stands;
+  };
+  const float justOver = nextafterf(SOLAR_24V_SYSTEM_MIN_V, 100.0f);  // the least voltage of a 24 V bank
+  CHECK_NUM(SOLAR_24V_SYSTEM_MIN_V, 17.0f);
+  for (const Bound &c : {Bound{11.5f, 17.0f, true}, Bound{11.5f, justOver, false}, Bound{11.5f, 17.1f, false}, Bound{11.5f, 25.6f, false},
+                         Bound{23.0f, 17.1f, true}, Bound{23.0f, justOver, true}, Bound{23.0f, 17.0f, false}, Bound{23.0f, 12.6f, false}}) {
+    const float own = c.cutoff > 17.0f ? 25.6f : 12.6f;
+    Bench one;
+    one.poll(own, ON, c.cutoff);
+    CHECK(fabsf(one.watch.cutoffVolts() - c.cutoff) < 0.01f);
+    one.poll(c.battery, ON, 0.0f);
+    CHECK(fabsf(one.watch.cutoffVolts() - (c.stands ? c.cutoff : 0.0f)) < 0.01f);
+    one.poll(own, ON, 0.0f);
+    CHECK(fabsf(one.watch.cutoffVolts() - c.cutoff) < 0.01f);
+    CHECK_TEXT(one.take(), "");
+    // For its own bank's battery at another current it does not stand either (testCutoffWithItsCurrent()).
+    one.amps += 1.5f;
+    one.poll(own, ON, 0.0f);
+    CHECK(one.watch.cutoffVolts() == 0.0f);
+  }
+
+  // A poll's own reading is held against its battery as well: where the controller gives the old
+  // bank's cut-off still, at a battery that reads as the other bank's, no cut-off stands. LOAD's own
+  // state is the word then, and its note names no cut-off.
+  Bench low;
+  low.poll(25.6f, ON, 23.0f);
+  low.polls(5, 16.9f, ON, 23.5f);
+  CHECK(low.watch.cutoffVolts() == 0.0f);
+  CHECK_TEXT(low.take(), "");
+  low.sends = false;
+  low.poll(16.9f, WARNING, 23.5f);
+  CHECK_NUM(low.watch.owed(), EVENT_NEAR);
+  CHECK(sentAlert(EVENT_NEAR, low.watch).cutoffVolts == 0.0f);
+  CHECK(fabsf(sentAlert(EVENT_NEAR, low.watch).batteryVolts - 16.9f) < 0.01f);
+  low.poll(16.9f, OFF, 23.5f);
+  CHECK_NUM(low.watch.owed(), EVENT_CUT);
+  CHECK(sentAlert(EVENT_CUT, low.watch).cutoffVolts == 0.0f);
 }
 
 // The cut-off can move with the current that LOAD gives. One that an earlier poll read stands for
@@ -5014,6 +5100,45 @@ static void testOwedAlarms() {
   CHECK(wantsText(nearCut, T0 + 400, T0 + 400, told));
 }
 
+// The site that a client's note gives is kept with what the server knows of its charger, for the tries
+// at a text or an email that have no note. Whole up to the 31 characters that a client's settings
+// hold, and cut there. A note that gives none leaves the one from before.
+static void testSiteKept() {
+  Record r;
+  memset(&r, 0, sizeof(r));
+  CHECK_TEXT(r.site, "");
+  keepSite(nullptr, &r);
+  keepSite("", &r);
+  CHECK_TEXT(r.site, "");
+  keepSite("North pasture", &r);
+  CHECK_TEXT(r.site, "North pasture");
+  keepSite("", &r);
+  keepSite(nullptr, &r);
+  CHECK_TEXT(r.site, "North pasture");
+  keepSite("Yard", &r);  // nothing of the longer one from before is left behind it
+  CHECK_TEXT(r.site, "Yard");
+  CHECK_NUM(SITE_MAX, 32);
+  CHECK_NUM(sizeof(r.site), SITE_MAX);
+  const std::string longest = "The longest name of a site, 31c", longer = longest + " and more than that";
+  CHECK_NUM(longest.size(), SITE_MAX - 1);
+  keepSite(longest.c_str(), &r);
+  CHECK_TEXT(r.site, longest);
+  keepSite("Yard", &r);
+  keepSite(longer.c_str(), &r);
+  CHECK_TEXT(r.site, longest);
+  // Nothing beside it in the record is written, by the longest either.
+  Record was, is;
+  memset(&was, 1, sizeof(was));
+  memcpy(&is, &was, sizeof(is));
+  keepSite(longer.c_str(), &is);
+  CHECK(strlen(is.site) == SITE_MAX - 1 && memcmp(is.site, longest.c_str(), SITE_MAX) == 0);
+  memcpy(was.site, is.site, sizeof(was.site));
+  CHECK(memcmp(&was, &is, sizeof(was)) == 0);
+  memcpy(&is, &was, sizeof(is));
+  keepSite("", &is);
+  CHECK(memcmp(&was, &is, sizeof(was)) == 0);
+}
+
 // A fault that was over by a daily report and came back, with the five notes of it in any order. What
 // comes late of the first time gets no text, and what is owed of it goes out no more, though the fault is
 // there again: that has an alarm of its own, which is told in each of the orders.
@@ -6410,6 +6535,7 @@ int main() {
   testLoadNotUsed();
   testMarginsByBank();
   testCutoffTaken();
+  testCutoffOfAnotherBank();
   testCutoffWithItsCurrent();
   testCutoffAfterAFailedPoll();
   testGaps();
@@ -6442,6 +6568,7 @@ int main() {
   testTextsInAnyOrder();
   testFaultTextsInAnyOrder();
   testOwedAlarms();
+  testSiteKept();
   testEmailIdsTime();
   testFaultAgain();
   testLateNotes();

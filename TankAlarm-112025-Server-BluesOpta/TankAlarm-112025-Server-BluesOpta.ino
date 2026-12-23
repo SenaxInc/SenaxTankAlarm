@@ -3738,7 +3738,7 @@ static void retryOwedPanelAlerts();
 static bool noteChargerAlarm(ClientMetadata &meta, JsonDocument &doc, double epoch);
 static void tellNewChargerAlarm(ClientMetadata &meta, const char *site, charger::Alert alert, uint32_t at);
 static void tellHeldChargerAlarms(ClientMetadata &meta, const char *site);
-static void tellChargerAlarm(ClientMetadata &meta, const char *site, uint8_t kind, uint8_t way);
+static void tellChargerAlarm(ClientMetadata &meta, uint8_t kind, uint8_t way);
 static void retryOwedChargerAlarms();
 static void unlinkPanelClient(uint8_t at);
 static void foldPanelEstimates(PanelClient &held);
@@ -16068,12 +16068,14 @@ static bool noteChargerAlarm(ClientMetadata &meta, JsonDocument &doc, double epo
   return true;
 }
 
-// An alarm that is news gets its text and its email, of the faults with those that are.
+// An alarm that is news gets its text and its email, of the faults with those that are. They name
+// the site that the client's note gives, which is kept for the tries that follow the first.
 static void tellNewChargerAlarm(ClientMetadata &meta, const char *site, charger::Alert alert, uint32_t at) {
+  charger::keepSite(site, &meta.solarCharger);
   alert.faults = charger::newsOf(alert.faults, at, (uint32_t)currentEpoch(), meta.solarCharger);
   for (uint8_t way = 0; way < charger::WAYS; ++way) {
     if (charger::owe(alert, at, way, &meta.solarCharger)) {
-      tellChargerAlarm(meta, site, charger::kindOf(alert.event), way);
+      tellChargerAlarm(meta, charger::kindOf(alert.event), way);
     }
   }
 }
@@ -16092,9 +16094,13 @@ static void tellHeldChargerAlarms(ClientMetadata &meta, const char *site) {
 // Notecard does not take it, or the contacts cannot be read) stays owed, in the client's record, and
 // loop() tries it again: a text for those of its numbers that it did not go out to. So does an alarm
 // that comes while the server's clock is not set, and an email while the server's own device UID,
-// which its message id begins with, is not known.
-static void tellChargerAlarm(ClientMetadata &meta, const char *site, uint8_t kind, uint8_t way) {
+// which its message id begins with, is not known. Every try names the same site: the one that the
+// client's note gave (charger::keepSite()), as the texts of its other system alarms do. The server
+// knows a site by itself only of a client whose settings it holds or that has a sensor
+// (panelSiteName()): that one where no note gave any, and else the client's device UID.
+static void tellChargerAlarm(ClientMetadata &meta, uint8_t kind, uint8_t way) {
   charger::Owed &owed = meta.solarCharger.owed[kind][way];
+  const char *site = meta.solarCharger.site[0] != '\0' ? meta.solarCharger.site : panelSiteName(meta.clientUid);
   bool failed = true;
   const double now = currentEpoch();
   const bool uidKnown = way == charger::BY_TEXT || gServerUid[0] != '\0' || (now > 0.0 && learnServerUid(true));
@@ -16183,7 +16189,7 @@ static void retryOwedChargerAlarms() {
     }
   }
   if (next != nullptr) {
-    tellChargerAlarm(*next, panelSiteName(next->clientUid), nextKind, nextWay);
+    tellChargerAlarm(*next, nextKind, nextWay);
   }
 }
 

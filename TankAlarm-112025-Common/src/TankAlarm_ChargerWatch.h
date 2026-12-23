@@ -41,7 +41,8 @@
  * The server keeps what it was told of each client's charger (Record), in RAM, for the site page
  * (writePage()) and to decide which alarms get a text and an email (wantsText()), and words them
  * (describeAlert()). A text or an email that its Notecard did not take is kept, each by itself, to
- * be tried again (Owed).
+ * be tried again (Owed), and with them the site that the client's note gave (Record::site): a later
+ * try has no note.
  *
  * The registers are the specification's, and none of those read here has been checked on our bench
  * yet. So a value is taken only where it makes sense: a word of faults with a bit that has no
@@ -561,8 +562,12 @@ class Watch {
     _s.poll.ms = nowMs;
     _s.poll.batteryVolts = batteryVolts;
     _s.loadAmps = loadAmps;
-    // With a current that was not read there is nothing to compare: false.
-    _s.cutoffStands = fabsf(loadAmps - _s.cutoffAmps) <= CUTOFF_AMPS;
+    // With a current that was not read there is nothing to compare: false. Nor does a cut-off stand
+    // for a battery of the other bank: the controller was put on a bank of 12 V after one of 24 V, or
+    // the other way round, while the client went on. Until its cut-off is read again, the one from
+    // before would be held against a battery that it is not of: every voltage of a 12 V battery is
+    // below a 24 V bank's cut-off, and every voltage of a 24 V battery is clear of a 12 V bank's.
+    _s.cutoffStands = fabsf(loadAmps - _s.cutoffAmps) <= CUTOFF_AMPS && ofBank(_s.cutoffVolts, batteryVolts);
     noteCutoff(r);
     if (r.hasState) {
       const bool wasOn = loadOn() && FRESH_POLLS - _s.stateFresh <= GAP_POLLS + 1;  // this poll is counted too
@@ -660,7 +665,8 @@ class Watch {
   bool stateKnown() const { return FRESH_POLLS - _s.stateFresh <= GAP_POLLS; }
   uint8_t state() const { return _s.state; }
   // LOAD's cut-off in volts, 0 where it is not known: the last one that was read, however long ago,
-  // while it stands (CUTOFF_AMPS), which the last poll has to show: not after one that failed.
+  // while it stands (CUTOFF_AMPS, and for a battery of its own bank), which the last poll has to
+  // show: not after one that failed.
   float cutoffVolts() const { return _s.cutoffStands ? _s.cutoffVolts : 0.0f; }
   // The faults and alarms that are on, or were on in the controller's present day, ...
   Words faultsNow() const { return joined(_s.live, _s.day); }
@@ -803,13 +809,17 @@ class Watch {
 
   bool loadOn() const { return _s.state == LOAD_STATE_ON || _s.state == LOAD_STATE_LVD_WARNING; }
 
+  // Whether a cut-off is of the bank, of 12 V or of 24 V, that a battery of this voltage is of.
+  static bool ofBank(float cutoffVolts, float batteryVolts) {
+    return (cutoffVolts > SOLAR_24V_SYSTEM_MIN_V) == (batteryVolts > SOLAR_24V_SYSTEM_MIN_V);
+  }
+
   // The cut-off that this poll read, if it did, and the one of the poll with it. What is no battery's
   // voltage, or another bank's, is as if it had not been read: a warning that went by the one before
   // must not be over because that one is gone.
   void noteCutoff(const Reads &r) {
     const float v = volts(r.cutoff);
-    if (r.hasCutoff && v >= 8.0f && v <= 32.0f &&
-        (v > SOLAR_24V_SYSTEM_MIN_V) == (_s.poll.batteryVolts > SOLAR_24V_SYSTEM_MIN_V)) {
+    if (r.hasCutoff && v >= 8.0f && v <= 32.0f && ofBank(v, _s.poll.batteryVolts)) {
       _s.cutoffVolts = v;
       _s.cutoffAmps = _s.loadAmps;
       _s.cutoffStands = true;
@@ -1354,6 +1364,9 @@ inline uint32_t runTime(uint32_t run, uint32_t up, uint32_t time, bool own, RunC
   return at;
 }
 
+// A site's name with its end mark: as long as a client's settings hold one.
+static const size_t SITE_MAX = 32;
+
 // In RAM. All zero: nothing was heard of a client's solar block. The times are UTC seconds, of the
 // notes, which need not arrive in their order: each part is of the newest note that has it.
 struct Record {
@@ -1389,6 +1402,9 @@ struct Record {
   uint32_t heldAt, faultHeldAt[CONDITION_COUNT];
   float faultHeldVolts;
   Owed owed[KINDS][WAYS];
+  // The site that the client's last note with something to tell gave ("": none did), which a text and
+  // an email name at every try (keepSite())
+  char site[SITE_MAX];
   RunClocks runs;      // the order of the alarms within the client's last runs (runTime())
 };
 
@@ -1693,6 +1709,16 @@ inline uint32_t mailTime(const Owed &owed, const Record &r) {
   }
   return at;
 }
+
+// The site that a note gives, kept for the text and the email of what it brings: the tries after the
+// first have no note, and the server knows a site by itself only of a client whose settings it holds
+// or that has a sensor. A note that gives none leaves the one from before.
+inline void keepSite(const char *site, Record *r) {
+  if (site != nullptr && site[0] != '\0') {
+    snprintf(r->site, sizeof(r->site), "%s", site);
+  }
+}
+
 // Whether a text or an email is still to go out.
 inline bool owesAny(const Record &r) {
   for (uint8_t kind = 0; kind < KINDS; ++kind) {

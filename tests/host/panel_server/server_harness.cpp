@@ -13149,7 +13149,8 @@ static void passesAfter(unsigned long ms) {
 static const char *const kChargerFault = "Silas: the solar charger reports: short circuit on LOAD (battery 11.7V).\n";
 static const char *const kPanelTooHigh = "panel voltage too high (battery 11.7V).\n";
 static const char *const kSecondClient = "dev:860000000000002";
-// The server knows the client's site by one of its sensors, which a later try names it by.
+// The server knows a site of the client by itself, by one of its sensors: the one that a text names
+// where no note of the client's charger gave any (testChargerAlarmNamesItsNotesSite()).
 static void siteKnown(const char *uid, const char *site) {
   SensorRecord &record = gSensorRecords[gSensorRecordCount++];
   strcpy(record.clientUid, uid);
@@ -14130,7 +14131,6 @@ static void testChargerAlarmsRefused() {
         CHECK(gSmsTries == (noText ? texts : 1) && gEmailTries.size() == (noEmail ? emails : 1U));
       };
       freshServer();
-      siteKnown(kSilas, "Silas");
       gSmsRefused = noText;
       gCardRefusing = noEmail ? "Silas" : "";
       gCardTrace.clear();
@@ -14181,7 +14181,6 @@ static void testChargerAlarmsRefused() {
 
   // The Notecard took the email, and its answer was lost: a second note with the first one's id.
   freshServer();
-  siteKnown(kSilas, "Silas");
   gCardReplies = {CARD_LOST, CARD_SILENT};
   chargerAlarm(0, "load_cut", ",\"lvd\":11.5");
   CHECK_TEXT(chargerOwed(), "load_cut:e");
@@ -14197,7 +14196,6 @@ static void testChargerAlarmTwiceWhileOwed() {
     const char *const name = fault ? "charger_fault" : "load_cut_near";
     const char *const more = fault ? ",\"flt\":[0,1,0]" : ",\"lvd\":11.5";
     freshServer();
-    siteKnown(kSilas, "Silas");
     gSmsRefused = true;
     gCardRefusing = "Silas";
     chargerAlarm(0, name, more);
@@ -14238,7 +14236,6 @@ static void testChargerAlarmsInAFullTable() {
   };
   // The warning of a client that never told of a voltage is refused, and another new client is heard of.
   fill([](unsigned i) { return i == 7 ? 0.0 : (double)kDay0 + i; });
-  siteKnown(uidOf(7).c_str(), "Silas");
   gSmsRefused = true;
   gNow = (double)kDay0 + 30.0;
   const auto warns = [&uidOf](unsigned i) {
@@ -14295,7 +14292,6 @@ static void testChargerAlarmsInAFullTable() {
 // at once, and takes its place.
 static void testChargerAlarmsOwedAndNewer() {
   freshServer();
-  siteKnown(kSilas, "Silas");
   gSmsRefused = true;
   gCardRefusing = "Silas";
   chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
@@ -14312,7 +14308,6 @@ static void testChargerAlarmsOwedAndNewer() {
 
   // The text is owed and the email went out: that is told, and the text still follows.
   freshServer();
-  siteKnown(kSilas, "Silas");
   gSmsRefused = true;
   chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
   gSmsRefused = false;
@@ -14351,7 +14346,6 @@ static void testChargerAlarmsOwedAndNewer() {
   // fault or by a command: the warning is told all the same.
   for (const char *load : {"0", "4", "5"}) {
     freshServer();
-    siteKnown(kSilas, "Silas");
     gSmsRefused = true;
     gCardRefusing = "Silas";
     chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
@@ -14388,7 +14382,6 @@ static void testChargerAlarmsOwedAndNewer() {
   int arrival[3] = {0, 1, 2};
   do {
     freshServer();
-    siteKnown(kSilas, "Silas");
     gSmsRefused = true;
     gCardRefusing = "Silas";
     for (int i = 0; i < 3; ++i) {
@@ -14413,7 +14406,6 @@ static void testChargerAlarmsOwedAndNewer() {
   // Two faults of one alarm are owed. By the next report one of them is over, and by the one after that it
   // is back, which is another alarm's: this one's text has the other fault alone.
   freshServer();
-  siteKnown(kSilas, "Silas");
   gSmsRefused = true;
   gCardRefusing = "Silas";
   chargerAlarm(0, "charger_fault", ",\"flt\":[16,1,0]");
@@ -14429,7 +14421,6 @@ static void testChargerAlarmsOwedAndNewer() {
   // Two alarms, each of a fault, go out by one text, and then the report of between them comes: the first
   // fault was over by that, and is news when it is back. The other one is not.
   freshServer();
-  siteKnown(kSilas, "Silas");
   gSmsRefused = true;
   gCardRefusing = "Silas";
   chargerAlarm(0, "charger_fault", ",\"flt\":[0,1,0]");
@@ -14446,7 +14437,6 @@ static void testChargerAlarmsOwedAndNewer() {
   // it. The next email names both and has the newer one's time: by an id of its own, as the bridge would
   // take one with the first one's id for the same email, and drop it.
   freshServer();
-  siteKnown(kSilas, "Silas");
   gCardReplies = {CARD_LOST, CARD_SILENT};
   chargerAlarm(200, "charger_fault", ",\"flt\":[16,0,0]");
   CHECK_TEXT(chargerOwed(), "charger_fault:e");
@@ -14463,7 +14453,6 @@ static void testChargerAlarmsOwedAndNewer() {
   // another fault beside it, it is another email, by the newer alarm's time.
   for (bool other : {false, true}) {
     freshServer();
-    siteKnown(kSilas, "Silas");
     gSmsRefused = true;
     gCardReplies = {CARD_LOST, CARD_SILENT};
     chargerAlarm(0, "charger_fault", ",\"flt\":[16,0,0]");
@@ -14485,7 +14474,6 @@ static void testChargerAlarmsOwedAndNewer() {
   // So with an alarm of LOAD's that says the same again, and not with one that says something else.
   for (bool other : {false, true}) {
     freshServer();
-    siteKnown(kSilas, "Silas");
     gSmsRefused = true;
     gCardReplies = {CARD_LOST, CARD_SILENT};
     chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
@@ -14508,7 +14496,6 @@ static void testChargerAlarmsOwedAndNewer() {
   // the first email went out.) Not where the report has both on still, or there is none.
   for (int report = 0; report < 3; ++report) {  // none, one that has both on, one that has the panel's over
     freshServer();
-    siteKnown(kSilas, "Silas");
     gSmsRefused = true;
     gCardReplies = {CARD_LOST, CARD_SILENT};
     chargerAlarm(0, "charger_fault", ",\"flt\":[16,1,0]");
@@ -14531,7 +14518,6 @@ static void testChargerAlarmsOwedAndNewer() {
   // waits: its next tries have the id of the email that it is by then, each of them the same one.
   for (bool late : {true, false}) {
     freshServer();
-    siteKnown(kSilas, "Silas");
     gSmsRefused = true;
     gCardReplies = {CARD_LOST, CARD_SILENT, CARD_ERR, CARD_ERR};
     chargerAlarm(0, "charger_fault", ",\"flt\":[16,1,0]");
@@ -14559,7 +14545,6 @@ static void testChargerAlarmsOwedAndNewer() {
   // is another warning. Where the report has the warning still, it is the one of before.
   for (bool over : {true, false}) {
     freshServer();
-    siteKnown(kSilas, "Silas");
     gSmsRefused = true;
     gCardReplies = {CARD_LOST, CARD_SILENT};
     chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
@@ -14579,7 +14564,6 @@ static void testChargerAlarmsOwedAndNewer() {
   // An alarm of LOAD's that is owed in one way only: the next one is told in both, and replaces it.
   for (bool byText : {true, false}) {
     freshServer();
-    siteKnown(kSilas, "Silas");
     gSmsRefused = byText;
     gCardRefusing = byText ? "" : "Silas";
     chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
@@ -14613,7 +14597,6 @@ static void testChargerAlarmsOwedAndNewer() {
 static void testChargerFaultsEachByItself() {
   const std::string head = "Silas: the solar charger reports: ";
   freshServer();
-  siteKnown(kSilas, "Silas");
   chargerAlarm(0, "charger_fault", ",\"flt\":[0,1,0]");
   CHECK_TEXT(newTexts(), kChargerFault);
   chargerAlarm(11 * 3600, "charger_fault", ",\"flt\":[16,1,0]");
@@ -14634,7 +14617,6 @@ static void testChargerFaultsEachByItself() {
   // The text of a fault went out and its email did not: the restarted client's note names it again,
   // with another one. The text has the other one alone, and the email that is still owed both.
   freshServer();
-  siteKnown(kSilas, "Silas");
   gCardRefusing = "Silas";
   chargerAlarm(0, "charger_fault", ",\"flt\":[0,1,0]");
   CHECK_TEXT(chargerOwed(), "charger_fault:e");
@@ -14688,7 +14670,6 @@ static void testChargerAlarmsAreNewsAgain() {
     for (bool fault : {false, true}) {
       const char *const alert = fault ? "charger_fault" : "load_cut_near", *const more = fault ? kShort : kLvd;
       freshServer();
-      siteKnown(kSilas, "Silas");
       gSmsRefused = !byText;
       gCardRefusing = byText ? "Silas" : "";
       chargerAlarm(0, alert, more);
@@ -14730,7 +14711,6 @@ static void testChargerWarningHeldBack() {
     };
     for (bool asked : {true, false}) {  // whether the second warning asks for a text and an email
       freshServer();
-      siteKnown(kSilas, "Silas");
       chargerAlarm(0, "load_cut_near", kLvd);
       CHECK_TEXT(newTexts(), kNearText);
       chargerAlarm(6 * HOUR, "load_cut_near", ",\"lvd\":11.6", asked);
@@ -14758,7 +14738,6 @@ static void testChargerWarningHeldBack() {
   // The first warning's text and email go out at the second try. By a note of before that, and of after
   // the warning, it was over: the next warning is news.
   freshServer();
-  siteKnown(kSilas, "Silas");
   gSmsRefused = true;
   gCardRefusing = "Silas";
   chargerAlarm(0, "load_cut_near", kLvd);
@@ -14783,7 +14762,6 @@ static void testChargerFaultHeldBack() {
   const auto report = [&](uint32_t at, uint32_t later, const std::string &chg) { chargerReport(kDay0 + at, comes + later, chg); };
   for (bool asked : {true, false}) {  // whether the second alarm asks for a text and an email
     freshServer();
-    siteKnown(kSilas, "Silas");
     alarm(0, 0, "charger_fault", ",\"flt\":[0,1,0]");
     report(HOUR, 20, shortToo);
     CHECK_TEXT(newTexts(), kChargerFault);
@@ -14809,7 +14787,6 @@ static void testChargerFaultHeldBack() {
   // An alarm that is news in one fault and not in the other, and one of LOAD's: the one report brings a
   // text of either kind.
   freshServer();
-  siteKnown(kSilas, "Silas");
   alarm(0, 0, "charger_fault", ",\"flt\":[0,1,0]");
   alarm(60, 20, "load_cut_near", ",\"lvd\":11.5");
   CHECK_TEXT(newTexts(), std::string(kChargerFault) + kNearText);
@@ -14822,7 +14799,6 @@ static void testChargerFaultHeldBack() {
   CHECK_TEXT(chargerOwed(), "");
   // Neither is told in a try that is refused, and each is owed.
   freshServer();
-  siteKnown(kSilas, "Silas");
   alarm(0, 0, "charger_fault", ",\"flt\":[0,1,0]");
   alarm(60, 20, "load_cut_near", ",\"lvd\":11.5");
   alarm(30 * HOUR, 40, "charger_fault", ",\"flt\":[0,1,0]");
@@ -14847,7 +14823,6 @@ static void testChargerEmailWaitsForServerUid() {
       "Solar charger alarm of dev:860000000000001: email waits for this server's device UID, trying again in 5 minutes\n";
   const std::string id = "dev:860000000099999-load_cut_near-dev:860000000000001-1796371200-0";
   freshServer();
-  siteKnown(kSilas, "Silas");
   gServerUid[0] = '\0';
   gHubDevice.clear();
   gVersionDevice.clear();
@@ -14883,7 +14858,6 @@ static void testChargerEmailWaitsForServerUid() {
   // Notecard's answers to the first are lost here.
   for (bool dated : {true, false}) {
     freshServer();
-    siteKnown(kSilas, "Silas");
     gServerUid[0] = '\0';
     gNow = 0.0;
     alarmNote(chargerNote(dated ? 0 : 0U - kDay0, "load_cut_near", ",\"lvd\":11.5").c_str(), 0.0);
@@ -14909,7 +14883,6 @@ static void testChargerAlarmPasses() {
   // Not while the server is paused, without its Notecard, or without its clock.
   for (int way = 0; way < 3; ++way) {
     freshServer();
-    siteKnown(kSilas, "Silas");
     gSmsRefused = true;
     chargerAlarm(0, "load_cut", ",\"lvd\":11.5");
     gSmsRefused = false;
@@ -14932,7 +14905,6 @@ static void testChargerAlarmPasses() {
   // email's id, or, of a client whose clock was not set either, with the time of this try.
   for (bool dated : {true, false}) {
     freshServer();
-    siteKnown(kSilas, "Silas");
     gNow = 0.0;
     alarmNote(chargerNote(dated ? 0 : 0U - kDay0, "load_cut", ",\"lvd\":11.5").c_str(), 0.0);
     CHECK(gSmsTries == 0 && gEmailTries.empty());
@@ -14950,15 +14922,15 @@ static void testChargerAlarmPasses() {
   }
 
   // Each goes by its own last try: here the emails of the first client's warning, of its fault ten
-  // seconds later, and of the second client's warning ten seconds after that. A client whose site the
-  // server does not know is named by its id.
+  // seconds later, and of the second client's warning ten seconds after that. Each names the site that
+  // its client's note gave: the first client's, of which the server knows no site by itself, and the
+  // second one's, which the server knows by another name.
   const auto farmAlarm = [](uint32_t at, const char *alert) {
     gNow = (double)kDay0 + at + 30.0;
     alarmNote((std::string("{\"c\":\"") + kSecondClient + "\",\"s\":\"Farm\",\"y\":\"solar\",\"t\":" + std::to_string(kDay0 + at) +
                ",\"alert\":\"" + alert + "\",\"lvd\":12.1,\"bv\":12.21,\"se\":true}").c_str(), gNow - 10.0);
   };
-  static const char *const kOwed[] = {"dev:860000000000001: battery 11.7V", "dev:860000000000001: the solar charger reports",
-                                      "North farm: battery 12.2V"};
+  static const char *const kOwed[] = {"Silas: battery 11.7V", "Silas: the solar charger reports", "Farm: battery 12.2V"};
   const auto tried = [](int which) {  // nothing was, or this one, in the email's two tries
     const bool so = which < 0 ? gEmailTries.empty()
                               : gEmailTries.size() == 2 && gEmailTries[0].rfind(kOwed[which], 0) == 0 && gEmailTries[1] == gEmailTries[0];
@@ -15017,7 +14989,6 @@ static void testChargerAlarmPasses() {
   // Alarms of another client that keep failing, each less than five minutes after the last: the warning
   // that is owed has its turn all the same.
   freshServer();
-  siteKnown(kSilas, "Silas");
   gCardRefusing = "battery";
   chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
   gCardRefusing = "Farm";
@@ -15038,6 +15009,206 @@ static void testChargerAlarmPasses() {
   freshServer();
   passAfter(300000);
   CHECK(gSmsTries == 0 && gEmailTries.empty());
+}
+
+// A text and an email of a client's charger name the site that the client's own note gave, as the
+// texts of its other system alarms do, and at every try. The first try has the note, and the later
+// ones what the server kept of it. By itself the server knows a site only of a client whose settings
+// it holds or that has a sensor: a client with neither, as one without monitors that was set up
+// elsewhere, would be named by its device UID at a later try, and one that the server knows by another
+// name by that name.
+static void testChargerAlarmNamesItsNotesSite() {
+  const char *const kLvd = ",\"lvd\":11.5";
+  const char *const kNearTail = kNearText + strlen("Silas");
+  const char *const kFaultTail = kChargerFault + strlen("Silas");
+  static const char *const kCutTail = ": the solar charger switched its LOAD output off (battery 11.7V, cut-off 11.5V).";
+  // A note as chargerNote() writes it, of another site, or of none: no "s" at all for nullptr.
+  const auto noteOf = [](uint32_t at, const char *alert, const char *more, const char *site) {
+    std::string note = chargerNote(at, alert, more);
+    const std::string was = "\"s\":\"Silas\",";
+    note.replace(note.find(was), was.size(), site == nullptr ? std::string() : std::string("\"s\":\"") + site + "\",");
+    return note;
+  };
+  const auto comes = [](uint32_t at, const std::string &note) {
+    gNow = (double)kDay0 + at + 30.0;
+    alarmNote(note.c_str(), gNow - 10.0);
+  };
+  for (const char *known : {"", "Silas", "Yard"}) {  // the site that the server knows the client by, by itself
+    // The first try fails: the Notecard takes neither the text nor the email, or the server's clock
+    // is not set.
+    for (bool refused : {true, false}) {
+      freshServer();
+      if (known[0] != '\0') {
+        siteKnown(kSilas, known);
+      }
+      if (refused) {
+        gSmsRefused = true;
+        gCardRefusing = "battery";
+        chargerAlarm(0, "load_cut_near", kLvd);
+        // What was refused named the note's site, as what goes out later does.
+        CHECK(gSmsTries == 1 && gEmailTries.size() == 2 && gEmailTries[0] + "\n" == kNearText && gEmailTries[1] == gEmailTries[0]);
+        gSmsRefused = false;
+        gCardRefusing.clear();
+      } else {
+        gNow = 0.0;
+        alarmNote(chargerNote(0, "load_cut_near", kLvd).c_str(), 0.0);
+        CHECK(gSmsTries == 0 && gEmailTries.empty());
+        gNow = (double)kDay0 + 400.0;
+      }
+      CHECK(gSms.empty() && gEmails.empty());
+      CHECK_TEXT(chargerOwed(), "load_cut_near:te");
+      passesAfter(300000);
+      CHECK_TEXT(newTexts(), kNearText);
+      CHECK_TEXT(chargerOwed(), "");
+    }
+
+    // A note that gives no site, without the member or with an empty one: the site that the server
+    // knows by itself, at the first try as at a later one, and the client's device UID where it
+    // knows none.
+    const std::string named = std::string(known[0] != '\0' ? known : kSilas) + kNearTail;
+    for (const char *none : {(const char *)nullptr, ""}) {
+      for (bool atOnce : {true, false}) {
+        freshServer();
+        if (known[0] != '\0') {
+          siteKnown(kSilas, known);
+        }
+        gSmsRefused = !atOnce;
+        gCardRefusing = atOnce ? "" : "battery";
+        comes(0, noteOf(0, "load_cut_near", kLvd, none));
+        CHECK(atOnce || (gEmailTries.size() == 2 && gEmailTries[0] + "\n" == named));
+        gSmsRefused = false;
+        gCardRefusing.clear();
+        if (!atOnce) {
+          CHECK(gSms.empty() && gEmails.empty());
+          passesAfter(300000);
+        }
+        CHECK_TEXT(newTexts(), named);
+        CHECK_TEXT(chargerOwed(), "");
+      }
+    }
+  }
+
+  // The site is that of the client's newest note with something to tell: what is still owed from
+  // before the client had a new name goes out under the new one. A note that gives none leaves the
+  // one from before, also where the server knows another one by itself.
+  freshServer();
+  siteKnown(kSilas, "Yard");
+  gCardRefusing = "battery";  // every email
+  chargerAlarm(0, "load_cut_near", kLvd);
+  comes(100, noteOf(100, "charger_fault", ",\"flt\":[0,1,0]", "Silas west"));
+  CHECK_TEXT(chargerOwed(), "load_cut_near:e charger_fault:e");
+  comes(200, noteOf(200, "load_cut", kLvd, nullptr));
+  CHECK_TEXT(chargerOwed(), "load_cut:e charger_fault:e");
+  CHECK(gSms.size() == 3 && gEmails.empty());
+  if (gSms.size() == 3) {
+    CHECK_TEXT(gSms[0] + "\n", kNearText);
+    CHECK_TEXT(gSms[1] + "\n", std::string("Silas west") + kFaultTail);
+    CHECK_TEXT(gSms[2], std::string("Silas west") + kCutTail);
+  }
+  gCardRefusing.clear();
+  passesAfter(300000);
+  CHECK(gEmails.size() == 2);
+  if (gEmails.size() == 2) {
+    CHECK_TEXT(gEmails[0].message, std::string("Silas west") + kCutTail);
+    CHECK_TEXT(gEmails[1].message + "\n", std::string("Silas west") + kFaultTail);
+  }
+  CHECK_TEXT(chargerOwed(), "");
+  // Another client's alarms name that client's own site.
+  gSms.clear();
+  gEmails.clear();
+  gSmsRefused = true;
+  std::string other = noteOf(300, "load_cut", kLvd, "Farm");
+  other.replace(other.find(kSilas), strlen(kSilas), kSecondClient);
+  comes(300, other);
+  gMillis += 10000;  // the one that has waited longer is tried first
+  comes(4000, noteOf(4000, "load_on", "", nullptr));
+  gSmsRefused = false;
+  passesAfter(300000);
+  CHECK(gSms.size() == 2 && gEmails.size() == 2);
+  if (gSms.size() == 2) {
+    CHECK_TEXT(gSms[0], std::string("Farm") + kCutTail);
+    CHECK_TEXT(gSms[1], "Silas west: the solar charger's LOAD output is on again (battery 11.7V).");
+  }
+
+  // A shorter name takes the place of a longer one as any other does.
+  freshServer();
+  comes(0, noteOf(0, "load_cut_near", kLvd, "Silas west"));
+  CHECK_TEXT(newTexts(), std::string("Silas west") + kNearTail);
+  gSmsRefused = true;
+  gCardRefusing = "battery";
+  comes(100, noteOf(100, "charger_fault", ",\"flt\":[0,1,0]", "Pit"));
+  gSmsRefused = false;
+  gCardRefusing.clear();
+  passesAfter(300000);
+  CHECK_TEXT(newTexts(), std::string("Pit") + kFaultTail);
+
+  // The site that the server knows by itself is that of the client that the alarm is of, whichever
+  // place that client has in the server's table.
+  freshServer();
+  siteKnown(kSilas, "Yard");
+  siteKnown(kSecondClient, "North farm");
+  chargerAlarm(0, "load_cut_near", kLvd);
+  CHECK_TEXT(newTexts(), kNearText);
+  std::string unnamed = noteOf(100, "load_cut", kLvd, nullptr);
+  unnamed.replace(unnamed.find(kSilas), strlen(kSilas), kSecondClient);
+  gSmsRefused = true;
+  gCardRefusing = "battery";
+  gEmailTries.clear();
+  comes(100, unnamed);
+  CHECK(findClientMetadata(kSecondClient) == &gClientMetadata[1]);
+  CHECK(gEmailTries.size() == 2 && gEmailTries[0] == std::string("North farm") + kCutTail);
+  gSmsRefused = false;
+  gCardRefusing.clear();
+  passesAfter(300000);
+  CHECK_TEXT(newTexts(), std::string("North farm") + kCutTail + "\n");
+
+  // A warning that was held back, as told lately, and that a late daily report shows to be news: the
+  // site is the one that this report gives.
+  freshServer();
+  chargerAlarm(0, "load_cut_near", kLvd);
+  CHECK_TEXT(newTexts(), kNearText);
+  chargerAlarm(6 * 3600, "load_cut_near", ",\"lvd\":11.6");
+  CHECK_TEXT(newTexts(), "");
+  gSmsRefused = true;
+  gNow = (double)kDay0 + 7.0 * 3600.0 + 10.0;
+  dailyHandled((std::string("{\"c\":\"") + kSilas + "\",\"s\":\"Silas east\",\"t\":" + std::to_string(kDay0 + 3 * 3600) +
+                ",\"p\":0,\"v\":12.9,\"vs\":\"mppt\",\"solar\":{\"bv\":12.9,\"av\":0.3,\"chg\":{\"ls\":1,\"lvd\":11.5}},\"sensors\":[],\"m\":false}")
+                   .c_str(),
+               gNow - 10.0);
+  CHECK_TEXT(chargerOwed(), "load_cut_near:t");
+  gSmsRefused = false;
+  gSms.clear();
+  gEmails.clear();
+  passesAfter(300000);
+  CHECK(gSms.size() == 1 && gSms[0] == "Silas east: battery 11.7V; at 11.6V the solar charger switches its LOAD output off, and this "
+                                       "TankAlarm with it if LOAD feeds it.");
+
+  // A site of 31 characters, the most that a client's settings hold, is named whole at every try. A
+  // longer one, which no client of ours gives, is named by its first 31 at every try, the first too.
+  for (size_t length : {(size_t)31, (size_t)32, (size_t)47}) {
+    std::string site;
+    for (size_t i = 0; i < length; ++i) {
+      site += (char)('a' + i % 26);
+    }
+    const std::string text = site.substr(0, 31) + kCutTail;
+    freshServer();
+    gCardRefusing = "battery";
+    comes(0, noteOf(0, "load_cut", kLvd, site.c_str()));
+    CHECK(gSms.size() == 1 && gSms[0] == text);
+    CHECK(gEmailTries.size() == 2 && gEmailTries[0] == text);
+    CHECK(strlen(findClientMetadata(kSilas)->solarCharger.site) == 31);
+    gCardRefusing.clear();
+    passesAfter(300000);
+    CHECK(gEmails.size() == 1 && gEmails[0].message == text);
+  }
+  // A client's record that takes the place of another's has nothing of that one's site.
+  freshServer();
+  chargerAlarm(0, "load_cut_near", kLvd);
+  CHECK_TEXT(findClientMetadata(kSilas)->solarCharger.site, "Silas");
+  gClientMetadataCount = 0;
+  ClientMetadata *next = findOrCreateClientMetadata(kSecondClient);
+  CHECK(next == &gClientMetadata[0] && next->solarCharger.site[0] == '\0');
+  CHECK(gLiveJ == 0 && gOpenFiles == 0);
 }
 
 // The sketch's own sendSmsAlert(): whether a text that not everybody got is worth another try
@@ -15185,7 +15356,7 @@ static void testTextFailed() {
   CHECK_TEXT(chargerOwed(), "load_cut_near:t");
   passesAfter(300000);
   CHECK_TEXT(chargerOwed(), "");
-  CHECK(gSms.size() == 2 && gEmails.empty() && gSms[0].rfind("dev:860000000000001: battery 11.7V; at 11.5V", 0) == 0);
+  CHECK(gSms.size() == 2 && gEmails.empty() && gSms[0].rfind("Silas: battery 11.7V; at 11.5V", 0) == 0);
   setContacts("");
   chargerAlarm(1000, "load_cut", ",\"lvd\":11.5");
   CHECK_TEXT(chargerOwed(), "");
@@ -15206,7 +15377,6 @@ static void testChargerTextWhileTheContactsChange() {
   };
   for (unsigned each : {1U, 4U, 5U, 9U}) {
     freshServer();
-    siteKnown(kSilas, "Silas");
     gSmsSketch = true;
     gCardRefusing = "+15559999999";
     std::vector<std::string> has;
@@ -15258,7 +15428,6 @@ static void testChargerTextToSomeNumbers() {
   };
   const auto threeNumbers = [&]() {
     freshServer();
-    siteKnown(kSilas, "Silas");
     gSmsSketch = true;
     contacts({kNumbers[0], kNumbers[1], kNumbers[2]});
   };
@@ -15538,7 +15707,6 @@ static void testChargerTextWithoutAnAnswer() {
   for (const Way &way : kWays) {
     for (unsigned silent = 0; silent < 4; ++silent) {
       freshServer();
-      siteKnown(kSilas, "Silas");
       gSmsSketch = true;
       listed(4);
       gCardReplies.assign(silent, CARD_OK);
@@ -15580,7 +15748,6 @@ static void testChargerTextWithoutAnAnswer() {
   // made got no answer, and the try ends there as well.
   for (const CardReply none : {CARD_SILENT, CARD_NULL}) {
     freshServer();
-    siteKnown(kSilas, "Silas");
     gSmsSketch = true;
     listed(3);
     gCardReplies = {none};
@@ -15599,7 +15766,6 @@ static void testChargerTextWithoutAnAnswer() {
   // No memory for either of a number's requests is no silence of the Notecard's: nothing was asked of
   // it, and the next number is.
   freshServer();
-  siteKnown(kSilas, "Silas");
   gSmsSketch = true;
   listed(3);
   gNewRequestsToFail = 2;
@@ -15615,7 +15781,6 @@ static void testChargerTextWithoutAnAnswer() {
   // try asks for the first of them twice and for nobody else. (Twenty requests before, at every try.)
   for (const CardReply none : {CARD_SILENT, CARD_NULL}) {
     freshServer();
-    siteKnown(kSilas, "Silas");
     gSmsSketch = true;
     listed(10);
     gCardReplies.assign(200, none);
@@ -15669,7 +15834,6 @@ static void testChargerEmailNamesEveryFault() {
     };
     std::string note = noteOf(0, "charger_fault", all);
     freshServer();
-    if (named) siteKnown(kSilas, "Silas");
     gNow = (double)kDay0 + 30;
     alarmNote(note.c_str(), gNow - 10.0);
     CHECK(gSms.size() == 1 && gEmails.size() == 1);
@@ -15685,7 +15849,6 @@ static void testChargerEmailNamesEveryFault() {
 
     // Refused, and tried again: the same words.
     freshServer();
-    if (named) siteKnown(kSilas, "Silas");
     gCardRefusing = "TankAlarm";  // in every email's subject
     gNow = (double)kDay0 + 30;
     alarmNote(note.c_str(), gNow - 10.0);
@@ -15701,7 +15864,6 @@ static void testChargerEmailNamesEveryFault() {
     // A warning of the cut-off has its long sentence in the email where the text message has room for
     // the short one alone: with an id of 47 characters.
     freshServer();
-    if (named) siteKnown(kSilas, "Silas");
     note = noteOf(4000, "load_cut_near", ",\"lvd\":11.5");
     gNow = (double)kDay0 + 4030;
     alarmNote(note.c_str(), gNow - 10.0);
@@ -15714,7 +15876,6 @@ static void testChargerEmailNamesEveryFault() {
   }
   // Two faults have room in either.
   freshServer();
-  siteKnown(kSilas, "Silas");
   chargerAlarm(0, "charger_fault", ",\"flt\":[0,3,0]");
   CHECK_TEXT(newTexts(), "Silas: the solar charger reports: short circuit on LOAD, overload on LOAD (battery 11.7V).\n");
   CHECK(gLiveJ == 0 && gOpenFiles == 0);
@@ -16076,7 +16237,6 @@ static void testChargerThatIsSilent() {
   static const char *const kLinkIsDown = "\"commOk\":0,\"scInit\":1,\"scOkEver\":1";
   const char *const nothing = "{}";
   freshServer();
-  siteKnown(kSilas, "Silas");
   gCardRefusing = "battery";
   chargerDay(1, "{\"ls\":1,\"lvd\":11.5,\"flt\":[0,0,0],\"ai\":85,\"aih\":24}");
   chargerAlarm(kDaySec + 3600, "load_cut_near", ",\"lvd\":11.5");
@@ -16167,7 +16327,6 @@ static void testChargerReportWithoutItsPart() {
   for (const bool between : {false, true}) {
     std::string &page = pages[between ? 1 : 0], &told = texts[between ? 1 : 0];
     freshServer();
-    siteKnown(kSilas, "Silas");
     chargerDay(1, day);
     CHECK_TEXT(chargerJson(), "{\"at\":1796457600,\"ls\":1,\"lvd\":11.5," + rest);
     gCardRefusing = "battery";
@@ -16578,6 +16737,7 @@ int main() {
   testChargerFaultHeldBack();
   testChargerEmailWaitsForServerUid();
   testChargerAlarmPasses();
+  testChargerAlarmNamesItsNotesSite();
   testTextFailed();
   testChargerTextWhileTheContactsChange();
   testChargerTextToSomeNumbers();
