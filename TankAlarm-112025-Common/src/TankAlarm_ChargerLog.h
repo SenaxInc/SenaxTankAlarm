@@ -1,0 +1,745 @@
+/**
+ * TankAlarm_ChargerLog.h
+ *
+ * The SunSaver MPPT's own log of its days: 32 records, as a rule one for each day, so about the last
+ * 30 days. The controller writes it by itself, so it has the days on which the TankAlarm hibernated,
+ * or was off because LOAD was. (Whether the log outlives a time in which the controller itself has no
+ * power, as when a battery is changed, is in no document of Morningstar's that we have.)
+ *
+ * Everything here is read. Nothing is ever written to the controller.
+ *
+ * The client (Reader) holds a copy of the log in RAM and keeps it up to date: a few registers after
+ * each poll until it has gone through all of it, then again every PASS_SEC, when it reads only what
+ * can have changed. It sends the records as they are, and makes nothing of them but the hourmeter,
+ * which says whether a record is one and which is the newest. It sends
+ *   - all of them once after a start, when it has them,
+ *   - before each daily report those that are new or have changed since they were sent,
+ *   - all of them when the server asks ("Read charger log" on the server's page).
+ *
+ * The server (Copy) keeps what came of each client's log in RAM, and nothing of it in flash: the
+ * controller has it. After a start of its own it asks a client for the whole log at the first note
+ * that brings a part of it. It gives the records their dates and makes figures of them, for its page,
+ * and for a line in the daily email after a time without daily reports (describeGap()).
+ *
+ * The records travel in notes of their own in the daily reports' file, which every installation's
+ * route already carries, marked with "y" (NOTE_TYPE):
+ *
+ *   "log":{"h":20345,"ago":620,"all":1,"n":4194305,"b":["AE94AAABEAsS...","AE9g..."]}
+ *
+ *   h    the controller's hourmeter as it was read, and
+ *   ago  how many seconds before the note that was: with the note's own time ("t", to the second here)
+ *        it dates the records
+ *   all  1: these are all the records that the log has
+ *   n    which of the 32 places in the log they are from, a bit for each, place 0 the lowest
+ *   b    the records in the order of those bits, 32 bytes each in base64 (textOf())
+ *   no   instead of n and b: why there is none (NoLog)
+ *
+ * Nobody on this project has seen a record of a real controller yet. What is in one is the
+ * specification's word (Morningstar's "SunSaver MPPT MODBUS Specification" v11, "Logged Data"), and
+ * that has two versions of it: see Record. So the words travel as they are, the figures are made of
+ * them on the server alone, and its page shows the words beside the figures.
+ *
+ * Header-only and free of Arduino code, tested in tests/host/charger_log.
+ *
+ * Copyright (c) 2025-2026 Senax Inc. All rights reserved.
+ */
+
+#ifndef TANKALARM_CHARGER_LOG_H
+#define TANKALARM_CHARGER_LOG_H
+
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+#include <ArduinoJson.h>
+
+#include "TankAlarm_ChargerWatch.h"
+#include "TankAlarm_Solar.h"
+
+namespace chargerlog {
+
+static const uint8_t RECORDS = SS_LOG_RECORDS;
+static const uint8_t WORDS = SS_LOG_RECORD_WORDS;
+static_assert(RECORDS == 32, "a set of records is a word of 32 bits");
+
+// "y" of a note with records. A daily report has none.
+static const char NOTE_TYPE[] = "chglog";
+// The "request" by which the server asks for the log, in the file of the Update button's requests.
+static const char REQUEST[] = "charger_log";
+
+// Why a note has no records although the server asked for them ("no").
+enum NoLog : uint8_t {
+  NO_LOG_NONE    = 0,
+  NO_LOG_REFUSED = 1,  // the controller answers that it has no such registers
+  NO_LOG_SILENT  = 2   // the client got no answer of the controller, or does not read it
+};
+
+// Whether a note's "log" is what a server that asked waits for: all of the log, or why there is none.
+inline bool answers(JsonObjectConst log) { return log["no"].is<uint8_t>() || log["all"].as<uint8_t>() == 1; }
+
+// ============================================================================
+// A record
+// ============================================================================
+
+// 16 registers, 32 bytes, the higher byte of each register first:
+//
+//   byte 0   hourmeter, 3 bytes: the hours that the controller had run. 0 and 0xFFFFFF: no record
+//        3   alarm_daily, 3 bytes: bits 0 to 23 of the day's alarms (SS_ALARM_...)
+//        6   Vb_min_daily   8   Vb_max_daily: the battery's lowest and highest voltage
+//        10  Ahc_daily      12  Ahl_daily: 0.1 Ah into the battery, and out of LOAD
+//        14  array_fault_daily (SS_ARRAY_FAULT_...)   16  load_fault_daily (SS_LOAD_FAULT_...)
+//        18  Va_max_daily: the panel's highest voltage
+//        20  time_ab_daily  22  time_eq_daily  24  time_fl_daily: minutes in absorption, equalize, float
+//        26  not used, 6 bytes
+//
+// The specification's table has the last four at 18, 19, 20 and 21, with two bytes for each, which
+// cannot be; the C structure beside it has them one after the other, as here. "v0.7 code and later"
+// writes them: an older controller has something else there.
+struct Record {
+  uint16_t w[WORDS];
+};
+
+inline uint32_t hoursOf(const Record &r) { return ((uint32_t)r.w[0] << 8) | (uint32_t)(r.w[1] >> 8); }
+inline bool isRecord(uint32_t hours) { return hours != 0 && hours != 0xFFFFFFul; }
+inline bool same(const Record &a, const Record &b) { return memcmp(&a, &b, sizeof(a)) == 0; }
+
+// As text, in the usual base64 without the filling at its end: 43 characters for 256 bits.
+static const uint8_t TEXT_LENGTH = 43;
+static const char BASE64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+inline void textOf(const Record &r, char out[TEXT_LENGTH + 1]) {
+  uint32_t bits = 0;
+  uint8_t left = 0;  // how many of the lowest bits are still to be written
+  char *next = out;
+  for (uint8_t i = 0; i < WORDS; ++i) {
+    bits = (bits << 16) | r.w[i];
+    left = (uint8_t)(left + 16);
+    while (left >= 6) {
+      left = (uint8_t)(left - 6);
+      *next++ = BASE64[(bits >> left) & 63u];
+    }
+  }
+  *next++ = BASE64[(bits << (6 - left)) & 63u];  // four bits are left, and two empty ones after them
+  *next = '\0';
+}
+
+// False where the text is not one that textOf() makes. `r` is of no use then.
+inline bool recordOf(const char *text, Record *r) {
+  if (text == nullptr || strlen(text) != TEXT_LENGTH) {
+    return false;
+  }
+  uint32_t bits = 0;
+  uint8_t have = 0;
+  uint8_t word = 0;
+  for (uint8_t i = 0; i < TEXT_LENGTH; ++i) {
+    const char *at = strchr(BASE64, text[i]);
+    if (at == nullptr) {
+      return false;
+    }
+    bits = (bits << 6) | (uint32_t)(at - BASE64);
+    have = (uint8_t)(have + 6);
+    if (have >= 16) {
+      have = (uint8_t)(have - 16);
+      r->w[word++] = (uint16_t)(bits >> have);
+    }
+  }
+  return (bits & 3u) == 0;  // the two empty bits
+}
+
+// Its words as a person reads them, "004F 7900 ...", as the log's registers have them one after the other.
+static const uint8_t HEX_LENGTH = WORDS * 5 - 1;
+
+inline void hexOf(const Record &r, char out[HEX_LENGTH + 1]) {
+  for (uint8_t i = 0; i < WORDS; ++i) {
+    snprintf(out + i * 5, (size_t)(HEX_LENGTH + 1 - i * 5), i + 1 < WORDS ? "%04X " : "%04X", (unsigned)r.w[i]);
+  }
+}
+
+inline uint8_t countOf(uint32_t places) {
+  uint8_t count = 0;
+  for (; places != 0; places &= places - 1) {
+    ++count;
+  }
+  return count;
+}
+
+// ============================================================================
+// The client's copy
+// ============================================================================
+
+class Reader {
+ public:
+  // The most registers that are asked for after one poll. A record takes 18 requests, so the first pass
+  // over a full log takes 579 of them and 37 polls; the next ones take 67 and 32 for the records that are
+  // read whole again, and 16 for a new one.
+  static const uint8_t READS_PER_POLL = 16;
+  // From one pass to the next. The controller writes a record a day.
+  static const uint32_t PASS_SEC = 3UL * 3600UL;
+  // Nothing says when in the day the controller writes a record, nor whether it does so once or
+  // while the day goes on, with the hourmeter of the day's beginning. So the newest records are read
+  // whole at every pass: two of them, as the one before the newest can have had its last figures after
+  // the pass before read it.
+  static const uint8_t READ_AGAIN = 2;
+  // After so many polls in a row at which the register that is next gave no answer a pass is given up,
+  // and the next one begins PASS_SEC later. A line that loses one request in five comes that far once
+  // in several hundred passes.
+  static const uint8_t SILENT_POLLS = 8;
+
+  Reader() { reset(); }
+
+  // The charger may be another one from here on.
+  void reset() { memset(static_cast<void *>(&_s), 0, sizeof(_s)); }
+
+  // The next requests, after a poll that succeeded (SolarManager::lastPollClean()) and after those of
+  // charger::Rounds: what the watch reads counts for more. It ends at the first request without an
+  // answer, and where the bus makes none. `Bus` is the SolarManager; `nowSec`: how long the client
+  // has run. True where a pass through the log ended with this call, whatever came of it.
+  template <class Bus>
+  bool read(Bus &bus, uint32_t nowSec) {
+    if (!_s.underWay) {
+      if (_s.passed && (uint32_t)(nowSec - _s.passSec) < PASS_SEC) {
+        return false;
+      }
+      begin();
+    }
+    for (uint8_t n = 0; n < READS_PER_POLL && _s.underWay; ++n) {
+      uint16_t word = 0;
+      switch (bus.readExtra(address(), &word, _s.otherFunction)) {
+        case SolarManager::EXTRA_READ_OK:
+          _s.silent = 0;
+          _s.triedOther = false;
+          take(word, nowSec);
+          break;
+        case SolarManager::EXTRA_READ_REFUSED:
+          _s.silent = 0;
+          refused(nowSec);
+          break;
+        case SolarManager::EXTRA_READ_MISSED:
+          if (++_s.silent >= SILENT_POLLS) {
+            // Without the hourmeter alone the records have no dates, but are all there.
+            end(_s.place == RECORDS, NO_LOG_SILENT, nowSec);
+          }
+          return !_s.underWay;
+        default:
+          return false;  // no request was made: nothing is known of the register
+      }
+    }
+    return !_s.underWay;
+  }
+
+  // The record at a place in the log, nullptr where none is held.
+  const Record *at(uint8_t place) const {
+    return place < RECORDS && ((_s.held >> place) & 1u) != 0 ? &_s.records[place] : nullptr;
+  }
+  // The places in the log from which a record is held, a bit for each, ...
+  uint32_t held() const { return _s.held; }
+  // ... and those of them whose record is new or has changed since it was sent.
+  uint32_t unsent() const { return _s.unsent; }
+  // A pass has gone through the log: what is held is all that it has.
+  bool whole() const { return _s.whole; }
+  // A pass has ended, whatever came of it.
+  bool passed() const { return _s.passed; }
+
+  // Writes the records of `places` into a note's "log", or why there is none. `nowSec`: as in read().
+  // Where the document has no memory for all of it, it says so itself.
+  void write(JsonObject log, uint32_t places, uint32_t nowSec) const {
+    if (_s.held == 0 && !_s.whole) {
+      log["no"] = (uint8_t)(_s.no != NO_LOG_NONE ? _s.no : NO_LOG_SILENT);
+      return;
+    }
+    if (_s.hours != 0) {
+      log["h"] = _s.hours;
+      log["ago"] = nowSec - _s.hoursSec;
+    }
+    places &= _s.held;
+    if (_s.whole && places == _s.held) {
+      log["all"] = 1;
+    }
+    log["n"] = places;
+    JsonArray texts = log["b"].to<JsonArray>();
+    for (uint8_t i = 0; i < RECORDS; ++i) {
+      if (((places >> i) & 1u) != 0) {
+        char text[TEXT_LENGTH + 1];
+        textOf(_s.records[i], text);
+        texts.add((const char *)text);  // copied
+      }
+    }
+  }
+
+  // They are on their way to the server.
+  void sent(uint32_t places) { _s.unsent &= ~places; }
+
+ private:
+  // The steps of a place in the log: its words, and the first two of them once more. The controller can
+  // write a record while it is read, one of 32 days ago is then followed by one of today.
+  static const uint8_t HEAD_WORDS = 2;  // with the hourmeter in them, and 8 of the alarms' bits
+  static const uint8_t STEPS = WORDS + HEAD_WORDS;
+  // After the places comes the hourmeter of now: its high word, its low word, and the high one again.
+  static const uint8_t HOUR_STEPS = 3;
+
+  uint16_t address() const {
+    if (_s.place == RECORDS) {
+      return _s.step == 1 ? SS_REG_HOURMETER_LO : SS_REG_HOURMETER_HI;
+    }
+    return (uint16_t)(SS_LOG_FIRST_REGISTER + _s.place * WORDS + (_s.step < WORDS ? _s.step : _s.step - WORDS));
+  }
+
+  void begin() {
+    _s.underWay = true;
+    _s.place = 0;
+    _s.step = 0;
+    _s.again = 0;
+    for (uint8_t n = 0; n < READ_AGAIN; ++n) {
+      uint32_t most = 0;
+      uint32_t newest = 0;
+      for (uint8_t i = 0; i < RECORDS; ++i) {
+        const uint32_t bit = 1ul << i;
+        if ((_s.held & bit) != 0 && (_s.again & bit) == 0 && hoursOf(_s.records[i]) > most) {
+          most = hoursOf(_s.records[i]);
+          newest = bit;
+        }
+      }
+      _s.again |= newest;
+    }
+  }
+
+  // The pass is over. `through`: it came to the end of the log.
+  void end(bool through, NoLog no, uint32_t nowSec) {
+    _s.underWay = false;
+    _s.passed = true;
+    _s.passSec = nowSec;
+    _s.silent = 0;
+    _s.triedOther = false;
+    _s.whole = _s.whole || through;
+    _s.no = through ? NO_LOG_NONE : no;
+  }
+
+  void nextPlace() {
+    ++_s.place;
+    _s.step = 0;
+  }
+
+  void take(uint16_t word, uint32_t nowSec) {
+    if (_s.place == RECORDS) {
+      takeHours(word, nowSec);
+      return;
+    }
+    const uint32_t bit = 1ul << _s.place;
+    if (_s.step >= WORDS) {
+      if (word != _s.draft.w[_s.step - WORDS]) {
+        nextPlace();  // written meanwhile: the next pass reads it
+      } else if (++_s.step == STEPS) {
+        keep(bit);
+        nextPlace();
+      }
+      return;
+    }
+    _s.draft.w[_s.step] = word;
+    if (++_s.step != HEAD_WORDS) {
+      return;
+    }
+    if (!isRecord(hoursOf(_s.draft))) {
+      if ((_s.held & bit) != 0) {
+        // The log was cleared, or is another controller's: all that is held goes out again, as all that
+        // there is, or the server would keep what is gone.
+        _s.held &= ~bit;
+        _s.unsent = _s.held;
+      }
+      nextPlace();
+    } else if ((_s.held & ~_s.again & bit) != 0 &&
+               memcmp(_s.draft.w, _s.records[_s.place].w, HEAD_WORDS * sizeof(uint16_t)) == 0) {
+      nextPlace();  // as it was
+    }
+  }
+
+  void keep(uint32_t bit) {
+    if ((_s.held & bit) == 0 || !same(_s.draft, _s.records[_s.place])) {
+      _s.records[_s.place] = _s.draft;
+      _s.held |= bit;
+      _s.unsent |= bit;
+    }
+  }
+
+  void takeHours(uint16_t word, uint32_t nowSec) {
+    _s.draft.w[_s.step] = word;
+    if (++_s.step < HOUR_STEPS) {
+      return;
+    }
+    // Where the high word went on between the two, once in seven years, the hours of the pass before stay.
+    if (_s.draft.w[0] == _s.draft.w[2]) {
+      _s.hours = ((uint32_t)_s.draft.w[0] << 16) | _s.draft.w[1];
+      _s.hoursSec = nowSec;
+    }
+    end(true, NO_LOG_NONE, nowSec);
+  }
+
+  // The controller does not give the register. The other function code may do, once for each register.
+  // Where neither does, the log is over before its last place, or there is none.
+  void refused(uint32_t nowSec) {
+    _s.otherFunction = !_s.otherFunction;
+    _s.triedOther = !_s.triedOther;
+    if (_s.triedOther) {
+      return;
+    }
+    if (_s.place == RECORDS) {
+      end(true, NO_LOG_NONE, nowSec);
+    } else if (_s.place == 0) {
+      end(false, NO_LOG_REFUSED, nowSec);
+    } else {
+      _s.place = RECORDS;
+      _s.step = 0;
+    }
+  }
+
+  struct State {
+    Record records[RECORDS];
+    Record draft;       // the record that is being read
+    uint32_t held, unsent;
+    uint32_t again;     // the places that this pass reads whole, also where their head is as it was
+    uint32_t hours;     // the controller's hourmeter, 0 until it was read ...
+    uint32_t hoursSec;  // ... and when that was
+    uint32_t passSec;   // when the last pass ended
+    uint8_t place, step;  // the next request
+    uint8_t silent;     // polls in a row at which it got no answer
+    bool underWay, passed, whole;
+    bool otherFunction, triedOther;
+    NoLog no;           // what the last pass ended with
+  } _s;
+};
+
+// ============================================================================
+// The figures of a record (server)
+// ============================================================================
+
+// What cannot be is NAN, or -1 for the minutes: the layout is not confirmed, and an older controller
+// has something else in the last four.
+struct Day {
+  uint32_t hours;
+  float batteryMin, batteryMax, panelMax;  // V, on the same scale as the live voltages
+  float ampHoursIn, ampHoursOut;
+  int16_t absorption, equalize, floating;  // minutes
+  uint32_t conditions;                     // charger::CONDITIONS, a bit for each
+};
+
+// As the poll takes the live ones (SolarManager::readRegisters()).
+static const float BATTERY_MIN_V = 5.0f;
+static const float BATTERY_MAX_V = 40.0f;
+static const float PANEL_MAX_V = 80.0f;
+// The controller gives 15 A at the most: 360 Ah in a day.
+static const float DAY_MAX_AH = 400.0f;
+static const uint16_t DAY_MAX_MINUTES = 1500;
+
+inline Day dayOf(const Record &r) {
+  Day d;
+  d.hours = hoursOf(r);
+  d.batteryMin = charger::volts(r.w[3]);
+  d.batteryMax = charger::volts(r.w[4]);
+  if (!(d.batteryMin >= BATTERY_MIN_V && d.batteryMin <= d.batteryMax && d.batteryMax <= BATTERY_MAX_V)) {
+    d.batteryMin = d.batteryMax = NAN;
+  }
+  const float in = (float)r.w[5] / 10.0f;
+  const float out = (float)r.w[6] / 10.0f;
+  d.ampHoursIn = in <= DAY_MAX_AH ? in : NAN;
+  d.ampHoursOut = out <= DAY_MAX_AH ? out : NAN;
+  const float panel = charger::volts(r.w[9]);
+  d.panelMax = panel <= PANEL_MAX_V ? panel : NAN;
+  d.absorption = r.w[10] <= DAY_MAX_MINUTES ? (int16_t)r.w[10] : (int16_t)-1;
+  d.equalize = r.w[11] <= DAY_MAX_MINUTES ? (int16_t)r.w[11] : (int16_t)-1;
+  d.floating = r.w[12] <= DAY_MAX_MINUTES ? (int16_t)r.w[12] : (int16_t)-1;
+  charger::Words faults = charger::words(r.w[7], r.w[8], ((uint32_t)(r.w[1] & 0xFFu) << 16) | r.w[2]);
+  charger::keepKnown(&faults);
+  d.conditions = charger::conditionsOf(faults, false);
+  return d;
+}
+
+// What some days come to.
+struct Total {
+  uint8_t days;                  // how many they are
+  float batteryMin, batteryMax;  // V, NAN without a day
+  float ampHoursIn, ampHoursOut;
+};
+
+// ============================================================================
+// The server's copy
+// ============================================================================
+
+// Of one client's log: what its notes brought.
+class Copy {
+ public:
+  // The hourmeter and the newest record are no further apart than this, about 40 days: see settled().
+  static const uint32_t HOURS_APART = 1000ul;
+
+  Copy() { memset(static_cast<void *>(&_s), 0, sizeof(_s)); }
+
+  // Takes a note's "log" in. `when`: the time of the note (panelday::noteTime()), 0: not known. False
+  // where the note is none of those that Reader::write() makes: nothing of it is taken then.
+  //
+  // Notes can come late and twice. So each place in the log goes by the newest note that told of it, and
+  // a whole log tells of every place: those that it does not name are empty.
+  bool take(JsonObjectConst log, uint32_t when) {
+    if (log["no"].is<uint8_t>()) {
+      if (when >= _s.when) {
+        _s.when = when;
+        _s.no = log["no"].as<uint8_t>() == NO_LOG_REFUSED ? NO_LOG_REFUSED : NO_LOG_SILENT;
+      }
+      return true;
+    }
+    if (!log["n"].is<uint32_t>()) {
+      return false;
+    }
+    const uint32_t places = log["n"].as<uint32_t>();
+    const JsonArrayConst texts = log["b"].as<JsonArrayConst>();
+    if (texts.isNull() || texts.size() != countOf(places)) {
+      return false;
+    }
+    Record record;
+    for (JsonVariantConst text : texts) {
+      if (!recordOf(text.as<const char *>(), &record) || !isRecord(hoursOf(record))) {
+        return false;
+      }
+    }
+    const bool all = log["all"].as<uint8_t>() == 1;
+    JsonArrayConst::iterator text = texts.begin();
+    for (uint8_t i = 0; i < RECORDS; ++i) {
+      const bool there = ((places >> i) & 1u) != 0;
+      if (there) {
+        recordOf((*text).as<const char *>(), &record);
+        ++text;
+      }
+      if ((there || all) && when >= _s.told[i]) {
+        _s.told[i] = when;
+        put(i, there ? &record : nullptr);
+      }
+    }
+    _s.whole = _s.whole || all;
+    const uint32_t hours = settled(log["h"].is<uint32_t>() ? log["h"].as<uint32_t>() : 0ul);
+    const uint32_t ago = log["ago"].is<uint32_t>() ? log["ago"].as<uint32_t>() : 0ul;
+    const uint32_t read = when > ago ? when - ago : 0ul;
+    date(hours, read);
+    if (when >= _s.when) {
+      _s.when = when;
+      _s.no = NO_LOG_NONE;
+      _s.read = read;
+      _s.hours = hours;
+    }
+    return true;
+  }
+
+  // All of the client's log has come, once at least.
+  bool whole() const { return _s.whole; }
+  bool empty() const { return _s.held == 0; }
+  NoLog no() const { return _s.no; }
+  // The time of the newest note that was taken, 0: none was, or its time was not known.
+  uint32_t when() const { return _s.when; }
+
+  // What the days come to that ended after `after` and up to `until` (UTC seconds). A record without a
+  // date, or with a figure that cannot be, is left out of all of it.
+  Total total(uint32_t after, uint32_t until) const {
+    Total t = {0, NAN, NAN, 0.0f, 0.0f};
+    for (uint8_t i = 0; i < RECORDS; ++i) {
+      if (((_s.held >> i) & 1u) == 0 || _s.ends[i] <= after || _s.ends[i] > until) {
+        continue;
+      }
+      const Day day = dayOf(_s.records[i]);
+      if (isnan(day.batteryMin) || isnan(day.ampHoursIn) || isnan(day.ampHoursOut)) {
+        continue;
+      }
+      t.batteryMin = t.days == 0 || day.batteryMin < t.batteryMin ? day.batteryMin : t.batteryMin;
+      t.batteryMax = t.days == 0 || day.batteryMax > t.batteryMax ? day.batteryMax : t.batteryMax;
+      t.ampHoursIn += day.ampHoursIn;
+      t.ampHoursOut += day.ampHoursOut;
+      ++t.days;
+    }
+    return t;
+  }
+
+  // For the page: "read" and "hours", when the client last read the hourmeter by the newest note, and what
+  // it said, "whole", "no", and "days", the newest first. A figure that cannot be is left out.
+  void writePage(JsonObject out) const {
+    if (_s.read != 0) {
+      out["read"] = _s.read;
+    }
+    if (_s.hours != 0) {
+      out["hours"] = _s.hours;
+    }
+    out["whole"] = _s.whole;
+    if (_s.no != NO_LOG_NONE) {
+      out["no"] = (uint8_t)_s.no;
+    }
+    JsonArray days = out["days"].to<JsonArray>();
+    for (uint32_t left = _s.held; left != 0;) {
+      const uint8_t newest = newestOf(left);
+      left &= ~(1ul << newest);
+      writeDay(days.add<JsonObject>(), newest);
+    }
+  }
+
+ private:
+  // Puts a record at its place, or none. It has no date yet (date()), unless one with its hours was there:
+  // the date that this one came with stays, as it is from before any later time without power.
+  void put(uint8_t place, const Record *record) {
+    const uint32_t bit = 1ul << place;
+    const uint32_t before = (_s.held & bit) != 0 ? hoursOf(_s.records[place]) : 0ul;
+    if (record == nullptr) {
+      _s.held &= ~bit;
+      return;
+    }
+    if (hoursOf(*record) != before) {
+      _s.ends[place] = 0;
+    }
+    _s.records[place] = *record;
+    _s.held |= bit;
+  }
+
+  // The place of the newest of some records.
+  uint8_t newestOf(uint32_t places) const {
+    uint8_t newest = 0;
+    uint32_t most = 0;
+    for (uint8_t i = 0; i < RECORDS; ++i) {
+      if (((places >> i) & 1u) != 0 && hoursOf(_s.records[i]) > most) {
+        most = hoursOf(_s.records[i]);
+        newest = i;
+      }
+    }
+    return newest;
+  }
+
+  // The hourmeter's two words are read with the high one first, as the specification's table has them;
+  // its worked example has the low one first. The newest record tells which it is: the hourmeter is
+  // little ahead of it. 0: neither way fits, or there is no record: nothing is dated by it then.
+  uint32_t settled(uint32_t hours) const {
+    if (_s.held == 0) {
+      return 0;
+    }
+    const uint32_t newest = hoursOf(_s.records[newestOf(_s.held)]);
+    const uint32_t turned = (hours << 16) | (hours >> 16);
+    return fits(hours, newest) ? hours : fits(turned, newest) ? turned : 0ul;
+  }
+  static bool fits(uint32_t hours, uint32_t newest) {
+    // Behind it by a few hours where the client read the record after its last look at the hourmeter.
+    return hours != 0 && hours + HOURS_APART >= newest && hours <= newest + HOURS_APART;
+  }
+
+  // Gives the records that have none their dates: when the controller's hourmeter stood at their hours,
+  // by its hours at a known time. It counts while the controller has power, so the date of a record from
+  // before a time without it comes out too late by that time.
+  void date(uint32_t hours, uint32_t read) {
+    if (hours == 0 || read == 0) {
+      return;
+    }
+    for (uint8_t i = 0; i < RECORDS; ++i) {
+      if (((_s.held >> i) & 1u) != 0 && _s.ends[i] == 0) {
+        const double end = (double)read + ((double)hoursOf(_s.records[i]) - (double)hours) * 3600.0;
+        _s.ends[i] = end > 0.0 && end < 4294967295.0 ? (uint32_t)end : 0ul;
+      }
+    }
+  }
+
+  static double hundredths(float value) { return charger::rounded(value, 100.0); }
+  static double tenths(float value) { return charger::rounded(value, 10.0); }
+
+  void writeDay(JsonObject out, uint8_t place) const {
+    const Day day = dayOf(_s.records[place]);
+    out["h"] = day.hours;
+    if (_s.ends[place] != 0) {
+      out["end"] = _s.ends[place];
+    }
+    if (!isnan(day.batteryMin)) {
+      out["bMin"] = hundredths(day.batteryMin);
+      out["bMax"] = hundredths(day.batteryMax);
+    }
+    if (!isnan(day.ampHoursIn)) {
+      out["in"] = tenths(day.ampHoursIn);
+    }
+    if (!isnan(day.ampHoursOut)) {
+      out["out"] = tenths(day.ampHoursOut);
+    }
+    if (!isnan(day.panelMax)) {
+      out["pMax"] = tenths(day.panelMax);
+    }
+    if (day.absorption >= 0) {
+      out["ab"] = day.absorption;
+    }
+    if (day.equalize >= 0) {
+      out["eq"] = day.equalize;
+    }
+    if (day.floating >= 0) {
+      out["fl"] = day.floating;
+    }
+    if (day.conditions != 0) {
+      char names[charger::CONDITION_NAMES_MAX];
+      charger::nameConditions(day.conditions, names, sizeof(names));
+      out["faults"] = (const char *)names;  // copied
+    }
+    // The words as they came, and where in the log they are.
+    char words[HEX_LENGTH + 1];
+    hexOf(_s.records[place], words);
+    out["place"] = place;
+    out["raw"] = (const char *)words;  // copied
+  }
+
+  struct State {
+    Record records[RECORDS];
+    uint32_t ends[RECORDS];  // when the hourmeter stood at the record's hours, 0: not known
+    uint32_t told[RECORDS];  // the time of the newest note that told of the place
+    uint32_t held;           // the places at which there is a record
+    uint32_t when;           // the time of the newest note, ...
+    uint32_t hours, read;    // ... the hourmeter in it, and when that was read
+    bool whole;
+    NoLog no;
+  } _s;
+};
+
+// ============================================================================
+// What the log says of a time without daily reports (server)
+// ============================================================================
+
+// Two daily reports further apart than this have at least one missing between them: they are 24 hours
+// apart, and their hour can be moved.
+static const uint32_t REPORTS_APART_SEC = 36UL * 3600UL;
+
+// "Dec 8", on a clock `offsetMin` minutes ahead of UTC.
+inline void dateText(uint32_t at, int offsetMin, char *out, size_t size) {
+  static const char *const MONTHS[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                       "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+  const time_t there = (time_t)((int64_t)at + (int64_t)offsetMin * 60);
+  const struct tm *t = gmtime(&there);
+  if (t == nullptr) {
+    snprintf(out, size, "?");
+    return;
+  }
+  snprintf(out, size, "%s %d", MONTHS[t->tm_mon % 12], t->tm_mday);
+}
+
+// Room for the longest text of describeGap().
+static const size_t GAP_TEXT_MAX = 256;
+
+// A line for the daily email on the days between two daily reports that had the solar charger's
+// readings, `from` and `until` (UTC seconds), where the reports between them did not come: the client
+// hibernated, was off with LOAD, or had no link. False, and nothing to tell, where they follow each other,
+// or where the log has no day of that time whose figures can all be.
+inline bool describeGap(const Copy &copy, uint32_t from, uint32_t until, int offsetMin, char *out, size_t size) {
+  if (from == 0 || until <= from || until - from <= REPORTS_APART_SEC) {
+    return false;
+  }
+  const Total t = copy.total(from, until);
+  if (t.days == 0) {
+    return false;
+  }
+  char first[16];
+  char last[16];
+  dateText(from, offsetMin, first, sizeof(first));
+  dateText(until, offsetMin, last, sizeof(last));
+  snprintf(out, size,
+           "no daily report told of the solar charger between %s and %s. By the charger's own log (%u day%s) the "
+           "battery was between %.2f and %.2f V in that time, %.1f Ah went into it and %.1f Ah out of LOAD",
+           first, last, (unsigned)t.days, t.days == 1 ? "" : "s", (double)t.batteryMin, (double)t.batteryMax,
+           (double)t.ampHoursIn, (double)t.ampHoursOut);
+  return true;
+}
+
+}  // namespace chargerlog
+
+#endif  // TANKALARM_CHARGER_LOG_H

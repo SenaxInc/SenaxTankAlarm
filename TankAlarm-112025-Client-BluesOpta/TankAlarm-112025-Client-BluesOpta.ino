@@ -82,6 +82,8 @@
 // The solar charger's own faults, the cut-off of its LOAD output and its counters (host-tested in
 // tests/host/charger_watch). It needs ArduinoJson too.
 #include <TankAlarm_ChargerWatch.h>
+// The SunSaver's own log of its last 30 days or so (host-tested in tests/host/charger_log).
+#include <TankAlarm_ChargerLog.h>
 
 // POSIX-compliant standard library headers
 #include <stdio.h>
@@ -961,6 +963,19 @@ static uint32_t gChargerReadMillis = 0;
 // runs, which is made with the mark and goes with it (chargerRunNumber()): 0 where there is none.
 static uint32_t gChargerRun = 0;
 static uint32_t gChargerRunNumber = 0;
+// The charger's own log of its days (TankAlarm_ChargerLog.h): the client's copy of it, in RAM only, as
+// the charger has it. All of it is owed to the server once after a start, which can be the end of a
+// time from which the server has heard nothing, and once the charger may be another one
+// (sendChargerLogNews()).
+static chargerlog::Reader gChargerLog;
+static bool gChargerLogWholeOwed = true;
+// The server asks for all of it, since when ("Read charger log" on its page: answerChargerLogRequest()).
+static bool gChargerLogAsked = false;
+static unsigned long gChargerLogAskedMillis = 0;
+// The server has an answer after this long at the latest, and the client's next look at its requests,
+// where no pass through the log comes to its end: the first one takes about 40 minutes with polls a
+// minute apart, and none is made of a charger that does not answer.
+#define CHARGER_LOG_ANSWER_MS (2UL * 60UL * 60UL * 1000UL)
 // Where the client counts its runs (chargerRunNumber()): one of the STM32's RTC backup registers, as
 // the server's restart mark is in its DR20. They keep their value through a restart, and without
 // power for as long as the Opta's backup supply keeps its clock (about ten days, by its datasheet),
@@ -1810,6 +1825,7 @@ static void pollForSerialRequests();
 static void pollForLocationRequests();
 static void pollForSyncRequests();
 static void pollForTelemetryRequests();
+static bool takeTelemetryRequest();
 static void sendSerialLogs();
 static void sendSerialAck(const char *status);
 static void evaluateUnload(uint8_t idx);
@@ -1835,6 +1851,10 @@ static void noteChargerPoll();
 static void noteChargerStartRead();
 static bool sendOwedChargerAlarms();
 static bool sendChargerAlarm(charger::Event event);
+static void printChargerLog();
+static bool sendChargerLog(bool all, bool syncNow);
+static void sendChargerLogNews(bool beforeReport);
+static void answerChargerLogRequest();
 static void recoverI2CBus();
 static void logI2CRecoveryEvent(I2CRecoveryTrigger trigger);
 // Battery voltage monitoring (sourced from SunSaver MPPT or Vin divider via
@@ -2863,6 +2883,7 @@ void loop() {
     }
 
     if (reportDue) {
+      sendChargerLogNews(true);
       sendDailyReport();
       // The panel's day ends with the report, whose solar block carried its figures.
       finishPanelDay();
@@ -5883,6 +5904,8 @@ static void applyConfigUpdate(const JsonDocument &doc) {
           prevBaud != gConfig.solarCharger.modbusBaudRate) {
         gChargerWatch = charger::Watch();
         gChargerRounds = charger::Rounds();
+        gChargerLog.reset();
+        gChargerLogWholeOwed = true;
       }
       // (Re)initialize transport with the new config.
       gSolarManager.end();
@@ -8177,6 +8200,28 @@ static void logSolarPollSnapshot(unsigned long now, SolarAlertType alertType) {
 #endif
 }
 
+// The records of the charger's own log as they are held, once a pass through it is over, for hardware
+// bring-up: a line for each with its place in the log, its hours and its words (chargerlog::Record).
+static void printChargerLog() {
+#ifdef SOLAR_HW_TEST_SERIAL
+  char line[chargerlog::HEX_LENGTH + 48];
+  snprintf(line, sizeof(line), "ChargerLog records=%u unsent=%u whole=%d",
+           (unsigned)chargerlog::countOf(gChargerLog.held()), (unsigned)chargerlog::countOf(gChargerLog.unsent()),
+           gChargerLog.whole() ? 1 : 0);
+  SOLAR_TEST_PRINTLN(line);
+  for (uint8_t place = 0; place < chargerlog::RECORDS; ++place) {
+    const chargerlog::Record *record = gChargerLog.at(place);
+    if (record != nullptr) {
+      char words[chargerlog::HEX_LENGTH + 1];
+      chargerlog::hexOf(*record, words);
+      snprintf(line, sizeof(line), "ChargerLog place=%u hours=%lu words=%s", (unsigned)place,
+               (unsigned long)chargerlog::hoursOf(*record), words);
+      SOLAR_TEST_PRINTLN(line);
+    }
+  }
+#endif
+}
+
 static void sendSolarAlarm(SolarAlertType alertType) {
   if (!gSolarManager.isEnabled() || alertType == SOLAR_ALERT_NONE) {
     return;
@@ -8480,6 +8525,19 @@ static void noteChargerPoll() {
     if (sent) {
       sendOwedChargerAlarms();
     }
+    // Last a few registers of the charger's own log of its days: nothing waits for them. When a pass
+    // through the log is over, the server gets what it is owed of it. In CRITICAL_HIBERNATE the log is
+    // read as well, but none of it is sent: that waits for the next daily report.
+    if (gChargerLog.read(gSolarManager, (uint32_t)(runMillis() / 1000ULL))) {
+      printChargerLog();
+      if (gPowerState != POWER_STATE_CRITICAL_HIBERNATE) {
+        if (gChargerLogAsked) {
+          answerChargerLogRequest();
+        } else {
+          sendChargerLogNews(false);
+        }
+      }
+    }
   }
 }
 
@@ -8574,6 +8632,98 @@ static bool sendChargerAlarm(charger::Event event) {
   Serial.println(logMsg);
   addSerialLog(logMsg);
   return true;
+}
+
+// ============================================================================
+// The charger's own log of its days (TankAlarm_ChargerLog.h)
+// ============================================================================
+
+// Sends records of the log, all that the client holds or those that the server has not had, in a note
+// of their own: a daily report has no room for them, and is not held up by them. Where none is held
+// because the charger gives none, the note says that (chargerlog::Reader::write()). False when no note
+// was made, or it is lost: the records then go with a later one.
+// Not under the device label, for which the server has no client (haveDeviceUid()).
+static bool sendChargerLog(bool all, bool syncNow) {
+  if (!haveDeviceUid() && gNotecardAvailable) {
+    lookUpDeviceUid();
+  }
+  if (!haveDeviceUid()) {
+    return false;
+  }
+
+  const uint32_t records = all ? gChargerLog.held() : gChargerLog.unsent();
+  JsonDocument doc;
+  doc["c"] = gDeviceUID;
+  doc["s"] = gConfig.siteName;
+  doc["y"] = chargerlog::NOTE_TYPE;
+  // To the second, unlike the daily report's: the newest note decides at the server, and two of these
+  // can be made within a minute.
+  doc["t"] = panelEpochAgo(0);
+  // The note is in the daily reports' file, which every installation's route carries, and a server up to
+  // v2.4.0 takes it for a part of a daily report. As a late part, with more to follow, it changes
+  // nothing there: such a server looks for alarms and voltages in the first part alone, and counts the
+  // parts that it had when the last one comes.
+  doc["p"] = 8;
+  doc["m"] = true;
+  gChargerLog.write(doc["log"].to<JsonObject>(), records, (uint32_t)(runMillis() / 1000ULL));
+  if (doc.overflowed()) {
+    return false;  // a note that lacks records would say that the log has none there
+  }
+
+  // publishNote() can hold the loop for most of the watchdog's time (see sendPanelAlarm()).
+  const bool safe = publishNote(DAILY_FILE, doc, syncNow);
+  dfuKickWatchdog();
+  if (!safe) {
+    return false;
+  }
+  gChargerLog.sent(records);
+  if (all && gChargerLog.whole()) {
+    gChargerLogWholeOwed = false;
+    gChargerLogAsked = false;
+  }
+
+  char logMsg[64];
+  snprintf(logMsg, sizeof(logMsg), "Charger log: %u of the %u records read were sent",
+           (unsigned)chargerlog::countOf(records), (unsigned)chargerlog::countOf(gChargerLog.held()));
+  Serial.println(logMsg);
+  addSerialLog(logMsg);
+  return true;
+}
+
+// What the server gets of the log without asking for it: all of it once after a start, when the first
+// pass through it is over, and then with each daily report the records that are new or have changed,
+// as a rule one or two. Their note goes just before the report, and out in the report's session.
+// With the solar block of the daily report alone: a client that is set to leave that out leaves these
+// out too. And only while the Notecard answers: the charger keeps the records, and the note buffer in
+// flash has its room for notes that nobody else has.
+static void sendChargerLogNews(bool beforeReport) {
+  if (!solarBlockInDailyReport() || !gNotecardAvailable) {
+    return;
+  }
+  if (gChargerLogWholeOwed) {
+    if (gChargerLog.whole()) {
+      sendChargerLog(true, false);
+    }
+  } else if (beforeReport && gChargerLog.unsent() != 0) {
+    sendChargerLog(false, false);
+  }
+}
+
+// The server's request for the log gets one answer, with a sync: all of the log, or that there is none.
+// At once, unless the first pass after a start is still under way: then with the poll that ends it, or
+// after CHARGER_LOG_ANSWER_MS with what there is by then. Where the note is lost, the end of the next
+// pass or the next look at the requests tries again.
+static void answerChargerLogRequest() {
+  if (!gChargerLogAsked) {
+    return;
+  }
+  const bool reading = gSolarManager.isEnabled() && !gChargerLog.passed();
+  if (reading && (unsigned long)(millis() - gChargerLogAskedMillis) < CHARGER_LOG_ANSWER_MS) {
+    return;
+  }
+  if (sendChargerLog(true, true)) {
+    gChargerLogAsked = false;
+  }
 }
 
 // ============================================================================
@@ -12744,26 +12894,49 @@ static void pollForSyncRequests() {
 // note is sent even if the value has not crossed the change threshold), then
 // forces hub.sync so the fresh reading reaches Notehub immediately instead of
 // waiting for the next outbound sync window (up to 6 hours on solar/periodic).
+//
+// The same file brings the server's requests for the solar charger's own log ("Read charger log"
+// on its page, and by itself after a restart of its own): answerChargerLogRequest().
 #define TELEMETRY_REQUEST_COOLDOWN_MS 30000UL  // ignore duplicate requests within 30s
+#define TELEMETRY_REQUESTS_PER_POLL 4          // how many that wait are taken at one look
 
+// All that wait, not one: the next look is an hour away on a solar client, and a request for the log
+// would hold up one for a reading by that long. A second one for a reading is let go by the cooldown.
 static void pollForTelemetryRequests() {
+  for (uint8_t n = 0; n < TELEMETRY_REQUESTS_PER_POLL && takeTelemetryRequest(); ++n) {
+    dfuKickWatchdog();  // each took two requests to the Notecard, and up to a whole round of notes
+  }
+  answerChargerLogRequest();
+}
+
+// Takes the next request that waits. False where there is none.
+static bool takeTelemetryRequest() {
   J *req = notecard.newRequest("note.get");
-  if (!req) return;
+  if (!req) return false;
 
   JAddStringToObject(req, "file", TELEMETRY_REQUEST_FILE);
   // Peek without deleting — delete only after the request has been honored.
 
   J *rsp = notecard.requestAndResponse(req);
-  if (!rsp) return;
+  if (!rsp) return false;
 
   J *body = JGetObject(rsp, "body");
   if (!body) {
     notecard.deleteResponse(rsp);
-    return;
+    return false;
   }
 
   const char *request = JGetString(body, "request");
   bool handled = (request && strcmp(request, "telemetry") == 0);
+  if (request && strcmp(request, chargerlog::REQUEST) == 0) {
+    Serial.println(F("Charger log request received from server"));
+    addSerialLog("Server requested the charger log");
+    // One answer for all that ask, by the time of the first: a request an hour would else put it off for ever.
+    if (!gChargerLogAsked) {
+      gChargerLogAsked = true;
+      gChargerLogAskedMillis = millis();
+    }
+  }
   notecard.deleteResponse(rsp);
 
   if (handled) {
@@ -12813,6 +12986,7 @@ static void pollForTelemetryRequests() {
     J *delRsp = notecard.requestAndResponse(delReq);
     if (delRsp) notecard.deleteResponse(delRsp);
   }
+  return true;
 }
 
 // ============================================================================

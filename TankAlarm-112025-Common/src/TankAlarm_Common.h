@@ -331,6 +331,8 @@ struct RelayRuntime {
 // fresh sensor reading, publishes a telemetry note, then forces hub.sync so the
 // fresh reading reaches Notehub immediately (instead of waiting for the next
 // scheduled outbound window — up to 6 hours away on solar/periodic clients).
+// The same file brings the server's requests for the solar charger's own log
+// (chargerlog::REQUEST, TankAlarm_ChargerLog.h).
 #ifndef TELEMETRY_REQUEST_FILE
 #define TELEMETRY_REQUEST_FILE "telemetry_request.qi"  // Client receives telemetry request
 #endif
