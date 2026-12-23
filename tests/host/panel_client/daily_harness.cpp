@@ -3194,7 +3194,8 @@ static void testChargerInTheReport() {
   CHECK_TEXT(gNotes.size() == 1 ? chargerIn(gNotes[0].json) : "", ofNow);
 
   // The server takes no report of a client that goes by its label, or files it as another client's:
-  // each report asks for the Notecard's UID first, and the day goes on until one goes out under it.
+  // each report asks for the Notecard's UID first. One that goes out under the label all the same has
+  // nothing of the charger, and the day goes on until one goes out under the UID.
   char uidBefore[sizeof(gDeviceUID)];
   memcpy(uidBefore, gDeviceUID, sizeof(gDeviceUID));
   strcpy(gDeviceUID, "dev:Silas tank");
@@ -3219,15 +3220,54 @@ static void testChargerInTheReport() {
     gRequests.clear();
     sendDailyReport();
     CHECK_NUM(gNotes.size(), 1);
-    CHECK_TEXT(gNotes.empty() ? "" : chargerIn(gNotes[0].json), report < KNOWN ? whole : ofNow);
+    CHECK_TEXT(gNotes.empty() ? "" : chargerIn(gNotes[0].json), report < GIVES_IT ? "" : report == GIVES_IT ? whole : ofNow);
     const std::string client = std::string("{\"c\":\"") + (report < GIVES_IT ? "dev:Silas tank" : uidBefore) + "\",";
     CHECK(gNotes.empty() || gNotes[0].json.rfind(client, 0) == 0);
+    // The rest of the solar block is there under the label too, as it is on a client of before these
+    // readings: the block ends with the battery's figures and its time.
+    CHECK(gNotes.empty() || (gNotes[0].json.find("\"chg\"") == std::string::npos) == (report < GIVES_IT));
+    CHECK(gNotes.empty() || report >= GIVES_IT || gNotes[0].json.find("\"solar\":{\"commOk\":1,\"scInit\":1,\"bv\":") != std::string::npos);
+    CHECK(gNotes.empty() || report >= GIVES_IT || gNotes[0].json.find(",\"at\":1796400030},") != std::string::npos);
     const bool asked = report == SILENT || report == WITHOUT_IT || report == GIVES_IT;
     CHECK_NUM(gRequests.size(), asked ? 1 : 0);
     CHECK(!asked || (gRequests[0].name == "hub.get" && gRequests[0].notesBefore == 0));
     gRequestsExpected += asked ? 1 : 0;
     CHECK(gConfigDirty == (report == GIVES_IT));
     CHECK_TEXT(gConfig.deviceUid, report < GIVES_IT ? "" : uidBefore);
+  }
+  // Nor has a report under the label what the day brought before the charger's link went down, or
+  // before the library did not come up again: all of it is in the first one that goes out under the UID.
+  for (int way = 0; way < 2; ++way) {
+    wipeFlash();
+    start(1, true);
+    strcpy(gDeviceUID, "dev:Silas tank");
+    gConfig.deviceUid[0] = '\0';
+    gNotecardUid = "";
+    poll(kMin, kSunB, kSunP, kSunA);
+    chargerPoll(kSunB, 0.07f, r, 2 * kMin);
+    r.chargeTenths += 23;
+    chargerPoll(kSunB, 0.07f, r, 62 * kMin);
+    gSolarManager._data.communicationOk = way == 1;
+    gSolarManager._initialized = way == 0;
+    const char *const block = way == 0 ? "\"solar\":{\"commOk\":0,\"scInit\":1," : "\"solar\":{\"commOk\":0,\"scInit\":0,";
+    for (bool known : {false, false, true}) {
+      gNotecardUid = known ? uidBefore : "";
+      gNotes.clear();
+      gRequests.clear();
+      sendDailyReport();
+      CHECK_NUM(gNotes.size(), 1);
+      CHECK(gNotes.empty() || gNotes[0].json.find(block) != std::string::npos);
+      CHECK_TEXT(gNotes.empty() ? "" : chargerIn(gNotes[0].json),
+                 known ? "\"chg\":{\"ai\":23,\"aih\":1,\"ao\":0,\"aoh\":1,\"ta\":[19,19],\"th\":31}" : "");
+      CHECK(gNotes.empty() || (gNotes[0].json.find("\"chg\"") == std::string::npos) == !known);
+      CHECK_NUM(gRequests.size(), 1);
+      gRequestsExpected += 1;
+    }
+    gNotes.clear();
+    sendDailyReport();
+    CHECK_TEXT(gNotes.empty() ? "" : chargerIn(gNotes[0].json), "\"chg\":{}");
+    gSolarManager._data.communicationOk = true;
+    gSolarManager._initialized = true;
   }
   // Nothing is asked for a report that is not made.
   gConfig.deviceUid[0] = '\0';

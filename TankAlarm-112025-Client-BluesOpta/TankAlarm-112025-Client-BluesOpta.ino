@@ -8177,6 +8177,17 @@ static void sendSolarAlarm(SolarAlertType alertType) {
   Serial.println(F("Solar alarm sent to server"));
 }
 
+// The charger's day so far, into the daily report's solar block as "chg" (charger::Watch::writeDay()).
+// Not into a report that goes out under the device label: the server takes none of those, or files it
+// as another client's where the label looks like a UID (haveDeviceUid()), and that client's charger
+// would then be told of this one's faults and LOAD. The charger's alarms wait for the UID as well
+// (sendChargerAlarm()), and the day goes on until a report has gone out under it (sendDailyReport()).
+static void appendChargerDayToDaily(JsonObject solar, bool linkUp) {
+  if (haveDeviceUid()) {
+    gChargerWatch.writeDay(solar, linkUp);
+  }
+}
+
 // Append solar charger data to daily report (called from sendDailyReport)
 static bool appendSolarDataToDaily(JsonDocument &doc) {
   // Fix R3 (v2.0.53): predicate on the CONFIG flag, not the OR'd isEnabled(). When the
@@ -8194,7 +8205,7 @@ static bool appendSolarDataToDaily(JsonDocument &doc) {
     solarFail["scInit"] = 0;
     // What the charger's other registers brought today, before the library failed to come up again:
     // it is started anew for new settings, and after a firmware update that was not taken.
-    gChargerWatch.writeDay(solarFail, false);
+    appendChargerDayToDaily(solarFail, false);
     return true;
   }
   
@@ -8230,7 +8241,7 @@ static bool appendSolarDataToDaily(JsonDocument &doc) {
     // "was working then degraded".
     solarFail["scOkEver"] = (data.firstReadMillis > 0) ? 1 : 0;
     // What the charger's other registers brought today, before the link went down.
-    gChargerWatch.writeDay(solarFail, false);
+    appendChargerDayToDaily(solarFail, false);
     return true;
   }
   
@@ -8269,7 +8280,7 @@ static bool appendSolarDataToDaily(JsonDocument &doc) {
   
   // The charger's other registers: LOAD's state and cut-off, the day's faults and alarms, the amp
   // hours, the panel's best sweep and the temperatures, as "chg" (TankAlarm_ChargerWatch.h).
-  gChargerWatch.writeDay(solar, true);
+  appendChargerDayToDaily(solar, true);
 
   return true;
 }
@@ -10438,8 +10449,9 @@ static void sendDailyReport() {
   gSolarManager.resetDailyStats();
   startBatteryDay();
   // ... and what the charger's other registers brought, and the longest time without contact with
-  // Notehub, unless the part that had them is lost, or the server does not take it: the faults, the amp
-  // hours, the panel's best sweep, the temperatures and "link" then go with the next report.
+  // Notehub, unless the part that had them is lost, or went out under the device label, which the server
+  // does not take and which has no "chg" (appendChargerDayToDaily()): the faults, the amp hours, the
+  // panel's best sweep, the temperatures and "link" then go with the next report.
   if (firstPartSafe && haveDeviceUid()) {
     gChargerWatch.finishDay();
     gNotecardLink.gapTold();

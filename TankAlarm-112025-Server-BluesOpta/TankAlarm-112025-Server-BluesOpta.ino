@@ -16096,9 +16096,10 @@ static void tellChargerAlarm(ClientMetadata &meta, const char *site, uint8_t kin
       queued = sendSmsAlert(message, nullptr, "smsAlertRecipients", &failed, &owed.texted);
     } else {
       // The email has the same message id at every try, for the reason that the panel alerts' have
-      // (sendOwedPanelAlerts()), as long as it names the same faults. With others it is another
-      // email, also where its time is the one of an email that went out before. An alarm that has no
-      // time takes the one of its first try.
+      // (sendOwedPanelAlerts()), as long as it names the same faults, also where a newer alarm of the
+      // same ones joined it meanwhile (charger::owe()). With others it is another email, also where
+      // its time is the one of an email that went out before. An alarm that has no time takes the
+      // one of its first try.
       if (owed.mailAt == 0) {
         owed.mailAt = (uint32_t)now;
       }

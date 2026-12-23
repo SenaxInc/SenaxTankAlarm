@@ -28,8 +28,9 @@
  *     from LOAD.
  *     Nothing of this is said while no current was seen at LOAD since the client's start.
  *     The battery's voltage and the cut-off are read on the same scale, so the unsettled x100 /
- *     x96.667 question does not touch the comparison, and the margins by 3 % only. The cut-off can
- *     move with the current that LOAD gives (CUTOFF_AMPS).
+ *     x96.667 question does not touch the comparison, and the margins by 3 % only, but for a cut-off
+ *     just above LITHIUM_CUTOFF_V where nobody entered the battery's type (see there). The cut-off
+ *     can move with the current that LOAD gives (CUTOFF_AMPS).
  *   - the faults and alarms (CONDITIONS), as they are now and as the controller keeps them for its
  *     day. The ones that need someone raise "charger_fault" once, when they appear, and the alarm
  *     names those alone that no alarm has named; the others are only in the daily report.
@@ -452,7 +453,8 @@ static const float LOAD_USED_A = 0.05f;
 // there, or it would be near on most nights. The client's settings say which battery it is. Where
 // nobody entered it they say AGM, so a cut-off above LITHIUM_CUTOFF_V makes it a lithium one too: a
 // lead-acid battery's is hardly ever set so high. (12.8 V is above it also where the scale, see
-// above, makes 12.37 V of it.)
+// above, makes 12.37 V of it. One set between 12.3 V and 12.72 V is not, if these readings are 3 %
+// low: the margins are then a lead-acid battery's, twice as wide, until its type is entered.)
 static const float NEAR_V = 0.2f;
 static const float CLEAR_V = 0.5f;
 static const float LITHIUM_CUTOFF_V = 12.3f;
@@ -497,11 +499,14 @@ class Watch {
  public:
   Watch() { memset(&_s, 0, sizeof(_s)); }
 
-  // A poll after which nothing more was read: it failed, or a request at its end got no answer.
+  // A poll after which nothing more was read: it failed, or a request at its end got no answer. It
+  // has no current of LOAD's either, so the cut-off that was read before stands no more
+  // (CUTOFF_AMPS), until a poll shows that it does: a daily report in between names none.
   void missed() {
     if (_s.unseenPolls < 0xFF) {
       ++_s.unseenPolls;
     }
+    _s.cutoffStands = false;
     age(&_s.stateFresh);
     for (uint8_t i = 0; i < WORD_COUNT; ++i) {
       age(&_s.liveFresh[i]);
@@ -619,7 +624,7 @@ class Watch {
   bool stateKnown() const { return FRESH_POLLS - _s.stateFresh <= GAP_POLLS; }
   uint8_t state() const { return _s.state; }
   // LOAD's cut-off in volts, 0 where it is not known: the last one that was read, however long ago,
-  // while it stands (CUTOFF_AMPS).
+  // while it stands (CUTOFF_AMPS), which the last poll has to show: not after one that failed.
   float cutoffVolts() const { return _s.cutoffStands ? _s.cutoffVolts : 0.0f; }
   // The faults and alarms that are on, or were on in the controller's present day, ...
   Words faultsNow() const { return joined(_s.live, _s.day); }
@@ -1112,7 +1117,9 @@ struct Texted {
 struct Owed {
   Alert alert;        // EVENT_NONE: nothing is owed
   uint32_t at;        // its time (0: none came with it, and the server's clock was not set)
-  uint32_t mailAt;    // the time that its email's id has: `at`, or without one that of the first try
+  // The time that its email's id has: `at` when it came to say what it says (owe()), or without one
+  // that of the first try
+  uint32_t mailAt;
   uint32_t triedMs;   // the last try, by the server's millis()
   Texted texted;      // who has its text already
 };
@@ -1430,7 +1437,12 @@ inline bool owe(const Alert &a, uint32_t at, uint8_t way, Record *r) {
   if (alertsOf(rest->alert.faults) == 0) {
     rest->alert.event = EVENT_NONE;
   }
-  if (join(a, at, &owed->alert, &owed->at)) {
+  // The email that waits keeps the time that its message id has where the alarm leaves it saying the
+  // same: the same event, and of the faults the same ones. The Notecard may have taken it at a try whose
+  // answer was lost, and the bridge would send one with another id a second time.
+  const Event waits = owed->alert.event;
+  const uint32_t named = alertsOf(owed->alert.faults);
+  if (join(a, at, &owed->alert, &owed->at) && (waits != a.event || named != alertsOf(owed->alert.faults))) {
     owed->mailAt = at;
   }
   owed->texted.count = 0;

@@ -13779,6 +13779,49 @@ static void testChargerAlarmsOwedAndNewer() {
   CHECK_TEXT(gEmails[1].id, "dev:860000000099999-charger_fault-dev:860000000000001-1796371400-11");
   CHECK_TEXT(gEmails[1].message + "\n", std::string("Silas: the solar charger reports: short circuit on LOAD, ") + kPanelTooHigh);
 
+  // The same fault again, by a newer alarm, while that email waits and no text went out either: the
+  // email says what the first try said, and has its id, by which the bridge sends one of the two. With
+  // another fault beside it, it is another email, by the newer alarm's time.
+  for (bool other : {false, true}) {
+    freshServer();
+    siteKnown(kSilas, "Silas");
+    gSmsRefused = true;
+    gCardReplies = {CARD_LOST, CARD_SILENT};
+    chargerAlarm(0, "charger_fault", ",\"flt\":[16,0,0]");
+    CHECK_TEXT(chargerOwed(), "charger_fault:te");
+    CHECK(gEmails.size() == 1);
+    chargerAlarm(200, "charger_fault", other ? ",\"flt\":[16,1,0]" : ",\"flt\":[16,0,0]");
+    CHECK_TEXT(chargerOwed(), "charger_fault:t");
+    CHECK(gSms.empty() && gEmails.size() == 2);
+    if (gEmails.size() == 2) {
+      CHECK_TEXT(gEmails[0].id, "dev:860000000099999-charger_fault-dev:860000000000001-1796371200-10");
+      CHECK_TEXT(gEmails[1].id, other ? "dev:860000000099999-charger_fault-dev:860000000000001-1796371400-11"
+                                      : "dev:860000000099999-charger_fault-dev:860000000000001-1796371200-10");
+      CHECK_TEXT(gEmails[1].message + "\n", std::string("Silas: the solar charger reports: ") + (other ? "short circuit on LOAD, " : "") + kPanelTooHigh);
+    }
+    // And once more after it went out: that is told, and an alarm of the same fault is no news.
+    chargerAlarm(400, "charger_fault", other ? ",\"flt\":[16,1,0]" : ",\"flt\":[16,0,0]");
+    CHECK(gEmails.size() == 2);
+  }
+  // So with an alarm of LOAD's that says the same again, and not with one that says something else.
+  for (bool other : {false, true}) {
+    freshServer();
+    siteKnown(kSilas, "Silas");
+    gSmsRefused = true;
+    gCardReplies = {CARD_LOST, CARD_SILENT};
+    chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
+    CHECK_TEXT(chargerOwed(), "load_cut_near:te");
+    CHECK(gEmails.size() == 1);
+    chargerAlarm(200, other ? "load_cut" : "load_cut_near", ",\"lvd\":11.5");
+    CHECK_TEXT(chargerOwed(), other ? "load_cut:t" : "load_cut_near:t");
+    CHECK(gSms.empty() && gEmails.size() == 2);
+    if (gEmails.size() == 2) {
+      CHECK_TEXT(gEmails[0].id, "dev:860000000099999-load_cut_near-dev:860000000000001-1796371200-0");
+      CHECK_TEXT(gEmails[1].id, other ? "dev:860000000099999-load_cut-dev:860000000000001-1796371400-0"
+                                      : "dev:860000000099999-load_cut_near-dev:860000000000001-1796371200-0");
+    }
+  }
+
   // An alarm of LOAD's that is owed in one way only: the next one is told in both, and replaces it.
   for (bool byText : {true, false}) {
     freshServer();

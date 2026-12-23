@@ -909,10 +909,14 @@ static void testWhatALateReplyDoes() {
 }
 
 // What the block says is what the charger holds, whatever parts of it there are. Its totals stand still.
-static void checkBlockIsTrue() {
+// It names LOAD's cut-off only after a poll that succeeded: one that failed has no current of LOAD's
+// by which the cut-off would stand. Returns whether it names one.
+static bool checkBlockIsTrue() {
   JsonDocument truth, doc;
   deserializeJson(truth, "{\"ls\":1,\"lvd\":11.12,\"ai\":0,\"ao\":0,\"ta\":[19,19],\"th\":33,\"tb\":[17,17]}");
   gChargerWatch.writeDay(doc.to<JsonObject>(), true);
+  const bool cutoffNamed = !doc["chg"]["lvd"].isNull();
+  CHECK(!cutoffNamed || gSolarManager.getData().lastPollOk);
   for (JsonPairConst part : doc["chg"].as<JsonObjectConst>()) {
     if (strcmp(part.key().c_str(), "fltp") == 0) {
       CHECK_NUM(part.value().as<uint32_t>(), 1);
@@ -928,6 +932,7 @@ static void checkBlockIsTrue() {
       CHECK_TEXT(jsonOf(part.value()), jsonOf(truth[part.key()]));
     }
   }
+  return cutoffNamed;
 }
 
 static void testLateReplies() {
@@ -958,7 +963,7 @@ static void testLateReplies() {
     seed = seed * 1664525u + 1013904223u;
     return (seed >> 8) % n;
   };
-  unsigned long clean = 0, polls = 0, failed = 0, totals = 0;
+  unsigned long clean = 0, polls = 0, failed = 0, totals = 0, unnamed = 0;
   for (int run = 0; run < 1500; ++run) {
     startClient();
     beginCharger();
@@ -969,22 +974,29 @@ static void testLateReplies() {
         gWire.replyMsOf[i] = what == 0 ? SunSaverWire::NEVER : what == 1 ? 990 : 1000 + below(4000);
       }
     }
+    bool cutoffKnown = false;
     for (int poll = 0; poll < 40; ++poll) {
       nextPoll();
       checkPollIsTrue();
-      checkBlockIsTrue();
+      // The cut-off that was read once is in the block after every poll that succeeded, as LOAD's
+      // current is the same throughout, and after none that failed.
+      const bool ok = gSolarManager.getData().lastPollOk;
+      const bool named = checkBlockIsTrue();
+      CHECK(named || !ok || !cutoffKnown);
+      unnamed += cutoffKnown && !named ? 1 : 0;
+      cutoffKnown = cutoffKnown || named;
       ++polls;
       clean += gSolarManager.lastPollClean() ? 1 : 0;
-      failed += gSolarManager.getData().lastPollOk ? 0 : 1;
+      failed += ok ? 0 : 1;
     }
     CHECK(gNotes.empty());
     totals += gChargerWatch.totals;
     asked();
   }
   CHECK(clean * 4 > polls && clean * 10 < polls * 9);  // the line was neither good nor dead
-  CHECK(failed * 1000 > polls && totals > 10000);
-  if (clean * 4 <= polls || clean * 10 >= polls * 9 || failed * 1000 <= polls || totals <= 10000) {
-    printf("poor line: %lu polls, %lu clean, %lu failed, %lu totals\n", polls, clean, failed, totals);
+  CHECK(failed * 1000 > polls && totals > 10000 && unnamed * 2 > failed);
+  if (clean * 4 <= polls || clean * 10 >= polls * 9 || failed * 1000 <= polls || totals <= 10000 || unnamed * 2 <= failed) {
+    printf("poor line: %lu polls, %lu clean, %lu failed, %lu totals, %lu without the cut-off\n", polls, clean, failed, totals, unnamed);
   }
 }
 

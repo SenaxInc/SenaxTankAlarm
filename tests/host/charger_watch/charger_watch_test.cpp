@@ -1591,9 +1591,12 @@ static void testCutoffTaken() {
       }
     }
     CHECK(!old.watch.stateKnown());
-    CHECK(old.watch.cutoffVolts() > 0.0f);
+    // The cut-off does not grow old, but after a poll that failed it does not stand until the next one
+    // (testCutoffAfterAFailedPoll()).
+    CHECK((old.watch.cutoffVolts() > 0.0f) == !failed);
     old.poll(12.6f, ON, 0.0f);
     CHECK(old.watch.stateKnown());
+    CHECK(old.watch.cutoffVolts() > 0.0f);
   }
   CHECK(!Watch().stateKnown());
 }
@@ -1693,6 +1696,56 @@ static void testCutoffWithItsCurrent() {
   if (nears <= 1000 || clears <= 500) {
     printf("moving cut-off: %lu near, %lu clear\n", nears, clears);
   }
+}
+
+// A poll that failed, or after which nothing more was read, has no current of LOAD's: the cut-off that
+// was read before stands no more, and a daily report in between names none. The next poll shows whether
+// it stands, by its current, or reads another. An alarm has the cut-off of the poll that showed it.
+static void testCutoffAfterAFailedPoll() {
+  struct Case {
+    float amps;    // of the poll after the failed ones
+    float cutoff;  // what that poll reads of it, 0: nothing
+    float stands;  // the cut-off after it, 0: none
+  };
+  for (const Case &c : {Case{3.0f, 0.0f, 11.5f}, Case{4.0f, 0.0f, 11.5f}, Case{4.01f, 0.0f, 0.0f}, Case{NAN, 0.0f, 0.0f}, Case{9.0f, 11.3f, 11.3f},
+                        Case{NAN, 11.3f, 11.3f}}) {
+    for (int failed = 0; failed <= GAP_POLLS + 2; ++failed) {
+      Bench b;
+      b.amps = 3.0f;
+      b.polls(2, 12.6f, ON, 11.5f);
+      CHECK(fabsf(b.watch.cutoffVolts() - 11.5f) < 0.003f);
+      CHECK_TEXT(blockOf(b), "{\"chg\":{\"ls\":1,\"lvd\":11.5}}");
+      for (int i = 1; i <= failed; ++i) {
+        b.miss();
+        CHECK(b.watch.cutoffVolts() == 0.0f);
+        CHECK_TEXT(blockOf(b), i <= GAP_POLLS ? "{\"chg\":{\"ls\":1}}" : NOTHING);
+        CHECK_TEXT(blockOf(b, false), NOTHING);
+      }
+      b.amps = c.amps;
+      b.poll(12.6f, ON, c.cutoff);
+      CHECK(fabsf(b.watch.cutoffVolts() - c.stands) < 0.003f);
+      char with[48];
+      snprintf(with, sizeof(with), "{\"chg\":{\"ls\":1,\"lvd\":%.1f}}", (double)c.stands);
+      CHECK_TEXT(blockOf(b), c.stands > 0.0f ? with : "{\"chg\":{\"ls\":1}}");
+      CHECK_TEXT(b.take(), "");
+    }
+  }
+  // A warning that waits for its second poll is not put off by one that failed in between, and its
+  // note has the cut-off though a poll failed since.
+  Bench b;
+  b.poll(12.6f, ON, 11.5f);
+  b.poll(11.6f, ON, 11.5f);
+  b.miss();
+  CHECK_TEXT(b.take(), "");
+  b.sends = false;
+  b.poll(11.6f, ON, 0.0f);
+  CHECK_NUM(b.watch.owed(), EVENT_NEAR);
+  b.miss();
+  CHECK(b.watch.cutoffVolts() == 0.0f);
+  CHECK_TEXT(blockOf(b), "{\"chg\":{\"ls\":1,\"cut\":1}}");
+  JsonDocument note;
+  writeAlert(EVENT_NEAR, b.watch, note.to<JsonObject>());
+  CHECK_TEXT(jsonOf(note), "{\"alert\":\"load_cut_near\",\"lvd\":11.5,\"bv\":11.6}");
 }
 
 // Polls that do not show how the battery stands to the cut-off, because they failed, or did not get
@@ -1879,11 +1932,14 @@ static void testStateInTheReport() {
       b.sends = false;
       b.polls(2, state == ON ? 12.6f : 11.55f, state, 11.5f);
       const Event owed = state == OFF ? EVENT_CUT : state == WARNING ? EVENT_NEAR : EVENT_NONE;
-      const std::string with = std::string("{\"chg\":{\"ls\":") + std::to_string(state) +
-                               (state == OFF ? ",\"cut\":2" : state == WARNING ? ",\"cut\":1" : "") + ",\"lvd\":11.5}}";
+      const std::string stateAlone = std::string("{\"chg\":{\"ls\":") + std::to_string(state) +
+                                     (state == OFF ? ",\"cut\":2" : state == WARNING ? ",\"cut\":1" : "");
+      const std::string with = stateAlone + ",\"lvd\":11.5}}";
       const std::string sight = sightOf(b, owed);
       for (int without = 0; without <= 2 * FRESH_POLLS; ++without) {
-        CHECK_TEXT(blockOf(b), without <= GAP_POLLS ? with : "{\"chg\":{\"lvd\":11.5}}");
+        // The cut-off stands by LOAD's current, which a poll that failed does not have.
+        const bool stands = without == 0 || !failed;
+        CHECK_TEXT(blockOf(b), without <= GAP_POLLS ? (stands ? with : stateAlone + "}}") : stands ? "{\"chg\":{\"lvd\":11.5}}" : NOTHING);
         CHECK_NUM(b.watch.state(), state);
         CHECK_NUM(b.watch.cut(), state == OFF ? CUT_OFF : state == WARNING ? CUT_NEAR : CUT_NONE);
         CHECK_NUM(b.watch.owed(), owed);
@@ -4372,11 +4428,38 @@ static void testOwedAlarms() {
         const Record before = twice;
         CHECK(!owe(*a, at, way, &twice));
         CHECK(memcmp(&twice, &before, sizeof(before)) == 0);
+        // The same one of another time takes its place, and who has the text has it no more.
         CHECK(owe(*a, at + 1, way, &twice));
-        CHECK(owed->at == at + 1 && owed->mailAt == at + 1 && owed->texted.count == 0);
+        CHECK(owed->at == at + 1 && owed->texted.count == 0);
+        // An email is with nobody until it went out. One that waits says the same after that, and keeps
+        // the time that its id has, however often the alarm comes with another time.
+        twice = before;
+        owed->texted.count = 0;
+        CHECK(owe(*a, at + 1, way, &twice));
+        CHECK(owed->at == at + 1 && owed->mailAt == T0 + 5);
+        CHECK(owe(*a, at + 7, way, &twice));
+        CHECK(owed->at == at + 7 && owed->mailAt == T0 + 5);
+        if (a == &fault) {
+          // A condition that raises no alarm is none of those that an email names, nor of its id.
+          Alert hot = fault;
+          hot.faults |= conditionsOf(words(0, 0, SS_ALARM_HOT), false);
+          CHECK(hot.faults != fault.faults && alertsOf(hot.faults) == alertsOf(fault.faults));
+          CHECK(owe(hot, at + 8, way, &twice));
+          CHECK(owed->at == at + 8 && owed->mailAt == T0 + 5 && owed->alert.faults == hot.faults);
+        }
         twice = before;
         CHECK(owe(next, at, way, &twice));
         CHECK(owed->alert.event == next.event && owed->texted.count == 0);
+        // One that says something else has a time of its own for the id: another event, or another fault
+        // beside the first. The first again, later, leaves that one: of the faults it names none but
+        // those two, and of LOAD's it is another event than the one that waits.
+        twice = before;
+        owed->texted.count = 0;
+        CHECK(owe(next, at + 3, way, &twice));
+        CHECK(owed->at == at + 3 && owed->mailAt == at + 3);
+        CHECK(owe(*a, at + 9, way, &twice));
+        CHECK(owed->at == at + 9 && owed->mailAt == (a == &fault ? at + 3 : at + 9));
+        CHECK(a == &fault ? owed->alert.faults == (fault.faults | other.faults) : owed->alert.event == a->event);
         // Of two that were joined, the later one again, or both. The first one again joins them once more.
         twice = before;
         owed->texted.count = 0;
@@ -5249,6 +5332,7 @@ int main() {
   testMarginsByBank();
   testCutoffTaken();
   testCutoffWithItsCurrent();
+  testCutoffAfterAFailedPoll();
   testGaps();
   testClearTime();
   testTwoParts();
