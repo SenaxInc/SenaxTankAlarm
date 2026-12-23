@@ -419,6 +419,7 @@ enum { TANKALARM_STORED_NONE, TANKALARM_STORED_READ };
 enum { TANKALARM_STORED_LOAD_ATTEMPTS = 5 };
 static int gStored[STORE_COUNT];
 static std::string gMetadataFile;
+static unsigned gMetadataSaves = 0;  // how often the file was written
 static bool storeFits(int, size_t length) { return length < 16384; }
 static bool storeMaySave(int) { return true; }
 static bool loadStoreJson(int store, JsonDocument &doc, uint8_t, bool wantArray) {
@@ -428,6 +429,7 @@ static bool loadStoreJson(int store, JsonDocument &doc, uint8_t, bool wantArray)
 static bool posix_write_file(const char *path, const char *text, size_t length) {
   CHECK_TEXT(path, "/fs/client_metadata.json");
   gMetadataFile.assign(text, length);
+  ++gMetadataSaves;
   return true;
 }
 
@@ -552,6 +554,14 @@ static void startServer() {
   }
 }
 
+// The server restarts with nothing more saved: of the clients' metadata it has what their file has.
+static void restartServer() {
+  memset(gClientMetadata, 0, sizeof(gClientMetadata));
+  gClientMetadataCount = 0;
+  loadClientMetadataCache();
+  startServer();
+}
+
 // A new server at noon in Tulsa on 21 December 2026, that knows no client.
 static void newServer() {
   gStartedMicros = gMicros = 0;
@@ -568,6 +578,8 @@ static void newServer() {
   gDfuInProgress = false;
   gNotecardAvailable = true;
   gClientMetadataDirty = false;
+  gMetadataFile.clear();
+  gMetadataSaves = 0;
   memset(gBackup, 0, sizeof(gBackup));
   memset(gPanelClients, 0, sizeof(gPanelClients));
   gPanelClientCount = 0;
@@ -917,6 +929,7 @@ static void testLocations() {
   ClientMetadata *silas = solarClient(kSilas, 0, 0.0f, 0.0f);
   runFor(3 * kDay);
   CHECK(gRequests.empty() && gNotes.size() == 3 && silas->weatherTriedMs == 0);
+  CHECK(gMetadataSaves == 3);  // one with each note, and none for a step without one
   for (size_t i = 0; i < gNotes.size(); ++i) {
     CHECK_TEXT(gNotes[i].uid, kSilas);
     CHECK(fabs(gNotes[i].at - 180.0 - (double)i * kDay) < 60.0);
@@ -958,16 +971,47 @@ static void testLocations() {
   gNotesFail = true;
   runFor(12 * kHour);
   CHECK(gNotes.empty() && gNotesFailed >= 11 && gNotesFailed <= 12 && gRequests.size() == 4);
-  CHECK(findClientMetadata(kSilas)->locationAskedEpoch == 0.0);
+  CHECK(findClientMetadata(kSilas)->locationAskedEpoch == 0.0 && gMetadataSaves == 0);
   gNotesFail = false;
   runFor(12 * kHour);
   CHECK(gNotes.size() == 1 && gRequests.size() == 6);
   // ... also over a restart, as the time of the last note is saved.
-  startServer();
+  restartServer();
+  CHECK(gClientMetadataCount == 2);
   runFor(6 * kHour);
   CHECK(gNotes.size() == 1);
   runFor(12 * kHour);
   CHECK(gNotes.size() == 2);
+
+  // It is saved with the note, and not with the next periodic save of the clients' metadata: a
+  // restart in between would have the server ask again. (On the board the restart for a link that
+  // had not come up since the start came two minutes after the note, and before that save: a second
+  // note went out three minutes after it.)
+  newServer();
+  solarClient(kSilas, 0, 0.0f, 0.0f);
+  saveClientMetadataCache();  // the file as it was: the client, and nothing of a note
+  CHECK(gMetadataFile.find("\"c\":\"dev:860000000000001\"") != std::string::npos);
+  CHECK(gMetadataFile.find("\"la\":") == std::string::npos);
+  runFor(5 * kMinute);
+  CHECK(gNotes.size() == 1 && gMetadataFile.find("\"la\":") != std::string::npos);
+  restartServer();
+  CHECK(gClientMetadataCount == 1 && findClientMetadata(kSilas) != nullptr &&
+        findClientMetadata(kSilas)->locationAskedEpoch > 0.0);
+  runFor(23 * kHour);
+  CHECK(gNotes.size() == 1);
+  runFor(2 * kHour);
+  CHECK(gNotes.size() == 2);
+  // ... and so over six such restarts in a row, as of a server that has no network.
+  newServer();
+  solarClient(kSilas, 0, 0.0f, 0.0f);
+  solarClient(kOther, 0, 0.0f, 0.0f);
+  saveClientMetadataCache();
+  for (int i = 0; i < 6; ++i) {
+    runFor(5 * kMinute);
+    restartServer();
+  }
+  runFor(kHour);
+  CHECK(gNotes.size() == 2 && gNotes[0].uid == kSilas && gNotes[1].uid == kOther);
 
   // Two clients: both are asked, the one after the other.
   newServer();

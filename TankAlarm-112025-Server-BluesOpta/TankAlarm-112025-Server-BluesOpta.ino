@@ -1787,9 +1787,10 @@ static bool sensorRegistryBehind() {
 // readings (FLASH_METADATA_READINGS_SAVE_MS): the clients' reports bring them again. A
 // location comes only when it is asked for, so one that a restart took back would stay
 // wrong, and a new one does not wait. The time of a location is a reading, and so are its
-// weather grid (a cache that is looked up again when it is missing), what was forecast there and
-// when the client was last asked for it: servicePanelWeather() brings them again. The same test
-// holds this list against what saveClientMetadataCache() saves.
+// weather grid (a cache that is looked up again when it is missing) and what was forecast there:
+// servicePanelWeather() brings them again. When the client was last asked for its location is not
+// here either: servicePanelWeather() saves that itself when it has asked. The same test holds this
+// list against what saveClientMetadataCache() saves.
 static uint32_t clientMetadataKeyHash() {
   flashsave::Hash h;
   for (uint8_t i = 0; i < gClientMetadataCount; ++i) {
@@ -19187,6 +19188,11 @@ static void servicePanelWeather() {
       toAsk->locationAskedEpoch = now;
       gClientMetadataDirty = true;
       nwsLog("info", "asked %.47s for its location", toAsk->clientUid);
+      // Saved at once, and not with the periodic save: a restart before that one would have the
+      // server ask again, and each note costs the client a session. The restart for a link that
+      // has not come up since the start (ETH_NO_LINK_RESTART_MS) comes just before the first
+      // periodic save: a server asked twice with it, and would seven times with no network at all.
+      saveClientMetadataCache();
     } else {
       gPanelWeatherAskFailedMs = millis();
     }
