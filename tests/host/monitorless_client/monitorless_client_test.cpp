@@ -33,7 +33,7 @@
 #include <vector>
 
 #include <ArduinoJson.h>
-#include <TankAlarm_ChargerWatch.h>  // charger::Record, and what a client's entry gets of it
+#include <TankAlarm_ChargerWatch.h>  // charger::Record, and whether it still owes a text or an email
 
 #include "Arduino.h"  // the suite's stub: F(), HEX, a Serial that keeps what is printed, millis()
 

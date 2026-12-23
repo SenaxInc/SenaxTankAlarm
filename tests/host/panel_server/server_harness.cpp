@@ -12953,13 +12953,20 @@ static void chargerAlarm(uint32_t at, const char *alert, const char *more = "", 
   gNow = (double)kDay0 + at + later;
   alarmNote(chargerNote(at, alert, more, se).c_str(), gNow - 10.0);
 }
-// The client's entry in the client list: its charger, "" for none.
+// The client's entry in the client list: its charger, "" for none. The list's last pass adds it
+// (addChargersToClientList()), and the fields of the client's metadata have none of it.
 static std::string chargerJson(const char *uid = kSilas) {
   JsonDocument doc;
-  addClientMetadataFields(doc.to<JsonObject>(), findClientMetadata(uid));
+  JsonArray clients = doc.to<JsonArray>();
+  JsonObject entry = clients.add<JsonObject>();
+  addClientMetadataFields(entry, findClientMetadata(uid));
+  CHECK(entry["chg"].isNull());
+  entry["c"] = uid;
+  addChargersToClientList(doc, clients);
+  CHECK(!doc.overflowed());
   std::string text;
-  if (!doc["chg"].isNull()) {
-    serializeJson(doc["chg"], text);
+  if (!entry["chg"].isNull()) {
+    serializeJson(entry["chg"], text);
   }
   return text;
 }
@@ -13819,6 +13826,81 @@ static void testChargerAlarmsOwedAndNewer() {
       CHECK_TEXT(gEmails[0].id, "dev:860000000099999-load_cut_near-dev:860000000000001-1796371200-0");
       CHECK_TEXT(gEmails[1].id, other ? "dev:860000000099999-load_cut-dev:860000000000001-1796371400-0"
                                       : "dev:860000000099999-load_cut_near-dev:860000000000001-1796371200-0");
+    }
+  }
+
+  // An email of two faults waits like that, and a daily report of after it has one of them over. Then an
+  // alarm says that it is back, before the email's next try: the email names both again, and is another
+  // one, by the report's time. (The review's eighteenth round: with the first one's id the bridge dropped
+  // it where the Notecard had taken the first, and nobody heard that the fault came back, as they do where
+  // the first email went out.) Not where the report has both on still, or there is none.
+  for (int report = 0; report < 3; ++report) {  // none, one that has both on, one that has the panel's over
+    freshServer();
+    siteKnown(kSilas, "Silas");
+    gSmsRefused = true;
+    gCardReplies = {CARD_LOST, CARD_SILENT};
+    chargerAlarm(0, "charger_fault", ",\"flt\":[16,1,0]");
+    CHECK_TEXT(chargerOwed(), "charger_fault:te");
+    if (report != 0) {
+      chargerReport(kDay0 + 100, 100, report == 2 ? "{\"ls\":1,\"flt\":[0,1,0]}" : "{\"ls\":1,\"flt\":[16,1,0]}");
+    }
+    CHECK(gEmails.size() == 1);
+    chargerAlarm(200, "charger_fault", ",\"flt\":[16,0,0]");
+    CHECK_TEXT(chargerOwed(), "charger_fault:t");
+    CHECK(gSms.empty() && gEmails.size() == 2);
+    if (gEmails.size() == 2) {
+      CHECK_TEXT(gEmails[0].id, "dev:860000000099999-charger_fault-dev:860000000000001-1796371200-11");
+      CHECK_TEXT(gEmails[1].id, report == 2 ? "dev:860000000099999-charger_fault-dev:860000000000001-1796371300-11"
+                                            : "dev:860000000099999-charger_fault-dev:860000000000001-1796371200-11");
+      CHECK_TEXT(gEmails[1].message + "\n", std::string("Silas: the solar charger reports: short circuit on LOAD, ") + kPanelTooHigh);
+    }
+  }
+  // The same where the report comes after the alarm that has the fault again, late, while the email still
+  // waits: its next tries have the id of the email that it is by then, each of them the same one.
+  for (bool late : {true, false}) {
+    freshServer();
+    siteKnown(kSilas, "Silas");
+    gSmsRefused = true;
+    gCardReplies = {CARD_LOST, CARD_SILENT, CARD_ERR, CARD_ERR};
+    chargerAlarm(0, "charger_fault", ",\"flt\":[16,1,0]");
+    chargerAlarm(200, "charger_fault", ",\"flt\":[16,0,0]");
+    CHECK_TEXT(chargerOwed(), "charger_fault:te");
+    CHECK(gEmails.size() == 1 && gCardReplies.empty());
+    if (late) {
+      chargerReport(kDay0 + 100, 260, "{\"ls\":1,\"flt\":[0,1,0]}");
+    }
+    gCardReplies = {CARD_LOST, CARD_SILENT};
+    passesAfter(300000);
+    passesAfter(300000);
+    CHECK_TEXT(chargerOwed(), "charger_fault:t");
+    CHECK(gSms.empty() && gEmails.size() == 3);
+    if (gEmails.size() == 3) {
+      const char *const id = late ? "dev:860000000099999-charger_fault-dev:860000000000001-1796371300-11"
+                                  : "dev:860000000099999-charger_fault-dev:860000000000001-1796371200-11";
+      CHECK_TEXT(gEmails[0].id, "dev:860000000099999-charger_fault-dev:860000000000001-1796371200-11");
+      CHECK_TEXT(gEmails[1].id, id);
+      CHECK_TEXT(gEmails[2].id, id);
+      CHECK_TEXT(gEmails[2].message + "\n", std::string("Silas: the solar charger reports: short circuit on LOAD, ") + kPanelTooHigh);
+    }
+  }
+  // And a warning: a report of after it has LOAD on without one, and then the client warns again. That
+  // is another warning. Where the report has the warning still, it is the one of before.
+  for (bool over : {true, false}) {
+    freshServer();
+    siteKnown(kSilas, "Silas");
+    gSmsRefused = true;
+    gCardReplies = {CARD_LOST, CARD_SILENT};
+    chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
+    CHECK_TEXT(chargerOwed(), "load_cut_near:te");
+    chargerReport(kDay0 + 100, 100, over ? "{\"ls\":1,\"lvd\":11.5}" : "{\"ls\":1,\"cut\":1,\"lvd\":11.5}");
+    CHECK(gEmails.size() == 1);
+    chargerAlarm(200, "load_cut_near", ",\"lvd\":11.5");
+    CHECK_TEXT(chargerOwed(), "load_cut_near:t");
+    CHECK(gSms.empty() && gEmails.size() == 2);
+    if (gEmails.size() == 2) {
+      CHECK_TEXT(gEmails[0].id, "dev:860000000099999-load_cut_near-dev:860000000000001-1796371200-0");
+      CHECK_TEXT(gEmails[1].id, over ? "dev:860000000099999-load_cut_near-dev:860000000000001-1796371300-0"
+                                     : "dev:860000000099999-load_cut_near-dev:860000000000001-1796371200-0");
     }
   }
 
@@ -14811,6 +14893,284 @@ static void testChargerInDailyReports() {
   CHECK_TEXT(chargerJson(), "{\"at\":1796889540,\"flt\":\"short circuit on LOAD\",\"al\":1,\"fltp\":1}");
 }
 
+// The client list without its chargers' readings: what the sketch sends when the memory gave out on
+// them. (Such an entry holds lists and no object of its own, so it ends at the first closing brace.)
+static std::string withoutChargers(std::string text) {
+  for (;;) {
+    const std::string::size_type at = text.find(",\"chg\":{");
+    if (at == std::string::npos) return text;
+    const std::string::size_type end = text.find('}', at);
+    if (end == std::string::npos) return text;
+    text.erase(at, end + 1 - at);
+  }
+}
+// And without the panels' estimates.
+static std::string withoutEstimates(std::string text) {
+  for (;;) {
+    const std::string::size_type at = text.find(",\"pe\":{");
+    if (at == std::string::npos) return text;
+    const std::string::size_type end = text.find('}', at);
+    if (end == std::string::npos) return text;
+    text.erase(at, end + 1 - at);
+  }
+}
+
+// The solar chargers' readings in the client list (addChargersToClientList()): they are added after
+// the panels' badges and estimates, at the list's end, and like those they do not cost the list, nor
+// the badges, nor the estimates. (The
+// review's eighteenth round: they were written with each client's other fields while the list was
+// built, before the check that the document had not run out of memory. A server whose memory gave out
+// on them answered 500 "Client data too large", where the list itself had room, and the dashboard and
+// the site page showed no client at all.) Whatever memory there is: the answer is the one that the
+// same server gives without any word of a charger, the error where that is one, and beside it the
+// readings of every charger or of none.
+static void testClientListChargers() {
+  const std::string::size_type npos = std::string::npos;
+  const char *const kNoBadges = "[ERROR] No memory for the solar panel badges - client list sent without them\n";
+  const char *const kNoEstimates = "[ERROR] No memory for the panel estimates - client list sent without them\n";
+  const char *const kNoChargers = "[ERROR] No memory for the solar chargers' readings - client list sent without them\n";
+  const char *const kWithPanel = "\"bv\":12.9,\"av\":0.3,\"panel\":{\"seen\":1440,\"sun\":600,\"vMax\":19.2,\"wMax\":54.9}";
+  freshServer();
+  // Eleven clients that the sensor records put in the list, each with a day of its panel and of its
+  // charger, every third with a fault, and one that the server heard nothing of. And four with a
+  // configuration and no sensor record, whose entries the sketch's loop fills: one with a panel and a
+  // charger, one with a charger alone, whose LOAD is off after a fault, one with a panel and a charger
+  // that has a fault, and one with neither. Each panel has its estimate, after loop()'s pass for them.
+  static const char *const kConfigured[] = {"dev:31", "dev:32", "dev:33", "dev:34"};
+  gClientConfigCount = 4;
+  memset(gClientConfigs, 0, sizeof(gClientConfigs));
+  for (int i = 0; i < 4; ++i) {
+    strcpy(gClientConfigs[i].uid, kConfigured[i]);
+    strcpy(gClientConfigs[i].site, "Site");
+    strcpy(gClientConfigs[i].payload, "{\"site\":\"Site\"}");
+  }
+  const std::string figures = ",\"ai\":212,\"aih\":24,\"ao\":17,\"aoh\":24,\"pm\":51.5,\"vmp\":17.2,\"voc\":20.9,\"ta\":[-3,14],\"th\":31,\"tb\":[-2,12]}";
+  const auto dayOf = [&figures](bool fault) { return std::string("{\"ls\":1,\"lvd\":11.5,\"flt\":") + (fault ? "[16,0,0]" : "[0,0,0]") + figures; };
+  std::vector<std::string> listed;
+  for (int c = 1; c <= 11; ++c) {
+    const std::string uid = "dev:" + std::to_string(c);
+    chargerReport(kDay0 + 10 * (uint32_t)c, 10 * (uint32_t)c, dayOf(c % 3 == 0), kWithPanel, uid.c_str());
+    listed.push_back(uid);
+  }
+  listed.push_back("dev:40");
+  chargerReport(kDay0 + 310, 310, dayOf(false), kWithPanel, "dev:31");
+  chargerReport(kDay0 + 320, 320, "{\"ls\":3,\"cut\":2,\"lvd\":11.5,\"flt\":[16,0,0]}", "\"bv\":11.4,\"av\":0.0", "dev:32");
+  chargerReport(kDay0 + 330, 330, dayOf(true), kWithPanel, "dev:33");
+  gNow = (double)kDay0 + 400.0;
+  gMillis += 300000;
+  loopEstimates();
+  CHECK(gSensorRecordCount == 0 && gClientMetadataCount == 14 && gPanelEstimatesTaken);
+
+  // The list as sendClientDataJson() makes it from its clients that have a configuration on, with
+  // `left` allocations that still work (-1: all of them) from where that begins, or from its end. Its
+  // first entry has `more` members more.
+  struct Answer {
+    int status;
+    std::string body, said;
+  };
+  static const int kMores = 128;
+  std::vector<std::string> names;
+  for (int n = 0; n < kMores; ++n) {
+    names.push_back("x" + std::to_string(n));
+  }
+  const auto answer = [&listed, &names](bool summaryOnly, long left, bool atTheEnd, int more = 0) {
+    JsonDocument doc;
+    doc["srv"]["n"] = "Server";
+    JsonArray clients = doc["cs"].to<JsonArray>();
+    for (const std::string &uid : listed) {
+      JsonObject entry = clients.add<JsonObject>();
+      entry["c"] = uid;
+      entry["tc"] = 1;
+      for (; more > 0; --more) {
+        entry[names[(size_t)more - 1]] = 1;
+      }
+    }
+    gSerial.clear();
+    gPageStatus = 0;
+    gPageBody.clear();
+    EthernetClient client;
+    if (!atTheEnd) {
+      heapLeft(left);
+    }
+    pageConfigOnlyClients(clients, String(""));
+    if (atTheEnd) {
+      heapLeft(left);
+    }
+    pageTail(client, doc, clients, String(""), summaryOnly);
+    heapLeft(-1);
+    return Answer{gPageStatus, gPageBody, gSerial};
+  };
+
+  // With all the memory: every charger's readings, the last thing in its client's entry, after its
+  // panel's badge and estimate. None for a client that told nothing of a charger.
+  const Answer summary = answer(true, -1, false), whole = answer(false, -1, false);
+  CHECK(summary.status == 200 && whole.status == 200 && summary.said.empty() && whole.said.empty());
+  const auto panelAt = [](uint32_t at) {
+    return "\"pan\":{\"st\":\"ok\",\"at\":" + std::to_string(at) + ",\"day\":" + std::to_string(at) +
+           ",\"sun\":600,\"v\":19.2,\"w\":54.9},\"pe\":{\"wp\":\"n\",\"wo\":\"n\"}";
+  };
+  // (Its readings end its client's entry.)
+  const auto chargerAt = [&figures](uint32_t at, const char *faults) {
+    return "\"chg\":{\"at\":" + std::to_string(at) + ",\"ls\":1,\"lvd\":11.5," + faults + figures + "}";
+  };
+  const std::string head = "{\"srv\":{\"n\":\"Server\"},\"cs\":[{\"c\":\"dev:1\",\"tc\":1," + panelAt(kDay0 + 10) + "," + chargerAt(kDay0 + 10, "\"flt\":\"\"") +
+                           ",{\"c\":\"dev:2\",\"tc\":1," + panelAt(kDay0 + 20) + "," + chargerAt(kDay0 + 20, "\"flt\":\"\"") +
+                           ",{\"c\":\"dev:3\",\"tc\":1," + panelAt(kDay0 + 30) + "," +
+                           chargerAt(kDay0 + 30, "\"flt\":\"panel voltage too high\",\"al\":1") + ",{\"c\":\"dev:4\",";
+  const char *const kFault = "\"flt\":\"panel voltage too high\",\"al\":1";
+  const std::string configured = "\"s\":\"Site\",\"a\":false,\"u\":0,";
+  const std::string tail = ",{\"c\":\"dev:40\",\"tc\":1},"
+                           "{\"c\":\"dev:31\"," + configured + "\"v\":12.9,\"ve\":1796371510,\"tc\":0," + panelAt(kDay0 + 310) + "," +
+                           chargerAt(kDay0 + 310, "\"flt\":\"\"") +
+                           ",{\"c\":\"dev:32\"," + configured + "\"v\":11.4,\"ve\":1796371520,\"tc\":0,"
+                           "\"chg\":{\"at\":1796371520,\"ls\":3,\"cut\":2,\"lvd\":11.5," + kFault + "}}"
+                           ",{\"c\":\"dev:33\"," + configured + "\"v\":12.9,\"ve\":1796371530,\"tc\":0," + panelAt(kDay0 + 330) + "," + chargerAt(kDay0 + 330, kFault) +
+                           ",{\"c\":\"dev:34\"," + configured + "\"tc\":0}]}";
+  CHECK_TEXT(summary.body.substr(0, head.size()), head);
+  CHECK_TEXT(summary.body.size() >= tail.size() ? summary.body.substr(summary.body.size() - tail.size()) : summary.body, tail);
+  {
+    int badges = 0, estimates = 0, chargers = 0;
+    for (std::string::size_type at = summary.body.find("\"pan\":{"); at != npos; at = summary.body.find("\"pan\":{", at + 1)) ++badges;
+    for (std::string::size_type at = summary.body.find("\"pe\":{"); at != npos; at = summary.body.find("\"pe\":{", at + 1)) ++estimates;
+    for (std::string::size_type at = summary.body.find("\"chg\":{"); at != npos; at = summary.body.find("\"chg\":{", at + 1)) ++chargers;
+    CHECK(badges == 13 && estimates == 13 && chargers == 14);
+  }
+  CHECK(whole.body.find(summary.body.substr(0, summary.body.size() - 1) + ",\"cfgs\":[{\"c\":\"dev:31\",") == 0);
+  // Without them it is the same list, with its badges and estimates.
+  CHECK(withoutChargers(summary.body).find("\"chg\"") == npos && withoutChargers(summary.body).find(",{\"c\":\"dev:3\",\"tc\":1," + panelAt(kDay0 + 30) + "},") != npos);
+  CHECK(withoutChargers(withoutEstimates(withoutBadges(summary.body))).find("{\"srv\":{\"n\":\"Server\"},\"cs\":[{\"c\":\"dev:1\",\"tc\":1},{\"c\":\"dev:2\",\"tc\":1},{\"c\":\"dev:3\",") == 0);
+  CHECK(withoutChargers(withoutEstimates(withoutBadges(summary.body)))
+            .find(",{\"c\":\"dev:40\",\"tc\":1},{\"c\":\"dev:31\"," + configured + "\"v\":12.9,\"ve\":1796371510,\"tc\":0},"
+                  "{\"c\":\"dev:32\"," + configured + "\"v\":11.4,\"ve\":1796371520,\"tc\":0},{\"c\":\"dev:33\",") != npos);
+
+  // A list whose memory gave out before the chargers' turn, on the panels' estimates, say, which are
+  // then taken out again: the chargers are not gone into, as nothing would tell whether they fitted.
+  {
+    JsonDocument doc;
+    JsonArray clients = doc["cs"].to<JsonArray>();
+    clients.add<JsonObject>()["c"] = "dev:31";
+    heapLeft(0);
+    doc["lost"] = std::string(2000, 'x');
+    heapLeft(-1);
+    CHECK(doc.overflowed());
+    gSerial.clear();
+    addChargersToClientList(doc, clients);
+    CHECK(clients[0]["chg"].isNull() && clients[0].size() == 1 && gSerial.empty());
+    // (With room it gets them.)
+    JsonDocument roomy;
+    JsonArray again = roomy["cs"].to<JsonArray>();
+    again.add<JsonObject>()["c"] = "dev:31";
+    addChargersToClientList(roomy, again);
+    CHECK(again[0]["chg"]["at"] == kDay0 + 310 && !roomy.overflowed() && gSerial.empty());
+  }
+
+  // The memory gives out at each allocation in turn, from where the list's clients are gone through, and
+  // from its end. First with the chargers, then on the same server without a word of one.
+  static const long kLefts = 120;
+  std::vector<Answer> with;
+  for (int mode = 0; mode < 4; ++mode) {
+    for (long left = 0; left < kLefts; ++left) {
+      with.push_back(answer(mode % 2 == 0, left, mode >= 2));
+    }
+  }
+  // And from its end with a first entry that is longer by 0 to 127 members, which moves the place where
+  // the document needs its next block of memory through the three passes: at some lengths that is in the
+  // estimates' pass.
+  static const long kFew = 8;
+  std::vector<Answer> longer, longerAll;
+  for (int more = 0; more < kMores; ++more) {
+    longerAll.push_back(answer(true, -1, true, more));
+    for (long left = 0; left < kFew; ++left) {
+      longer.push_back(answer(true, left, true, more));
+    }
+  }
+  for (uint8_t i = 0; i < gClientMetadataCount; ++i) {
+    memset(&gClientMetadata[i].solarCharger, 0, sizeof(gClientMetadata[i].solarCharger));
+  }
+  CHECK(answer(true, -1, false).body == withoutChargers(summary.body) && answer(false, -1, false).body == withoutChargers(whole.body));
+  // What an answer is, held against the one that the same server gives without the chargers at the same
+  // memory (`bare`), and against the answer with all the memory (`all`). 0: the error; 1: the list without
+  // badges; 2: with them and without the estimates; 3: with those and without the chargers; 4: whole.
+  const auto stageOf = [&](const Answer &got, const Answer &bare, const std::string &all) {
+    // The chargers cost nothing but themselves: not the list, not a badge and not an estimate.
+    CHECK(got.status == bare.status);
+    CHECK_TEXT(withoutChargers(got.body), bare.body);
+    const bool saidBadges = got.said.find(kNoBadges) != npos, saidEstimates = got.said.find(kNoEstimates) != npos,
+               saidChargers = got.said.find(kNoChargers) != npos;
+    CHECK(saidBadges == (bare.said.find(kNoBadges) != npos) && saidEstimates == (bare.said.find(kNoEstimates) != npos) &&
+          bare.said.find(kNoChargers) == npos);
+    if (got.status == 500) {
+      CHECK(!saidBadges && !saidEstimates && !saidChargers);
+      CHECK_TEXT(got.body, "Client data too large");
+      return 0;
+    }
+    CHECK(got.status == 200);
+    if (saidBadges) {
+      // Where the panels' badges did not fit, neither the estimates nor the chargers are gone into.
+      CHECK(!saidEstimates && !saidChargers);
+      CHECK_TEXT(got.body, withoutChargers(withoutEstimates(withoutBadges(all))));
+      return 1;
+    }
+    if (saidEstimates) {
+      // Nor the chargers where the estimates did not.
+      CHECK(!saidChargers);
+      CHECK_TEXT(got.body, withoutChargers(withoutEstimates(all)));
+      return 2;
+    }
+    if (saidChargers) {
+      // With every badge and estimate, and without any of the chargers' readings: never with some, or
+      // half of one.
+      CHECK_TEXT(got.body, withoutChargers(all));
+      return 3;
+    }
+    CHECK_TEXT(got.body, all);
+    return 4;
+  };
+  for (int mode = 0; mode < 4; ++mode) {
+    int count[5] = {0, 0, 0, 0, 0};
+    int stage = 0;
+    for (long left = 0; left < kLefts; ++left) {
+      const int now = stageOf(with[(size_t)(mode * kLefts + left)], answer(mode % 2 == 0, left, mode >= 2), mode % 2 == 0 ? summary.body : whole.body);
+      CHECK(now >= stage);  // more memory never gives less
+      stage = now;
+      ++count[now];
+    }
+    // More than one allocation of the chargers' pass was made to fail: the first one's, and a later one's
+    // with readings before it that were whole.
+    CHECK(count[3] >= 2 && count[4] >= 1 && (mode < 2 || count[1] >= 1) && (mode != 2 || count[0] == 0) && (mode % 2 == 0 || count[0] >= 1));
+    printf("  (client list with chargers, %s, memory out at allocations 0 to %ld %s: the error %d times, without badges %d "
+           "times, without estimates %d times, without the chargers' readings %d times, whole %d times)\n",
+           mode % 2 == 0 ? "summary" : "whole answer", kLefts - 1, mode >= 2 ? "of its end" : "from its clients on", count[0], count[1],
+           count[2], count[3], count[4]);
+  }
+  {
+    int count[5] = {0, 0, 0, 0, 0};
+    for (int more = 0; more < kMores; ++more) {
+      const Answer &all = longerAll[(size_t)more];
+      int members = 0;
+      for (std::string::size_type at = all.body.find(",\"x"); at != npos; at = all.body.find(",\"x", at + 1)) ++members;
+      CHECK(all.status == 200 && all.said.empty() && members == more);
+      CHECK(more == 0 || (all.body.find("{\"c\":\"dev:1\",\"tc\":1,\"x" + std::to_string(more - 1) + "\":1,") != npos &&
+                          all.body.find(",\"x0\":1,\"pan\":{") != npos));
+      CHECK(withoutChargers(all.body) == answer(true, -1, true, more).body && all.body.find("\"chg\":{") != npos);
+      int stage = 0;
+      for (long left = 0; left < kFew; ++left) {
+        const int now = stageOf(longer[(size_t)(more * kFew + left)], answer(true, left, true, more), all.body);
+        CHECK(now >= stage && now != 0);  // the list itself was whole
+        stage = now;
+        ++count[now];
+      }
+      CHECK(stage == 4);
+    }
+    // Each pass was the one in which the memory gave out, at some length.
+    CHECK(count[1] >= 1 && count[2] >= 1 && count[3] >= 1);
+    printf("  (client list with chargers and a first entry longer by 0 to %d members, memory out at allocations 0 to %ld of its end: "
+           "without badges %d times, without estimates %d times, without the chargers' readings %d times, whole %d times)\n",
+           kMores - 1, kFew - 1, count[1], count[2], count[3], count[4]);
+  }
+  CHECK(gAlloc.left == -1);
+}
+
 // A client that can read nothing of its charger sends "chg" without anything in it, and one whose firmware
 // is of before that block none: from then on nothing is known of LOAD, as the page says. What is owed
 // still goes out.
@@ -15190,6 +15550,7 @@ int main() {
   testChargerTextWhileTheContactsChange();
   testChargerTextToSomeNumbers();
   testChargerInDailyReports();
+  testClientListChargers();
   testChargerThatIsSilent();
   testChargerLateNotes();
   testChargerReportToTheSecond();

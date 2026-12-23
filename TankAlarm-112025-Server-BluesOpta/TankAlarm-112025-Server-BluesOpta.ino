@@ -3722,6 +3722,7 @@ static bool panelSaidOtherwiseSince(const char *clientUid, uint32_t at, bool dar
 static void addPanelsToDailyEmail(JsonDocument &doc, double now);
 static void addPanelStatus(JsonObject clientObj, const char *clientUid);
 static void addPanelsToClientList(JsonDocument &doc, JsonArray clientsArr);
+static void addChargersToClientList(JsonDocument &doc, JsonArray clientsArr);
 static PanelClient *findPanelClient(const char *clientUid);
 static PanelClient *findOrCreatePanelClient(const char *clientUid, uint32_t heardAt,
                                             const panelday::ClientPanel *fromFile = nullptr);
@@ -13282,10 +13283,6 @@ static void addClientMetadataFields(JsonObject clientObj, const ClientMetadata *
     if (meta->solarLastOkAgoS > 0)      solObj["lastOkS"] = meta->solarLastOkAgoS;
     solObj["epoch"]   = (uint32_t)meta->solarTelemetryEpoch;
   }
-  // The solar charger's own readings, as "chg": the site page's badge is made of them.
-  if (meta) {
-    charger::writePage(meta->solarCharger, (uint32_t)currentEpoch(), clientObj);
-  }
 }
 
 // The number of monitors a client's cached config gives it: the size of its "sensors" list, the
@@ -13655,7 +13652,8 @@ static void sendClientDataJson(EthernetClient &client, const String &query) {
       respondStatus(client, 500, F("Client data too large"));
       return;
     }
-    // The solar panels' badges, last of all: the list is whole, and they must not cost it.
+    // The solar panels' badges and the chargers' readings, last of all: the list is whole, and they
+    // must not cost it.
     addPanelsToClientList(doc, clientsArr);
     respondJson(client, doc);
     return;
@@ -13695,7 +13693,8 @@ static void sendClientDataJson(EthernetClient &client, const String &query) {
     return;
   }
 
-  // The solar panels' badges, last of all: the list is whole, and they must not cost it.
+  // The solar panels' badges and the chargers' readings, last of all: the list is whole, and they must
+  // not cost it.
   addPanelsToClientList(doc, clientsArr);
   respondJson(client, doc);
 }
@@ -16098,14 +16097,16 @@ static void tellChargerAlarm(ClientMetadata &meta, const char *site, uint8_t kin
       // The email has the same message id at every try, for the reason that the panel alerts' have
       // (sendOwedPanelAlerts()), as long as it names the same faults, also where a newer alarm of the
       // same ones joined it meanwhile (charger::owe()). With others it is another email, also where
-      // its time is the one of an email that went out before. An alarm that has no time takes the
-      // one of its first try.
+      // its time is the one of an email that went out before, and so it is where a fault that it names
+      // was over in between, or LOAD was another way: it tells that this came back (charger::mailTime()).
+      // An alarm that has no time takes the one of its first try.
       if (owed.mailAt == 0) {
         owed.mailAt = (uint32_t)now;
       }
       char messageId[sizeof(gServerUid) + sizeof(meta.clientUid) + 48];
       snprintf(messageId, sizeof(messageId), "%s-%s-%s-%u-%x", gServerUid, charger::EVENT_NAMES[owed.alert.event],
-               meta.clientUid, (unsigned)owed.mailAt, (unsigned)charger::alertsOf(owed.alert.faults));
+               meta.clientUid, (unsigned)charger::mailTime(owed, meta.solarCharger),
+               (unsigned)charger::alertsOf(owed.alert.faults));
       queued = sendEmailAlert("TankAlarm Alert", message, nullptr, &failed, messageId);
     }
     // The wait for the Notecard's answer can take most of the watchdog's time.
@@ -18126,7 +18127,8 @@ static_assert(panelday::DARK_DAY_SUN_MIN == 30 && panelday::JUDGED_SEEN_MIN == 2
 // site page would then show no client at all. When the memory gives out in here, the badges are
 // all taken out again and the list goes without them. The panel estimates ("pe",
 // addPanelEstimateStatus()) follow in a second pass, once every badge is in: when the memory gives
-// out in that pass, only the estimates are taken out again, and the badges stay.
+// out in that pass, only the estimates are taken out again, and the badges stay. The solar chargers'
+// readings come after both, where the memory held for them (addChargersToClientList()).
 static void addPanelsToClientList(JsonDocument &doc, JsonArray clientsArr) {
   for (JsonObject clientObj : clientsArr) {
     addPanelStatus(clientObj, clientObj["c"] | "");
@@ -18146,6 +18148,33 @@ static void addPanelsToClientList(JsonDocument &doc, JsonArray clientsArr) {
     Serial.println(F("[ERROR] No memory for the panel estimates - client list sent without them"));
     for (JsonObject clientObj : clientsArr) {
       clientObj.remove("pe");
+    }
+  }
+  addChargersToClientList(doc, clientsArr);
+}
+
+// The solar chargers' own readings in the client list ("chg", charger::writePage()), of which the site
+// page makes the charger's badge: of every client in it that the server has some of. After all that the
+// panels have there, for the reason that those come last: they must not cost the list, nor what it had
+// before them. When the memory gives out in here, they are all taken out again and the list goes without
+// them: its clients then show no charger badge, where the answer would otherwise be an error and the
+// dashboard and the site page would show no client at all. Not gone into where it gave out before, on
+// the estimates: a document says only that it ran out of memory once, and not on what.
+static void addChargersToClientList(JsonDocument &doc, JsonArray clientsArr) {
+  if (doc.overflowed()) {
+    return;
+  }
+  const uint32_t now = (uint32_t)currentEpoch();
+  for (JsonObject clientObj : clientsArr) {
+    const ClientMetadata *meta = findClientMetadata(clientObj["c"] | "");
+    if (meta) {
+      charger::writePage(meta->solarCharger, now, clientObj);
+    }
+  }
+  if (doc.overflowed()) {
+    Serial.println(F("[ERROR] No memory for the solar chargers' readings - client list sent without them"));
+    for (JsonObject clientObj : clientsArr) {
+      clientObj.remove("chg");
     }
   }
 }

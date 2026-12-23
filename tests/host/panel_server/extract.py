@@ -161,6 +161,7 @@ for name in ['isValidClientUid', 'fnv1a32', 'findClientMetadata', 'findOrCreateC
              'readPanelDays', 'settlePanelDays', 'loadPanelDays', 'retryPanelDaysLoad', 'storeNoteLoad', 'storeMaySave',
              'loadStoreJson', 'readContactsConfig', 'loadContactsConfig',
              'emailListHas', 'addToEmailList', 'sendEmailAlert', 'addPanelStatus', 'addPanelsToClientList',
+             'addChargersToClientList',
              'addEpochSeconds',  # (master's, since PR 345: the list's configurations give their times with it)
              # What the list writes for a client known only from its configuration
              # (master's, since the PR on clients without monitors): its metadata, its
@@ -303,6 +304,11 @@ if not LOOSE:
         assert between_them == [], ('something stands between the badges and the answer', between_them)
     # Nothing is added to a client's entry before the check any more.
     assert 'pan' not in re.findall(r'clientObj\["(\w+)"\]', page_fn), 'a "pan" is written outside the pass'
+    # Nor are the chargers' readings: the pass calls the one function that writes them, at its end.
+    assert code.count('charger::writePage(') == 1 and function('addChargersToClientList').count('charger::writePage(') == 1
+    assert code.count('addChargersToClientList(') == 3, code.count('addChargersToClientList(')  # prototype, definition, the call
+    assert function('addPanelsToClientList').rstrip().endswith('addChargersToClientList(doc, clientsArr);\n}')
+    assert function('addChargersToClientList').count('doc.overflowed()') == 2  # not gone into after one, and its own
 
 # sendDailyEmail(): from the check of the document that holds the levels, over the panels' lines,
 # to what is left out when the email is too large.

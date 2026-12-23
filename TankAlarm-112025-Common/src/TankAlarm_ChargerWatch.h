@@ -607,7 +607,7 @@ class Watch {
   // The last poll that showed what the event says. An alarm whose note was lost goes out later with
   // the time and the voltages of that one, also when nothing was heard of the charger since: with
   // those of its new try it would pass for news, and the server would take it for newer than what it
-  // heard in between.
+  // heard in between. (For a warning: that it stands, see noteState().)
   struct Sight {
     uint32_t ms;         // by the client's millis()
     float batteryVolts;
@@ -846,7 +846,12 @@ class Watch {
     } else if ((uint32_t)(nowMs - _s.clearSinceMs) >= CLEAR_SEC * 1000UL) {
       setCut(CUT_NONE);
     }
-    // This poll shows what stands, near or clear, unless the battery is on its way to the other one.
+    // This poll shows what stands, near or clear, unless the battery is on its way to the other one. A
+    // warning stands until the all-clear, so also at a poll that has the battery above NEAR_V again and
+    // not yet CLEAR_V above: the daily report of that time says "near" as well (writeDay()), and a
+    // warning that gets out only then has this poll's time and voltage. (It waited for the device UID,
+    // or for something to run from LOAD, which can be days: the text has no time, and with the voltage of
+    // the last poll within NEAR_V it would give one of back then as the battery's.)
     if (!_s.nearing && !_s.clearing) {
       _s.cutSeen = _s.poll;
     }
@@ -1447,6 +1452,26 @@ inline bool owe(const Alert &a, uint32_t at, uint8_t way, Record *r) {
   }
   owed->texted.count = 0;
   return true;
+}
+// The time that the id of an owed email has: the one at which it came to say what it says (owe()), or
+// that of a newer note by which it was otherwise: a daily report that has one of its faults over, or word
+// that LOAD was another way. The email is still owed, so an alarm of after that note says the same once
+// more (standing(), overruled()): the fault is back, or LOAD is that way again, and this is the email of
+// that. With the id of before, the bridge would take it for the email that the Notecard may have at a try
+// whose answer was lost, and nobody would be told. For the email as it goes out, after standing().
+inline uint32_t mailTime(const Owed &owed, const Record &r) {
+  uint32_t at = owed.mailAt;
+  if (owed.alert.event != EVENT_FAULT) {
+    const uint32_t otherwise = otherwiseAt(owed.alert.event, r);
+    return otherwise > at ? otherwise : at;
+  }
+  const uint32_t named = alertsOf(owed.alert.faults);
+  for (uint8_t i = 0; i < CONDITION_COUNT; ++i) {
+    if (((named >> i) & 1u) != 0 && r.overAt[i] > at) {
+      at = r.overAt[i];
+    }
+  }
+  return at;
 }
 // Whether a text or an email is still to go out.
 inline bool owesAny(const Record &r) {

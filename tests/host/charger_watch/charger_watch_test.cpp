@@ -4657,6 +4657,157 @@ static void testOwedAlarms() {
 // A fault that was over by a daily report and came back, with the five notes of it in any order. What
 // comes late of the first time gets no text, and what is owed of it goes out no more, though the fault is
 // there again: that has an alarm of its own, which is told in each of the orders.
+// The time in the id of an email that is owed (mailTime()): the one at which it came to say what it says,
+// and where a newer note had it otherwise since, that note's. The email is of what came back then, and
+// the bridge must not take it for the one of before, which the Notecard may have of a try whose answer
+// was lost. (The review's eighteenth round: with the first one's id, a fault that a daily report had over
+// and that was back before the next try got no email of its own.)
+static void testEmailIdsTime() {
+  const Alert fault = alertOf(EVENT_FAULT, 12.6f, 0.0f, words(0, SS_LOAD_FAULT_OVERCURRENT, 0));
+  const Alert other = alertOf(EVENT_FAULT, 12.6f, 0.0f, words(SS_ARRAY_FAULT_ARRAY_HVD, 0, 0));
+  const Alert hot = alertOf(EVENT_FAULT, 12.6f, 0.0f, words(0, 0, SS_ALARM_HOT));
+  const Alert third = alertOf(EVENT_FAULT, 12.6f, 0.0f, words(0, SS_LOAD_FAULT_SHORT_CIRCUIT, 0));
+  CHECK(alertsOf(hot.faults) == 0 && alertsOf(third.faults) != 0 && (third.faults & (fault.faults | other.faults)) == 0);
+  const auto bitOf = [](uint32_t set) {
+    uint8_t i = 0;
+    while (((set >> i) & 1u) == 0) {
+      ++i;
+    }
+    return i;
+  };
+
+  // The faults: a report that has one of those that the email names over, after the email's time.
+  Record r = newRecord();
+  Owed *owed = &r.owed[OF_FAULTS][BY_EMAIL];
+  owed->alert = fault;
+  owed->alert.faults = fault.faults | other.faults | hot.faults;
+  owed->at = T0 + 300;
+  owed->mailAt = T0 + 5;
+  CHECK_NUM(mailTime(*owed, r), T0 + 5);
+  r.overAt[bitOf(fault.faults)] = T0 + 4;  // before it: the email is of after that
+  CHECK_NUM(mailTime(*owed, r), T0 + 5);
+  r.overAt[bitOf(fault.faults)] = T0 + 5;  // an alarm of a report's second is the newer one
+  CHECK_NUM(mailTime(*owed, r), T0 + 5);
+  r.overAt[bitOf(fault.faults)] = T0 + 6;
+  CHECK_NUM(mailTime(*owed, r), T0 + 6);
+  r.overAt[bitOf(other.faults)] = T0 + 200;  // the newest of them
+  CHECK_NUM(mailTime(*owed, r), T0 + 200);
+  r.overAt[bitOf(fault.faults)] = T0 + 100;
+  CHECK_NUM(mailTime(*owed, r), T0 + 200);
+  // Not by one that the email does not name, or that raises no alarm and is in no email's words or id.
+  r.overAt[bitOf(third.faults)] = T0 + 250;
+  r.overAt[bitOf(hot.faults)] = T0 + 260;
+  CHECK_NUM(mailTime(*owed, r), T0 + 200);
+  owed->alert.faults |= third.faults;
+  CHECK_NUM(mailTime(*owed, r), T0 + 250);
+  // What is said of LOAD has no part in it.
+  noteLoad(LOAD_STATE_ON, CUT_NONE, T0 + 280, &r);
+  noteLoad(LOAD_STATE_LVD, CUT_OFF, T0 + 290, &r);
+  CHECK_NUM(mailTime(*owed, r), T0 + 250);
+  CHECK_NUM(owed->mailAt, T0 + 5);  // it is not changed
+
+  // LOAD: word of after the email's time that LOAD was another way than it says.
+  static const Event EVENTS[] = {EVENT_NEAR, EVENT_CUT, EVENT_CLEAR, EVENT_ON};
+  for (const Event event : EVENTS) {
+    Record l = newRecord();
+    Owed *ofLoad = &l.owed[OF_LOAD][BY_EMAIL];
+    ofLoad->alert = alertOf(event, 12.0f, 11.5f);
+    ofLoad->at = T0 + 300;
+    ofLoad->mailAt = T0 + 5;
+    CHECK_NUM(mailTime(*ofLoad, l), T0 + 5);
+    // The faults' reports have no part in it.
+    for (uint8_t i = 0; i < CONDITION_COUNT; ++i) {
+      l.overAt[i] = T0 + 290;
+    }
+    CHECK_NUM(mailTime(*ofLoad, l), T0 + 5);
+    // The same way again says nothing else, nor does another way of before the email.
+    l.cutAt[cutOf(event)] = T0 + 100;
+    CHECK_NUM(mailTime(*ofLoad, l), T0 + 5);
+    for (uint8_t cut = CUT_NONE; cut <= CUT_OFF; ++cut) {
+      if (cut != cutOf(event)) {
+        l.cutAt[cut] = T0 + 5;
+      }
+    }
+    CHECK_NUM(mailTime(*ofLoad, l), T0 + 5);
+    uint32_t newest = T0 + 5;
+    for (uint8_t cut = CUT_NONE; cut <= CUT_OFF; ++cut) {
+      if (cut != cutOf(event)) {
+        l.cutAt[cut] = ++newest + 10;
+        CHECK_NUM(mailTime(*ofLoad, l), newest + 10);
+      }
+    }
+    // LOAD off for another reason says otherwise than "on again" alone (otherwiseAt()).
+    l.offAt = T0 + 150;
+    CHECK_NUM(mailTime(*ofLoad, l), event == EVENT_ON ? T0 + 150 : newest + 10);
+  }
+
+  // As the notes bring it about. An email of two faults waits. A report has one of them over, and an
+  // alarm of after that has it again: the email names both as before, and is another one. In either order
+  // of the two notes; and not where the report has the fault still on, or cannot say.
+  struct Case {
+    const char *day;
+    bool back;
+  };
+  static const Case CASES[] = {
+      {"{\"chg\":{\"flt\":[16,0,0]}}", true},
+      {"{\"chg\":{\"flt\":[16,2,0]}}", false},
+      {"{\"chg\":{\"flt\":[16,0,0],\"fltp\":1}}", false},
+      {"{\"chg\":{\"ls\":1}}", false},
+  };
+  for (const Case &c : CASES) {
+    for (bool reportFirst : {true, false}) {
+      Record two = newRecord();
+      const Owed &waits = two.owed[OF_FAULTS][BY_EMAIL];
+      Alert both = fault;
+      both.faults |= other.faults;
+      noteAlert(both, T0, &two);
+      CHECK(owe(both, T0, BY_EMAIL, &two));
+      CHECK_NUM(mailTime(waits, two), T0);
+      if (reportFirst) {
+        CHECK(dayOf(&two, T0 + 60, c.day));
+      }
+      noteAlert(fault, T0 + 120, &two);
+      CHECK_NUM(newsOf(fault.faults, T0 + 120, T0 + 130, two), fault.faults);
+      CHECK(owe(fault, T0 + 120, BY_EMAIL, &two));
+      if (!reportFirst) {
+        CHECK_NUM(mailTime(waits, two), T0);
+        CHECK(dayOf(&two, T0 + 60, c.day));
+      }
+      // It names both, by the newer alarm's time, and came to say so at the first one's.
+      CHECK(waits.at == T0 + 120 && waits.mailAt == T0);
+      CHECK_NUM(alertsOf(standing(waits.alert.faults, waits.at, two)), both.faults);
+      CHECK_NUM(mailTime(waits, two), c.back ? T0 + 60 : T0);
+      // The same at every try after that, and at an alarm that says the same once more.
+      noteAlert(both, T0 + 180, &two);
+      CHECK(owe(both, T0 + 180, BY_EMAIL, &two));
+      CHECK_NUM(mailTime(waits, two), c.back ? T0 + 60 : T0);
+    }
+  }
+  // And a warning: a report of after it has LOAD on without one, and then the warning comes again.
+  for (bool otherwise : {true, false}) {
+    for (bool reportFirst : {true, false}) {
+      const Alert nearCut = alertOf(EVENT_NEAR, 11.6f, 11.5f);
+      Record again = newRecord();
+      const Owed &waits = again.owed[OF_LOAD][BY_EMAIL];
+      noteAlert(nearCut, T0, &again);
+      CHECK(owe(nearCut, T0, BY_EMAIL, &again));
+      const char *day = otherwise ? "{\"chg\":{\"ls\":1,\"lvd\":11.5}}" : "{\"chg\":{\"ls\":1,\"cut\":1,\"lvd\":11.5}}";
+      if (reportFirst) {
+        CHECK(dayOf(&again, T0 + 60, day));
+        CHECK(overruled(waits.alert, waits.at, again) == otherwise);
+      }
+      noteAlert(nearCut, T0 + 120, &again);
+      CHECK(wantsText(nearCut, T0 + 120, T0 + 130, again));
+      CHECK(owe(nearCut, T0 + 120, BY_EMAIL, &again));
+      if (!reportFirst) {
+        CHECK(dayOf(&again, T0 + 60, day));
+      }
+      CHECK(waits.at == T0 + 120 && waits.mailAt == T0 && !overruled(waits.alert, waits.at, again));
+      CHECK_NUM(mailTime(waits, again), otherwise ? T0 + 60 : T0);
+    }
+  }
+}
+
 static void testFaultAgain() {
   const Words overload = words(0, SS_LOAD_FAULT_OVERCURRENT, 0);
   struct Note {
@@ -5363,6 +5514,7 @@ int main() {
   testTextsInAnyOrder();
   testFaultTextsInAnyOrder();
   testOwedAlarms();
+  testEmailIdsTime();
   testFaultAgain();
   testLateNotes();
   testNotesTwice();
