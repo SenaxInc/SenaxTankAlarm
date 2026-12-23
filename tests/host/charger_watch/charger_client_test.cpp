@@ -1082,6 +1082,69 @@ static void testStartAfterAMiss() {
   CHECK(gWire.requests[0].atMs - startMs >= POLL_MS && gWire.requests[0].atMs - startMs < POLL_MS + TICK_MS);
 }
 
+// A charger whose answers are slow holds the loop for each of them. The poll's four are asked for all
+// the same, as they always were. The other registers are asked for until they have taken two seconds
+// together since the poll (SOLAR_EXTRA_BUDGET_MS), LOAD's state first, so they hold the pass for those
+// two seconds and one request more at the most. What was not asked for has its turn at a later poll,
+// or goes without: the faults' and the temperatures' groups begin with another register each time, and
+// the sweep and the totals count only whole. A SunSaver answers within some tens of milliseconds, and
+// all of them are read.
+static void testSlowAnswers() {
+  struct Case {
+    uint32_t timeoutMs, replyMs;
+    size_t most;        // of the other registers, in one pass
+    const char *block;  // what the daily report has after twelve times round the groups
+  };
+  static const char *const HEAD = "{\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[0,64,192]";
+  static const char *const TOTALS = ",\"ai\":6,\"aih\":1,\"ao\":2,\"aoh\":1";
+  static const char *const SWEEP = ",\"pm\":48.3,\"vmp\":16.8,\"voc\":21.2";
+  static const char *const TEMPS = ",\"ta\":[19,19],\"th\":33,\"tb\":[17,17]}}";
+  const std::string all = std::string(HEAD) + TOTALS + SWEEP + TEMPS, noSweep = std::string(HEAD) + TOTALS + TEMPS;
+  const std::string noTotals = std::string(HEAD) + TEMPS;
+  // The alarms' two halves count only together, and one register in a round never reads both.
+  const std::string oneInARound = std::string("{\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[0,64,0],\"fltp\":1") + TEMPS;
+  for (const Case &c : {Case{1000, 60, 8, all.c_str()}, Case{1000, 250, 8, all.c_str()}, Case{1000, 285, 8, all.c_str()},
+                        Case{1000, 286, 7, noSweep.c_str()}, Case{1000, 400, 5, noSweep.c_str()},
+                        Case{1000, 500, 4, noTotals.c_str()}, Case{1000, 990, 3, oneInARound.c_str()},
+                        Case{4000, 1000, 2, "{\"chg\":{\"ls\":1,\"lvd\":11.12}}"},
+                        Case{4000, 1999, 2, "{\"chg\":{\"ls\":1,\"lvd\":11.12}}"}, Case{4000, 2000, 1, "{\"chg\":{\"ls\":1}}"},
+                        Case{4000, 3900, 1, "{\"chg\":{\"ls\":1}}"}}) {
+    startClient(c.timeoutMs);
+    gWire.replyMs = c.replyMs;
+    beginCharger();
+    for (int poll = 1; poll <= 12 * charger::Rounds::GROUPS; ++poll) {
+      hostMillis = (hostMillis / POLL_MS + 1) * POLL_MS;
+      const uint32_t startMs = hostMillis;
+      CHECK(loopPass(hostMillis));
+      const std::string others = firstOf(after(poll), c.most);
+      const uint32_t requests = 4 + (uint32_t)(others.size() + 1) / 3;
+      CHECK_NUM(hostMillis - startMs, requests * c.replyMs);
+      CHECK(hostMillis - startMs < 4 * c.replyMs + SOLAR_EXTRA_BUDGET_MS + c.replyMs);
+      CHECK_TEXT(asked(), POLL + " " + others);
+      CHECK(gSolarManager.lastPollClean());
+      gWire.registers[0x18] = (uint16_t)(0x1234 + poll / 10);
+      gWire.registers[0x20] = (uint16_t)(0x4321 + poll / 30);
+      gWire.registers[0x29] = (uint16_t)(poll < 36 ? 2980 : 3200);
+    }
+    CHECK(gNotes.empty());
+    CHECK_TEXT(block(), c.block);
+  }
+
+  // A refusal takes its time as an answer does, and counts with them: of a charger that does not give
+  // LOAD's cut-off, two seconds are over with the first register of the group.
+  startClient();
+  gWire.registers.erase(0x1C);
+  gWire.replyMs = 990;
+  beginCharger();
+  for (int poll = 1; poll <= 2 * charger::Rounds::GROUPS; ++poll) {
+    nextPoll();
+    CHECK_TEXT(asked(), POLL + " " + firstOf(after(poll), 3));
+  }
+  // One register of a group in a round: after two times round, the second fault word of the day's and
+  // two of the temperatures.
+  CHECK_TEXT(block(), "{\"chg\":{\"ls\":1,\"flt\":[0,64,0],\"fltp\":1,\"ta\":[19,19],\"th\":33}}");
+}
+
 // The longest that the reader leaves the watchdog are two requests, for a register that is asked for by
 // both functions.
 static void testWatchdogIsKicked() {
@@ -1100,7 +1163,9 @@ static void testWatchdogIsKicked() {
     asked();
   }
   CHECK(Watchdog::get_instance().longestMs > 4000 && Watchdog::get_instance().longestMs <= 2 * 4000);
-  CHECK(longestPassMs > 30000);  // which the watchdog would not wait for
+  // A pass is held for the poll's four, and beside them for what begins within the two seconds
+  // (testSlowAnswers()): less than the watchdog waits, though it is not for that.
+  CHECK(longestPassMs > 4 * 3900 && longestPassMs <= 4 * 4000 + SOLAR_EXTRA_BUDGET_MS + 4000);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1904,6 +1969,7 @@ int main() {
   testLateReplies();
   testNextPollAfterAMiss();
   testStartAfterAMiss();
+  testSlowAnswers();
   testWatchdogIsKicked();
   testAlarmNotes();
   testTheStartsReading();

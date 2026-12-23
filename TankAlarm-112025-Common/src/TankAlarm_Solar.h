@@ -322,6 +322,16 @@ struct SolarConfig {
 #define SOLAR_LATE_REPLY_MS             5000UL
 #endif
 
+// How long the reads beside a poll may take between two polls, all of them together
+// (SolarManager::readExtra()). The loop waits for each answer in place. A SunSaver gives one within
+// some tens of milliseconds, so the most that follow a poll, eight, take under half a second. A
+// charger or a line that takes seconds for each answer would hold the loop for all of them: once
+// they have taken this long, no more is asked for until the next poll. A request that is under way
+// is not cut short, so they hold the loop for this long and one request more at the most.
+#ifndef SOLAR_EXTRA_BUDGET_MS
+#define SOLAR_EXTRA_BUDGET_MS           2000UL
+#endif
+
 // ============================================================================
 // SolarManager Class Interface
 // ============================================================================
@@ -389,7 +399,8 @@ public:
   // Reads one register beside the poll's own, by the function code that the polls found. It
   // leaves the poll's figures alone: the error counts, the last error and the response time.
   // After a request without an answer it asks for nothing until the next poll, or until
-  // lastPollClean() has said yes again.
+  // lastPollClean() has said yes again. Nor once its requests since the last poll have taken
+  // SOLAR_EXTRA_BUDGET_MS together, until the next poll.
   enum ExtraRead : uint8_t {
     EXTRA_READ_MISSED  = 0,  // No answer, or none that could be read, or nothing was asked
     EXTRA_READ_REFUSED = 1,  // The controller answered that it does not give this register

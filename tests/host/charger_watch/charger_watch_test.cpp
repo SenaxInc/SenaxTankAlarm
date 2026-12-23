@@ -2891,6 +2891,40 @@ static void testAmpHours() {
     odd.add(12.6f, total(TOTAL_TENTHS_MAX));
   }
   CHECK_TEXT(blockOf(odd), "{\"chg\":{\"ai\":10,\"aih\":3,\"ao\":10,\"aoh\":3}}");
+
+  // An hour to the millisecond is an hour, of however many reads, and a millisecond less is none. The
+  // time between the reads is counted in whole milliseconds: as fractions of an hour, twelve times five
+  // minutes came to a hair under one.
+  for (const uint32_t stepMs : {1800000UL, 300000UL, 60000UL, 30000UL, 12000UL}) {
+    for (const uint32_t shortMs : {0UL, 1UL}) {
+      Bench exact;
+      exact.stepMs = stepMs;
+      const uint32_t steps = 3600000UL / stepMs;
+      for (uint32_t i = 0; i < steps; ++i) {
+        exact.add(12.6f, chargeTotal(5000 + i));
+      }
+      CHECK_TEXT(blockOf(exact), NOTHING);
+      exact.stepMs = stepMs - shortMs;
+      exact.add(12.6f, chargeTotal(5000 + steps));
+      CHECK_TEXT(blockOf(exact), shortMs == 0 ? "{\"chg\":{\"ai\":" + std::to_string(steps) + ",\"aih\":1}}" : NOTHING);
+      // The half hour that the hours are told to the nearest by, as exactly: a millisecond short of
+      // an hour and a half, and then all of it.
+      exact.stepMs = 1800000UL - 1 + shortMs;
+      exact.add(12.6f, chargeTotal(5000 + steps));
+      CHECK_TEXT(blockOf(exact), "{\"chg\":{\"ai\":" + std::to_string(steps) + ",\"aih\":1}}");
+      exact.stepMs = 1;
+      exact.add(12.6f, chargeTotal(5000 + steps));
+      CHECK_TEXT(blockOf(exact), "{\"chg\":{\"ai\":" + std::to_string(steps) + ",\"aih\":2}}");
+      // The next day begins at nothing: its hour is as exact.
+      CHECK_TEXT(report(&exact), "{\"chg\":{\"ai\":" + std::to_string(steps) + ",\"aih\":2}}");
+      exact.stepMs = 3600000UL - 1;
+      exact.add(12.6f, chargeTotal(5000 + steps));
+      CHECK_TEXT(blockOf(exact), NOTHING);
+      exact.stepMs = 1;
+      exact.add(12.6f, chargeTotal(5000 + steps));
+      CHECK_TEXT(blockOf(exact), "{\"chg\":{\"ai\":0,\"aih\":1}}");
+    }
+  }
 }
 
 // Clients that poll as slowly as once an hour, on lines that lose some of the polls, and whose

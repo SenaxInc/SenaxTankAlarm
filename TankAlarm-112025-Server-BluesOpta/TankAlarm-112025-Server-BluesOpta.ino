@@ -826,6 +826,9 @@ static panelday::ReportsTaken gChargerReportsTaken;
 // The solar chargers' alarms that went by their notes' times, for want of one of their own that the
 // server takes (noteChargerAlarm()), so that one whose note comes a second time is known. In RAM only.
 static charger::Undated gChargerAlarmsUndated;
+// And those that went by their own times, the last of them, by the hashes of their notes' bodies
+// alone: the body has that time, to the second. In RAM only.
+static panelday::ReportsTaken gChargerAlarmsTaken;
 // The days and the alarms that arrive while the file of panel days is still to be taken up, in
 // the order they arrive. See holdPanelArrival() and settlePanelDays().
 static panelday::Arrivals gPanelWaiting;
@@ -16019,18 +16022,24 @@ static bool noteChargerAlarm(ClientMetadata &meta, JsonDocument &doc, double epo
   const double now = currentEpoch();
   const double reported = doc["t"] | 0.0;
   const uint32_t at = panelday::noteTime(reported, epoch, now);
-  // The same note again, of an alarm that went by its note's time? Then it was taken, also where the
-  // time of its own is one that the server takes by now.
+  // The same note again? Then it was taken, and brings nothing: what was told of it is not told again,
+  // however long ago that was. One that went by its own time is known by its body, which has that
+  // time. One that went by its note's time is known by its body and that time, also where the time of
+  // its own is one that the server takes by now.
   const uint32_t reached = panelday::noteTime(0.0, epoch, now);
   const uint32_t body = panelday::reportHash(doc.as<JsonVariantConst>());
-  if (gChargerAlarmsUndated.has(body, reached)) {
+  const bool byItsNote = gChargerAlarmsUndated.has(body, reached);
+  if (byItsNote || gChargerAlarmsTaken.has(body)) {
     Serial.print(F("Solar charger alarm of "));
     Serial.print(meta.clientUid);
-    Serial.println(F(" came a second time and is left out: it went by its note's time, not by one of its own"));
+    Serial.println(byItsNote ? F(" came a second time and is left out: it went by its note's time, not by one of its own")
+                             : F(" came a second time and is left out"));
     return true;
   }
   if (!panelday::isTime(reported) || at != (uint32_t)reported) {
     gChargerAlarmsUndated.keep(body, reached);
+  } else {
+    gChargerAlarmsTaken.add(body);
   }
   charger::noteAlert(alert, at, &meta.solarCharger);
   if (doc["se"] | false) {

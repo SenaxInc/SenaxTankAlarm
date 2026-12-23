@@ -488,6 +488,7 @@ static const uint8_t FAULTS_FRESH_POLLS = 10 * Rounds::GROUPS;
 static const uint32_t TOTAL_TENTHS_MAX = 10000000ul;
 // More than the controller (15 A) can add to one of them in an hour.
 static const uint32_t TENTHS_PER_HOUR_MAX = 200ul;
+static const uint32_t HOUR_MS = 3600000ul;
 
 inline bool plausibleCelsius(int16_t t) { return t >= -40 && t <= 120; }
 inline double rounded(float value, double scale) { return round((double)value * scale) / scale; }
@@ -699,7 +700,7 @@ class Watch {
     uint32_t tenths;            // the last one that was read, in 0.1 Ah
     uint32_t readMs, movedMs;   // when that was, by the client's millis(), and when it last was another one
     uint32_t dayTenths;
-    float dayHours;             // between the reads that these are of
+    uint64_t dayMs;             // between the reads that these are of
     bool read;
   };
   // All zero: nothing known.
@@ -860,10 +861,10 @@ class Watch {
     }
     const uint32_t readForMs = _s.poll.ms - counter->readMs, movedForMs = _s.poll.ms - counter->movedMs;
     // One more for the part of a tenth that the last read did not show.
-    const uint32_t most = 1 + (uint32_t)((uint64_t)movedForMs * TENTHS_PER_HOUR_MAX / 3600000UL);
+    const uint32_t most = 1 + (uint32_t)((uint64_t)movedForMs * TENTHS_PER_HOUR_MAX / HOUR_MS);
     if (counter->read && tenths >= counter->tenths && tenths - counter->tenths <= most) {
       counter->dayTenths += tenths - counter->tenths;
-      counter->dayHours += (float)readForMs / 3600000.0f;
+      counter->dayMs += readForMs;
     }
     if (!counter->read || tenths != counter->tenths) {
       counter->movedMs = _s.poll.ms;
@@ -872,18 +873,20 @@ class Watch {
     counter->readMs = _s.poll.ms;
     counter->read = true;
   }
-  // A day has a figure once it has an hour of it. Less stays for the next one.
-  static bool counted(const Counter &counter) { return counter.dayHours >= 1.0f; }
+  // A day has a figure once it has an hour of it. The time is counted in milliseconds: a sum of
+  // fractions of an hour can come out a hair under a full one. Less stays for the next day, and the
+  // hours are told to the nearest one.
+  static bool counted(const Counter &counter) { return counter.dayMs >= HOUR_MS; }
   static void writeCounted(const Counter &counter, const char *name, const char *hoursName, JsonObject out) {
     if (counted(counter)) {
       out[name] = counter.dayTenths;
-      out[hoursName] = (uint32_t)(counter.dayHours + 0.5f);
+      out[hoursName] = (uint32_t)((counter.dayMs + HOUR_MS / 2) / HOUR_MS);
     }
   }
   static void endDay(Counter *counter) {
     if (counted(*counter)) {
       counter->dayTenths = 0;
-      counter->dayHours = 0.0f;
+      counter->dayMs = 0;
     }
   }
 

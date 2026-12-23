@@ -36,6 +36,8 @@ static bool     sSolarLastReadImplausible = false;
 // The last request that got no answer, of a poll's or of readExtra()'s: see solarLineQuiet().
 static bool     sSolarUnanswered = false;
 static uint32_t sSolarUnansweredMs = 0;
+// What readExtra()'s requests have taken since the last poll began: see SOLAR_EXTRA_BUDGET_MS.
+static uint32_t sSolarExtraMs = 0;
 
 // R1 / R5 (v2.0.53): per-error-type buckets and the most recent classified tag. The tag is
 // set by classifyModbusErrorTag() inside captureSolarModbusError(); the buckets are
@@ -380,6 +382,7 @@ bool SolarManager::poll(unsigned long nowMillis) {
 bool SolarManager::readRegisters() {
   bool success = true;
   SolarData nextData = _data;
+  sSolarExtraMs = 0;
 
   // A poll reads the four live values alone, and stands or falls with them. The controller's
   // other registers (faults, LOAD's state and cut-off, sweep, counters, temperatures) are read
@@ -597,10 +600,15 @@ SolarManager::ExtraRead SolarManager::readExtra(uint16_t address, uint16_t *word
   if (!_initialized || sSolarUnanswered || (_cachedHoldingFC != 3 && _cachedHoldingFC != 4)) {
     return EXTRA_READ_MISSED;  // a late reply can still come, or no poll has found the function code
   }
+  if (sSolarExtraMs >= SOLAR_EXTRA_BUDGET_MS) {
+    return EXTRA_READ_MISSED;  // the answers are slow, and the loop has waited for them long enough
+  }
   TANKALARM_WATCHDOG_KICK(Watchdog::get_instance());
+  const uint32_t askedMs = (uint32_t)millis();
   drainRS485Rx();
   const bool answered = ModbusRTUClient.requestFrom(
       _config.modbusSlaveId, _cachedHoldingFC == 4 ? INPUT_REGISTERS : HOLDING_REGISTERS, address, 1) != 0;
+  sSolarExtraMs += (uint32_t)millis() - askedMs;
   if (!answered && solarErrorIsRefusal(ModbusRTUClient.lastError())) {
     return EXTRA_READ_REFUSED;
   }
