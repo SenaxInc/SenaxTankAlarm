@@ -1262,15 +1262,15 @@ inline uint32_t upSeconds(uint64_t runMs, uint32_t ms) {
 // `up` starts at nothing with the client, and the mark tells one run's figures from another's. The
 // client makes it once, with the run's first such note: of the microseconds that it had run by then
 // (`ranMicros`), of its clock's second where the clock is set (`clockSecond`, 0: it is not), and of
-// the run's number in its count of its runs where it keeps one (`count`, 0: it keeps none). Never 0,
-// which says that there is none.
+// the run's number in its count of its runs where it keeps one (`number`, 0: it keeps none;
+// nextRunNumber()). Never 0, which says that there is none.
 // The microseconds alone are the same in two runs more easily than their number has it: a client that
-// starts again goes the same way to a note that it makes as it starts. Its count is another then, and
+// starts again goes the same way to a note that it makes as it starts. Its number is another then, and
 // so is its clock's second. Both are stirred first, so that each tells in every bit of the mark
 // (stirBits()): put in as they are, two starts a few seconds apart would differ in a few low bits, as
 // two times a few microseconds apart do, and the one could undo the other. Of two runs that differ in
-// the count or in the second, whatever their timing, about one pair in two thousand million has the
-// same mark. Two runs with the same count and the same second, or with neither, have the same mark
+// the number or in the second, whatever their timing, about one pair in two thousand million has the
+// same mark. Two runs with the same number and the same second, or with neither, have the same mark
 // where they made that note in the same two microseconds of their own time.
 // The last step of MurmurHash3: no two numbers are stirred to the same one, and 0 stays 0.
 inline uint32_t stirBits(uint32_t number) {
@@ -1281,8 +1281,36 @@ inline uint32_t stirBits(uint32_t number) {
   number ^= number >> 16;
   return number;
 }
-inline uint32_t runMark(uint32_t ranMicros, uint32_t clockSecond, uint32_t count) {
-  return (ranMicros ^ stirBits(clockSecond ^ stirBits(count))) | 1UL;
+inline uint32_t runMark(uint32_t ranMicros, uint32_t clockSecond, uint32_t number) {
+  return (ranMicros ^ stirBits(clockSecond ^ stirBits(number))) | 1UL;
+}
+
+// The number of a run in its client's count of its runs, which what the run says of its charger has
+// beside the mark where the client keeps a count (`rn`): the mark tells two runs apart, and the number
+// says which of them came first (ranBefore()). `last` is the number of the run before, as the client's
+// register has kept it (0: it kept none); the client makes the number with the mark, of the same
+// microseconds and the same second.
+// The count is in the lower half, one more with each run, from 1. The upper half is a tag of the
+// counting, never 0: a register that lost its value counts anew, from 1, and its runs must not pass
+// for the early ones of the counting before. So a counting begins with a tag of its own, made of the
+// time at which it begins, and so does the one after a count that is at its end. Two countings come
+// to the same tag about once in 65,535 times; with a clock that is not set, more often where both
+// begin at the same point of a start, by as much as the microseconds are alike there.
+static const uint32_t RUN_COUNT_MAX = 0xFFFFUL;
+inline uint32_t nextRunNumber(uint32_t last, uint32_t ranMicros, uint32_t clockSecond) {
+  if ((last >> 16) != 0 && (last & RUN_COUNT_MAX) != RUN_COUNT_MAX) {
+    return last + 1;
+  }
+  uint32_t tag = stirBits(ranMicros ^ stirBits(clockSecond)) >> 16;
+  while (tag == 0 || tag == (last >> 16)) {
+    tag = (tag + 1) & RUN_COUNT_MAX;
+  }
+  return (tag << 16) | 1UL;
+}
+// Whether the run of number `a` came before the run of number `b`: where both have a number, of one
+// counting. False says nothing of the two.
+inline bool ranBefore(uint32_t a, uint32_t b) {
+  return (a >> 16) != 0 && (a >> 16) == (b >> 16) && (a & RUN_COUNT_MAX) < (b & RUN_COUNT_MAX);
 }
 
 // Where the runs of a client stand, by what it said of its charger: its alarms, and its daily reports'
@@ -1293,11 +1321,14 @@ inline uint32_t runMark(uint32_t ranMicros, uint32_t clockSecond, uint32_t count
 // site page, after an all-clear or after a daily report that says how LOAD is by now. So the client says
 // in each of them which of its runs it is of (`run`, a mark that is never 0) and for how many seconds
 // that run had gone (`up`: at the poll that showed an alarm, and at the time of a report): of one run,
-// the one with the greater `up` is the newer. All zero: none came.
+// the one with the greater `up` is the newer. And where the client counts its runs, which of them came
+// first (`rn`, nextRunNumber()): all that a run said is older than what a later run says. All zero: none
+// came.
 static const uint8_t RUN_CLOCKS = 3;  // the runs of a client whose order is kept: those heard of last
 static const uint8_t RUN_MARKS = 4;   // the alarms and reports kept of each: its newest by `up`
 struct RunClock {
   uint32_t run;             // the run's mark (0: none)
+  uint32_t number;          // its number in the client's count of its runs (0: it gave none)
   uint32_t began;           // the latest time at which the run can have begun, by what it said so far
   uint32_t ups[RUN_MARKS];  // its newest alarms and reports, by `up` in rising order, ...
   uint32_t ats[RUN_MARKS];  // ... and the time by which each went
@@ -1311,6 +1342,52 @@ struct RunClocks {
 // wrong: by a clock that was far off when an alarm took its time from it, or by another run that came
 // to the same mark, of which the later one would else be put where the earlier one began.
 static const uint32_t RUN_BACK_SEC = 7UL * 86400UL;
+
+// runTime()'s own, which has the rule: the time by which one of a run goes in the run's order as
+// `clock` has it, earlier than `until` and later than `since` (0: no such bound), the last where the
+// run's own order leaves room for it. The run's beginning goes by it, and `above` gets its place among
+// the run's kept ones: the next newer one, or their count.
+inline uint32_t runPlace(RunClock *clock, uint32_t up, uint32_t time, bool own, uint32_t since, uint32_t until, uint8_t *above) {
+  const uint32_t began = time - up;
+  if (clock->count == 0 || began < clock->began) {
+    clock->began = began;
+  }
+  uint32_t at = own ? time : clock->began + up;
+  uint8_t next = 0;
+  while (next < clock->count && clock->ups[next] <= up) {
+    ++next;
+  }
+  *above = next;
+  // The next older time and the next newer one: of the run first, ...
+  uint32_t older = 0;
+  if (next > 0) {
+    const uint32_t least = clock->ats[next - 1] + (clock->ups[next - 1] == up ? 0u : 1u);
+    at = at > least ? at : least;
+    older = clock->ats[next - 1];
+  }
+  uint32_t newer = next < clock->count ? clock->ats[next] : 0;
+  // ... then of the runs before it, where the run's own order leaves room for that: the newest word
+  // of an earlier run has no say where the run's own next newer one goes by no later time, ...
+  if (since != 0 && (newer == 0 || since < newer)) {
+    if (at <= since) {
+      at = since + 1;
+    }
+    if (older < since) {
+      older = since;
+    }
+  }
+  // ... and of the runs after it.
+  if (until != 0 && (newer == 0 || until < newer)) {
+    newer = until;
+  }
+  if (newer != 0 && at >= newer) {
+    at = newer - 1;
+    if (at < older) {
+      at = older;
+    }
+  }
+  return at;
+}
 
 // The time by which an alarm goes, or a daily report's part on the charger, in the order of its run.
 // `time` is its own, where it has one that the server takes (`own`), and else the time at which its note
@@ -1333,50 +1410,80 @@ static const uint32_t RUN_BACK_SEC = 7UL * 86400UL;
 // same mark are one run here. The order of RUN_CLOCKS runs is kept, as an alarm of the run before can
 // come after one of the next, and RUN_MARKS alarms and reports of each: one that is older than all of
 // those goes by an earlier time than the oldest of them.
-inline uint32_t runTime(uint32_t run, uint32_t up, uint32_t time, bool own, RunClocks *clocks) {
+// The runs themselves are in order where the client numbers them (`number`, 0: it gave none;
+// ranBefore()). Of a run that was not heard of before, the server knows only what the note says, and a
+// note without a time of its own would go by the time at which it came: a warning from before the
+// client started again, which waited in its flash, would be the newer word after a report of the new
+// run that says how LOAD is by now. With the numbers, all that a run says was found before the next
+// run began: its alarms and reports go by an earlier time than that beginning, whatever their own
+// time or their note's, and by a later time than the newest word of a run before it, as a report with a
+// time of its own can come after an older run's warning that went by its note's time. Where the two
+// leave no second, it goes by the older one's time and counts as the newer because it comes later.
+// The run's own order comes first: where the run's next newer one goes by no later time than that
+// word of the run before, the word has no say, and the alarm or report goes where its run has it. It
+// would else go by the second of its run's newer one, and be the newer of those two because it comes
+// later: a daily report, which the server reads after the alarms, over the alarm that the client
+// found after it. A run that would put it further than RUN_BACK_SEC from its own time or its note's
+// has no say: a note that waited for so long is not expected, and two countings can have come to the
+// same tag.
+// A run that is not among those kept takes a place that is free, or else the place of the run that was
+// heard of longest ago, but never the place of a run that began after it by the numbers: a client
+// that started again several times, each time with a warning that waited in its flash, sends those
+// after the first word of the run that goes on, and the third of them would else take that run's
+// place, after which the fourth would be the newer word. Where every run that is kept began after it,
+// nothing is kept of its run, and what it says goes by the second before the first of those
+// beginnings, in the order in which it comes.
+inline uint32_t runTime(uint32_t run, uint32_t up, uint32_t time, bool own, RunClocks *clocks, uint32_t number = 0) {
   if (run == 0 || time <= up) {
     return time;  // of no run; at no time that the server knows; or with an `up` from before all time
   }
-  // The run becomes the first of those kept. One that is not among them takes the place of the one
-  // that was heard of longest ago.
-  uint8_t place = 0;
-  while (place < RUN_CLOCKS - 1 && clocks->runs[place].run != run) {
-    ++place;
-  }
-  RunClock clock = clocks->runs[place];
-  if (clock.run != run) {
-    clock = RunClock();
-    clock.run = run;
-  }
-  for (; place > 0; --place) {
-    clocks->runs[place] = clocks->runs[place - 1];
-  }
-
-  const uint32_t began = time - up;
-  if (clock.count == 0 || began < clock.began) {
-    clock.began = began;
-  }
-  uint32_t at = own ? time : clock.began + up;
-  uint8_t above = 0;  // the next newer one that is kept, or `count`
-  while (above < clock.count && clock.ups[above] <= up) {
-    ++above;
-  }
-  const bool samePoll = above > 0 && clock.ups[above - 1] == up;
-  if (above > 0) {
-    const uint32_t least = clock.ats[above - 1] + (samePoll ? 0u : 1u);
-    at = at > least ? at : least;
-  }
-  if (above < clock.count && at >= clock.ats[above]) {
-    at = clock.ats[above] - 1;
-    if (above > 0 && at < clock.ats[above - 1]) {
-      at = clock.ats[above - 1];
+  // Among the runs that are kept: the run's own place, or else the place that it takes (RUN_CLOCKS:
+  // none); the newest word of the runs before it (`since`); and the beginning of the first run after
+  // it (`until`). 0: there is none.
+  const uint32_t reached = time;
+  uint32_t since = 0, until = 0;
+  uint8_t place = RUN_CLOCKS;
+  bool kept = false;
+  for (uint8_t i = 0; i < RUN_CLOCKS; ++i) {
+    const RunClock &other = clocks->runs[i];
+    if (other.run == run) {
+      kept = true;
+      place = i;
+      continue;
+    }
+    if (other.count != 0 && ranBefore(number, other.number) && (other.began > reached || reached - other.began < RUN_BACK_SEC)) {
+      if (until == 0 || other.began < until) {
+        until = other.began;
+      }
+      continue;  // and it keeps its place
+    }
+    if (!kept) {
+      place = i;  // the last of them: free, or heard of longest ago
+    }
+    if (other.count != 0 && ranBefore(other.number, number)) {
+      const uint32_t newest = other.ats[other.count - 1];
+      if (newest > since && (newest < reached || newest - reached < RUN_BACK_SEC)) {
+        since = newest;
+      }
     }
   }
-  if ((at > time ? at - time : time - at) > RUN_BACK_SEC) {
-    clock.count = 0;
-    clock.began = began;
-    above = 0;
-    at = time;
+  RunClock clock = RunClock();
+  if (kept) {
+    clock = clocks->runs[place];
+  }
+  clock.run = run;
+  clock.number = number;
+  // What was found before a run began has no later time than that, and none of its own that says so.
+  if (until != 0 && time >= until && until - 1 > up) {
+    time = until - 1;
+    own = false;
+  }
+
+  uint8_t above = 0;
+  uint32_t at = runPlace(&clock, up, time, own, since, until, &above);
+  if ((at > reached ? at - reached : reached - at) > RUN_BACK_SEC) {
+    clock.count = 0;  // the run's order starts anew with it
+    at = runPlace(&clock, up, time, own, since, until, &above);
   }
 
   if (above > 0 && clock.ups[above - 1] == up) {
@@ -1398,7 +1505,13 @@ inline uint32_t runTime(uint32_t run, uint32_t up, uint32_t time, bool own, RunC
     clock.ups[above - 1] = up;
     clock.ats[above - 1] = at;
   }
-  clocks->runs[0] = clock;
+  // The run becomes the first of those kept, where it has a place among them.
+  if (place < RUN_CLOCKS) {
+    for (; place > 0; --place) {
+      clocks->runs[place] = clocks->runs[place - 1];
+    }
+    clocks->runs[0] = clock;
+  }
   return at;
 }
 

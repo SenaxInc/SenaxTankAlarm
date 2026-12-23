@@ -939,14 +939,16 @@ static charger::Watch gChargerWatch;
 // solar reader holds and that is not this one is of the reader's start: see noteChargerStartRead().
 static uint32_t gChargerReadMillis = 0;
 // The mark of this run of the client in the charger's alarms and in its part of the daily report
-// (chargerRun()): 0 until the first of them is made.
+// (chargerRun()): 0 until the first of them is made. And the run's number in the client's count of its
+// runs, which is made with the mark and goes with it (chargerRunNumber()): 0 where there is none.
 static uint32_t gChargerRun = 0;
-// Where the client counts its runs for that mark (chargerRunCount()): one of the STM32's RTC backup
-// registers, as the server's restart mark is in its DR20. They keep their value through a restart,
-// and without power for as long as the Opta's backup supply keeps its clock (about ten days, by its
-// datasheet), and writing one wears no flash. DR0 to DR8 are taken, by the bootloader, the OTA code,
-// MCUboot and the reset reason (STM32H747_System.h in the core). Nothing else in the core or in
-// these sketches uses DR21.
+static uint32_t gChargerRunNumber = 0;
+// Where the client counts its runs (chargerRunNumber()): one of the STM32's RTC backup registers, as
+// the server's restart mark is in its DR20. They keep their value through a restart, and without
+// power for as long as the Opta's backup supply keeps its clock (about ten days, by its datasheet),
+// and writing one wears no flash. DR0 to DR8 are taken, by the bootloader, the OTA code, MCUboot and
+// the reset reason (STM32H747_System.h in the core). Nothing else in the core or in these sketches
+// uses DR21.
 #ifndef CHARGER_RUN_COUNT_REGISTER
 #define CHARGER_RUN_COUNT_REGISTER RTC_BKP_DR21
 #endif
@@ -8209,18 +8211,23 @@ static void sendSolarAlarm(SolarAlertType alertType) {
 }
 
 // This run's number among the runs of this client that made a mark (chargerRun()), as far as the
-// count's register remembers (CHARGER_RUN_COUNT_REGISTER): one more than the run before had, and 1
-// after the register lost its value. Asked once in a run. A board without such a register keeps no
-// count: 0.
-static uint32_t chargerRunCount() {
+// count's register remembers (CHARGER_RUN_COUNT_REGISTER): the number after the one that the run
+// before had, and the first of a new counting after the register lost its value
+// (charger::nextRunNumber(), which has what the number is made of). Asked once in a run, with the
+// microseconds and the clock's second that the mark is made of. A board without such a register keeps
+// no count: 0.
+static uint32_t chargerRunNumber(uint32_t ranMicros, uint32_t clockSecond) {
 #if defined(ARDUINO_OPTA)
   RTC_HandleTypeDef rtc = {};
   rtc.Instance = RTC;
-  const uint32_t count = HAL_RTCEx_BKUPRead(&rtc, CHARGER_RUN_COUNT_REGISTER) + 1;
+  const uint32_t number =
+      charger::nextRunNumber(HAL_RTCEx_BKUPRead(&rtc, CHARGER_RUN_COUNT_REGISTER), ranMicros, clockSecond);
   HAL_PWR_EnableBkUpAccess();  // the backup registers take no write while their protection is on
-  HAL_RTCEx_BKUPWrite(&rtc, CHARGER_RUN_COUNT_REGISTER, count);
-  return count;
+  HAL_RTCEx_BKUPWrite(&rtc, CHARGER_RUN_COUNT_REGISTER, number);
+  return number;
 #else
+  (void)ranMicros;
+  (void)clockSecond;
   return 0;
 #endif
 }
@@ -8238,12 +8245,29 @@ static uint32_t chargerRunCount() {
 // such a start until the Notecard has the time, a run of the same number has the same mark where it
 // made its first note in the same two microseconds of its own time, which micros() counts anew every
 // 71.6 minutes.
+// The number goes with the mark, as "rn" (noteChargerRun()): the mark does not say which of two runs
+// came first, and a note of the run before that waited in the note buffer goes out after this run's
+// first one. Where that note has no time of its own, as the server never heard of its run, it would be
+// the newer word there.
 static uint32_t chargerRun() {
   if (gChargerRun == 0) {
     const double epoch = currentEpoch();
-    gChargerRun = charger::runMark((uint32_t)micros(), epoch > 0.0 ? (uint32_t)epoch : 0UL, chargerRunCount());
+    const uint32_t ranMicros = (uint32_t)micros();
+    const uint32_t clockSecond = epoch > 0.0 ? (uint32_t)epoch : 0UL;
+    gChargerRunNumber = chargerRunNumber(ranMicros, clockSecond);
+    gChargerRun = charger::runMark(ranMicros, clockSecond, gChargerRunNumber);
   }
   return gChargerRun;
+}
+
+// Which run of the client an alarm of the charger or a daily report's part on it is of: the run's mark,
+// "run", and where the client counts its runs, the run's number, "rn". The server puts what the runs
+// say in their order by it (charger::runTime()).
+static void noteChargerRun(JsonObject out) {
+  out["run"] = chargerRun();
+  if (gChargerRunNumber != 0) {
+    out["rn"] = gChargerRunNumber;
+  }
 }
 
 // The charger's day so far, into the daily report's solar block as "chg" (charger::Watch::writeDay()):
@@ -8282,10 +8306,11 @@ static bool appendChargerDayToDaily(JsonDocument &doc, uint32_t second, uint32_t
       solar["at"] = second;
     }
     solar["up"] = up;
-    solar["run"] = chargerRun();
+    noteChargerRun(solar);
     if (!doc.overflowed()) {
       return true;
     }
+    solar.remove("rn");
     solar.remove("run");
     solar.remove("up");
     solar.remove("at");
@@ -8505,7 +8530,7 @@ static bool sendChargerAlarm(charger::Event event) {
   // millis() starts over, 49.7 days into the run (runMillis(), charger::upSeconds()): the alarm after
   // that would else be the older one of the two.
   note["up"] = charger::upSeconds(runMillis(), shownMs);
-  note["run"] = chargerRun();
+  noteChargerRun(note);
   charger::writeAlert(event, gChargerWatch, note);
   if (event == charger::EVENT_FAULT ? gConfig.solarCharger.alertOnFault : gConfig.solarCharger.alertOnLowBattery) {
     note["se"] = true;

@@ -141,9 +141,9 @@ static double gClockAtStart = T0;  // 0: not set
 static double currentEpoch() { return gClockAtStart > 0.0 ? gClockAtStart + hostMillis / 1000.0 : 0.0; }
 
 // The STM32's RTC backup registers, in one of which the client counts its runs for the run's mark
-// (chargerRunCount()). They keep their values through a restart of the client, so startClient()
-// leaves them as they are; a test that has the client without power for longer than they last sets
-// the count back to nothing. A write takes only while the protection is off, as on the STM32, and
+// and number (chargerRunNumber()). They keep their values through a restart of the client, so
+// startClient() leaves them as they are; a test that has the client without power for longer than
+// they last sets the count back to nothing. A write takes only while the protection is off, as on the STM32, and
 // each start of the client here begins with it on: the count stands still where the sketch stops
 // taking it off.
 struct RTC_TypeDef {
@@ -171,7 +171,8 @@ static inline void HAL_RTCEx_BKUPWrite(RTC_HandleTypeDef *hrtc, uint32_t backupR
   ++gBackupWrites;
   if (gBackupOpen) gBackup[backupRegister] = data;
 }
-// This run's number in the client's count of its runs, once its mark is made.
+// This run's number in the client's count of its runs, once its mark is made: the count in the lower
+// half and the counting's tag in the upper one (charger::nextRunNumber()).
 static uint32_t &gRunCount = gBackup[RTC_BKP_DR21];
 // As TankAlarm_Utils.h has it.
 static float roundTo(float val, int decimals) {
@@ -390,15 +391,17 @@ static uint32_t gGivenUpMs = 0;
 // before the reader begins.
 static uint32_t gStartedMs = 0;
 
-// An alarm's note without how long its run had gone and the run's mark, which every one of them has
-// before its "alert" (testAlarmsWithoutAClock() holds them against the poll's time and the run's first
-// note): what the tests of other things hold a note against.
+// An alarm's note without how long its run had gone, the run's mark and the run's number, which every
+// one of them has before its "alert" (testAlarmsWithoutAClock() holds them against the poll's time and
+// the run's first note): what the tests of other things hold a note against.
 static std::string lessRun(const std::string &json) {
   const size_t from = json.find(",\"up\":"), to = json.find(",\"alert\":");
   const size_t mark = json.find(",\"run\":", from == std::string::npos ? 0 : from);
-  if (from == std::string::npos || to == std::string::npos || mark == std::string::npos || mark > to || mark < from + 7 || to < mark + 8 ||
-      json.find_first_not_of("0123456789", from + 6) != mark || json.find_first_not_of("0123456789", mark + 7) != to) {
-    return "no up and run before the alert: " + json;
+  const size_t number = json.find(",\"rn\":", mark == std::string::npos ? 0 : mark);
+  if (from == std::string::npos || to == std::string::npos || mark == std::string::npos || number == std::string::npos || number > to ||
+      mark < from + 7 || number < mark + 8 || to < number + 6 || json.find_first_not_of("0123456789", from + 6) != mark ||
+      json.find_first_not_of("0123456789", mark + 7) != number || json.find_first_not_of("0123456789", number + 6) != to) {
+    return "no up, run and rn before the alert: " + json;
   }
   return json.substr(0, from) + json.substr(to);
 }
@@ -409,7 +412,7 @@ static void startClient(uint32_t timeoutMs = 1000) {
   gGivenUpMs = 0;
   hostMillis = gStartedMs = 5000;
   hostMicrosIn = 0;
-  gChargerRun = 0;  // a start of the client, five seconds ago
+  gChargerRun = gChargerRunNumber = 0;  // a start of the client, five seconds ago
   gBackupOpen = false;
   gRunLookMillis = 0;
   gRunMs = 0;
@@ -1603,8 +1606,9 @@ static void testAlarmNotes() {
   // With how long the client had run at the poll that showed it, and the mark of this run: of the
   // microseconds that it had run when it made this note, the first alarm of its run, of its clock's
   // second then, which is the poll's, and of the run's number (charger::runMark()).
-  CHECK(gRunCount != 0);
-  const std::string run = "\"run\":" + std::to_string(charger::runMark((uint32_t)(gNotes[0].atMs * 1000UL), 1798000342UL, gRunCount)) + ",";
+  CHECK(gRunCount != 0 && gChargerRunNumber == gRunCount);
+  const std::string run = "\"run\":" + std::to_string(charger::runMark((uint32_t)(gNotes[0].atMs * 1000UL), 1798000342UL, gRunCount)) +
+                          ",\"rn\":" + std::to_string(gRunCount) + ",";
   CHECK(gNotes[0].json.find(",\"t\":1798000342,\"up\":300," + run + "\"alert\":") != std::string::npos);
   CHECK(gNotes[0].atMs >= 300000UL && gNotes[0].atMs < 301000UL);
   CHECK(!gKickOwed);
@@ -1677,14 +1681,16 @@ static void testAlarmsWithoutAClock() {
     hostMicrosIn = 617;
     gClockAtStart = clock ? T0 : 0.0;
     gWire.registers[0x1C] = rawVolts(11.5f);
-    // (The client's count of its runs, as if it began anew with each of the two: the same number.)
-    gRunCount = 40;
+    // (The client's count of its runs, as if it went on from the same run with each of the two: the
+    // same number. The forty-first run of a counting whose tag is 0x2B5C.)
+    const uint32_t BEFORE = 0x2B5C0028UL;
+    gRunCount = BEFORE;
     const int reads = gBackupReads, writes = gBackupWrites;
     beginCharger();
     nextPolls(3);
-    CHECK_NUM(gChargerRun, 0);
+    CHECK(gChargerRun == 0 && gChargerRunNumber == 0);
     // No mark yet, and no run counted: the count goes with the mark.
-    CHECK(gRunCount == 40 && gBackupReads == reads && gBackupWrites == writes);
+    CHECK(gRunCount == BEFORE && gBackupReads == reads && gBackupWrites == writes);
     std::string warnings[2], without[2], run;
     for (int time = 0; time < 2; ++time) {
       gNotes.clear();
@@ -1702,19 +1708,21 @@ static void testAlarmsWithoutAClock() {
       if (time == 0) {
         // The first note of the run: the mark is of its making, and never 0. It is of the
         // microseconds that the client had run by then and of the run's number, the next in the
-        // client's count, and with a clock of the clock's second too.
+        // client's count, and with a clock of the clock's second too. The note has the number as well.
         const uint32_t ranMicros = (uint32_t)(gNotes[0].atMs * 1000UL + 617);
-        CHECK_NUM(gRunCount, 41);
-        CHECK_NUM(gChargerRun, charger::runMark(ranMicros, clock ? (uint32_t)T0 + ran : 0, 41));
+        CHECK_NUM(gRunCount, BEFORE + 1);
+        CHECK_NUM(gChargerRunNumber, BEFORE + 1);
+        CHECK_NUM(gChargerRun, charger::runMark(ranMicros, clock ? (uint32_t)T0 + ran : 0, BEFORE + 1));
         CHECK(gChargerRun != 0 && (gChargerRun & 1) == 1);
         CHECK_NUM((uint32_t)(gNotes[0].atMs / 1000), ran);
         madeMs[clock ? 1 : 0] = gNotes[0].atMs;
         marks[clock ? 1 : 0] = gChargerRun;
-        run = "\"run\":" + std::to_string(gChargerRun) + ",";
+        run = "\"run\":" + std::to_string(gChargerRun) + ",\"rn\":727449641,";
       }
       // The run is counted once, with its mark: the count's register is read once and written once,
       // with the RTC's handle.
-      CHECK(gRunCount == 41 && gBackupReads == reads + 1 && gBackupWrites == writes + 1 && gBackupBadHandles == 0);
+      CHECK(gRunCount == BEFORE + 1 && gChargerRunNumber == BEFORE + 1 && gBackupReads == reads + 1 && gBackupWrites == writes + 1 &&
+            gBackupBadHandles == 0);
       CHECK_TEXT(gNotes[0].json, std::string("{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",") + when + run +
                                      "\"alert\":\"load_cut_near\",\"lvd\":11.5,\"bv\":11.68,\"se\":true}");
       warnings[time] = gNotes[0].json;
@@ -1747,14 +1755,17 @@ static void testAlarmsWithoutAClock() {
 // The time that a client had run starts over with the client, and one that runs from LOAD starts
 // again after every cut-off. Before its clock is set, it can find the controller's warning in the
 // reading of its start, as the run before did: at the same second, with the same voltages. The two
-// notes differ in the run's mark alone, which without a clock is of the microsecond at which each run
-// made its first such note and of the run's number in the client's count of its runs. So they differ
-// also where both runs came to it at the same microsecond. (A client whose count began anew, after
-// more days without power than the count's register lasts, has a number a second time: at the same
-// microsecond its note is the same then. testRestartsAtTheSameMicrosecond() has more of this.)
+// notes differ in the run's mark and its number alone. Without a clock the mark is of the microsecond
+// at which each run made its first such note and of the run's number in the client's count of its
+// runs. So they differ also where both runs came to it at the same microsecond. (A client whose count
+// began anew, after more days without power than the count's register lasts, makes the tag of its new
+// counting of that microsecond and of its clock: without a clock and at the same microsecond it has
+// the first run's number a second time, and its note is the same then.
+// testRestartsAtTheSameMicrosecond() has more of this.)
 static void testAlarmsWithoutAClockAfterARestart() {
   std::string notes[4], without[4];
   const uint32_t within[4] = {250, 252, 250, 250};
+  uint32_t tags[4] = {};
   gRunCount = 0;
   for (int run = 0; run < 4; ++run) {
     startClient();
@@ -1771,8 +1782,13 @@ static void testAlarmsWithoutAClockAfterARestart() {
       return;
     }
     notes[run] = gNotes[0].json;
-    CHECK_NUM(gRunCount, run == 3 ? 1 : run + 1);
-    const std::string mark = "\"run\":" + std::to_string(charger::runMark((uint32_t)(gNotes[0].atMs * 1000UL + within[run]), 0, gRunCount)) + ",";
+    // The count in the number's lower half, and the tag of the counting that the first run began in
+    // its upper one.
+    CHECK_NUM(gRunCount & 0xFFFFUL, run == 3 ? 1 : run + 1);
+    CHECK((gRunCount >> 16) != 0 && gChargerRunNumber == gRunCount);
+    tags[run] = gRunCount >> 16;
+    const std::string mark = "\"run\":" + std::to_string(charger::runMark((uint32_t)(gNotes[0].atMs * 1000UL + within[run]), 0, gRunCount)) +
+                             ",\"rn\":" + std::to_string(gRunCount) + ",";
     CHECK_TEXT(notes[run], "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":0,\"up\":5," + mark +
                                "\"alert\":\"load_cut_near\",\"bv\":11.3,\"se\":true}");
     without[run] = notes[run];
@@ -1789,6 +1805,7 @@ static void testAlarmsWithoutAClockAfterARestart() {
   CHECK_TEXT(without[0], without[2]);
   // ... and the same note where the number is the same too.
   CHECK_TEXT(notes[0], notes[3]);
+  CHECK(tags[0] == tags[1] && tags[1] == tags[2] && tags[2] == tags[3]);
 
   // A note that is lost and made again has the mark of the first time, so that it is the same note
   // where the same poll showed its alarm: if the first one reached the server after all, the server
@@ -1811,8 +1828,10 @@ static void testAlarmsWithoutAClockAfterARestart() {
   const std::string first = notecard.lastBody;
   const uint32_t mark = gChargerRun;
   CHECK_NUM(mark, charger::runMark((uint32_t)(hostMillis * 1000UL + 333), 0, gRunCount));
-  CHECK(first.find("\"t\":0,\"up\":" + std::to_string(hostMillis / 1000) + ",\"run\":" + std::to_string(mark) + ",\"alert\":\"charger_fault\"") !=
-        std::string::npos);
+  const uint32_t number = gChargerRunNumber;
+  CHECK(number != 0 && number == gRunCount);
+  CHECK(first.find("\"t\":0,\"up\":" + std::to_string(hostMillis / 1000) + ",\"run\":" + std::to_string(mark) + ",\"rn\":" +
+                   std::to_string(number) + ",\"alert\":\"charger_fault\"") != std::string::npos);
   gWire.registers[0x12] = 0;
   hostMicrosIn = 777;
   nextPolls(3);
@@ -1824,6 +1843,7 @@ static void testAlarmsWithoutAClockAfterARestart() {
   CHECK_NUM(gNotes.size(), 1);
   CHECK(gNotes.size() == 1 && gNotes[0].json == first);
   CHECK_NUM(gChargerRun, mark);
+  CHECK(gChargerRunNumber == number && gRunCount == number);
 }
 
 // A number of a note, by the text before it ("\"t\":").
@@ -1847,7 +1867,7 @@ static void testRestartsAtTheSameMicrosecond() {
   const size_t RUNS = sizeof(laters) / sizeof(laters[0]);
   // With the clock set and the count kept, with either alone, and with neither: a client that was
   // without power for longer than the count's register lasts, and whose Notecard has no time yet.
-  uint32_t marks[2][2][RUNS] = {}, times[RUNS] = {};
+  uint32_t marks[2][2][RUNS] = {}, numbers[2][2][RUNS] = {}, times[RUNS] = {};
   uint32_t madeMs = 0;
   for (const bool clock : {true, false}) {
     for (const bool counted : {true, false}) {
@@ -1861,7 +1881,7 @@ static void testRestartsAtTheSameMicrosecond() {
         }
         gWire.registers[0x1A] = LOAD_STATE_LVD_WARNING;
         gWire.registers[0x08] = rawVolts(11.3f);
-        CHECK_NUM(gChargerRun, 0);
+        CHECK(gChargerRun == 0 && gChargerRunNumber == 0);
         beginCharger();
         CHECK_NUM(gNotes.size(), 1);
         if (gNotes.size() != 1) {
@@ -1874,11 +1894,24 @@ static void testRestartsAtTheSameMicrosecond() {
         const uint32_t ranMicros = (uint32_t)(madeMs * 1000UL + 250);
         const uint32_t mark = marks[clock ? 1 : 0][counted ? 1 : 0][run] = gChargerRun;
         const uint32_t time = clock ? (uint32_t)T0 + laters[run] + 5 : 0;
-        CHECK_NUM(gRunCount, counted ? run + 1 : 1);
-        CHECK_NUM(mark, charger::runMark(ranMicros, clock ? (uint32_t)T0 + laters[run] + madeMs / 1000 : 0, gRunCount));
+        // The run's number: with the count kept the next of the counting that the first of these runs
+        // began, and without it the first of a counting of its own, whose tag is of the microseconds
+        // and the clock's second (charger::nextRunNumber()).
+        const uint32_t number = numbers[clock ? 1 : 0][counted ? 1 : 0][run] = gChargerRunNumber;
+        const uint32_t second = clock ? (uint32_t)T0 + laters[run] + madeMs / 1000 : 0;
+        CHECK_NUM(gRunCount, number);
+        CHECK_NUM(number & 0xFFFFUL, counted ? run + 1 : 1);
+        CHECK((number >> 16) != 0);
+        if (counted && run > 0) {
+          CHECK_NUM(number, numbers[clock ? 1 : 0][1][run - 1] + 1);
+        } else {
+          CHECK_NUM(number, charger::nextRunNumber(0, ranMicros, second));
+        }
+        CHECK_NUM(mark, charger::runMark(ranMicros, second, number));
         CHECK(mark != (ranMicros | 1UL) && (mark & 1UL) == 1);
         CHECK_TEXT(gNotes[0].json, "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":" + std::to_string(time) +
-                                       ",\"up\":5,\"run\":" + std::to_string(mark) + ",\"alert\":\"load_cut_near\",\"bv\":11.3,\"se\":true}");
+                                       ",\"up\":5,\"run\":" + std::to_string(mark) + ",\"rn\":" + std::to_string(number) +
+                                       ",\"alert\":\"load_cut_near\",\"bv\":11.3,\"se\":true}");
         CHECK_NUM(numberAfter(gNotes[0].json, "\"t\":"), time);
         if (clock) {
           times[run] = time;
@@ -1940,6 +1973,105 @@ static void testRestartsAtTheSameMicrosecond() {
   }
 }
 
+// Which of two runs came first (the review's thirtieth round). A note that the Notecard did not take
+// waits in the client's flash, and after a restart it goes out behind the new run's first note. The
+// server never heard of its run then, and a note without a time of its own went by the time at which
+// it came: a warning from before the restart was the newer word after what the new run said. Each
+// note of the charger says its run's number in the client's count of its runs, "rn", after the run's
+// mark: the next run has the next number, and the server puts what a run said before the beginning
+// of the run after it (charger::runTime(), charger::ranBefore()).
+static void testAWarningFromTheRunBefore() {
+  // The first run of a client whose register holds nothing: the controller's warning in the reading of
+  // its start, before the clock is set.
+  gRunCount = 0;
+  startClient();
+  hostMicrosIn = 250;
+  gClockAtStart = 0.0;
+  gWire.registers[0x1A] = LOAD_STATE_LVD_WARNING;
+  gWire.registers[0x08] = rawVolts(11.3f);
+  beginCharger();
+  CHECK_NUM(gNotes.size(), 1);
+  if (gNotes.size() != 1) {
+    return;
+  }
+  const std::string before = gNotes[0].json;
+  const uint32_t markBefore = gChargerRun, numberBefore = gChargerRunNumber;
+  // The client starts again, forty seconds on by the clock that it has by then, and finds the same.
+  startClient();
+  hostMicrosIn = 250;
+  gClockAtStart = T0 + 40;
+  gWire.registers[0x1A] = LOAD_STATE_LVD_WARNING;
+  gWire.registers[0x08] = rawVolts(11.3f);
+  beginCharger();
+  CHECK_NUM(gNotes.size(), 1);
+  if (gNotes.size() != 1) {
+    return;
+  }
+  const std::string after = gNotes[0].json;
+  // The first run began a counting, and the next run has the next number of it. Each note says its own.
+  CHECK((numberBefore & 0xFFFFUL) == 1 && (numberBefore >> 16) != 0);
+  CHECK(gChargerRunNumber == numberBefore + 1 && gRunCount == numberBefore + 1 && gChargerRun != markBefore);
+  CHECK_NUM(numberAfter(before, "\"rn\":"), numberBefore);
+  CHECK_NUM(numberAfter(after, "\"rn\":"), numberBefore + 1);
+  CHECK(numberAfter(before, "\"run\":") == markBefore && numberAfter(after, "\"run\":") == gChargerRun);
+  CHECK(numberAfter(before, "\"t\":") == 0 && numberAfter(after, "\"t\":") == (uint32_t)T0 + 45);
+  CHECK(numberAfter(before, "\"up\":") == 5 && numberAfter(after, "\"up\":") == 5);
+  CHECK(charger::ranBefore(numberAfter(before, "\"rn\":"), numberAfter(after, "\"rn\":")));
+  // At the server. The new run's warning reached it at once. The old run's waited in the client's
+  // flash and comes a minute later: it goes by the second before the new run began, the older word.
+  // Without the numbers, as it was, by its note's time: the newer one.
+  for (const bool numbered : {true, false}) {
+    charger::RunClocks runs = charger::RunClocks();
+    CHECK_NUM(charger::runTime(numberAfter(after, "\"run\":"), numberAfter(after, "\"up\":"), numberAfter(after, "\"t\":"), true, &runs,
+                               numbered ? numberAfter(after, "\"rn\":") : 0),
+              (uint32_t)T0 + 45);
+    CHECK_NUM(charger::runTime(numberAfter(before, "\"run\":"), numberAfter(before, "\"up\":"), (uint32_t)T0 + 105, false, &runs,
+                               numbered ? numberAfter(before, "\"rn\":") : 0),
+              numbered ? (uint32_t)T0 + 39 : (uint32_t)T0 + 105);
+  }
+
+  // A count at its end, a register that holds a count without a tag, and one that holds nothing: the
+  // run begins a counting, with a tag of its own that is not the one before, and says that number. Of
+  // the run before and this one, the numbers say nothing.
+  for (const uint32_t held : {(uint32_t)0x2B5CFFFFUL, (uint32_t)(numberBefore | 0xFFFFUL), (uint32_t)40, (uint32_t)0xFFFFUL, (uint32_t)0}) {
+    gRunCount = held;
+    startClient();
+    hostMicrosIn = 250;
+    gClockAtStart = T0 + 80;
+    gWire.registers[0x1A] = LOAD_STATE_LVD_WARNING;
+    gWire.registers[0x08] = rawVolts(11.3f);
+    beginCharger();
+    CHECK_NUM(gNotes.size(), 1);
+    if (gNotes.size() != 1) {
+      return;
+    }
+    const uint32_t ranMicros = (uint32_t)(gNotes[0].atMs * 1000UL + 250), second = (uint32_t)T0 + 80 + (uint32_t)(gNotes[0].atMs / 1000);
+    const uint32_t number = gChargerRunNumber;
+    CHECK_NUM(number, charger::nextRunNumber(held, ranMicros, second));
+    CHECK((number & 0xFFFFUL) == 1 && (number >> 16) != 0 && (number >> 16) != (held >> 16));
+    CHECK_NUM(gRunCount, number);
+    CHECK_NUM(numberAfter(gNotes[0].json, "\"rn\":"), number);
+    CHECK_NUM(gChargerRun, charger::runMark(ranMicros, second, number));
+    CHECK(!charger::ranBefore(held, number) && !charger::ranBefore(number, held));
+  }
+
+  // A board that keeps no count of its runs, as any but the Opta, has its mark without a number, and
+  // its notes say none: they are as they were, and the server puts its runs in no order.
+  startClient();
+  hostMicrosIn = 250;
+  gClockAtStart = 0.0;
+  gChargerRun = charger::runMark(5000250UL, 0, 0);
+  gWire.registers[0x1A] = LOAD_STATE_LVD_WARNING;
+  gWire.registers[0x08] = rawVolts(11.3f);
+  const int reads = gBackupReads, writes = gBackupWrites;
+  beginCharger();
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK_TEXT(gNotes.size() == 1 ? gNotes[0].json : "",
+             "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":0,\"up\":5,\"run\":5000251,\"alert\":\"load_cut_near\","
+             "\"bv\":11.3,\"se\":true}");
+  CHECK(gChargerRunNumber == 0 && gBackupReads == reads && gBackupWrites == writes);
+}
+
 // A client that has run for 49.7 days: millis() starts over, and how long the client had run counts on
 // in what it says of its charger (runMillis(), which loop() looks at with its clock in every pass, and
 // charger::upSeconds()). The server puts a run's alarms in the order of that figure
@@ -1970,9 +2102,11 @@ static void testAlarmsPastTheWrap() {
     CHECK(warnedMs > 0xFFFFFFFFul - 600000ul && hostMillis >= warnedMs && hostMillis - warnedMs < 1000);
     const uint32_t mark = gChargerRun;
     char warning[200];
-    snprintf(warning, sizeof(warning), "\"t\":%u,\"up\":%u,\"run\":%u,\"alert\":\"load_cut_near\"",
+    const uint32_t number = gChargerRunNumber;
+    CHECK(number != 0);
+    snprintf(warning, sizeof(warning), "\"t\":%u,\"up\":%u,\"run\":%u,\"rn\":%u,\"alert\":\"load_cut_near\"",
              clock ? (unsigned)(T0 + hostMillis / 1000.0 - (hostMillis - warnedMs) / 1000.0) : 0u, (unsigned)(warnedMs / 1000),
-             (unsigned)mark);
+             (unsigned)mark, (unsigned)number);
     CHECK(gNotes[0].json.find(warning) != std::string::npos);
     CHECK(warnedMs / 1000 > 4294367 && warnedMs / 1000 < 4294967);
     const std::string warned = gNotes[0].json;
@@ -2001,10 +2135,11 @@ static void testAlarmsPastTheWrap() {
     const uint32_t cutUp = (uint32_t)((WRAP_MS + cutMs) / 1000);
     CHECK(cutUp > 4294967 && cutUp - warnedMs / 1000 < 600);
     char cut[200];
-    snprintf(cut, sizeof(cut), "\"t\":%u,\"up\":%u,\"run\":%u,\"alert\":\"load_cut\"",
-             clock ? (unsigned)(T0 + (WRAP_MS + cutMs) / 1000.0) : 0u, (unsigned)cutUp, (unsigned)mark);
+    snprintf(cut, sizeof(cut), "\"t\":%u,\"up\":%u,\"run\":%u,\"rn\":%u,\"alert\":\"load_cut\"",
+             clock ? (unsigned)(T0 + (WRAP_MS + cutMs) / 1000.0) : 0u, (unsigned)cutUp, (unsigned)mark, (unsigned)number);
     CHECK(gNotes[0].json.find(cut) != std::string::npos);
     CHECK_NUM(gChargerRun, mark);
+    CHECK_NUM(gChargerRunNumber, number);
 
     // At the server the cut is the newer word of the two, in either order of arrival. (With millis()
     // in seconds for `up`, as it was, the cut with a time went by the second before the warning's.)
@@ -2881,8 +3016,9 @@ static void testWhereTheUidIsAskedFor() {
 }
 
 int main() {
-  // As the sketch starts, before startClient() stands in for a start: no mark of the run yet.
-  CHECK_NUM(gChargerRun, 0);
+  // As the sketch starts, before startClient() stands in for a start: no mark of the run yet, and no
+  // number.
+  CHECK(gChargerRun == 0 && gChargerRunNumber == 0);
   testFirstStart();
   testWhatIsAsked();
   testNoCharge();
@@ -2905,6 +3041,7 @@ int main() {
   testAlarmsWithoutAClock();
   testAlarmsWithoutAClockAfterARestart();
   testRestartsAtTheSameMicrosecond();
+  testAWarningFromTheRunBefore();
   testAlarmsPastTheWrap();
   testTheStartsReading();
   testLoadsAlarmGoesFirst();

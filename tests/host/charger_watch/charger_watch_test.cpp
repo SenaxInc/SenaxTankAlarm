@@ -6122,7 +6122,8 @@ static void testAnyOrder() {
 
 // A client's runs as the server keeps them (RunClocks), the run heard of last first, with the times
 // in seconds from T0: "7 began -4000: 100 at -3900, 4000 at +0; 9 began +7150: 50 at +7200". "" where
-// none is kept.
+// none is kept. A run that has a number says it after its mark, the counting's tag and the count:
+// "7 #2B5C.40 began -4000: ...".
 static std::string runsText(const RunClocks &clocks) {
   const auto from = [](uint32_t at) {
     char text[24];
@@ -6135,7 +6136,11 @@ static std::string runsText(const RunClocks &clocks) {
       CHECK(clock.began == 0 && clock.count == 0);
       continue;
     }
-    out += (out.empty() ? "" : "; ") + std::to_string(clock.run) + " began " + from(clock.began) + ":";
+    char number[24] = "";
+    if (clock.number != 0) {
+      snprintf(number, sizeof(number), " #%04X.%u", (unsigned)(clock.number >> 16), (unsigned)(clock.number & 0xFFFF));
+    }
+    out += (out.empty() ? "" : "; ") + std::to_string(clock.run) + number + " began " + from(clock.began) + ":";
     for (uint8_t i = 0; i < clock.count; ++i) {
       out += (i == 0 ? " " : ", ") + std::to_string(clock.ups[i]) + " at " + from(clock.ats[i]);
     }
@@ -6327,7 +6332,7 @@ static void testRunsInOrder() {
   // One client's record has no other's runs, and a record of nothing has none.
   const Record none = newRecord();
   CHECK_TEXT(runsText(none.runs), "");
-  CHECK_NUM(sizeof(RunClocks), 132);
+  CHECK_NUM(sizeof(RunClocks), 144);
 
   // A run's alarms of LOAD in every order of arrival. The client's clock is set from one of them on,
   // from the first, or not at all: those from then on have a time of their own, their poll's. The note
@@ -6645,6 +6650,623 @@ static void testRunMark() {
                                    : "{\"chg\":{\"at\":" + std::to_string(T0 + 4005 + late) + ",\"ls\":1,\"cut\":1,\"lvd\":11.5}}");
     }
   }
+}
+
+// The number of a client's run (nextRunNumber()), and what it says of two runs (ranBefore()): the
+// client's count of its runs, with a tag of the counting. (The review's thirtieth round: of a run
+// that the server never heard of, a warning without a time that waited in the client's flash went by
+// the time at which its note came, after a report of the run that followed, and was the newer word.
+// With the runs' numbers it is the older one: testRunsByNumber().)
+static void testRunNumber() {
+  // The stirring, written a second time (as testRunMark() has it), and the rule.
+  const auto again = [](uint32_t number) {
+    uint64_t h = number;
+    h ^= h >> 16;
+    h = (h * 0x85EBCA6Bull) & 0xFFFFFFFFull;
+    h ^= h >> 13;
+    h = (h * 0xC2B2AE35ull) & 0xFFFFFFFFull;
+    h ^= h >> 16;
+    return (uint32_t)h;
+  };
+  const auto next = [&again](uint32_t last, uint32_t ranMicros, uint32_t second) {
+    const uint32_t tagBefore = last / 65536, count = last % 65536;
+    if (tagBefore != 0 && count != 65535) {
+      return last + 1;
+    }
+    uint32_t tag = again(ranMicros ^ again(second)) / 65536;
+    while (tag == 0 || tag == tagBefore) {
+      tag = tag == 65535 ? 0 : tag + 1;
+    }
+    return tag * 65536 + 1;
+  };
+  CHECK_NUM(RUN_COUNT_MAX, 65535);
+  // Figures that were worked out apart from this code and from the header's. A register that kept
+  // nothing: the first run of a counting, whose tag is of the microseconds and of the clock's second.
+  CHECK_NUM(nextRunNumber(0, 5000250UL, 0), 0xDCAD0001UL);
+  CHECK_NUM(nextRunNumber(0, 5000250UL, 1798000047UL), 0xF66B0001UL);
+  CHECK_NUM(nextRunNumber(0, 500654330UL, 1796486430UL), 0xEBED0001UL);
+  CHECK_NUM(nextRunNumber(0, 0, 1), 0x2FEF0001UL);
+  CHECK_NUM(nextRunNumber(0, 0xFFFFFFFFUL, 0xFFFFFFFFUL), 0xCE2D0001UL);
+  // The run after one that had a number: the next of its counting, at whatever time.
+  CHECK_NUM(nextRunNumber(0x2B5C0028UL, 1, 2), 0x2B5C0029UL);
+  CHECK_NUM(nextRunNumber(0x2B5C0028UL, 5000250UL, 1798000047UL), 0x2B5C0029UL);
+  CHECK_NUM(nextRunNumber(0x00010001UL, 0, 0), 0x00010002UL);
+  CHECK_NUM(nextRunNumber(0x2B5CFFFEUL, 9, 9), 0x2B5CFFFFUL);
+  CHECK_NUM(nextRunNumber(0xFFFF0001UL, 9, 9), 0xFFFF0002UL);
+  // After the last run of a counting, its 65,535th: a new counting, with another tag.
+  CHECK_NUM(nextRunNumber(0x2B5CFFFFUL, 5000250UL, 1798000047UL), 0xF66B0001UL);
+  // A value without a tag is no number: a plain count, as the register held before there was a tag
+  // (the review's twenty-sixth round), or whatever else it held. A new counting.
+  CHECK_NUM(nextRunNumber(40, 5000250UL, 0), 0xDCAD0001UL);
+  CHECK_NUM(nextRunNumber(1, 5000250UL, 0), 0xDCAD0001UL);
+  CHECK_NUM(nextRunNumber(0xFFFFUL, 5000250UL, 0), 0xDCAD0001UL);
+  // Never the tag 0, which says that there is no number: the next one instead.
+  CHECK_NUM(nextRunNumber(0, 0, 0), 0x00010001UL);
+  CHECK_NUM(again(12899) >> 16, 0);
+  CHECK_NUM(nextRunNumber(0, 12899, 0), 0x00010001UL);
+  CHECK_NUM(nextRunNumber(0, again(1798000047UL), 1798000047UL), 0x00010001UL);  // the two undo each other
+  // And never the tag of the counting before: the next one instead, past 0 where that is the last.
+  CHECK_NUM(again(134271) >> 16, 0x2B5C);
+  CHECK_NUM(nextRunNumber(0, 134271, 0), 0x2B5C0001UL);
+  CHECK_NUM(nextRunNumber(0x2B5CFFFFUL, 134271, 0), 0x2B5D0001UL);
+  CHECK_NUM(nextRunNumber(0x2B5BFFFFUL, 134271, 0), 0x2B5C0001UL);
+  CHECK_NUM(nextRunNumber(0x0001FFFFUL, 0, 0), 0x00020001UL);
+  CHECK_NUM(again(56903) >> 16, 1);
+  CHECK_NUM(nextRunNumber(0x0001FFFFUL, 56903, 0), 0x00020001UL);
+  CHECK_NUM(nextRunNumber(0xFFFFFFFFUL, 56903, 0), 0x00010001UL);
+  CHECK_NUM(again(30410) >> 16, 0xFFFF);
+  CHECK_NUM(nextRunNumber(0, 30410, 0), 0xFFFF0001UL);
+  CHECK_NUM(nextRunNumber(0xFFFFFFFFUL, 30410, 0), 0x00010001UL);
+
+  // Which of two runs came first: where both have a number of one counting, the one with the smaller
+  // count.
+  CHECK(ranBefore(0x2B5C0028UL, 0x2B5C0029UL) && !ranBefore(0x2B5C0029UL, 0x2B5C0028UL));
+  CHECK(ranBefore(0x2B5C0001UL, 0x2B5CFFFFUL) && !ranBefore(0x2B5CFFFFUL, 0x2B5C0001UL));
+  CHECK(ranBefore(0x2B5C00FFUL, 0x2B5C0100UL) && !ranBefore(0x2B5C0100UL, 0x2B5C00FFUL));
+  CHECK(ranBefore(0xFFFF0001UL, 0xFFFF0002UL) && ranBefore(0x00010001UL, 0x00010002UL) && ranBefore(0x80000001UL, 0x80000002UL));
+  // Not a run and itself. Not runs of two countings, whatever their counts. Not where one of them has no
+  // number, or a count without a tag: false says nothing of the two.
+  CHECK(!ranBefore(0x2B5C0028UL, 0x2B5C0028UL));
+  CHECK(!ranBefore(0x2B5C0028UL, 0x2B5D0029UL) && !ranBefore(0x2B5D0029UL, 0x2B5C0028UL));
+  CHECK(!ranBefore(0x2B5C0028UL, 0xAB5C0029UL) && !ranBefore(0x2B5C0028UL, 0x2B5D0028UL));
+  CHECK(!ranBefore(0x00010002UL, 0x00020001UL) && !ranBefore(0x00020001UL, 0x00010002UL) && !ranBefore(0x00020001UL, 0x00010003UL));
+  CHECK(!ranBefore(0, 0x2B5C0029UL) && !ranBefore(0x2B5C0029UL, 0) && !ranBefore(0, 0));
+  CHECK(!ranBefore(40, 41) && !ranBefore(41, 40) && !ranBefore(40, 0x2B5C0029UL) && !ranBefore(0x2B5C0029UL, 0xFFFFUL));
+  CHECK(!ranBefore(0x80000001UL, 2) && !ranBefore(1, 0x80000002UL));
+
+  // Any register with any microseconds and any second: as the second writing has it, with a tag and a
+  // count that are never 0. A register with a number whose count is not the last gives the next of its
+  // counting, which came after it; any other gives the first of another counting, of which it says
+  // nothing.
+  uint32_t wrong = 0;
+  for (int i = 0; i < 200000; ++i) {
+    const uint32_t ran = randomBelow(65536) << 16 | randomBelow(65536);
+    const uint32_t second = i % 3 == 0 ? 0 : T0 + randomBelow(0x1000000UL);
+    const uint32_t kind = randomBelow(6);
+    // (one in six without a tag, and one in six with the very tag that this time would make)
+    const uint32_t tag = kind == 0 ? 0 : kind == 1 ? again(ran ^ again(second)) >> 16 : 1 + randomBelow(65535);
+    const uint32_t count = kind == 2 ? 65535 : kind == 3 ? 0 : randomBelow(65536);
+    const uint32_t last = tag << 16 | count;
+    const uint32_t number = nextRunNumber(last, ran, second);
+    wrong += number == next(last, ran, second) && (number >> 16) != 0 && (number & 0xFFFF) != 0 ? 0 : 1;
+    if (tag != 0 && count != 65535) {
+      wrong += number == last + 1 && ranBefore(last, number) && !ranBefore(number, last) ? 0 : 1;
+    } else {
+      wrong += (number & 0xFFFF) == 1 && (number >> 16) != tag && !ranBefore(last, number) && !ranBefore(number, last) ? 0 : 1;
+    }
+  }
+  CHECK_NUM(wrong, 0);
+
+  // A client's runs one after another, from a register that holds nothing: 65,535 of one counting,
+  // each after the one before it and after the first, and then another counting, of whose runs those
+  // of the first say nothing.
+  uint32_t number = 0, first = 0, lastOfFirst = 0;
+  wrong = 0;
+  for (uint32_t run = 1; run <= 70000; ++run) {
+    const uint32_t before = number;
+    number = nextRunNumber(number, 5000250UL + run, T0 + 40 * run);
+    if (run == 1 || run == 65536) {
+      wrong += (number & 0xFFFF) == 1 && (number >> 16) != 0 && (number >> 16) != (before >> 16) ? 0 : 1;
+      wrong += ranBefore(before, number) || ranBefore(number, before) ? 1 : 0;
+      lastOfFirst = before;
+      first = run == 1 ? number : first;
+    } else {
+      wrong += number == before + 1 && ranBefore(before, number) && !ranBefore(number, before) && !ranBefore(number, number) ? 0 : 1;
+    }
+    if (run > 1 && run < 65536) {
+      wrong += ranBefore(first, number) && !ranBefore(number, first) ? 0 : 1;
+    } else if (run >= 65536) {
+      wrong += ranBefore(first, number) || ranBefore(number, first) || ranBefore(lastOfFirst, number) || ranBefore(number, lastOfFirst) ? 1 : 0;
+    }
+  }
+  CHECK_NUM(wrong, 0);
+  CHECK(lastOfFirst == (first | 0xFFFFUL) && (number & 0xFFFF) == 70000 - 65535 && (number >> 16) != (first >> 16));
+}
+
+// A client's runs in their order (runTime() with the runs' numbers): all that a run said of its
+// charger is older than what a run after it says, whatever time each has and whichever note comes
+// first.
+static void testRunsByNumber() {
+  // Six runs of one counting, the client's fortieth and those after it, and a run of another counting.
+  static const uint32_t A = 0x2B5C0028UL, B = A + 1, C = A + 2, D = A + 3, E = A + 4, F = A + 5, OTHER = 0x77770029UL;
+
+  // The review's case. The client could not hand a warning to its Notecard, without a clock, and
+  // started again; the new run's daily report, with a time of its own, says five minutes into that run
+  // how LOAD is by now; and then the warning's note goes out, from the client's flash. It goes by the
+  // second before the new run began: the older word, which the report overrules.
+  RunClocks clocks = RunClocks();
+  CHECK(runTime(9, 300, T0 + 300, true, &clocks, B) == T0 + 300);
+  CHECK_TEXT(runsText(clocks), "9 #2B5C.41 began +0: 300 at +300");
+  CHECK(runTime(7, 5000, T0 + 320, false, &clocks, A) == T0 - 1);
+  CHECK_TEXT(runsText(clocks), "7 #2B5C.40 began -5001: 5000 at -1; 9 #2B5C.41 began +0: 300 at +300");
+  // What else waited of that run is in its order, before that second: a warning from a thousand
+  // seconds earlier, by so much. One from a minute later has no second left before the new run, and
+  // counts as the newer of the old run's two because it comes later.
+  CHECK(runTime(7, 4000, T0 + 321, false, &clocks, A) == T0 - 1001);
+  CHECK(runTime(7, 5060, T0 + 322, false, &clocks, A) == T0 - 1);
+  CHECK_TEXT(runsText(clocks), "7 #2B5C.40 began -5061: 4000 at -1001, 5000 at -1, 5060 at -1; 9 #2B5C.41 began +0: 300 at +300");
+  // The new run's own go by their times, as before.
+  CHECK(runTime(9, 900, T0 + 900, true, &clocks, B) == T0 + 900);
+  CHECK_TEXT(runsText(clocks), "9 #2B5C.41 began +0: 300 at +300, 900 at +900; 7 #2B5C.40 began -5061: 4000 at -1001, 5000 at -1, 5060 at -1");
+  // Without the numbers, as it was, the warning goes by its note's time and is the newer word. So it
+  // is where one of the two runs has none, as with a client whose firmware is older, and for runs of
+  // two countings: nothing says which came first.
+  for (int way = 0; way < 4; ++way) {
+    clocks = RunClocks();
+    CHECK(runTime(9, 300, T0 + 300, true, &clocks, way == 1 ? B : way == 3 ? OTHER : 0) == T0 + 300);
+    CHECK(runTime(7, 5000, T0 + 320, false, &clocks, way == 2 || way == 3 ? A : 0) == T0 + 320);
+    CHECK(clocks.runs[0].run == 7 && clocks.runs[0].began == T0 - 4680 && clocks.runs[1].run == 9 && clocks.runs[1].began == T0);
+  }
+  // And a note of the run that came later goes by its time: nothing is before it.
+  clocks = RunClocks();
+  CHECK(runTime(9, 300, T0 + 300, true, &clocks, A) == T0 + 300);
+  CHECK(runTime(7, 5000, T0 + 320, false, &clocks, B) == T0 + 320);
+
+  // The other way about: the warning's note comes first, and goes by its time, twenty seconds after
+  // the report's own. The report is of the later run: the newer word, by a second. (By its own time,
+  // as it was, the warning stood on the site page until the next report.)
+  clocks = RunClocks();
+  CHECK(runTime(7, 5000, T0 + 320, false, &clocks, A) == T0 + 320);
+  CHECK(runTime(9, 300, T0 + 300, true, &clocks, B) == T0 + 321);
+  CHECK_TEXT(runsText(clocks), "9 #2B5C.41 began +0: 300 at +321; 7 #2B5C.40 began -4680: 5000 at +320");
+  // What the new run says next: after its report, and by its own time again once that is later.
+  CHECK(runTime(9, 310, T0 + 310, true, &clocks, B) == T0 + 322);
+  CHECK(runTime(9, 900, T0 + 900, true, &clocks, B) == T0 + 900);
+  // One more of the old run, whose note comes later still: no later than the old run's first, which
+  // went by the time of its note, and so before all that the new run said.
+  CHECK(runTime(7, 5060, T0 + 1000, false, &clocks, A) == T0 + 320);
+  CHECK_TEXT(runsText(clocks), "7 #2B5C.40 began -5061: 5000 at +320, 5060 at +320; 9 #2B5C.41 began +0: 300 at +321, 310 at +322, 900 at +900");
+  // (Without the numbers: the report by its own time, before the warning.)
+  clocks = RunClocks();
+  CHECK(runTime(7, 5000, T0 + 320, false, &clocks) == T0 + 320 && runTime(9, 300, T0 + 300, true, &clocks) == T0 + 300);
+
+  // Both without a time. In their order, each goes by its note's time; two in one second are a second
+  // apart.
+  clocks = RunClocks();
+  CHECK(runTime(7, 5000, T0, false, &clocks, A) == T0 && runTime(9, 300, T0 + 600, false, &clocks, B) == T0 + 600);
+  clocks = RunClocks();
+  CHECK(runTime(7, 5000, T0, false, &clocks, A) == T0 && runTime(9, 5, T0, false, &clocks, B) == T0 + 1);
+  CHECK_TEXT(runsText(clocks), "9 #2B5C.41 began -5: 5 at +1; 7 #2B5C.40 began -5000: 5000 at +0");
+  // The later run's first: the earlier run's goes by the second before that run began, as far as its
+  // note says when that was.
+  clocks = RunClocks();
+  CHECK(runTime(9, 300, T0 + 600, false, &clocks, B) == T0 + 600);
+  CHECK(runTime(7, 5000, T0 + 620, false, &clocks, A) == T0 + 299);
+  CHECK_TEXT(runsText(clocks), "7 #2B5C.40 began -4701: 5000 at +299; 9 #2B5C.41 began +300: 300 at +600");
+
+  // One with a time of its own, of the earlier run, whose note comes after the later run's: by its own
+  // time, as before, up to the second before the later run began ...
+  clocks = RunClocks();
+  CHECK(runTime(9, 300, T0 + 300, true, &clocks, B) == T0 + 300);
+  CHECK(runTime(7, 5000, T0 - 50, true, &clocks, A) == T0 - 50);
+  CHECK(runTime(7, 5049, T0 - 1, true, &clocks, A) == T0 - 1);
+  CHECK_TEXT(runsText(clocks), "7 #2B5C.40 began -5050: 5000 at -50, 5049 at -1; 9 #2B5C.41 began +0: 300 at +300");
+  // ... and no later than that where its own time is: the client's clock was put right in between,
+  // and the order of its runs is not of its clock.
+  for (const uint32_t late : {(uint32_t)0, (uint32_t)10, (uint32_t)4000}) {
+    clocks = RunClocks();
+    CHECK(runTime(9, 300, T0 + 300, true, &clocks, B) == T0 + 300);
+    CHECK(runTime(7, 5000, T0 + late, true, &clocks, A) == T0 - 1);
+    CHECK_TEXT(runsText(clocks), "7 #2B5C.40 began -5001: 5000 at -1; 9 #2B5C.41 began +0: 300 at +300");
+  }
+
+  // A client that started again and again, each time with the controller's warning in the reading of
+  // its start, without a clock and without a Notecard that took the note: five runs, and then one
+  // whose report goes out, twenty seconds into it. The five warnings follow from the client's flash,
+  // the oldest first. All go by the second before the run that goes on began, each the newer of them
+  // because it comes later, and the report stays the newest word. The run that goes on keeps its
+  // place among the three that are kept, whichever was heard of longest ago.
+  clocks = RunClocks();
+  CHECK(runTime(21, 20, T0 + 1000, true, &clocks, F) == T0 + 1000);
+  for (uint32_t run = 0; run < 5; ++run) {
+    CHECK(runTime(7 + 2 * run, 30, T0 + 1010 + run, false, &clocks, A + run) == T0 + 979);
+    CHECK(clocks.runs[0].run == 7 + 2 * run && clocks.runs[0].number == A + run && clocks.runs[0].began == T0 + 949);
+    CHECK(clocks.runs[run == 0 ? 1 : 2].run == 21 && clocks.runs[run == 0 ? 1 : 2].began == T0 + 980);
+  }
+  CHECK_TEXT(runsText(clocks), "15 #2B5C.44 began +949: 30 at +979; 13 #2B5C.43 began +949: 30 at +979; 21 #2B5C.45 began +980: 20 at +1000");
+  // (Without the numbers each warning goes by its note's time, after the report; with a run that gives
+  // way by when it was heard of alone, the third warning took the place of the run that goes on, and
+  // went by its note's time.)
+  clocks = RunClocks();
+  CHECK(runTime(21, 20, T0 + 1000, true, &clocks) == T0 + 1000);
+  for (uint32_t run = 0; run < 5; ++run) {
+    CHECK(runTime(7 + 2 * run, 30, T0 + 1010 + run, false, &clocks) == T0 + 1010 + run);
+  }
+  CHECK_TEXT(runsText(clocks), "15 began +984: 30 at +1014; 13 began +983: 30 at +1013; 11 began +982: 30 at +1012");
+  // The warnings first, and the report after them, as the server reads alarms before reports that
+  // came together: each warning by its note's time, a second after the one before where the two came
+  // in one second, and the report after the last of them.
+  clocks = RunClocks();
+  for (uint32_t run = 0; run < 5; ++run) {
+    CHECK(runTime(7 + 2 * run, 30, T0 + 1010 + run / 2, false, &clocks, A + run) == T0 + 1010 + run);
+  }
+  CHECK(runTime(21, 20, T0 + 1000, true, &clocks, F) == T0 + 1015);
+  CHECK_TEXT(runsText(clocks), "21 #2B5C.45 began +980: 20 at +1015; 15 #2B5C.44 began +982: 30 at +1014; 13 #2B5C.43 began +981: 30 at +1013");
+
+  // Three runs are kept. Where each of them began after the run of a note that comes now, nothing is
+  // kept of that run: its notes go by the second before the first of those beginnings, in the order
+  // in which they come, and one with a time of its own from before that by its time.
+  clocks = RunClocks();
+  CHECK(runTime(9, 100, T0 + 100, true, &clocks, B) == T0 + 100 && runTime(11, 100, T0 + 1100, true, &clocks, C) == T0 + 1100);
+  CHECK(runTime(13, 100, T0 + 2100, true, &clocks, D) == T0 + 2100);
+  const char *const kThree = "13 #2B5C.43 began +2000: 100 at +2100; 11 #2B5C.42 began +1000: 100 at +1100; 9 #2B5C.41 began +0: 100 at +100";
+  CHECK_TEXT(runsText(clocks), kThree);
+  CHECK(runTime(7, 50, T0 + 2200, false, &clocks, A) == T0 - 1 && runTime(7, 60, T0 + 2201, false, &clocks, A) == T0 - 1);
+  CHECK(runTime(7, 40, T0 - 500, true, &clocks, A) == T0 - 500 && runTime(7, 70, T0 + 5, true, &clocks, A) == T0 - 1);
+  CHECK_TEXT(runsText(clocks), kThree);
+  // A run after those three takes the place of the one that was heard of longest ago, as before,
+  CHECK(runTime(15, 10, T0 + 3010, true, &clocks, E) == T0 + 3010);
+  CHECK_TEXT(runsText(clocks), "15 #2B5C.44 began +3000: 10 at +3010; 13 #2B5C.43 began +2000: 100 at +2100; 11 #2B5C.42 began +1000: 100 at +1100");
+  // ... and what comes of that one now goes by the second before the next run began.
+  CHECK(runTime(9, 150, T0 + 3100, false, &clocks, B) == T0 + 999);
+  // A run whose number says nothing of the others takes that place too, at its time,
+  CHECK(runTime(99, 10, T0 + 5000, false, &clocks) == T0 + 5000);
+  CHECK_TEXT(runsText(clocks), "99 began +4990: 10 at +5000; 15 #2B5C.44 began +3000: 10 at +3010; 13 #2B5C.43 began +2000: 100 at +2100");
+  CHECK(runTime(98, 10, T0 + 5001, false, &clocks, OTHER) == T0 + 5001);
+  CHECK_TEXT(runsText(clocks), "98 #7777.41 began +4991: 10 at +5001; 99 began +4990: 10 at +5000; 15 #2B5C.44 began +3000: 10 at +3010");
+  // ... and such a run gives way, not the run that began after the one whose note comes now.
+  CHECK(runTime(13, 200, T0 + 5002, false, &clocks, D) == T0 + 2999);
+  CHECK_TEXT(runsText(clocks), "13 #2B5C.43 began +2799: 200 at +2999; 98 #7777.41 began +4991: 10 at +5001; 15 #2B5C.44 began +3000: 10 at +3010");
+
+  // A run between two that are kept takes the place of the one before it: its note goes by a later
+  // time than that one's newest word, and by the second before the next run began.
+  clocks = RunClocks();
+  CHECK(runTime(7, 100, T0 + 100, true, &clocks, A) == T0 + 100 && runTime(11, 100, T0 + 1100, true, &clocks, C) == T0 + 1100);
+  CHECK(runTime(13, 100, T0 + 2100, true, &clocks, D) == T0 + 2100);
+  CHECK(runTime(9, 50, T0 + 2200, false, &clocks, B) == T0 + 999);
+  CHECK_TEXT(runsText(clocks), "9 #2B5C.41 began +949: 50 at +999; 13 #2B5C.43 began +2000: 100 at +2100; 11 #2B5C.42 began +1000: 100 at +1100");
+  // The first run's next goes by the second before that one began now: nothing is kept of it any more.
+  CHECK(runTime(7, 200, T0 + 2300, false, &clocks, A) == T0 + 948);
+  // Between a run whose newest word went by its note's time and a later run that began before that
+  // time: by that time, as the newer of the two because it comes later, and before what the later run
+  // said after it.
+  clocks = RunClocks();
+  CHECK(runTime(7, 30, T0 + 1010, false, &clocks, A) == T0 + 1010);
+  CHECK(runTime(11, 20, T0 + 1000, true, &clocks, C) == T0 + 1011);
+  CHECK(runTime(9, 25, T0 + 1020, false, &clocks, B) == T0 + 1010);
+  CHECK_TEXT(runsText(clocks), "9 #2B5C.41 began +954: 25 at +1010; 11 #2B5C.42 began +980: 20 at +1011; 7 #2B5C.40 began +980: 30 at +1010");
+  // The run's own order comes first. An older one of that run which comes after it, as a daily report
+  // does that the server reads after the alarms, is the older word of those two whatever an earlier
+  // run's newest word went by: it goes where its run's beginning has it, and not by that same second
+  // (where it would be the newer of the two, coming later). So does one between the two. A newer one
+  // of the run has no second left, and goes by the older one's time.
+  CHECK(runTime(9, 10, T0 + 1030, false, &clocks, B) == T0 + 964);
+  CHECK(runTime(9, 15, T0 + 1040, false, &clocks, B) == T0 + 969);
+  CHECK_TEXT(runsText(clocks), "9 #2B5C.41 began +954: 10 at +964, 15 at +969, 25 at +1010; "
+                               "11 #2B5C.42 began +980: 20 at +1011; 7 #2B5C.40 began +980: 30 at +1010");
+  CHECK(runTime(9, 40, T0 + 1050, false, &clocks, B) == T0 + 1010);
+  CHECK_TEXT(runsText(clocks), "9 #2B5C.41 began +939: 10 at +964, 15 at +969, 25 at +1010, 40 at +1010; "
+                               "11 #2B5C.42 began +980: 20 at +1011; 7 #2B5C.40 began +980: 30 at +1010");
+  // Where the run's next newer one goes by a later time than the earlier run's newest word, an older
+  // one goes between the two, and by that word's time where they leave no second (the second case).
+  clocks = RunClocks();
+  CHECK(runTime(7, 30, T0 + 1010, false, &clocks, A) == T0 + 1010);
+  CHECK(runTime(9, 25, T0 + 1020, false, &clocks, B) == T0 + 1020);
+  CHECK(runTime(9, 10, T0 + 1030, false, &clocks, B) == T0 + 1011);
+  CHECK(runTime(9, 20, T0 + 1012, true, &clocks, B) == T0 + 1012);
+  CHECK(runTime(9, 26, T0 + 1011, true, &clocks, B) == T0 + 1021);
+  CHECK_TEXT(runsText(clocks), "9 #2B5C.41 began +985: 10 at +1011, 20 at +1012, 25 at +1020, 26 at +1021; 7 #2B5C.40 began +980: 30 at +1010");
+  clocks = RunClocks();
+  CHECK(runTime(7, 30, T0 + 1010, false, &clocks, A) == T0 + 1010);
+  CHECK(runTime(9, 25, T0 + 1011, true, &clocks, B) == T0 + 1011);
+  CHECK(runTime(9, 10, T0 + 1030, false, &clocks, B) == T0 + 1010);
+  CHECK(runTime(9, 20, T0 + 1040, false, &clocks, B) == T0 + 1010);
+  CHECK_TEXT(runsText(clocks), "9 #2B5C.41 began +986: 10 at +1010, 20 at +1010, 25 at +1011; 7 #2B5C.40 began +980: 30 at +1010");
+  // One between two of its run that are a second apart, the newer of them at the second of the earlier
+  // run's newest word: by the older one's time, as within a run, and not by that word's.
+  clocks = RunClocks();
+  CHECK(runTime(7, 30, T0 + 1010, false, &clocks, A) == T0 + 1010);
+  CHECK(runTime(9, 25, T0 + 1011, true, &clocks, B) == T0 + 1011);
+  CHECK(runTime(9, 20, T0 + 1030, false, &clocks, B) == T0 + 1010);
+  CHECK(runTime(9, 10, T0 + 1009, true, &clocks, B) == T0 + 1009);
+  CHECK(runTime(9, 15, T0 + 1050, false, &clocks, B) == T0 + 1009);
+  CHECK_TEXT(runsText(clocks), "9 #2B5C.41 began +986: 10 at +1009, 15 at +1009, 20 at +1010, 25 at +1011; 7 #2B5C.40 began +980: 30 at +1010");
+
+  // No further than a week from its time, as within a run. A later run that began a week or more
+  // before the note came has no say, and keeps no place for it: the note goes by its time.
+  CHECK_NUM(RUN_BACK_SEC, 604800);
+  for (const uint32_t late : {(uint32_t)604799, (uint32_t)604800}) {
+    clocks = RunClocks();
+    CHECK(runTime(9, 300, T0 + 300, true, &clocks, B) == T0 + 300);
+    CHECK(runTime(7, 5000, T0 + late, false, &clocks, A) == (late == 604799 ? T0 - 1 : T0 + 604800));
+    CHECK_TEXT(runsText(clocks), late == 604799 ? "7 #2B5C.40 began -5001: 5000 at -1; 9 #2B5C.41 began +0: 300 at +300"
+                                                : "7 #2B5C.40 began +599800: 5000 at +604800; 9 #2B5C.41 began +0: 300 at +300");
+    clocks = RunClocks();
+    CHECK(runTime(9, 100, T0 + 100, true, &clocks, B) == T0 + 100 && runTime(11, 100, T0 + 1100, true, &clocks, C) == T0 + 1100);
+    CHECK(runTime(13, 100, T0 + 2100, true, &clocks, D) == T0 + 2100);
+    CHECK(runTime(7, 50, T0 + 2000 + late, false, &clocks, A) == (late == 604799 ? T0 + 1999 : T0 + 606800));
+    CHECK_TEXT(runsText(clocks), std::string(late == 604799 ? "7 #2B5C.40 began +1949: 50 at +1999" : "7 #2B5C.40 began +606750: 50 at +606800") +
+                                     "; 13 #2B5C.43 began +2000: 100 at +2100; 11 #2B5C.42 began +1000: 100 at +1100");
+  }
+  // Nor has an earlier run whose newest word went by a time a week or more after this note's own.
+  for (const uint32_t late : {(uint32_t)604799, (uint32_t)604800}) {
+    clocks = RunClocks();
+    CHECK(runTime(7, 5000, T0 + 300 + late, false, &clocks, A) == T0 + 300 + late);
+    CHECK(runTime(9, 300, T0 + 300, true, &clocks, B) == (late == 604799 ? T0 + 300 + 604800 : T0 + 300));
+  }
+  // A note of an earlier run that waited for longer than a week has gone by its note's time, after
+  // all that the next run said until then. That run's own order stands: one of it that comes later
+  // still, and belongs between two of its run, goes there, and its next newer one after the old note.
+  clocks = RunClocks();
+  CHECK(runTime(9, 86400, T0 + 86400, false, &clocks, B) == T0 + 86400);
+  CHECK(runTime(9, 3 * 86400, T0 + 3 * 86400, false, &clocks, B) == T0 + 3 * 86400);
+  CHECK(runTime(7, 100, T0 + 8 * 86400, false, &clocks, A) == T0 + 8 * 86400);
+  CHECK(runTime(9, 2 * 86400, T0 + 8 * 86400 + 60, false, &clocks, B) == T0 + 2 * 86400);
+  CHECK(runTime(9, 4 * 86400, T0 + 8 * 86400 + 90, false, &clocks, B) == T0 + 8 * 86400 + 1);
+  CHECK_TEXT(runsText(clocks), "9 #2B5C.41 began +0: 86400 at +86400, 172800 at +172800, 259200 at +259200, 345600 at +691201; "
+                               "7 #2B5C.40 began +691100: 100 at +691200");
+  // A run's own order that would put a note further back than a week starts anew with it, as before:
+  // at its time, which is no later than the second before the next run began. (As it was, at its
+  // note's time: the newer word.)
+  for (const bool numbered : {true, false}) {
+    clocks = RunClocks();
+    CHECK(runTime(7, 100, T0 - 799900, true, &clocks, numbered ? A : 0) == T0 - 799900);
+    CHECK(runTime(9, 300, T0 + 300, true, &clocks, numbered ? B : 0) == T0 + 300);
+    CHECK(runTime(7, 5000, T0 + 320, false, &clocks, numbered ? A : 0) == (numbered ? T0 - 1 : T0 + 320));
+    CHECK_TEXT(runsText(clocks), numbered ? "7 #2B5C.40 began -5001: 5000 at -1; 9 #2B5C.41 began +0: 300 at +300"
+                                          : "7 began -4680: 5000 at +320; 9 began +0: 300 at +300");
+  }
+  // A running time that leaves no time before the next run's beginning: the note goes by the second
+  // before that beginning all the same, and nothing is reckoned from before all time.
+  for (const uint32_t up : {T0 - 2, T0 - 1, T0 + 5}) {
+    clocks = RunClocks();
+    CHECK(runTime(9, 300, T0 + 300, true, &clocks, B) == T0 + 300);
+    CHECK(runTime(7, up, T0 + 10, false, &clocks, A) == T0 - 1);
+    CHECK(clocks.runs[0].run == 7 && clocks.runs[0].count == 1 && clocks.runs[0].ats[0] == T0 - 1);
+    CHECK_NUM(clocks.runs[0].began, up == T0 - 2 ? 1 : T0 + 10 - up);
+  }
+
+  // Up to three runs of a client, with up to four alarms each, which come in any order. The client's
+  // clock is set from one of a run's alarms on, from its first, or not at all, and is right, or off by
+  // up to an hour. A note without a time of its own reaches Notehub when it was made, or up to two
+  // hours later, by when the next runs have begun. Each goes by the time that the rule gives it, made
+  // up here again from all that came so far. And of all that came so far, the one that the client
+  // found last, the newest of its latest run, goes by a later time than every other: what it says
+  // stands.
+  struct Note {
+    uint32_t run, up, time;
+    bool own;
+  };
+  struct Seen {
+    uint32_t up, at;
+  };
+  const uint32_t seedBefore = gSeed;
+  gSeed = 30;
+  unsigned long placed = 0, moved = 0, ownMoved = 0, wrongByTheTimes = 0, tied = 0, late = 0;
+  for (int round = 0; round < 6000; ++round) {
+    const uint32_t runs = 2 + randomBelow(2);
+    uint32_t begins = T0 + randomBelow(86400);
+    std::vector<Note> notes;
+    for (uint32_t run = 0; run < runs; ++run) {
+      const uint32_t count = 1 + randomBelow(RUN_MARKS), clockKind = randomBelow(3);
+      const uint32_t clockFrom = clockKind == 0 ? count : clockKind == 1 ? 0 : randomBelow(count + 1);
+      const bool clockOff = randomBelow(8) == 0;
+      uint32_t up = 5 + randomBelow(600);
+      for (uint32_t i = 0; i < count; ++i) {
+        const bool own = i >= clockFrom;
+        const uint32_t made = begins + up;
+        const uint32_t time = own ? (clockOff ? made + randomBelow(7200) - 3600 : made) : made + (randomBelow(3) == 0 ? randomBelow(3) : randomBelow(7200));
+        notes.push_back({run, up, time, own});
+        up += randomBelow(4) == 0 ? 1 + randomBelow(3) : 30 + randomBelow(1200);
+      }
+      begins += up + 5 + randomBelow(900);
+    }
+    for (size_t i = notes.size(); i > 1; --i) {
+      std::swap(notes[i - 1], notes[randomBelow((uint32_t)i)]);
+    }
+    RunClocks kept = RunClocks();
+    std::vector<Seen> seen[3];
+    uint32_t began[3] = {0, 0, 0};
+    uint32_t newestRun = 0, newestUp = 0, newestAt = 0, latestTime = 0, latestAt = 0;
+    std::vector<uint32_t> ats;
+    for (size_t n = 0; n < notes.size(); ++n) {
+      const Note &note = notes[n];
+      // The rule again: the newest word of the runs before this one, and the first beginning of the
+      // runs after it.
+      uint32_t since = 0, until = 0;
+      for (uint32_t other = 0; other < runs; ++other) {
+        for (const Seen &s : seen[other]) {
+          since = other < note.run && s.at > since ? s.at : since;
+        }
+        if (other > note.run && !seen[other].empty()) {
+          until = until == 0 || began[other] < until ? began[other] : until;
+        }
+      }
+      uint32_t time = note.time;
+      bool own = note.own;
+      if (until != 0 && time >= until) {
+        time = until - 1;
+        own = false;
+      }
+      std::vector<Seen> &mine = seen[note.run];
+      began[note.run] = mine.empty() || time - note.up < began[note.run] ? time - note.up : began[note.run];
+      uint32_t expected = own ? time : began[note.run] + note.up;
+      const Seen *lower = nullptr, *upper = nullptr;
+      for (const Seen &s : mine) {
+        if (s.up < note.up && (lower == nullptr || s.up > lower->up)) {
+          lower = &s;
+        } else if (s.up > note.up && (upper == nullptr || s.up < upper->up)) {
+          upper = &s;
+        }
+      }
+      uint32_t floor = 0;
+      if (lower != nullptr) {
+        expected = expected > lower->at + 1 ? expected : lower->at + 1;
+        floor = lower->at;
+      }
+      uint32_t ceiling = upper != nullptr ? upper->at : 0;
+      if (since != 0 && (upper == nullptr || since < upper->at)) {  // the run's own order comes first
+        expected = expected <= since ? since + 1 : expected;
+        floor = since > floor ? since : floor;
+      }
+      ceiling = until != 0 && (ceiling == 0 || until < ceiling) ? until : ceiling;
+      if (ceiling != 0 && expected >= ceiling) {
+        expected = ceiling - 1 < floor ? floor : ceiling - 1;
+      }
+      const uint32_t at = runTime(100 + note.run, note.up, note.time, note.own, &kept, 0x51510000UL + 7 + note.run);
+      CHECK(at == expected);
+      // Within its run, one that comes after a newer one is the older word of the two: it goes by an
+      // earlier time than that one, or where the next older one of its run leaves no second, by that
+      // one's time.
+      CHECK(upper == nullptr || at < upper->at || (lower != nullptr && at == lower->at));
+      late += upper != nullptr ? 1 : 0;
+      mine.push_back({note.up, at});
+      ats.push_back(at);
+      ++placed;
+      moved += at != note.time ? 1 : 0;
+      ownMoved += note.own && at != note.time ? 1 : 0;
+      // The one that the client found last, of those that came so far.
+      if (n == 0 || note.run > newestRun || (note.run == newestRun && note.up > newestUp)) {
+        newestRun = note.run;
+        newestUp = note.up;
+        newestAt = at;
+      }
+      for (size_t i = 0; i <= n; ++i) {
+        CHECK(ats[i] < newestAt || (notes[i].run == newestRun && notes[i].up == newestUp));
+      }
+      // (By the times as they come, the newest word is another one in many of these.)
+      if (n == 0 || note.time >= latestTime) {
+        latestTime = note.time;
+        latestAt = at;
+      }
+      wrongByTheTimes += latestAt != newestAt ? 1 : 0;
+      for (size_t i = 0; i < n; ++i) {
+        tied += ats[i] == at ? 1 : 0;
+      }
+    }
+    // All three runs are kept, each with all of its alarms in their order, and the earliest beginning
+    // that the rule allowed.
+    for (uint32_t run = 0; run < runs; ++run) {
+      const RunClock *clock = nullptr;
+      for (const RunClock &c : kept.runs) {
+        clock = c.run == 100 + run ? &c : clock;
+      }
+      CHECK(clock != nullptr && clock->count == seen[run].size() && clock->began == began[run] && clock->number == 0x51510000UL + 7 + run);
+      if (clock == nullptr) {
+        continue;
+      }
+      std::sort(seen[run].begin(), seen[run].end(), [](const Seen &a, const Seen &b) { return a.up < b.up; });
+      for (size_t i = 0; i < seen[run].size() && i < clock->count; ++i) {
+        CHECK(clock->ups[i] == seen[run][i].up && clock->ats[i] == seen[run][i].at);
+        CHECK(i == 0 || clock->ats[i] >= clock->ats[i - 1]);
+      }
+    }
+    if (gFailures > 20) {
+      return;
+    }
+  }
+  CHECK(placed > 30000 && moved > 8000 && ownMoved > 500 && wrongByTheTimes > 5000 && tied > 100 && late > 5000);
+  printf("  (alarms of two and three runs in 6000 orders of arrival: %lu alarms, of which %lu went by another time than their own or their "
+         "note's, %lu of them with a time of their own; by the times as they came, the newest word was another than the client's last %lu "
+         "times; %lu times two went by one second; %lu came after a newer one of their run)\n",
+         placed, moved, ownMoved, wrongByTheTimes, tied, late);
+
+  // Up to seven runs with up to six alarms each: more than are kept, of runs and of each run's alarms.
+  // What the client found last, of all that came so far, still goes by a later time than every other.
+  unsigned long many = 0, notKept = 0;
+  for (int round = 0; round < 6000; ++round) {
+    const uint32_t runs = 2 + randomBelow(6);
+    uint32_t begins = T0 + randomBelow(86400);
+    std::vector<Note> notes;
+    for (uint32_t run = 0; run < runs; ++run) {
+      const uint32_t count = 1 + randomBelow(6), clockKind = randomBelow(3);
+      const uint32_t clockFrom = clockKind == 0 ? count : clockKind == 1 ? 0 : randomBelow(count + 1);
+      const bool clockOff = randomBelow(8) == 0;
+      // (a client that starts again and again finds the same at the same second of each run)
+      uint32_t up = round % 3 == 0 ? 5 : 5 + randomBelow(600);
+      for (uint32_t i = 0; i < count; ++i) {
+        const bool own = i >= clockFrom;
+        const uint32_t made = begins + up;
+        const uint32_t time = own ? (clockOff ? made + randomBelow(7200) - 3600 : made) : made + (randomBelow(3) == 0 ? randomBelow(3) : randomBelow(7200));
+        notes.push_back({run, up, time, own});
+        up += randomBelow(4) == 0 ? 1 + randomBelow(3) : 30 + randomBelow(1200);
+      }
+      begins += up + 5 + randomBelow(900);
+    }
+    // In any order; or the last run's first and then the others' in their own order, as out of the
+    // client's flash; or those first and the last run's after them.
+    const uint32_t way = randomBelow(4);
+    if (way < 2) {
+      for (size_t i = notes.size(); i > 1; --i) {
+        std::swap(notes[i - 1], notes[randomBelow((uint32_t)i)]);
+      }
+    } else if (way == 2) {
+      std::stable_partition(notes.begin(), notes.end(), [runs](const Note &note) { return note.run == runs - 1; });
+    }
+    RunClocks kept = RunClocks();
+    uint32_t newestRun = 0, newestUp = 0, newestAt = 0;
+    std::vector<uint32_t> ats;
+    for (size_t n = 0; n < notes.size(); ++n) {
+      const Note &note = notes[n];
+      const uint32_t at = runTime(100 + note.run, note.up, note.time, note.own, &kept, 0x51510000UL + 7 + note.run);
+      ats.push_back(at);
+      ++many;
+      notKept += kept.runs[0].run != 100 + note.run ? 1 : 0;
+      if (n == 0 || note.run > newestRun || (note.run == newestRun && note.up > newestUp)) {
+        newestRun = note.run;
+        newestUp = note.up;
+        newestAt = at;
+      }
+      for (size_t i = 0; i <= n; ++i) {
+        CHECK(ats[i] < newestAt || (notes[i].run == newestRun && notes[i].up == newestUp));
+      }
+      // The latest run that was heard of is kept, with its newest word.
+      bool there = false;
+      for (const RunClock &c : kept.runs) {
+        there = there || (c.run == 100 + newestRun && c.count > 0 && c.ups[c.count - 1] == newestUp && c.ats[c.count - 1] == newestAt);
+      }
+      CHECK(there);
+    }
+    if (gFailures > 20) {
+      return;
+    }
+  }
+  CHECK(many > 60000 && notKept > 1000);
+
+  // Runs whose alarms all have a time of their own, from a clock that is right: each goes by that
+  // time, whichever comes first, with the numbers as without them.
+  for (int round = 0; round < 2000; ++round) {
+    const uint32_t runs = 2 + randomBelow(6);
+    uint32_t begins = T0 + randomBelow(86400);
+    std::vector<Note> notes;
+    for (uint32_t run = 0; run < runs; ++run) {
+      uint32_t up = 5 + randomBelow(600);
+      for (uint32_t i = 0, count = 1 + randomBelow(6); i < count; ++i) {
+        notes.push_back({run, up, begins + up, true});
+        up += 1 + randomBelow(1200);
+      }
+      begins += up + 1 + randomBelow(900);
+    }
+    for (size_t i = notes.size(); i > 1; --i) {
+      std::swap(notes[i - 1], notes[randomBelow((uint32_t)i)]);
+    }
+    RunClocks numbered = RunClocks(), plain = RunClocks();
+    for (const Note &note : notes) {
+      CHECK(runTime(100 + note.run, note.up, note.time, true, &numbered, 0x51510000UL + 7 + note.run) == note.time);
+      CHECK(runTime(100 + note.run, note.up, note.time, true, &plain) == note.time);
+    }
+  }
+  gSeed = seedBefore;
 }
 
 // The amp hours that a daily report has, with their hours: the newest report's, and none where it has
@@ -7104,6 +7726,8 @@ int main() {
   testAnyOrder();
   testRunsInOrder();
   testRunMark();
+  testRunNumber();
+  testRunsByNumber();
   testAmpHoursOfADay();
   testDayWithoutAWord();
   testCutoffOfOneSecond();

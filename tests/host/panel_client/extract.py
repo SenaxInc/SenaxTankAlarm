@@ -296,14 +296,20 @@ once(report, '      chargerDayHeldOver = !appendChargerDayToDaily(doc, second, u
 charger_at = report.index('      chargerDayHeldOver = !appendChargerDayToDaily(doc, second, up);\n')
 sensors_at = report.index('    JsonArray sensors = doc["sensors"].to<JsonArray>();\n')
 assert solar_at < alarms_at < check_at < panel_at < charger_at < sensors_at, 'the order of the first part'
-# The charger's day ("chg", with its time "at", and with the run's "up" and "run") is written in that
-# one place and nowhere before the check: the solar block's own function has none of it, and the day
-# of a report with a solar block ends only where it was carried. The time and the run's time are of
+# The charger's day ("chg", with its time "at", and with the run's "up", "run" and "rn") is written in
+# that one place and nowhere before the check: the solar block's own function has none of it, and the
+# day of a report with a solar block ends only where it was carried. The time and the run's time are of
 # one moment, taken together before the block is made.
 assert code.count('appendChargerDayToDaily(') == 2, code.count('appendChargerDayToDaily(')  # the definition and the call
 assert code.count('gChargerWatch.writeDay(') == 1 and 'gChargerWatch.writeDay(' in function('appendChargerDayToDaily')
-assert code.count('["at"]') == 1 and code.count('solar["up"]') == 1 and code.count('solar["run"]') == 1
-once(function('appendChargerDayToDaily'), '    solar.remove("run");\n    solar.remove("up");\n    solar.remove("at");\n'
+assert code.count('["at"]') == 1 and code.count('solar["up"]') == 1 and code.count('    noteChargerRun(solar);\n') == 1
+# The run's mark and, where the run has one, its number: written in one place, for the report and for
+# the charger's alarms, and taken out of a report that had no memory for all of its charger's part.
+assert code.count('noteChargerRun(') == 3, code.count('noteChargerRun(')  # the definition, the report, the alarms
+assert code.count('["run"]') == 1 and code.count('["rn"]') == 1
+once(function('noteChargerRun'), '  out["run"] = chargerRun();\n  if (gChargerRunNumber != 0) {\n    out["rn"] = gChargerRunNumber;\n  }\n',
+     'noteChargerRun()')
+once(function('appendChargerDayToDaily'), '    solar.remove("rn");\n    solar.remove("run");\n    solar.remove("up");\n    solar.remove("at");\n'
                                           '    solar.remove("chg");\n', 'appendChargerDayToDaily()')
 once(code_of(report), '      const uint32_t second = panelEpochAgo(0);\n      const uint32_t up = (uint32_t)(runMillis() / 1000ULL);\n'
                       '      appendSolarDataToDaily(doc);\n', 'sendDailyReport()')

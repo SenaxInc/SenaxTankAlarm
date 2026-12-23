@@ -107,8 +107,11 @@ static unsigned long millis() { return gMillis; }
 // The microseconds go with them, 250 into the millisecond: the mark of the client's run is of them
 // and of the clock's second, as both are when the first report with the charger's part is made
 // (chargerRun(), charger::runMark()). The run's number in the client's count of its runs is in the
-// mark too, on the Opta: the count is in one of its processor's registers, which this harness is
-// built without, so the number is 0 here. (The charger_watch suite has the count.)
+// mark too, on the Opta, and goes with it as "rn": the count is in one of its processor's registers,
+// which this harness is built without, so the number is 0 here and a report has no "rn", but where a
+// test gives a run its mark and its number itself, as a run has them that said something of its
+// charger before (clientWithChargerDay(), testReportSaysItsRun()). (The charger_watch suite has the
+// count.)
 static unsigned long micros() { return (uint32_t)(gMillis * 1000UL + 250); }
 static double gNow = 0.0;
 // The clock stands still between the harness's own moves, or runs on by gClockStep at each
@@ -426,10 +429,12 @@ static const float kDarkB = 12.6f, kDarkP = 0.3f, kDarkA = 0.0f;  // nothing on 
 static float gLoadAmps = NAN;
 
 // How a solar block with the charger's day ends, after the report's time: how long the client had run
-// when the report was made, in seconds, and the mark of its run (appendChargerDayToDaily()). Of the
-// report that was made last, where no figure is given: nothing has looked at the run's time since.
+// when the report was made, in seconds, the mark of its run and, where the run has one, its number
+// (appendChargerDayToDaily()). Of the report that was made last, where no figure is given: nothing
+// has looked at the run's time since.
 static std::string ran(unsigned long long up) {
-  return ",\"up\":" + std::to_string(up) + ",\"run\":" + std::to_string(gChargerRun);
+  return ",\"up\":" + std::to_string(up) + ",\"run\":" + std::to_string(gChargerRun) +
+         (gChargerRunNumber != 0 ? ",\"rn\":" + std::to_string(gChargerRunNumber) : "");
 }
 static std::string ran() { return ran(gRunMs / 1000); }
 
@@ -438,7 +443,7 @@ static std::string ran() { return ran(gRunMs / 1000); }
 static void start(uint8_t monitors, bool dailyOn) {
   gLoadAmps = NAN;
   gChargerWatch = charger::Watch();
-  gChargerRun = 0;
+  gChargerRun = gChargerRunNumber = 0;
   gRunLookMillis = 0;
   gRunMs = 0;
   gPanelWatch = panelday::Watch();
@@ -1800,6 +1805,7 @@ static std::string chargerDayNow() {
 
 // A note without how long its client had run and the mark of its run, which the charger's day has
 // after its time: both are of the moment at which the report was made, and another try has others.
+// The run's number goes with them, where the run has one: it is the last of the three.
 static std::string lessRun(const std::string &json) {
   const size_t from = json.find(",\"up\":");
   if (from == std::string::npos) {
@@ -1812,11 +1818,23 @@ static std::string lessRun(const std::string &json) {
   if (to == from + 6 || json.compare(to, 7, ",\"run\":") != 0) {
     return "no up and run in " + json;
   }
-  const size_t digits = to + 7;
+  size_t digits = to + 7;
   for (to = digits; to < json.size() && isdigit((unsigned char)json[to]);) {
     ++to;
   }
-  return to == digits ? "no run in " + json : json.substr(0, from) + json.substr(to);
+  if (to == digits) {
+    return "no run in " + json;
+  }
+  if (json.compare(to, 6, ",\"rn\":") == 0) {
+    digits = to + 6;
+    for (to = digits; to < json.size() && isdigit((unsigned char)json[to]);) {
+      ++to;
+    }
+    if (to == digits) {
+      return "no rn in " + json;
+    }
+  }
+  return json.substr(0, from) + json.substr(to);
 }
 // The same notes, but for those two figures.
 static bool sameNotes(const std::vector<Note> &a, const std::vector<Note> &b) {
@@ -1836,8 +1854,10 @@ static bool sameNotes(const std::vector<Note> &a, const std::vector<Note> &b) {
 // the list of latched alarms to `alarms` ("(none)" when the note has no list), and the charger's
 // day with its time to `charger`, as "<chg> at <at>" ("" when the note has neither of the two).
 // With them go how long the client had run and the mark of its run, which another try has anew: they
-// are taken out as well, to gActedUp and gActedRun, and a day that lacks one of them says so.
-static uint32_t gActedUp = 0, gActedRun = 0;
+// are taken out as well, to gActedUp and gActedRun, and a day that lacks one of them says so. So is
+// the run's number, to gActedNumber (0: the block has none): a block that has it without the run's
+// mark says so too.
+static uint32_t gActedUp = 0, gActedRun = 0, gActedNumber = 0;
 static std::string actedOn(const std::string &json, std::string &panel, std::string &alarms, std::string &charger) {
   panel.clear();
   charger.clear();
@@ -1851,8 +1871,9 @@ static std::string actedOn(const std::string &json, std::string &panel, std::str
     serializeJson(solar["panel"], panel);
     solar.remove("panel");
   }
-  gActedUp = gActedRun = 0;
-  if (!solar.isNull() && (!solar["chg"].isNull() || !solar["at"].isNull() || !solar["up"].isNull() || !solar["run"].isNull())) {
+  gActedUp = gActedRun = gActedNumber = 0;
+  if (!solar.isNull() &&
+      (!solar["chg"].isNull() || !solar["at"].isNull() || !solar["up"].isNull() || !solar["run"].isNull() || !solar["rn"].isNull())) {
     std::string at;
     serializeJson(solar["chg"], charger);
     serializeJson(solar["at"], at);
@@ -1860,6 +1881,11 @@ static std::string actedOn(const std::string &json, std::string &panel, std::str
     if (solar["up"].is<uint32_t>() && solar["run"].is<uint32_t>() && solar["run"].as<uint32_t>() != 0) {
       gActedUp = solar["up"].as<uint32_t>();
       gActedRun = solar["run"].as<uint32_t>();
+      if (solar["rn"].is<uint32_t>() && solar["rn"].as<uint32_t>() != 0) {
+        gActedNumber = solar["rn"].as<uint32_t>();
+      } else if (!solar["rn"].isNull()) {
+        charger += " with a number that is none";
+      }
     } else {
       charger += " without its run";
     }
@@ -1867,6 +1893,7 @@ static std::string actedOn(const std::string &json, std::string &panel, std::str
     solar.remove("at");
     solar.remove("up");
     solar.remove("run");
+    solar.remove("rn");
   }
   if (doc["alarms"].is<JsonArray>()) {
     alarms.clear();
@@ -1954,8 +1981,13 @@ static void clientNoMonitors() {
 // over, amp hours, a sweep and the temperatures.
 static const char *const kChargerDay = "{\"ls\":1,\"lvd\":11.12,\"flt\":[0,2,0],\"ai\":31,\"aih\":2,\"ao\":1,\"aoh\":2,\"pm\":55.1,"
                                        "\"vmp\":17.5,\"voc\":21.4,\"ta\":[4,19],\"th\":31,\"tb\":[-3,-3]}";
+static const uint32_t kRunBefore = 0x9E3779B1UL, kRunNumberBefore = 0x2B5C0029UL;
 static void clientWithChargerDay() {
   clientThreeMonitors();
+  // This run said something of its charger before, an alarm: its mark is made, and it has its number
+  // in the client's count of its runs. The report says both.
+  gChargerRun = kRunBefore;
+  gChargerRunNumber = kRunNumberBefore;
   const unsigned long now = gMillis;
   charger::Reads r;
   memset(&r, 0, sizeof(r));
@@ -2145,9 +2177,15 @@ static void sweepFirstPart(const char *title, void (*make)(), const char *alarms
   // The charger's day as the watch had it, at the report's second; the solar block ends with the two.
   CHECK_TEXT(wholeCharger, chargerDayBefore + " at 1796400030");
   CHECK(whole[0].json.find("},\"chg\":" + chargerDayBefore + ",\"at\":1796400030" + ran() + "},") != std::string::npos);
-  // With how long the client had run by then, which is its millis() here, and the mark of its run.
+  // With how long the client had run by then, which is its millis() here, and the mark of its run. And
+  // the run's number, where the run has one: the last of the block.
   CHECK_NUM(gActedUp, (uint32_t)(gMillis / 1000));
   CHECK(gActedRun != 0 && gActedRun == gChargerRun);
+  CHECK_NUM(gActedNumber, make == clientWithChargerDay ? kRunNumberBefore : 0);
+  CHECK_NUM(gChargerRunNumber, gActedNumber);
+  CHECK(make != clientWithChargerDay || gChargerRun == kRunBefore);
+  CHECK((whole[0].json.find(",\"run\":2654435761,\"rn\":727449641},") != std::string::npos) == (make == clientWithChargerDay));
+  CHECK((whole[0].json.find("\"rn\"") != std::string::npos) == (make == clientWithChargerDay));
   // The report ended that day: what the watch has now is of now alone.
   const std::string chargerDayAfter = chargerDayNow();
   CHECK_TEXT(chargerDayAfter, make == clientWithChargerDay ? "{\"ls\":1,\"lvd\":11.12}" : "{}");
@@ -2285,8 +2323,12 @@ static void sweepFirstPart(const char *title, void (*make)(), const char *alarms
       // before it, found no memory. Carried, it ended; else it goes on, and the client says so once.
       CHECK(charger.empty() || charger == wholeCharger);
       CHECK(charger.empty() || !panel.empty());
-      // And the run's two figures with them, or neither: of this try's own moment.
+      // And the run's two figures with them, or neither: of this try's own moment. The run's number
+      // too, where the run has one.
       CHECK(charger.empty() ? gActedUp == 0 && gActedRun == 0 : gActedUp == (uint32_t)(gRunMs / 1000) && gActedRun == gChargerRun);
+      CHECK_NUM(gActedNumber, charger.empty() ? 0 : gChargerRunNumber);
+      CHECK_NUM(gChargerRunNumber, make == clientWithChargerDay ? kRunNumberBefore : 0);
+      CHECK((gNotes[0].json.find("\"rn\"") != std::string::npos) == (gActedNumber != 0));
       CHECK_TEXT(chargerDayNow(), charger.empty() ? chargerDayBefore : chargerDayAfter);
       CHECK_NUM(logsSaying(kChargerHeldLog), charger.empty() ? 1 : 0);
       CHECK_NUM(countText(gSerial, kChargerHeldPrint), charger.empty() ? 1 : 0);
@@ -3181,10 +3223,11 @@ static void testLargestFirstPartFits() {
         gMillis = 0xFFFFFFFFUL;
         gPowerStateChangeMillis = 1;
         // And the client has run for as long as its figure for that can say, 136 years, in a run with
-        // the longest mark.
+        // the longest mark and the longest number.
         gRunLookMillis = (uint32_t)gMillis;
         gRunMs = 0xFFFFFFFFULL * 1000ULL + 999;
         gChargerRun = 0xFFFFFFFFUL;
+        gChargerRunNumber = 0xFFFFFFFFUL;
         // A weak signal, with every number at its longest, and a time without contact with Notehub.
         gSignal.rssi = gSignal.rsrp = gSignal.rsrq = INT_MIN;
         memset(gSignal.rat, '"', sizeof(gSignal.rat) - 1);
@@ -3256,18 +3299,18 @@ static void testLargestFirstPartFits() {
     // is there at its full length: 47 quotes of the device's id, 31 of the site's name, 7 of the
     // radio's technology, 95 of the Notecard's codes for a time without contact and, without a link,
     // the last error's, two characters each.
-    // The charger's day, with its time and with the run's two figures at their longest, is the last of
-    // the solar block, after the panel's.
+    // The charger's day, with its time and with the run's three figures at their longest, is the last
+    // of the solar block, after the panel's.
     CHECK(text.find("\"}," + std::string(up ? kFullCharger : kFullChargerDay) +
-                    ",\"at\":1796400030,\"up\":4294967295,\"run\":4294967295},") != std::string::npos);
+                    ",\"at\":1796400030,\"up\":4294967295,\"run\":4294967295,\"rn\":4294967295},") != std::string::npos);
     CHECK_NUM(countText(text, "\\\""), 47 + 31 + 7 + 95 + (up ? 0 : SOLAR_ERROR_TEXT_ROOM - 1));
     CHECK_NUM(countText(text, "{\"k\":"), MAX_MONITORS);
     // The profile at its longest, after a comma: 84 characters (testProfileSizes()).
     CHECK_NUM(text.size() - withoutProfile(text).size(), 1 + 84);
     // Beside the firmware's version in "fv". (With the texts of the charger's faults and alarms,
     // which no client up to 2.4.0 could send, a link that answers had 1696.) A time without contact
-    // with Notehub is 235 of it, and the run's two figures are 33.
-    CHECK_NUM(text.size(), (up ? 1694 : 1725) + strlen(FIRMWARE_VERSION));
+    // with Notehub is 235 of it, and the run's three figures are 49.
+    CHECK_NUM(text.size(), (up ? 1710 : 1741) + strlen(FIRMWARE_VERSION));
   }
   const std::string &largestText = longest[0].size() > longest[1].size() ? longest[0] : longest[1];
   const size_t largest = largestText.size();
@@ -3671,6 +3714,8 @@ static void testReportSaysItsRun() {
   CHECK_NUM(mark, charger::runMark((uint32_t)(madeMs * 1000UL + 250), 1796400030UL, 0));
   CHECK(mark != ((uint32_t)(madeMs * 1000UL + 250) | 1UL));
   CHECK(gNotes[0].json.find("\"chg\":{},\"at\":1796400030,\"up\":7203,\"run\":" + std::to_string(mark) + "},\"sig\":{") != std::string::npos);
+  // No number of the run here, where the client has no count of its runs: the block ends with the mark.
+  CHECK(gChargerRunNumber == 0 && gNotes[0].json.find("\"rn\"") == std::string::npos);
   // The next day's has the same mark, and a day more.
   gMillis = 1560 * kMin + 999;
   gNotes.clear();
@@ -3698,6 +3743,22 @@ static void testReportSaysItsRun() {
   CHECK_NUM(gNotes.size(), 1);
   CHECK(gNotes.size() == 1 && gNotes[0].json.find("\"chg\":{},\"up\":4320301,\"run\":" + std::to_string(mark) + "},") != std::string::npos);
   CHECK(gNotes.size() == 1 && gNotes[0].json.find("\"at\":") == std::string::npos);
+  // The run's number, on a client that counts its runs (the Opta): the last of the block, after the
+  // mark, as "rn". It is the run's, as the mark is, and every report of the run has the same: with a
+  // clock and without. The server knows by it which of two runs came first (charger::ranBefore()).
+  for (const bool clock : {false, true}) {
+    gChargerRunNumber = 0x2B5C0029UL;
+    gNow = clock ? 1796400030.0 : 0.0;
+    gMillis += 5 * kMin;
+    gNotes.clear();
+    sendDailyReport();
+    CHECK_NUM(gNotes.size(), 1);
+    const std::string up = std::to_string(4320301 + (clock ? 600 : 300));
+    CHECK(gNotes.size() == 1 && gNotes[0].json.find(std::string("\"chg\":{},") + (clock ? "\"at\":1796400030," : "") + "\"up\":" + up +
+                                                    ",\"run\":" + std::to_string(mark) + ",\"rn\":727449641},") != std::string::npos);
+    CHECK(gChargerRun == mark && gChargerRunNumber == 0x2B5C0029UL);
+  }
+  gNow = 0.0;
   // Another run of the client has another mark, and begins at nothing.
   start(1, true);
   poll(kMin, kSunB, kSunP, kSunA);
@@ -3752,7 +3813,8 @@ static void testReportSaysItsRun() {
   CHECK_NUM(gNotes.size(), 1);
   CHECK(gNotes.size() == 1 && gNotes[0].json.find("\"solar\"") == std::string::npos);
   CHECK(gNotes.size() == 1 && gNotes[0].json.find("\"up\"") == std::string::npos && gNotes[0].json.find("\"run\"") == std::string::npos);
-  CHECK_NUM(gChargerRun, 0);
+  CHECK(gNotes.size() == 1 && gNotes[0].json.find("\"rn\"") == std::string::npos);
+  CHECK(gChargerRun == 0 && gChargerRunNumber == 0);
 }
 
 // The charger's day and its time go into the solar block whole or not at all

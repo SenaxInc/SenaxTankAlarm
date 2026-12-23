@@ -97,8 +97,10 @@ types.append(line('uint8_t  gLastClFaultReason = '))
 # The panel's watch's globals, and the charger's.
 types.append(between('#ifndef PANEL_DAY_FILE\n', 'static uint8_t gDailyReportTries = '))
 types.append(line('static charger::Watch gChargerWatch;'))
-# The mark of the client's run and how long it has run, which the charger's part of the report says.
-for g in ['static uint32_t gChargerRun = ', 'static uint32_t gRunLookMillis = ', 'static uint64_t gRunMs = ']:
+# The mark of the client's run, its number and how long it has run, which the charger's part of the
+# report says.
+for g in ['static uint32_t gChargerRun = ', 'static uint32_t gChargerRunNumber = ', 'static uint32_t gRunLookMillis = ',
+          'static uint64_t gRunMs = ']:
     types.append(line(g))
 
 code = []
@@ -126,7 +128,7 @@ for name in ['lookUpDeviceUid', 'haveDeviceUid', 'noteEpochMinute', 'getPowerSta
              'appendPanelDayToDaily', 'finishPanelDay', 'loadPanelDay', 'panelDayReady', 'savePanelDay',
              'measureVinDividerVoltage', 'readVinDividerVoltage', 'startBatteryDay', 'batteryReadSinceDayStart',
              'getEffectiveBatteryVoltage', 'pollBatteryVoltage', 'appendBatteryDataToDaily', 'solarBlockInDailyReport',
-             'runMillis', 'chargerRunCount', 'chargerRun', 'appendChargerDayToDaily', 'appendSolarDataToDaily', 'getPowerStateDescription', 'buildSensorObject', 'appendDailyMonitor',
+             'runMillis', 'chargerRunNumber', 'chargerRun', 'noteChargerRun', 'appendChargerDayToDaily', 'appendSolarDataToDaily', 'getPowerStateDescription', 'buildSensorObject', 'appendDailyMonitor',
              'sendDailyReport']:
     code.append(function(name))
 

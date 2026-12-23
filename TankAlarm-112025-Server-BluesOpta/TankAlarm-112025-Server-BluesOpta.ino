@@ -16049,9 +16049,12 @@ static bool noteChargerAlarm(ClientMetadata &meta, JsonDocument &doc, double epo
     gChargerAlarmsUndated.keep(body, reached);
   }
   // Of one run of its client the alarm that the client found later is the newer one, whichever note
-  // reached Notehub last: one that waited in the client's flash goes out after a newer one.
+  // reached Notehub last: one that waited in the client's flash goes out after a newer one. And where
+  // the client numbers its runs ("rn"), what a run said is older than all that a later run says: the
+  // note that waited can be of the run before, which the server never heard of.
   if (doc["run"].is<uint32_t>() && doc["up"].is<uint32_t>()) {
-    at = charger::runTime(doc["run"].as<uint32_t>(), doc["up"].as<uint32_t>(), at, ownTime, &meta.solarCharger.runs);
+    at = charger::runTime(doc["run"].as<uint32_t>(), doc["up"].as<uint32_t>(), at, ownTime, &meta.solarCharger.runs,
+                          doc["rn"] | (uint32_t)0);
   }
   charger::noteAlert(alert, at, &meta.solarCharger);
   if (doc["se"] | false) {
@@ -16703,7 +16706,8 @@ static void handleDaily(JsonDocument &doc, double epoch) {
   // among the alarms (charger::runTime()). An alarm's note that waited in the client's flash can be
   // from before the client's clock was set, and goes by its note's time: after a report that the
   // client made later it is the older word all the same, and a report that comes after it is the
-  // newer one, also where its own time is the earlier of the two.
+  // newer one, also where its own time is the earlier of the two. So it is with an alarm of the run
+  // before, where the client numbers its runs, "rn": the report of a later run is the newer word.
   const JsonObjectConst chg = dailySolar["chg"].as<JsonObjectConst>();
   if (!chg.isNull()) {
     const uint32_t report = panelday::reportHash(doc.as<JsonVariantConst>());
@@ -16714,7 +16718,8 @@ static void handleDaily(JsonDocument &doc, double epoch) {
       uint32_t at = panelday::noteTime(reported, epoch, currentEpoch());
       if (dailySolar["run"].is<uint32_t>() && dailySolar["up"].is<uint32_t>()) {
         at = charger::runTime(dailySolar["run"].as<uint32_t>(), dailySolar["up"].as<uint32_t>(), at,
-                              panelday::isTime(reported) && at == (uint32_t)reported, &meta->solarCharger.runs);
+                              panelday::isTime(reported) && at == (uint32_t)reported, &meta->solarCharger.runs,
+                              dailySolar["rn"] | (uint32_t)0);
       }
       charger::noteDay(chg, at, &meta->solarCharger);
       tellHeldChargerAlarms(*meta);

@@ -13925,10 +13925,162 @@ static void testChargerReportsInTheRunsOrder() {
   }
 }
 
-// The same at random: 500 runs of a client, each with two to four things said of LOAD, an alarm or a
-// daily report, the first of them from before the client's clock was set or all with a time. Their
-// notes reach the server in every order, each some seconds to ten minutes after the one before, and
-// after the last of them the site page has LOAD as the client found it last.
+// A client's runs in their order (the review's thirtieth round). A client that starts again leaves what
+// its Notecard did not take in its flash, and the new run's first note goes out before those. A warning
+// of the run before, from before the clock was set, came after the new run's daily report, and the
+// server, which had never heard of that run, took it by its note's time: the newer word, with its text,
+// and on the site page until the next report. Each alarm and each report's part on the charger says its
+// run's number in the client's count of its runs ("rn"), and all that a run said is older than what a
+// later run says (charger::runTime(), charger::ranBefore()).
+static void testChargerRunsInTheirOrder() {
+  static const uint32_t kOld = 5300251, kNew = 2654435761UL;
+  static const char *const kOldNumber = "727449640", *const kNewNumber = "727449641";  // 0x2B5C0028 and the next
+  static const char *const kOn = "{\"ls\":1,\"lvd\":11.5,\"flt\":[0,0,0]}";
+  static const char *const kOff = "{\"ls\":3,\"cut\":2,\"lvd\":11.5,\"flt\":[0,0,0]}";
+  static const char *const kOnPage = ",\"ls\":1,\"lvd\":11.5,\"flt\":\"\"}";
+  static const char *const kNearPage = ",\"ls\":1,\"cut\":1,\"lvd\":11.5,\"flt\":\"\"}";
+  static const char *const kOffPage = ",\"ls\":3,\"cut\":2,\"lvd\":11.5,\"flt\":\"\"}";
+  // What a note says of its run: how long it had gone, its mark and, but for "", its number as written.
+  const auto ranOf = [](uint32_t up, uint32_t run, const std::string &number) {
+    return ",\"up\":" + std::to_string(up) + ",\"run\":" + std::to_string(run) + (number.empty() ? "" : ",\"rn\":" + number);
+  };
+  // An alarm, without a time or with one, `t` seconds after kDay0, as it reaches Notehub `at` seconds
+  // after kDay0 and the server 10 seconds later.
+  const auto alarmComes = [](const char *alert, long t, const std::string &ran, uint32_t at) {
+    std::string note = chargerNote(t >= 0 ? (uint32_t)t : 0U - kDay0, alert, ",\"lvd\":11.5");
+    note.insert(note.find(",\"alert\""), ran);
+    gNow = (double)kDay0 + at + 10;
+    alarmNote(note.c_str(), (double)kDay0 + at);
+  };
+  // A daily report with the charger's part `chg`, likewise.
+  const auto reportComes = [](long t, const std::string &ran, const char *chg, uint32_t at) {
+    gNow = (double)kDay0 + at + 10;
+    const std::string json = std::string("{\"c\":\"") + kSilas + "\",\"s\":\"Silas\",\"t\":" +
+                             std::to_string(t >= 0 ? (kDay0 + (uint32_t)t) / 60 * 60 : 0) +
+                             ",\"p\":0,\"v\":12.9,\"vs\":\"mppt\",\"solar\":{\"bv\":12.9,\"av\":0.3,\"chg\":" + chg +
+                             (t >= 0 ? ",\"at\":" + std::to_string(kDay0 + (uint32_t)t) : "") + ran + "},\"sensors\":[],\"m\":false}";
+    dailyHandled(json.c_str(), (double)kDay0 + at);
+  };
+  const auto pageAt = [](uint32_t at, const char *rest) { return "{\"at\":" + std::to_string(kDay0 + at) + rest; };
+  const auto cutAt = [](charger::Cut cut) {
+    const ClientMetadata *silas = findClientMetadata(kSilas);
+    return silas != nullptr ? (long)silas->solarCharger.cutAt[cut] - (long)kDay0 : -1L;
+  };
+
+  // The client started 100 seconds after kDay0. An hour into that run the battery was close to the
+  // cut-off: the clock was not set, the Notecard did not take the note, and the note waited. The client
+  // started again, 7000 seconds after kDay0. Five minutes into the new run its clock is set and its
+  // daily report goes out, with LOAD on and clear; the Notecard takes it, and the warning's note
+  // follows it out of the flash. The warning is the older word: no text, and the page stays as the
+  // report has it. It goes by the second before the new run began.
+  freshServer();
+  reportComes(7300, ranOf(300, kNew, kNewNumber), kOn, 7310);
+  CHECK_TEXT(chargerJson(), pageAt(7300, kOnPage));
+  gSerial.clear();
+  alarmComes("load_cut_near", -1, ranOf(3600, kOld, kOldNumber), 7312);
+  CHECK_TEXT(newTexts(), "");
+  CHECK_TEXT(chargerJson(), pageAt(7300, kOnPage));
+  CHECK_TEXT(chargerOwed(), "");
+  CHECK(gSerial.find(kNotToldLine) != std::string::npos);
+  CHECK(cutAt(charger::CUT_NEAR) == 6999);
+  // What the server keeps of the two runs: each with its number, the new one's beginning by its
+  // report, and the old one's no later than its warning allows.
+  const ClientMetadata *silas = findClientMetadata(kSilas);
+  CHECK(silas != nullptr);
+  if (silas != nullptr) {
+    const charger::RunClock &older = silas->solarCharger.runs.runs[0], &newer = silas->solarCharger.runs.runs[1];
+    CHECK(older.run == kOld && older.number == 0x2B5C0028UL && older.began == kDay0 + 3399 && older.count == 1 && older.ups[0] == 3600 &&
+          older.ats[0] == kDay0 + 6999);
+    CHECK(newer.run == kNew && newer.number == 0x2B5C0029UL && newer.began == kDay0 + 7000 && newer.count == 1 && newer.ups[0] == 300 &&
+          newer.ats[0] == kDay0 + 7300);
+    CHECK(silas->solarCharger.runs.runs[2].run == 0);
+  }
+  // A warning that the new run finds after its report is the news that it is.
+  alarmComes("load_cut_near", 9000, ranOf(2000, kNew, kNewNumber), 9010);
+  CHECK_TEXT(newTexts(), kNearText);
+  CHECK(cutAt(charger::CUT_NEAR) == 9000);
+
+  // Without the numbers, as it was, nothing says which run came first: the warning goes by its note's
+  // time and is the newer word, with its text and on the page. So it is where one of the two notes has
+  // no number, as with a client whose firmware is older or a board that keeps no count; where the
+  // numbers are of two countings; where a number is none (no whole number of 32 bits, 0, or a count
+  // without the tag of its counting); and where the warning's run is the later one by the numbers.
+  struct Pair {
+    const char *reports, *warnings;
+  };
+  for (const Pair &pair : {Pair{"", ""}, Pair{kNewNumber, ""}, Pair{"", kOldNumber}, Pair{kNewNumber, "2004287528"},
+                           Pair{kNewNumber, "\"727449640\""}, Pair{kNewNumber, "727449640.5"}, Pair{kNewNumber, "-727449640"},
+                           Pair{kNewNumber, "4294967296"}, Pair{kNewNumber, "0"}, Pair{kNewNumber, "40"}, Pair{kNewNumber, "true"},
+                           Pair{"\"727449641\"", kOldNumber}, Pair{"727449641.5", kOldNumber}, Pair{"41", kOldNumber}, Pair{"41", "40"},
+                           Pair{kOldNumber, kNewNumber}, Pair{kNewNumber, kNewNumber}}) {
+    freshServer();
+    reportComes(7300, ranOf(300, kNew, pair.reports), kOn, 7310);
+    alarmComes("load_cut_near", -1, ranOf(3600, kOld, pair.warnings), 7312);
+    CHECK_TEXT(newTexts(), kNearText);
+    CHECK_TEXT(chargerJson(), pageAt(7312, kNearPage));
+  }
+
+  // The other way about: the warning's note is read first, as the server reads alarms before the reports
+  // that came with them. It is all that the server knows by then, and has its text. The report of the
+  // run after it, with its own time from twelve seconds before the warning's note, is the newer word, by
+  // a second: the page has LOAD on and clear. (By its own time, as it was, the report was the older
+  // word, and the warning stood on the page until the next report.)
+  for (const bool numbered : {true, false}) {
+    freshServer();
+    alarmComes("load_cut_near", -1, ranOf(3600, kOld, numbered ? kOldNumber : ""), 7312);
+    CHECK_TEXT(newTexts(), kNearText);
+    CHECK_TEXT(chargerJson(), pageAt(7312, ",\"ls\":1,\"cut\":1,\"lvd\":11.5}"));
+    reportComes(7300, ranOf(300, kNew, numbered ? kNewNumber : ""), kOn, 7314);
+    CHECK_TEXT(newTexts(), "");
+    CHECK_TEXT(chargerJson(), numbered ? pageAt(7313, kOnPage) : pageAt(7312, kNearPage));
+  }
+
+  // A report is put in its run's place as an alarm is. The old run's last report, from before the clock
+  // was set, had LOAD switched off and waited in the flash; the new run found LOAD on, with a time, and
+  // said so; then the report's note comes. LOAD stays on.
+  for (const bool numbered : {true, false}) {
+    freshServer();
+    alarmComes("load_on", 7300, ranOf(300, kNew, numbered ? kNewNumber : ""), 7310);
+    CHECK(newTexts().find("LOAD") != std::string::npos);
+    CHECK(chargerJson().find(pageAt(7300, ",\"ls\":1,")) == 0);
+    reportComes(-1, ranOf(3600, kOld, numbered ? kOldNumber : ""), kOff, 7312);
+    CHECK_TEXT(newTexts(), "");
+    if (numbered) {
+      // (The faults are the report's, the only note that has them.)
+      CHECK_TEXT(chargerJson(), pageAt(7300, kOnPage));
+      CHECK(cutAt(charger::CUT_OFF) == 6999);
+    } else {
+      CHECK_TEXT(chargerJson(), pageAt(7312, kOffPage));
+    }
+  }
+
+  // A client that started again five times, each time with the controller's warning in the reading of
+  // its start, five seconds into the run, without a clock and without a Notecard that took the note.
+  // The sixth run's report goes out, and the five warnings after it. None has a text, and the page
+  // stays as the report has it: the run that goes on keeps its place among the three whose order the
+  // server keeps. (As it was, the first of the five had its text and all were on the page in turn.
+  // With the numbers and a place that goes to whichever run was heard of longest ago, the third
+  // took the place of the run that goes on, and was the newer word.)
+  for (const bool numbered : {true, false}) {
+    freshServer();
+    reportComes(7300, ranOf(300, kNew, numbered ? "727449645" : ""), kOn, 7310);
+    std::string texts;
+    for (uint32_t run = 0; run < 5; ++run) {
+      alarmComes("load_cut_near", -1, ranOf(5, kOld + 2 * run, numbered ? std::to_string(727449640UL + run) : ""), 7312 + run);
+      texts += newTexts();
+      CHECK_TEXT(chargerJson(), numbered ? pageAt(7300, kOnPage) : pageAt(7312 + run, kNearPage));
+      CHECK(cutAt(charger::CUT_NEAR) == (numbered ? 6999 : 7312 + (long)run));
+    }
+    CHECK_TEXT(texts, numbered ? "" : kNearText);
+    silas = findClientMetadata(kSilas);
+    CHECK(silas != nullptr);
+    if (silas != nullptr && numbered) {
+      const charger::RunClocks &runs = silas->solarCharger.runs;
+      CHECK(runs.runs[0].run == kOld + 8 && runs.runs[1].run == kOld + 6 && runs.runs[2].run == kNew && runs.runs[2].began == kDay0 + 7000);
+    }
+  }
+}
+
 // The cut-off of a warning and of a daily report that are of one second of the client's run (the review's
 // twenty-ninth round). The charger's own warning goes out before its cut-off is read, and names none
 // where the client had none that stands; a report that the client makes in the same second, after that
@@ -13993,6 +14145,10 @@ static void testChargerCutoffOfOneSecond() {
   CHECK_TEXT(chargerJson(), "{\"at\":" + std::to_string(kDay0 + 7360) + ",\"ls\":1,\"cut\":1,\"flt\":\"\"}");
 }
 
+// The same at random: 500 runs of a client, each with two to four things said of LOAD, an alarm or a
+// daily report, the first of them from before the client's clock was set or all with a time. Their
+// notes reach the server in every order, each some seconds to ten minutes after the one before, and
+// after the last of them the site page has LOAD as the client found it last.
 static void testChargerRunsAtRandom() {
   uint32_t seed = 23;
   const auto random = [&seed](uint32_t below) {
@@ -16881,6 +17037,7 @@ int main() {
   testChargerAlarmsWithoutATimeTwice();
   testChargerAlarmsOfOneRun();
   testChargerReportsInTheRunsOrder();
+  testChargerRunsInTheirOrder();
   testChargerCutoffOfOneSecond();
   testChargerRunsAtRandom();
   testChargerAlarmsWithoutATimeTwiceAtRandom();
