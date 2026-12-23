@@ -250,7 +250,7 @@ The summary goes over the route **ServerToViewerRelay**, the Viewer's two files 
 
 1. It adds `_sv` and `fv`, and writes the JSON text.
 2. It asks the Notecard to add the note (`note.add`), with `"sync": true` for one that should go at once.
-3. If the Notecard does not answer or refuses, it keeps the note in flash (`/cfg/pending_notes.log`, up to 16 KB) and tries again later. So an alarm is not lost while the Notecard is stuck.
+3. If the Notecard does not answer or refuses, it keeps the note in flash (`/cfg/pending_notes.log`, up to 16 KB) and tries again later. So an alarm is not lost while the Notecard is stuck. When that file is full, the oldest notes go first. The solar charger's alarms stay before the others then (up to 4 KB and 16 of them), as each is sent only once.
 
 The answers to the Server's requests and `relay_forward.qo` are not kept: when the Notecard does not take one, it is lost. A configuration's answer is tried again.
 

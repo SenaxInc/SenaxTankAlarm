@@ -284,6 +284,24 @@ static inline float roundTo(float val, int decimals) { return tankalarm_roundTo(
 #define NOTE_BUFFER_MIN_HEADROOM 2048
 #endif
 
+// A note that its sender asks to keep (publishNote()'s `keep`: one that is told once, and counts
+// as told as soon as the buffer has it) carries this mark after its sync flag in the buffer. Where
+// the buffer is full, pruneNoteBufferIfNeeded() keeps such notes before it keeps the newest of the
+// others: the newest NOTE_BUFFER_KEPT_BYTES of them, NOTE_BUFFER_KEPT_NOTES notes at most. So the
+// readings that a client goes on buffering, while its Notecard stays away, do not push out the one
+// alarm that tells of a fault. More of them than that go as other notes do, the oldest first.
+#ifndef NOTE_BUFFER_KEEP_MARK
+#define NOTE_BUFFER_KEEP_MARK 'k'
+#endif
+
+#ifndef NOTE_BUFFER_KEPT_BYTES
+#define NOTE_BUFFER_KEPT_BYTES 4096
+#endif
+
+#ifndef NOTE_BUFFER_KEPT_NOTES
+#define NOTE_BUFFER_KEPT_NOTES 16
+#endif
+
 // A pass of flushBufferedNotes() that could not take the notes it sent out of the buffer leaves
 // them to be sent again by the next pass. So that a fault that stays does not send them again at
 // every publish, the flush then waits: NOTE_FLUSH_RETRY_MS after the first such pass, twice as long
@@ -1757,8 +1775,8 @@ static const char *alarmPendingName(uint8_t code);
 static bool digitalAlarmCondition(const MonitorConfig &cfg, float value, bool &triggerOnActivated);
 static bool checkAlarmRateLimit(uint8_t idx, const char *alarmType);
 static void sendDailyReport();
-static bool publishNote(const char *fileName, JsonDocument &doc, bool syncNow, bool *sent = nullptr);
-static bool bufferNoteForRetry(const char *fileName, const char *payload, bool syncNow);
+static bool publishNote(const char *fileName, JsonDocument &doc, bool syncNow, bool *sent = nullptr, bool keep = false);
+static bool bufferNoteForRetry(const char *fileName, const char *payload, bool syncNow, bool keep);
 static void flushBufferedNotes();
 static void pruneNoteBufferIfNeeded();
 static void flushBufferedNotesAfterWait();
@@ -8540,7 +8558,9 @@ static bool sendChargerAlarm(charger::Event event) {
   }
 
   // publishNote() can hold the loop for most of the watchdog's time (see sendPanelAlarm()).
-  const bool safe = publishNote(ALARM_FILE, doc, true);
+  // The alarm counts as told once the note buffer has it, and is not made again: it asks the buffer
+  // to keep it where readings that come after it fill the buffer (NOTE_BUFFER_KEEP_MARK).
+  const bool safe = publishNote(ALARM_FILE, doc, true, nullptr, true);
   dfuKickWatchdog();
   if (!safe) {
     return false;
@@ -10843,9 +10863,11 @@ static bool noteTextBroken(const char *payload) {
 // neither of the two took it. Most callers do not ask, as their next note says the same or more; an
 // alarm that is told only once does (sendChargerAlarm()), and the daily report, which ends the
 // charger's day (sendDailyReport()). `sent`, when given, says whether the Notecard took it, with
-// `syncNow` for a sync at once: a note in the buffer asks for that when it goes out.
+// `syncNow` for a sync at once: a note in the buffer asks for that when it goes out. `keep` asks
+// the buffer to keep the note before others where newer notes fill it (NOTE_BUFFER_KEEP_MARK):
+// for a note that is told once, and counts as told as soon as the buffer has it.
 // (tests/host/charger_watch lifts this function from this file by name, and runs it.)
-static bool publishNote(const char *fileName, JsonDocument &doc, bool syncNow, bool *sent) {
+static bool publishNote(const char *fileName, JsonDocument &doc, bool syncNow, bool *sent, bool keep) {
   if (sent) {
     *sent = false;
   }
@@ -10896,7 +10918,7 @@ static bool publishNote(const char *fileName, JsonDocument &doc, bool syncNow, b
 
   if (!gNotecardAvailable) {
     Serial.println(F("publishNote: Notecard unavailable — buffering"));
-    const bool buffered = bufferNoteForRetry(fileName, buffer, syncNow);
+    const bool buffered = bufferNoteForRetry(fileName, buffer, syncNow, keep);
     if (dynamicBuf) free(dynamicBuf);
     return buffered;
   }
@@ -10905,7 +10927,7 @@ static bool publishNote(const char *fileName, JsonDocument &doc, bool syncNow, b
   if (!req) {
     Serial.println(F("publishNote: newRequest(note.add) returned null"));
     gNotecardFailureCount++;
-    const bool buffered = bufferNoteForRetry(fileName, buffer, syncNow);
+    const bool buffered = bufferNoteForRetry(fileName, buffer, syncNow, keep);
     if (dynamicBuf) free(dynamicBuf);
     return buffered;
   }
@@ -10915,7 +10937,7 @@ static bool publishNote(const char *fileName, JsonDocument &doc, bool syncNow, b
   req = fillNoteRequest(req, fileName, buffer, syncNow);
   if (!req) {
     Serial.println(F("publishNote: no memory for the whole note.add request — buffering"));
-    const bool buffered = bufferNoteForRetry(fileName, buffer, syncNow);
+    const bool buffered = bufferNoteForRetry(fileName, buffer, syncNow, keep);
     if (dynamicBuf) free(dynamicBuf);
     return buffered;
   }
@@ -10940,7 +10962,7 @@ static bool publishNote(const char *fileName, JsonDocument &doc, bool syncNow, b
       Serial.println(err);
       notecard.deleteResponse(rsp);
       gNotecardFailureCount++;
-      safe = bufferNoteForRetry(fileName, buffer, syncNow);
+      safe = bufferNoteForRetry(fileName, buffer, syncNow, keep);
     } else {
       notecard.deleteResponse(rsp);
       gLastSuccessfulNotecardComm = millis();
@@ -10953,7 +10975,7 @@ static bool publishNote(const char *fileName, JsonDocument &doc, bool syncNow, b
   } else {
     Serial.println(F("publishNote: requestAndResponse returned null (I2C failure?)"));
     gNotecardFailureCount++;
-    safe = bufferNoteForRetry(fileName, buffer, syncNow);
+    safe = bufferNoteForRetry(fileName, buffer, syncNow, keep);
   }
   if (dynamicBuf) free(dynamicBuf);
   return safe;
@@ -11021,7 +11043,10 @@ static void noteFlushNotMade() {
 
 // True when the note is in the buffer. After a write or a close that failed it counts as lost,
 // though it can be there all the same: a caller that asks then sends it twice, not never.
-static bool bufferNoteForRetry(const char *fileName, const char *payload, bool syncNow) {
+// `keep` marks the note as one that the prune keeps before others (NOTE_BUFFER_KEEP_MARK). The
+// mark follows the sync flag, which is all that flushBufferedNotes() reads of that field, in this
+// firmware and in the releases before it.
+static bool bufferNoteForRetry(const char *fileName, const char *payload, bool syncNow, bool keep) {
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     if (!mbedFS) {
@@ -11042,8 +11067,9 @@ static bool bufferNoteForRetry(const char *fileName, const char *payload, bool s
       Serial.println(F("Failed to open note buffer; dropping payload"));
       return false;
     }
-    const bool written = fprintf(file, "%s%s\t%c\t%s\n", gNoteBufferEndsWhole ? "" : "\n", fileName,
-                                 syncNow ? '1' : '0', payload) >= 0;
+    const char mark[2] = {keep ? NOTE_BUFFER_KEEP_MARK : '\0', '\0'};
+    const bool written = fprintf(file, "%s%s\t%c%s\t%s\n", gNoteBufferEndsWhole ? "" : "\n", fileName,
+                                 syncNow ? '1' : '0', mark, payload) >= 0;
     const bool closed = fclose(file) == 0;
     const bool buffered = written && closed;
   #else
@@ -11057,11 +11083,14 @@ static bool bufferNoteForRetry(const char *fileName, const char *payload, bool s
     written += file.print(fileName);
     written += file.print('\t');
     written += file.print(syncNow ? '1' : '0');
+    if (keep) {
+      written += file.print((char)NOTE_BUFFER_KEEP_MARK);
+    }
     written += file.print('\t');
     written += file.print(payload);
     written += file.print('\n');
     file.close();
-    const bool buffered = written == before + strlen(fileName) + strlen(payload) + 4;
+    const bool buffered = written == before + strlen(fileName) + strlen(payload) + (keep ? 5 : 4);
   #endif
   Serial.println(buffered ? F("Note buffered for retry") : F("Note buffer failed to take the payload"));
   gNoteBufferEndsWhole = buffered;
@@ -11501,22 +11530,90 @@ static void pruneNoteBufferIfNeeded() {
     if (targetSize == 0) {
       targetSize = NOTE_BUFFER_MAX_BYTES / 2;
     }
-    long startOffset = (size > (long)targetSize) ? (size - (long)targetSize) : 0;
-
-    // The notes that stay are those that begin at startOffset or after it: the line that holds the
-    // byte before startOffset is read through its end, and the copy begins after it. Where that
-    // byte ends a line, the note that begins at startOffset stays (read from startOffset itself,
-    // that note would be taken for the end of the one before it).
-    const bool placed = fseek(file, startOffset > 0 ? startOffset - 1 : 0, SEEK_SET) == 0;
-
-    if (placed && startOffset > 0 && !ferror(file)) {
+    // What stays: the newest notes, from the first one with which the buffer is down to
+    // targetSize (a note that begins exactly where that is reached stays), and before them the
+    // notes that their senders asked to keep (NOTE_BUFFER_KEEP_MARK): the newest
+    // NOTE_BUFFER_KEPT_BYTES of those that would else go, NOTE_BUFFER_KEPT_NOTES of them at most.
+    // The room that these take, the newest notes give up, so that the buffer is down to
+    // targetSize after every prune and the next one comes no sooner than without them.
+    // The buffer is read from its start for it, note by note, as far as the first of the newest
+    // that stay (keepFrom): the file was opened just now, and the look at its size left its place
+    // at the start.
+    static_assert((long)NOTE_BUFFER_KEPT_BYTES * 2 <=
+                      (NOTE_BUFFER_MAX_BYTES > NOTE_BUFFER_MIN_HEADROOM
+                           ? (long)NOTE_BUFFER_MAX_BYTES - (long)NOTE_BUFFER_MIN_HEADROOM
+                           : (long)NOTE_BUFFER_MAX_BYTES / 2),
+                  "NOTE_BUFFER_KEPT_BYTES: at most half of what a prune of the note buffer leaves");
+    static_assert(NOTE_BUFFER_KEPT_BYTES >= NOTE_REPLAY_LINE_MAX,
+                  "NOTE_BUFFER_KEPT_BYTES: room for the longest note that the buffer can hold");
+    struct KeptNote {
+      long at;      // where the note's line begins
+      long length;  // with the line's end
+    };
+    KeptNote kept[NOTE_BUFFER_KEPT_NOTES + 1];
+    size_t keptCount = 0;
+    long keptBytes = 0;
+    long keepFrom = -1;
+    long pos = 0;
+    long lineStart = 0;
+    long tabAt = -1;      // the line's first tab: the sync flag follows it, and then the mark
+    bool marked = false;  // the line has the mark, and its field has nothing after it
+    for (;;) {
+      if (pos == lineStart && (size - pos) + keptBytes <= (long)targetSize) {
+        keepFrom = pos;
+        break;
+      }
       char ch;
-      while (fread(&ch, 1, 1, file) == 1 && ch != '\n') {
-        // consume until newline
+      if (fread(&ch, 1, 1, file) != 1) {
+        break;  // the buffer's end, or a read that failed
+      }
+      if (tabAt < 0) {
+        if (ch == '\t') {
+          tabAt = pos;
+        }
+      } else if (pos == tabAt + 2) {
+        marked = (ch == NOTE_BUFFER_KEEP_MARK);
+      } else if (pos == tabAt + 3 && ch != '\t') {
+        marked = false;
+      }
+      ++pos;
+      if (ch == '\n') {
+        // (A line that is longer than all the room for kept notes is none of them: it would push
+        // out every one before it, and then go itself. No note is that long.)
+        if (marked && pos - lineStart <= NOTE_BUFFER_KEPT_BYTES) {
+          kept[keptCount].at = lineStart;
+          kept[keptCount].length = pos - lineStart;
+          keptBytes += kept[keptCount].length;
+          ++keptCount;
+          // The oldest give way to it: more notes than are kept, or more than their room.
+          while (keptCount > NOTE_BUFFER_KEPT_NOTES || keptBytes > NOTE_BUFFER_KEPT_BYTES) {
+            keptBytes -= kept[0].length;
+            --keptCount;
+            for (size_t i = 0; i < keptCount; ++i) {
+              kept[i] = kept[i + 1];
+            }
+          }
+        }
+        lineStart = pos;
+        tabAt = -1;
+        marked = false;
       }
     }
-    // A seek that says no, or a read of the buffer that failed, in the seek or in looking for the
-    // next whole note: the file is not read again after it (see readNoteBufferLine()). The buffer
+    // The buffer's end with no note at which it is down to targetSize: its last line alone is
+    // longer than what can stay, and goes. (Reads that end before the size that was told of the
+    // buffer are no such end.)
+    if (keepFrom < 0 && pos == size) {
+      keepFrom = size;
+    }
+    // Back to the first of the kept notes. With none of them the place is keepFrom already, and
+    // nothing is sought.
+    bool placed = keepFrom >= 0 && !ferror(file);
+    if (placed && keptCount > 0) {
+      placed = fseek(file, kept[0].at, SEEK_SET) == 0;
+      pos = kept[0].at;
+    }
+    // A read of the buffer that failed, in looking for the notes that stay or in the seek, or a
+    // seek that says no: the file is not read again after it (see readNoteBufferLine()). The buffer
     // stays as it is, and the next note's prune trims it. It is not removed: none of its notes is
     // sent yet, and the newest is the one that bufferNoteForRetry() has just called safe, so that
     // its sender does not try it again (an alarm of the solar charger, see sendChargerAlarm()).
@@ -11533,12 +11630,37 @@ static void pruneNoteBufferIfNeeded() {
     }
     gNoteBufferEndsWhole = false;
 
-    // Use buffered copy for better performance
-    char copyBuffer[256];
-    size_t bytesRead;
     bool writeError = false;
     bool copied = false;  // something was written to the rewrite
-    while (!ferror(file) && (bytesRead = fread(copyBuffer, 1, sizeof(copyBuffer), file)) > 0) {
+    // The kept notes first, in their order: what lies between them, as far as keepFrom, is left
+    // out. (With no kept note the place is keepFrom, and this loop reads nothing.)
+    bool endedShort = false;  // a read of them failed, or ended before the buffer's size said so
+    size_t next = 0;
+    while (pos < keepFrom) {
+      char ch;
+      if (fread(&ch, 1, 1, file) != 1) {
+        endedShort = true;
+        break;
+      }
+      if (next < keptCount && pos >= kept[next].at) {
+        if (fwrite(&ch, 1, 1, tmp) != 1) {
+          writeError = true;
+          break;
+        }
+        copied = true;
+        if (pos + 1 == kept[next].at + kept[next].length) {
+          ++next;
+        }
+      }
+      ++pos;
+    }
+
+    // Then the newest notes, where the kept ones are whole before them (short of keepFrom, a read
+    // or a write of those failed: nothing more is read or written then). Use buffered copy for
+    // better performance
+    char copyBuffer[256];
+    size_t bytesRead;
+    while (pos == keepFrom && !ferror(file) && (bytesRead = fread(copyBuffer, 1, sizeof(copyBuffer), file)) > 0) {
       if (fwrite(copyBuffer, 1, bytesRead, tmp) != bytesRead) {
         writeError = true;
         break;
@@ -11548,7 +11670,7 @@ static void pruneNoteBufferIfNeeded() {
 
     // A read that fails ends the copy like the end of the buffer does, and what was copied
     // reaches the flash in fclose(): the rewrite holds the notes only when neither went wrong.
-    const bool readAll = (ferror(file) == 0);
+    const bool readAll = (ferror(file) == 0) && !endedShort;
     fclose(file);
     // As in flushBufferedNotes(): after a write that failed the folder is looked at before the
     // close of the rewrite. After a read of the buffer that failed it is looked at before that
@@ -11597,7 +11719,9 @@ static void pruneNoteBufferIfNeeded() {
     size_t startOffset = (size > targetSize) ? (size - targetSize) : 0;
 
     // As above: the notes that begin at startOffset or after it stay, and a buffer that cannot be
-    // trimmed now stays as it is.
+    // trimmed now stays as it is. (The notes that their senders asked to keep have no place
+    // before the others here: this branch is for boards without the mbed file calls, which no
+    // check of this repository builds, and it trims by age alone.)
     if (!file.seek(startOffset > 0 ? startOffset - 1 : 0)) {
       file.close();
       Serial.println(F("Failed to copy note buffer"));

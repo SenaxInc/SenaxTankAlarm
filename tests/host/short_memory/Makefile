@@ -75,7 +75,11 @@ BLOCKS      := $(BUILD_DIR)/short_memory_blocks.inc
 LIFTED      := $(BUILD_DIR)/short_memory_server.inc
 UTILS       := $(BUILD_DIR)/short_memory_utils.inc
 SRC         := $(SUITE_DIR)/short_memory_test.cpp
-DEPS        := $(SRC) $(BLOCKS) $(LIFTED) $(UTILS) $(STUB)/Arduino.h
+# (The charger's header is the test's own include, for charger::Texted, and has TankAlarm_Solar.h
+# in it: a change of either builds the test anew.)
+COMMON_DIR  := $(REPO_ROOT)/TankAlarm-112025-Common/src
+DEPS        := $(SRC) $(BLOCKS) $(LIFTED) $(UTILS) $(STUB)/Arduino.h \
+               $(COMMON_DIR)/TankAlarm_ChargerWatch.h $(COMMON_DIR)/TankAlarm_Solar.h
 
 STRING_SAN := $(BUILD_DIR)/String_san.o
 STRING_O2  := $(BUILD_DIR)/String_o2.o

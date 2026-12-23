@@ -197,14 +197,15 @@ static const std::string STAMPS = ",\"_sv\":1,\"fv\":\"0.0.0\"}";  // what publi
 struct Note {
   std::string file, json;  // without the stamps
   bool sync, buffered;
+  bool kept;               // in the note buffer, which was asked to keep it before other notes
   uint32_t atMs;           // when it was safe, ...
   size_t requests;         // ... and what the charger had been asked for by then (gWire.requests)
 };
 static std::vector<Note> gNotes;  // that are safe
-static void keepNote(const std::string &file, std::string json, bool sync, bool buffered) {
+static void keepNote(const std::string &file, std::string json, bool sync, bool buffered, bool kept = false) {
   const size_t end = json.size() - std::min(json.size(), STAMPS.size());
   CHECK_TEXT(json.substr(end), STAMPS);
-  gNotes.push_back({file, json.substr(0, end) + "}", sync, buffered, hostMillis, gWire.requests.size()});
+  gNotes.push_back({file, json.substr(0, end) + "}", sync, buffered, kept, hostMillis, gWire.requests.size()});
 }
 
 struct J {
@@ -314,9 +315,9 @@ static bool gNotecardAvailable = true;
 static unsigned gNotecardFailureCount = 0, gFlushes = 0;
 static unsigned long gLastSuccessfulNotecardComm = 0;
 static bool gBufferTakesIt = true;
-static bool bufferNoteForRetry(const char *file, const char *payload, bool syncNow) {
+static bool bufferNoteForRetry(const char *file, const char *payload, bool syncNow, bool keep) {
   if (gBufferTakesIt) {
-    keepNote(file, payload, syncNow, true);
+    keepNote(file, payload, syncNow, true, keep);
   }
   return gBufferTakesIt;
 }
@@ -351,7 +352,7 @@ static void sendPowerStateChange(PowerState, PowerState to, float) { gStates += 
 static bool gHeapIsEmpty = false;  // for publishNote()'s own buffer
 static void *hostMalloc(size_t size) { return gHeapIsEmpty ? nullptr : malloc(size); }
 // As the sketch declares it: the lifter's own declarations have no default arguments.
-static bool publishNote(const char *fileName, JsonDocument &doc, bool syncNow, bool *sent = nullptr);
+static bool publishNote(const char *fileName, JsonDocument &doc, bool syncNow, bool *sent = nullptr, bool keep = false);
 
 #define malloc hostMalloc
 #include <charger_client_lifted.inc>
@@ -2521,12 +2522,15 @@ static void testWarningGoesByThePollsTimes() {
 // publishNote() says whether the note is safe: with the Notecard, or else in the note buffer, and which
 // of the two to one who asks. For a note that fits its own buffer, and for a longer one, which takes
 // memory from the heap; with `sync` and without. A request that there was not the memory to make whole
-// does not go out, and does not count against the Notecard.
+// does not go out, and does not count against the Notecard. Whichever way a note comes to the note
+// buffer, the buffer is asked to keep it before other notes where its sender asked for that (`keep`),
+// and only there.
 static void testWhetherANoteIsSafe() {
   for (size_t size : {20u, 3000u}) {
-    for (int combination = 0; combination < FakeNotecard::ANSWERS * 8; ++combination) {
-      const int answer = combination / 8;
+    for (int combination = 0; combination < FakeNotecard::ANSWERS * 16; ++combination) {
+      const int answer = combination / 16;
       const bool available = (combination & 1) != 0, buffer = (combination & 2) != 0, sync = (combination & 4) != 0;
+      const bool keep = (combination & 8) != 0;
       startClient();
       notecard.answer = (FakeNotecard::Answer)answer;
       gNotecardAvailable = available;
@@ -2536,11 +2540,12 @@ static void testWhetherANoteIsSafe() {
       const std::string json = jsonOf(doc);
       const bool taken = available && (answer == FakeNotecard::TAKES_IT || (answer == FakeNotecard::NO_SYNC && !sync));
       bool sent = !taken;
-      CHECK(publishNote("alarm.qo", doc, sync, &sent) == (taken || buffer) && sent == taken);
+      CHECK(publishNote("alarm.qo", doc, sync, &sent, keep) == (taken || buffer) && sent == taken);
       CHECK_NUM(gNotes.size(), taken || buffer ? 1 : 0);
       if (!gNotes.empty()) {
         CHECK_TEXT(gNotes[0].json, json);
         CHECK(gNotes[0].buffered == !taken && gNotes[0].sync == sync && gNotes[0].file == "alarm.qo");
+        CHECK(gNotes[0].kept == (keep && !taken));
       }
       const bool refused = available && (answer == FakeNotecard::AN_ERROR || answer == FakeNotecard::NO_ANSWER);
       CHECK_NUM(notecard.requests, taken || refused ? 1 : 0);
@@ -2555,6 +2560,18 @@ static void testWhetherANoteIsSafe() {
     bool sent = size >= 2000;
     CHECK(publishNote("alarm.qo", doc, true, &sent) == (size < 2000) && sent == (size < 2000));
     CHECK_NUM(gNotes.size(), size < 2000 ? 1 : 0);
+    // ... nor does it go to the note buffer, whose keeping was asked for.
+    startClient();
+    gHeapIsEmpty = true;
+    gNotecardAvailable = false;
+    CHECK(publishNote("alarm.qo", doc, true, nullptr, true) == (size < 2000));
+    CHECK_NUM(gNotes.size(), size < 2000 ? 1 : 0);
+    CHECK(gNotes.empty() || (gNotes[0].buffered && gNotes[0].kept));
+    // A sender that does not say is not kept before others.
+    startClient();
+    gNotecardAvailable = false;
+    CHECK(publishNote("alarm.qo", doc, true));
+    CHECK(gNotes.size() == 1 && gNotes[0].buffered && !gNotes[0].kept);
   }
   // Notes that just fit its own buffer of 2048 characters, or just do not.
   for (size_t whole = 2045; whole <= 2050; ++whole) {
@@ -2609,6 +2626,9 @@ static void testAlarmUntilItIsSafe() {
         CHECK(gNotes[1].json.find("\"alert\":\"charger_fault\",\"flt\":[2,0,0],") != std::string::npos);
         CHECK(gNotes[1].json.find("\"t\":1798000462,") != std::string::npos);  // the seventh, which read its word
         CHECK(gNotes[0].buffered == buffer && gNotes[1].buffered == buffer);
+        // The charger's alarms are told once, and count as told once the note buffer has them: they
+        // ask it to keep them where readings that come later fill it.
+        CHECK(gNotes[0].kept == buffer && gNotes[1].kept == buffer);
       }
     }
   }

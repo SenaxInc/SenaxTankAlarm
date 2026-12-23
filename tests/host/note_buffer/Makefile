@@ -37,7 +37,8 @@ OPTIMIZE := -O2 -Werror
 
 # What is lifted out of the sketch, by name. When one of these is renamed, split or moved into a
 # header, the lifting stops the build and names it: these lists then follow the sketch.
-LIFT_DEFINES   := NOTE_BUFFER_MAX_BYTES NOTE_BUFFER_MIN_HEADROOM NOTE_FLUSH_RETRY_MS \
+LIFT_DEFINES   := NOTE_BUFFER_MAX_BYTES NOTE_BUFFER_MIN_HEADROOM NOTE_BUFFER_KEEP_MARK \
+                  NOTE_BUFFER_KEPT_BYTES NOTE_BUFFER_KEPT_NOTES NOTE_FLUSH_RETRY_MS \
                   NOTE_FLUSH_RETRY_MAX_MS NOTE_REPLAY_LINE_MAX FIRMWARE_MARKER_FILE \
                   NOTE_FLUSH_RETRY_START_MS
 LIFT_VARIABLES := gNoteFlushFailedMillis gNoteFlushHoldMs gNoteFlushRetryFromMillis \
