@@ -11401,21 +11401,20 @@ static void pruneNoteBufferIfNeeded() {
     // byte before startOffset is read through its end, and the copy begins after it. Where that
     // byte ends a line, the note that begins at startOffset stays (read from startOffset itself,
     // that note would be taken for the end of the one before it).
-    if (fseek(file, startOffset > 0 ? startOffset - 1 : 0, SEEK_SET) != 0) {
-      fclose(file);
-      remove("/cfg/pending_notes.log");
-      return;
-    }
+    const bool placed = fseek(file, startOffset > 0 ? startOffset - 1 : 0, SEEK_SET) == 0;
 
-    if (startOffset > 0 && !ferror(file)) {
+    if (placed && startOffset > 0 && !ferror(file)) {
       char ch;
       while (fread(&ch, 1, 1, file) == 1 && ch != '\n') {
         // consume until newline
       }
     }
-    // A read of the buffer that failed, in the seek above or in looking for the next whole note:
-    // the file is not read again after it (see readNoteBufferLine()). The buffer stays as it is.
-    if (ferror(file)) {
+    // A seek that says no, or a read of the buffer that failed, in the seek or in looking for the
+    // next whole note: the file is not read again after it (see readNoteBufferLine()). The buffer
+    // stays as it is, and the next note's prune trims it. It is not removed: none of its notes is
+    // sent yet, and the newest is the one that bufferNoteForRetry() has just called safe, so that
+    // its sender does not try it again (an alarm of the solar charger, see sendChargerAlarm()).
+    if (!placed || ferror(file)) {
       fclose(file);
       Serial.println(F("Failed to copy note buffer"));
       return;
@@ -11491,10 +11490,11 @@ static void pruneNoteBufferIfNeeded() {
     }
     size_t startOffset = (size > targetSize) ? (size - targetSize) : 0;
 
-    // As above: the notes that begin at startOffset or after it stay.
+    // As above: the notes that begin at startOffset or after it stay, and a buffer that cannot be
+    // trimmed now stays as it is.
     if (!file.seek(startOffset > 0 ? startOffset - 1 : 0)) {
       file.close();
-      LittleFS.remove(NOTE_BUFFER_PATH);
+      Serial.println(F("Failed to copy note buffer"));
       return;
     }
 

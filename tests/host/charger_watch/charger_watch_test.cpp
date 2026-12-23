@@ -5497,6 +5497,151 @@ static void testAnyOrder() {
   CHECK(alarms > 10000 && reports == 4 * 3000 && unknown > 100 && inPart > 100);
 }
 
+// Alarms without a time of their own go by the times at which their notes reached Notehub, and of one
+// run of a client by the order in which the client found them (runTime()): each says of which run it is
+// and how long that had gone. (The review's twenty-first round: a warning that waited in the client's
+// flash went out after the all-clear that the Notecard took at once, and was the newer word of the two.)
+static void testRunsInOrder() {
+  // Of no run, or at no time that the server knows: as it is, and nothing is kept of it.
+  RunClock clock = {0, 0, 0};
+  CHECK(runTime(0, 500, T0, &clock) == T0 && runTime(7, 500, 0, &clock) == 0);
+  CHECK(clock.run == 0 && clock.up == 0 && clock.at == 0);
+  // A run's first alarm goes by its note's time.
+  CHECK(runTime(7, 4000, T0, &clock) == T0);
+  CHECK(clock.run == 7 && clock.up == 4000 && clock.at == T0);
+  // One that the client found 3900 seconds before it, whose note comes after: 3900 seconds earlier,
+  CHECK(runTime(7, 100, T0 + 5, &clock) == T0 - 3900 && runTime(7, 3999, T0 + 3600, &clock) == T0 - 1);
+  // ... or by its note's time where that is earlier still.
+  CHECK(runTime(7, 100, T0 - 3899, &clock) == T0 - 3900 && runTime(7, 100, T0 - 3900, &clock) == T0 - 3900);
+  CHECK(runTime(7, 100, T0 - 3901, &clock) == T0 - 3901 && runTime(7, 0, 1, &clock) == 1);
+  // The run's newest is still the one that it was.
+  CHECK(clock.run == 7 && clock.up == 4000 && clock.at == T0);
+  // Another of the same poll is no older than it,
+  CHECK(runTime(7, 4000, T0 - 30, &clock) == T0 && clock.up == 4000 && clock.at == T0);
+  CHECK(runTime(7, 4000, T0 + 30, &clock) == T0 + 30 && clock.up == 4000 && clock.at == T0 + 30);
+  // ... and one of a later poll is newer by a second at least, whichever note reached Notehub first.
+  CHECK(runTime(7, 4001, T0 + 30, &clock) == T0 + 31 && clock.up == 4001 && clock.at == T0 + 31);
+  CHECK(runTime(7, 4060, T0 - 500, &clock) == T0 + 32 && clock.up == 4060 && clock.at == T0 + 32);
+  CHECK(runTime(7, 9000, T0 + 33, &clock) == T0 + 33 && clock.up == 9000 && clock.at == T0 + 33);
+  CHECK(runTime(7, 9060, T0 + 5000, &clock) == T0 + 5000 && clock.run == 7 && clock.up == 9060 && clock.at == T0 + 5000);
+
+  // Back by a week at the most from its note's time. Beyond that it goes by its note's time, and
+  // the order starts anew with it.
+  CHECK_NUM(RUN_BACK_SEC, 604800);
+  clock = {7, 10 * 86400, T0};
+  CHECK(runTime(7, 4 * 86400, T0 + 86400, &clock) == T0 - 6 * 86400 && clock.up == 10 * 86400 && clock.at == T0);
+  CHECK(runTime(7, 4 * 86400, T0 + 86401, &clock) == T0 + 86401);
+  CHECK(clock.run == 7 && clock.up == 4 * 86400 && clock.at == T0 + 86401);
+  // So it is after the client's millis() started over, 49.7 days into its run: the alarm with the
+  // small running time is the newer one.
+  clock = {7, 4294900, T0};
+  CHECK(runTime(7, 33, T0 + 100, &clock) == T0 + 100 && clock.up == 33 && clock.at == T0 + 100);
+  CHECK(runTime(7, 93, T0 + 150, &clock) == T0 + 150 && clock.up == 93 && clock.at == T0 + 150);
+  // An alarm of another run goes by its note's time, and so does the next of the first run: between two
+  // runs there is no order but that.
+  CHECK(runTime(9, 5, T0 + 140, &clock) == T0 + 140 && clock.run == 9 && clock.up == 5 && clock.at == T0 + 140);
+  CHECK(runTime(7, 20, T0 + 145, &clock) == T0 + 145 && clock.run == 7 && clock.up == 20 && clock.at == T0 + 145);
+  // No time is made up that is none: a kept time that is no later than the two polls were apart.
+  clock = {7, 5000, 4000};
+  CHECK(runTime(7, 10, 4500, &clock) == 4500 && clock.up == 10 && clock.at == 4500);
+  clock = {7, 5000, 4990};
+  CHECK(runTime(7, 10, 4995, &clock) == 4995 && clock.up == 10 && clock.at == 4995);
+  clock = {7, 5000, 4991};
+  CHECK(runTime(7, 10, 4995, &clock) == 1 && clock.up == 5000 && clock.at == 4991);
+  // A record of nothing has no run.
+  const Record none = newRecord();
+  CHECK(none.runClock.run == 0 && none.runClock.up == 0 && none.runClock.at == 0);
+
+  // A run's alarms of LOAD in every order of arrival, each note reaching Notehub when it was made or
+  // up to two hours later, or within seconds of the newest: how LOAD stands at the end is what the
+  // client found last, that alarm stands, and what an older one says otherwise is over. No alarm is
+  // put before its poll, or later than a second for each alarm of the run after the last of the
+  // run's notes reached Notehub, and an older one never after its own note's time.
+  static const Event kEvents[] = {EVENT_NEAR, EVENT_CUT, EVENT_CLEAR, EVENT_ON};
+  struct Sent {
+    uint32_t up, made, reached;
+    Alert alert;
+  };
+  // (From a seed of its own, so that the runs are the same ones however the compiler rounded in the
+  // tests before this one, and the figures below can be told.)
+  const uint32_t seedBefore = gSeed;
+  gSeed = 21;
+  unsigned long orders = 0, wrongByTheNotes = 0, moved = 0;
+  for (int run = 0; run < 400; ++run) {
+    const size_t count = 2 + randomBelow(4);
+    const uint32_t start = T0 + randomBelow(86400), mark = randomBelow(0x7FFFFFFFul) * 2 + 1;
+    std::vector<Sent> notes;
+    uint32_t up = randomBelow(600);
+    for (size_t i = 0; i < count; ++i, up += 30 + randomBelow(3 * 3600)) {
+      notes.push_back({up, start + up, 0, alertOf(kEvents[randomBelow(4)], 11.6f, 11.5f)});
+    }
+    // In half of them the older ones waited in the client's flash, and went out in a row after the
+    // newest, which the Notecard took at once.
+    const bool flushed = randomBelow(2) == 0;
+    notes[count - 1].reached = notes[count - 1].made + (flushed ? randomBelow(3) : randomBelow(7200));
+    for (size_t i = 0; i + 1 < count; ++i) {
+      notes[i].reached = flushed ? notes[count - 1].reached + 1 + (uint32_t)i : notes[i].made + randomBelow(7200);
+    }
+    const Sent newest = notes.back();
+    uint32_t last = 0;
+    for (const Sent &note : notes) {
+      last = note.reached > last ? note.reached : last;
+    }
+    std::vector<size_t> order(count);
+    for (size_t i = 0; i < count; ++i) {
+      order[i] = i;
+    }
+    do {
+      Record r = newRecord(), byTheNotes = newRecord();
+      std::vector<uint32_t> at(count);
+      for (size_t i : order) {
+        const bool older = r.runClock.run == mark && notes[i].up < r.runClock.up;
+        at[i] = runTime(mark, notes[i].up, notes[i].reached, &r.runClock);
+        CHECK(!older || at[i] <= notes[i].reached);
+        noteAlert(notes[i].alert, at[i], &r);
+        noteAlert(notes[i].alert, notes[i].reached, &byTheNotes);
+        moved += at[i] != notes[i].reached ? 1 : 0;
+      }
+      ++orders;
+      const uint8_t state = (uint8_t)(1 + (newest.alert.event == EVENT_CUT ? LOAD_STATE_LVD : LOAD_STATE_ON));
+      CHECK(r.state == state && r.cut == cutOf(newest.alert.event));
+      wrongByTheNotes += byTheNotes.state != state || byTheNotes.cut != cutOf(newest.alert.event) ? 1 : 0;
+      CHECK(!overruled(newest.alert, at[count - 1], r));
+      CHECK(r.runClock.run == mark && r.runClock.up == newest.up && r.runClock.at == at[count - 1]);
+      for (size_t i = 0; i < count; ++i) {
+        CHECK(at[i] >= notes[i].made && at[i] <= last + count);
+        if (i + 1 < count) {
+          CHECK(at[i] < at[count - 1]);
+          CHECK(overruled(notes[i].alert, at[i], r) == (otherwiseAt(notes[i].alert.event, r) > at[i]));
+          if (cutOf(notes[i].alert.event) != cutOf(newest.alert.event)) {
+            CHECK(overruled(notes[i].alert, at[i], r));
+          }
+        }
+      }
+      if (gFailures > 20) {
+        return;
+      }
+    } while (std::next_permutation(order.begin(), order.end()));
+  }
+  gSeed = seedBefore;
+  // (By the notes' times alone, LOAD stood otherwise at the end in thousands of these orders.)
+  CHECK(orders > 10000 && wrongByTheNotes > 2000 && moved > 10000);
+  printf("  (alarms of one run in %lu orders of arrival: by their notes' times alone LOAD stood wrongly at the end of %lu, %lu times were put in order)\n",
+         orders, wrongByTheNotes, moved);
+
+  // Notes that arrive in the order in which they were made, at times in that order, go by those times.
+  for (int run = 0; run < 200; ++run) {
+    RunClock inOrder = {0, 0, 0};
+    uint32_t up = randomBelow(100), reached = T0 + randomBelow(1000);
+    for (int i = 0; i < 20; ++i) {
+      CHECK(runTime(77, up, reached, &inOrder) == reached);
+      const uint32_t step = randomBelow(4000);
+      up += step;
+      reached += step == 0 ? randomBelow(3) : 1 + randomBelow(4000);
+    }
+  }
+}
+
 // The amp hours that a daily report has, with their hours: the newest report's, and none where it has
 // none.
 static void testAmpHoursOfADay() {
@@ -5835,6 +5980,7 @@ int main() {
   testLateNotes();
   testNotesTwice();
   testAnyOrder();
+  testRunsInOrder();
   testAmpHoursOfADay();
   testDayWithoutAWord();
   testPage();

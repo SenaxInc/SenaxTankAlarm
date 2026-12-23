@@ -1192,6 +1192,59 @@ struct Counted {
   uint16_t hours;
 };
 
+// Where a run of a client stands, by its alarms without a time of their own that the server takes. Such
+// an alarm goes by the time at which its note reached Notehub, and that need not be the order in which
+// the client found them: a note that it could not hand to its Notecard waits in its flash, and goes out
+// after a newer one that the Notecard took at once. An older warning would then count as the newer word,
+// with its text and on the site page. So the client says in each of them which of its runs it is of
+// (`run`, a mark that is never 0) and for how many seconds that run had gone at the poll that showed it
+// (`up`): of one run, the one with the greater `up` is the newer. All zero: none came.
+struct RunClock {
+  uint32_t run;  // the run of the last such alarm that was put in order (0: none)
+  uint32_t up;   // the greatest `up` among its alarms, ...
+  uint32_t at;   // ... and the time by which that alarm went
+};
+// An alarm is put no further back than this from where its note's time has it. A client's millis()
+// starts over after 49.7 days, and `up` with it: the next alarm of that run would else be taken for one
+// from 49.7 days before, and a note that waited for longer than this is not expected.
+static const uint32_t RUN_BACK_SEC = 7UL * 86400UL;
+
+// The time by which an alarm goes whose note reached Notehub at `reached`, in the order of its run.
+// One that is older by `up` than the run's newest goes by a time as long before that one's as their
+// polls were apart, unless its note's time is earlier still: what it says is over where the newer one
+// says otherwise (overruled()). One that is newer by `up` is the newer by its time as well, by a
+// second where its note reached Notehub first. Where no order can be told the alarm goes by its note's
+// time, as every such alarm did before this, and the order starts anew with it: an alarm of another
+// run than the last one's, and one that would be put further back than RUN_BACK_SEC. One that says
+// nothing of its run (`run` 0, of a client's firmware from before the mark) goes by its note's time
+// as well, and leaves the order as it is. Two runs with the same mark are one run here.
+inline uint32_t runTime(uint32_t run, uint32_t up, uint32_t reached, RunClock *clock) {
+  if (run == 0 || reached == 0) {
+    return reached;  // of no run, or at no time that the server knows
+  }
+  if (clock->run == run) {
+    if (up < clock->up) {
+      const uint32_t apart = clock->up - up;
+      if (clock->at > apart) {
+        const uint32_t made = clock->at - apart;
+        if (reached <= made) {
+          return reached;
+        }
+        if (reached - made <= RUN_BACK_SEC) {
+          return made;
+        }
+      }
+    } else {
+      const uint32_t least = clock->at + (up > clock->up ? 1u : 0u);
+      reached = reached > least ? reached : least;
+    }
+  }
+  clock->run = run;
+  clock->up = up;
+  clock->at = reached;
+  return reached;
+}
+
 // In RAM. All zero: nothing was heard of a client's solar block. The times are UTC seconds, of the
 // notes, which need not arrive in their order: each part is of the newest note that has it.
 struct Record {
@@ -1227,6 +1280,7 @@ struct Record {
   uint32_t heldAt, faultHeldAt[CONDITION_COUNT];
   float faultHeldVolts;
   Owed owed[KINDS][WAYS];
+  RunClock runClock;   // the order of the alarms that went by their notes' times (runTime())
 };
 
 // The alarms that went by their notes' times, by the hashes of their notes' bodies and those times.

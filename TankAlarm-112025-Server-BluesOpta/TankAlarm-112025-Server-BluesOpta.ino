@@ -16014,7 +16014,9 @@ static void handleTelemetry(JsonDocument &doc, double epoch) {
 // An alarm goes by its own time, so one whose note comes twice says the same both times. One without
 // a time of its own that the server takes, of a client whose clock is not set yet or is too far ahead,
 // goes by its note's, and would be a newer alarm the second time: it is known by its body, and taken
-// once (charger::Undated).
+// once (charger::Undated). Its note's time need not be in the order in which the client found its
+// alarms either: where the client says of which run an alarm is and how long that had gone, an older
+// one that comes after a newer one of the same run goes by an earlier time (charger::runTime()).
 static bool noteChargerAlarm(ClientMetadata &meta, JsonDocument &doc, double epoch) {
   charger::Alert alert;
   if (!charger::readAlert(doc.as<JsonObjectConst>(), &alert)) {
@@ -16022,7 +16024,7 @@ static bool noteChargerAlarm(ClientMetadata &meta, JsonDocument &doc, double epo
   }
   const double now = currentEpoch();
   const double reported = doc["t"] | 0.0;
-  const uint32_t at = panelday::noteTime(reported, epoch, now);
+  uint32_t at = panelday::noteTime(reported, epoch, now);
   // The same note again? Then it was taken, and brings nothing: what was told of it is not told again,
   // however long ago that was. One that went by its own time is known by its body, which has that
   // time. One that went by its note's time is known by its body and that time, also where the time of
@@ -16039,6 +16041,11 @@ static bool noteChargerAlarm(ClientMetadata &meta, JsonDocument &doc, double epo
   }
   if (!panelday::isTime(reported) || at != (uint32_t)reported) {
     gChargerAlarmsUndated.keep(body, reached);
+    // Of one run of its client the alarm that the client found later is the newer one, whichever note
+    // reached Notehub last: one that waited in the client's flash goes out after a newer one.
+    if (doc["run"].is<uint32_t>() && doc["up"].is<uint32_t>()) {
+      at = charger::runTime(doc["run"].as<uint32_t>(), doc["up"].as<uint32_t>(), reached, &meta.solarCharger.runClock);
+    }
   } else {
     gChargerAlarmsTaken.add(body);
   }
@@ -19895,9 +19902,11 @@ static uint8_t sendServerSmsAlert(const char *message) {
 // (which another try would not change). `texted`, for such tries, has the recipients that the text went
 // to before, who do not get it again; those that it goes to now are added. Once it is full nobody else
 // gets the text. Such a text also ends at the first number whose last request the Notecard did not
-// answer at all: each number after it could hold loop() for as long as the Notecard's library waits
-// for two answers (up to 30 seconds each, so up to ten minutes with ten numbers), and gets the text
-// at the next try instead.
+// answer: each number after it would hold loop() for as long again as the Notecard's library takes to
+// give two requests up, and gets the text at the next try instead. No answer of the Notecard's is what
+// the library says of it, an answer of its own with "{io}" in its error, which it makes after tries of
+// its own, each of up to 30 seconds (n_request.c); or no answer at all, where it has no memory for one.
+// What the Notecard itself refuses says nothing of the next number, which is asked.
 static uint8_t sendSmsAlert(const char *message, const char *alarmId, const char *listKey, bool *failed,
                             charger::Texted *texted) {
   if (failed) {
@@ -20050,7 +20059,7 @@ static uint8_t sendSmsAlert(const char *message, const char *alarmId, const char
       }
 
       J *smsRsp = notecard.requestAndResponse(req);
-      unanswered = smsRsp == nullptr;
+      unanswered = smsRsp == nullptr || strstr(JGetString(smsRsp, "err"), "{io}") != nullptr;
       if (smsRsp) {
         const char *smsErr = JGetString(smsRsp, "err");
         if (!smsErr || smsErr[0] == '\0') {

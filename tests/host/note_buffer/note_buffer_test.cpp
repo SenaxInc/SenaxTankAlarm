@@ -198,6 +198,7 @@ static bool gLogFailedReadGivesAPart = false;
 // A seek in the buffer says 0 and leaves a read error behind: see h_fseek().
 static bool gLogSeekToEndLeavesError = false;
 static bool gLogSeekToPlaceLeavesError = false;
+static bool gLogSeekToPlaceFails = false;  // such a seek says no itself, and ferror() says nothing
 static FILE *gLogHandle = nullptr;
 static bool gLogReadError = false;
 static int gLogReads = 0;  // times the buffer was opened to be read
@@ -447,9 +448,15 @@ static int h_fgetc(FILE *fp) {
   return logReadFails(fp) ? EOF : fgetc(fp);
 }
 // The C library reads the file to make a seek (it fills its buffer from the block the new place
-// is in). When that read fails the seek still says 0, and only ferror() tells.
+// is in). When that read fails the seek still says 0, and only ferror() tells. A seek that the
+// file system itself refuses says so, and leaves the stream without an error.
 static int h_fseek(FILE *fp, long offset, int whence) {
   watchLogRead(fp, "fseek");
+  if (fp == gLogHandle && gLogSeekToPlaceFails && whence == SEEK_SET && offset != 0) {
+    errno = EIO;
+    dataCallFailed(true);
+    return -1;
+  }
   const int rc = fseek(fp, offset, whence);
   if (fp == gLogHandle && rc == 0 &&
       ((gLogSeekToEndLeavesError && whence == SEEK_END) ||
@@ -791,6 +798,7 @@ static void clean(const char *name) {
   gLogFailedReadGivesAPart = false;
   gLogSeekToEndLeavesError = false;
   gLogSeekToPlaceLeavesError = false;
+  gLogSeekToPlaceFails = false;
   notecard.sent.clear();
   notecard.accept = 1000000;
   notecard.refusal = FakeNotecard::NO_ANSWER;
@@ -2904,6 +2912,14 @@ int main(int argc, char **argv) {
   CHECK(files(big, NONE) && gRewriteOpens == 0 && gRemoves == 0 &&
         printed("Failed to copy note buffer"));
   gLogSeekToPlaceLeavesError = false;
+  // ... also where that seek says no itself and ferror() says nothing (the buffer was removed
+  // there, with every note in it),
+  gLogSeekToPlaceFails = true;
+  Serial.printed.clear();
+  prune();
+  CHECK(files(big, NONE) && gRewriteOpens == 0 && gRemoves == 0 && gRenames == 0 &&
+        printed("Failed to copy note buffer"));
+  gLogSeekToPlaceFails = false;
   // ... or while the start of a whole note is looked for.
   gLogReadsFailAfter = 5;
   Serial.printed.clear();
@@ -2934,6 +2950,22 @@ int main(int argc, char **argv) {
   // cases take it). With 17 notes of 1024 bytes it falls on the first byte of the fourth note,
   // which stays,
   CHECK(NOTE_BUFFER_MAX_BYTES - NOTE_BUFFER_MIN_HEADROOM == 14 * 1024);
+  // A note that is added to a buffer over its size, where the prune that follows cannot seek: the
+  // note is in the buffer, its sender is told so, and the buffer is whole. (The buffer was removed
+  // there, with the note whose sender had just been told that it is safe: an alarm of the solar
+  // charger is not tried again after that.)
+  clean("11 a note whose prune cannot seek");
+  put(LOG, big);
+  gLogSeekToPlaceFails = true;
+  CHECK(note(1));
+  CHECK(files(big + line(1), NONE) && gRemoves == 0 && gRenames == 0 && gRewriteOpens == 0 &&
+        printed("Failed to copy note buffer"));
+  gLogSeekToPlaceFails = false;
+  // The next note's prune can: it trims the buffer, and both notes are among those that stay (the
+  // cut falls into the third of the buffer's twelve notes of 1526 and 1527 bytes).
+  CHECK(note(2));
+  CHECK(files(big.substr(3 * 1526) + line(1) + line(2), NONE) && gRemoves == 0 && gRenames == 1 &&
+        printed("Note buffer pruned"));
   std::string notes;
   for (int i = 0; i < 16; ++i) notes += noteOfSize(i, 1024);
   clean("11 a prune: the cut on a note's first byte");
