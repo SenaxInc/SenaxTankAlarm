@@ -195,6 +195,9 @@ static bool gLookAfterReadFails = false;  // ... and so does the stat() of the b
 // The reads of the buffer come to an end before the size that was told of it, with no error: so
 // many go through first. No file system does that; a prune does not rest on it.
 static int gLogEndsAfterReads = -1;
+// ... or at a place in it: a read across that place brings the part before it, and the reads from
+// there on bring nothing.
+static long gLogEndsAt = -1;
 static int gLogReadCalls = 0;  // fread() of the buffer, as often as it was called
 // The read that fails hands on a part of what was asked, as the Opta's C library does: see
 // h_fgets().
@@ -447,6 +450,12 @@ static size_t h_fread(void *buf, size_t size, size_t n, FILE *fp) {
   if (fp == gLogHandle && gLogEndsAfterReads >= 0) {
     if (gLogEndsAfterReads == 0) return 0;
     --gLogEndsAfterReads;
+  }
+  if (fp == gLogHandle && gLogEndsAt >= 0) {
+    const long at = ftell(fp);
+    const long left = at < gLogEndsAt ? gLogEndsAt - at : 0;
+    if ((long)(size * n) > left) n = (size_t)left / size;
+    if (n == 0) return 0;
   }
   if (!logReadFails(fp)) return fread(buf, size, n, fp);
   return gLogFailedReadGivesAPart ? fread(buf, size, n / 2, fp) : 0;  // the bytes it had
@@ -807,6 +816,7 @@ static void clean(const char *name) {
   gLogFailedReadGivesAPart = false;
   gLogSeekToEndLeavesError = false;
   gLogEndsAfterReads = -1;
+  gLogEndsAt = -1;
   gLogReadCalls = 0;
   gLogSeekToPlaceLeavesError = false;
   gLogSeekToPlaceFails = false;
@@ -1405,6 +1415,18 @@ static void testKeptNotes() {
   CHECK(contents(LOG).size() == 22 + 1024 + 24 + 16000 && !exists(TMP) && gRewriteOpens == 0 &&
         printed("Failed to copy note buffer"));
   CHECK(gLogReadsFailAfter == 0 && gLogReadCalls == 22 + 1024 + 24 + 16000 + 1);  // it was that read
+  // ... or the buffer ends, with no error, where the kept note is read again to be copied: in the
+  // note, or after it in what goes. The kept notes are all that stays here, and the rewrite is
+  // no more whole for that: the buffer stays as it is.
+  for (int through : {10, 22 + 500}) {
+    clean("11b a last line without its end, and the buffer ends before it in the copy");
+    put(LOG, keptLine(101) + n[0] + "alarm.qo\t1k\t{\"n\":5,\"p\":\"" + std::string(16000, 'x'));
+    gLogEndsAfterReads = 22 + 1024 + 24 + 16000 + 1 + through;
+    prune();
+    CHECK(contents(LOG).size() == 22 + 1024 + 24 + 16000 && !exists(TMP) && gRenames == 0 &&
+          gRemoves == 1 && printed("Failed to copy note buffer"));
+    gLogEndsAfterReads = -1;
+  }
   // ... and one that has room stays as the last of the newest, as it did before.
   clean("11b a last line without its end that has room");
   put(LOG, keptLine(101) + notes + "alarm.qo\t1k\t{\"n\":5");
@@ -1560,6 +1582,80 @@ static void testKeptNotes() {
     CHECK(gStatsAtRewriteClose == 2 && gStats == 2 && gRemoves == 1);
     gLogReadsFailAfter = -1;
   }
+  // The buffer ends in that copy before the size that was told of it, with no error: at the
+  // copy's first read, when the rewrite has the kept note alone, or at a later one, down to its
+  // last. The rewrite would lack the buffer's end, which is the newest notes, and among them the
+  // one that was just called safe: it does not take the buffer's place. (Something was copied
+  // each time, so the folder is looked at before the rewrite's close, as after a read that
+  // failed.) Nothing is read after such an end.
+  const int copyReads = (int)((bigKept.size() - (3 * 1526 + 22) + 255) / 256);  // those that bring bytes
+  for (int through : {toTheCopy, toTheCopy + 1, toTheCopy + 10, toTheCopy + copyReads - 1}) {
+    clean("11b a prune with a kept note: the buffer ends in the copy");
+    put(LOG, bigKept);
+    gLogEndsAfterReads = through;
+    gStats = 0;
+    prune();
+    CHECK(files(bigKept, NONE) && gRenames == 0 && printed("Failed to copy note buffer"));
+    CHECK(gStatsAtRewriteClose == 2 && gStats == 2 && gRemoves == 1);
+    CHECK(gLogReadCalls == through + 1);
+    gLogEndsAfterReads = -1;
+  }
+  // ... and the read after all of them, which brings nothing, is the buffer's end as its size
+  // said: the prune is made.
+  clean("11b a prune with a kept note: the buffer ends where its size says");
+  put(LOG, bigKept);
+  gLogEndsAfterReads = toTheCopy + copyReads;
+  prune();
+  CHECK(files(bigLeft, NONE) && printed("Note buffer pruned"));
+  CHECK(gLogReadCalls == toTheCopy + copyReads + 1);
+  gLogEndsAfterReads = -1;
+  // Where all that the rewrite would lack is the buffer's last byte, the buffer stays too: with
+  // a note of 89 bytes more, the copy's last read is one of a single byte, and it is that read
+  // which brings nothing.
+  clean("11b a prune with a kept note: the buffer ends a byte early");
+  const std::string byteMore = bigKept + noteOfSize(77, 89);
+  CHECK((byteMore.size() - (3 * 1526 + 22)) % 256 == 1);
+  put(LOG, byteMore);
+  gLogEndsAfterReads = toTheCopy + copyReads;
+  prune();
+  CHECK(files(byteMore, NONE) && gRenames == 0 && printed("Failed to copy note buffer"));
+  gLogEndsAfterReads = -1;
+  prune();
+  CHECK(files(keptLine(100) + byteMore.substr(3 * 1526 + 22), NONE));
+  // The same by the place where the buffer ends, and not by the count of its reads: a read
+  // across that place brings the part before it, and the reads from there on bring nothing.
+  // Wherever the buffer ends short of its size, it stays as it is: before the first note that
+  // stays (the reads that look for it end there, and no rewrite is begun), or in the copy, at its
+  // start, in the middle of one of its reads or a byte before the end.
+  const long keepFromPlace = 3 * 1526 + 22;
+  std::vector<long> ends = {keepFromPlace - 1, keepFromPlace};
+  for (long end = 0; end < (long)bigKept.size(); end += 127) ends.push_back(end);
+  for (long lacks = 3; lacks >= 1; --lacks) ends.push_back((long)bigKept.size() - lacks);
+  for (long end : ends) {
+    clean("11b a prune with a kept note: the buffer ends at a place");
+    put(LOG, bigKept);
+    gLogEndsAt = end;
+    prune();
+    CHECK(files(bigKept, NONE) && gRenames == 0 && printed("Failed to copy note buffer"));
+    CHECK(gRewriteOpens == (end < keepFromPlace ? 0 : 1));
+    gLogEndsAt = -1;
+  }
+  // ... and at its size the prune is made.
+  clean("11b a prune with a kept note: the buffer ends at its size");
+  put(LOG, bigKept);
+  gLogEndsAt = (long)bigKept.size();
+  prune();
+  CHECK(files(bigLeft, NONE) && printed("Note buffer pruned"));
+  gLogEndsAt = -1;
+  // The read that would find the buffer's end fails, after all of the buffer was read and copied:
+  // a buffer whose read failed is not held to be whole, as before.
+  clean("11b a prune with a kept note: the read at the buffer's end fails");
+  put(LOG, bigKept);
+  gLogReadsFailAfter = toTheCopy + copyReads;
+  prune();
+  CHECK(files(bigKept, NONE) && gRenames == 0 && printed("Failed to copy note buffer"));
+  CHECK(gLogReadsFailAfter == 0 && gLogReadCalls == toTheCopy + copyReads + 1);  // it was that read
+  gLogReadsFailAfter = -1;
   // A write of the kept note fails, the first or a later one, or a write of the copy behind it:
   // the folder is looked at before the close, as after any write that failed, and the buffer stays.
   for (int through : {0, 1, 10, 21, 22, 25}) {
@@ -3425,6 +3521,36 @@ int main(int argc, char **argv) {
   CHECK(files(big, NONE) && gRenames == 0 && printed("Failed to copy note buffer"));
   gLogReadsFailAfter = -1;
   gLogFailedReadGivesAPart = false;
+  // The buffer ends in the copy before the size that was told of it, with no error (11b has the
+  // same with a kept note): the rewrite would lack the buffer's end, the newest notes, and does
+  // not take the buffer's place. After a part was copied the folder is looked at before the
+  // rewrite's close, and where nothing was, the rewrite is closed at once and the folder is
+  // looked at after it: as after a read that failed.
+  gLogEndsAfterReads = toTheCopy + 10;
+  gStats = 0;
+  gRemoves = 0;
+  Serial.printed.clear();
+  prune();
+  CHECK(files(big, NONE) && gRenames == 0 && printed("Failed to copy note buffer"));
+  CHECK(gStatsAtRewriteClose == 2 && gStats == 2 && gRemoves == 1);
+  gLogEndsAfterReads = toTheCopy;
+  gStats = 0;
+  gRemoves = 0;
+  Serial.printed.clear();
+  prune();
+  CHECK(files(big, NONE) && gRenames == 0 && printed("Failed to copy note buffer"));
+  CHECK(gStatsAtRewriteClose == 1 && gStats == 2 && gRemoves == 1);
+  gLogEndsAfterReads = -1;
+  // ... or by the place where the buffer ends: in the copy's first read, in a later one, or a byte
+  // before the size.
+  for (long end : {3 * 1526L + 1, 3 * 1526L + 300, (long)big.size() - 1}) {
+    gLogEndsAt = end;
+    gRemoves = 0;
+    Serial.printed.clear();
+    prune();
+    CHECK(files(big, NONE) && gRenames == 0 && gRemoves == 1 && printed("Failed to copy note buffer"));
+    gLogEndsAt = -1;
+  }
   // As in a flush (10), the folder is looked at before the rewrite's close after a write that
   // failed (the watch on the file calls holds the cases above to it). Where that look fails and
   // the one after the close goes through, the .tmp is removed,

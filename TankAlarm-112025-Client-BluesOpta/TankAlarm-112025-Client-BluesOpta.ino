@@ -11634,13 +11634,11 @@ static void pruneNoteBufferIfNeeded() {
     bool copied = false;  // something was written to the rewrite
     // The kept notes first, in their order: what lies between them, as far as keepFrom, is left
     // out. (With no kept note the place is keepFrom, and this loop reads nothing.)
-    bool endedShort = false;  // a read of them failed, or ended before the buffer's size said so
     size_t next = 0;
     while (pos < keepFrom) {
       char ch;
       if (fread(&ch, 1, 1, file) != 1) {
-        endedShort = true;
-        break;
+        break;  // a read that failed, or the buffer ends before its size said so
       }
       if (next < keptCount && pos >= kept[next].at) {
         if (fwrite(&ch, 1, 1, tmp) != 1) {
@@ -11660,17 +11658,22 @@ static void pruneNoteBufferIfNeeded() {
     // better performance
     char copyBuffer[256];
     size_t bytesRead;
+    long newestBytes = 0;  // what was copied of them
     while (pos == keepFrom && !ferror(file) && (bytesRead = fread(copyBuffer, 1, sizeof(copyBuffer), file)) > 0) {
       if (fwrite(copyBuffer, 1, bytesRead, tmp) != bytesRead) {
         writeError = true;
         break;
       }
       copied = true;
+      newestBytes += (long)bytesRead;
     }
 
     // A read that fails ends the copy like the end of the buffer does, and what was copied
     // reaches the flash in fclose(): the rewrite holds the notes only when neither went wrong.
-    const bool readAll = (ferror(file) == 0) && !endedShort;
+    // Nor does it where the reads ended, with no error, before the size that was told of the
+    // buffer, among the kept notes or among the newest: what such a rewrite lacks is the
+    // buffer's end, and with it the note that bufferNoteForRetry() has just called safe.
+    const bool readAll = (ferror(file) == 0) && pos + newestBytes >= size;
     fclose(file);
     // As in flushBufferedNotes(): after a write that failed the folder is looked at before the
     // close of the rewrite. After a read of the buffer that failed it is looked at before that
