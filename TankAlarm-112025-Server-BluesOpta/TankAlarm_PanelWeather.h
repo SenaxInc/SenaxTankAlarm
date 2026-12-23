@@ -53,6 +53,10 @@ static const size_t RECORD_SIZE = 6 + 1 + 2 * PERIODS_KEPT + 1;
 // taken to clear a panel. Both are rules of thumb: the text says where to look, not what is there.
 static const float WARM_C = 4.0f;
 static const int THAW_PERIODS = 4;
+// Snow can be why a panel lost its sun where it was forecast for a period that began less than
+// this long after the last steady sun. Later snow came to a panel that had been without sun for a
+// day already: something else is why, and the text says to look for snow first only of the former.
+static const uint32_t FIRST_DAY_SEC = 24UL * 3600UL;
 
 static const char NOT_KNOWN = '-';
 static const char NO_SNOW = '.';
@@ -537,16 +541,24 @@ inline uint32_t lastSunOf(const panelday::Strip &days, uint32_t at, uint32_t hou
 // `sunAt` is the earliest that the last steady sun can have been (lastSunOf()).
 //
 // Snow that covers the panel fell after the last steady sun. So the periods from the one of that
-// sun on count, up to the one before the alarm's own: snow of the last few hours is not why there
-// was no sun the day before. Snow with THAW_PERIODS of warm air since is taken to be gone. A tenth
-// of an inch is snow, a trace is not. "No snow" is said only where the record knows every period,
-// the alarm's own among them, and none of them had so much as a trace, or snow that is gone.
+// sun on count, the alarm's own among them. Snow with THAW_PERIODS of warm air since is taken to
+// be gone. A tenth of an inch is snow, a trace is not.
+//
+// Such snow can be why the sun was lost where the first of it was forecast for the day after that
+// sun: for a period that began less than FIRST_DAY_SEC after it, and before the alarm's own, as
+// snow of the last few hours is not why there was no sun the day before. Only then does the text
+// say to look for snow first (WEATHER_SNOW). Where all of it was forecast for later, the panel had
+// been without sun for a day when it came: the text tells it as it was forecast, and where to look
+// stays what the panel's input read (WEATHER_LATE_SNOW).
+//
+// "No snow" is said only where the record knows every period, the alarm's own among them, and
+// none of them had so much as a trace, or snow that is gone.
 //
 // `hours` is what the client's polls covered, and does not have the time that they missed (the
 // client was off, or its line to the charger was down): then the last steady sun was longer ago.
-// Snow of the last `hours` is snow since that sun all the same. But that there was none is said
-// only of all the time since `sunAt`. Where that is not known it is 0, which no record reaches back
-// to.
+// Snow of the last `hours` is snow since that sun all the same, and snow that is late by the hours
+// is later still by that sun. But that there was none is said only of all the time since `sunAt`.
+// Where that is not known it is 0, which no record reaches back to.
 inline void weatherOf(const char *record, uint32_t at, uint32_t hours, uint32_t sunAt, float longitude,
                       panelday::AlertWeather *weather) {
   memset(weather, 0, sizeof(*weather));  // WEATHER_NOT_KNOWN
@@ -554,7 +566,8 @@ inline void weatherOf(const char *record, uint32_t at, uint32_t hours, uint32_t 
   if (hours == 0 || at / 3600UL <= hours) {
     return;
   }
-  const uint32_t first = (at - hours * 3600UL) / PERIOD_SEC;
+  const uint32_t sunBy = at - hours * 3600UL;  // the latest that the last steady sun can have been
+  const uint32_t first = sunBy / PERIOD_SEC;
   bool noSnow = true;
   int warm = 0;       // warm periods between the one looked at and the alarm's
   int tenths = 0;     // of the snow that can still be there
@@ -566,7 +579,7 @@ inline void weatherOf(const char *record, uint32_t at, uint32_t hours, uint32_t 
     const Marks marks = marksOf(record, period);
     const int snow = snowTenths(marks.snow);
     noSnow = noSnow && marks.snow == NO_SNOW;
-    if (period < last && snow > 0 && warm < THAW_PERIODS) {
+    if (snow > 0 && warm < THAW_PERIODS) {
       snowTo = tenths == 0 ? period : snowTo;
       snowFrom = period;
       tenths += snow;
@@ -584,7 +597,8 @@ inline void weatherOf(const char *record, uint32_t at, uint32_t hours, uint32_t 
     noSnow = marksOf(record, --period).snow == NO_SNOW;
   }
   if (tenths > 0) {
-    weather->snow = panelday::WEATHER_SNOW;
+    const bool firstDay = snowFrom < last && (uint64_t)snowFrom * PERIOD_SEC < (uint64_t)sunBy + FIRST_DAY_SEC;
+    weather->snow = firstDay ? panelday::WEATHER_SNOW : panelday::WEATHER_LATE_SNOW;
     weather->snowTenths = (uint16_t)tenths;
     writeDays(snowFrom, snowTo, longitude, weather->snowDays, sizeof(weather->snowDays));
   } else if (noSnow) {

@@ -4605,14 +4605,16 @@ inline bool readAlert(JsonObjectConst in, Alert *alert) {
 
 // What the weather forecast says of the time that an alarm without sun is about, for its text
 // (describeAlert()). The server fills it in from the forecasts it keeps for the site
-// (TankAlarm_PanelWeather.h). Zeroed, it says nothing.
+// (TankAlarm_PanelWeather.h). Zeroed, it says nothing. Snow is what was forecast for the time
+// since the last sun and could still be there.
 static const uint8_t WEATHER_NOT_KNOWN = 0;  // no forecast, or none that says if there was snow
 static const uint8_t WEATHER_NO_SNOW = 1;    // none was forecast
-static const uint8_t WEATHER_SNOW = 2;       // some was, and it could still be there
+static const uint8_t WEATHER_SNOW = 2;       // some was, the first of it for the day after the last sun
+static const uint8_t WEATHER_LATE_SNOW = 3;  // some was, all of it for later: not why the sun was lost
 struct AlertWeather {
-  uint8_t snow;         // one of the three above
-  uint16_t snowTenths;  // WEATHER_SNOW: how much was forecast, in tenths of an inch
-  char snowDays[17];    // WEATHER_SNOW: for when: "Dec 19", "Dec 19 to 21", "Dec 31 to Jan 2"
+  uint8_t snow;         // one of the four above
+  uint16_t snowTenths;  // with snow: how much was forecast, in tenths of an inch
+  char snowDays[17];    // with snow: for when: "Dec 19", "Dec 19 to 21", "Dec 31 to Jan 2"
   const char *sky;      // WEATHER_NO_SNOW: "mostly cloudy"; a null pointer where it is not known
 };
 
@@ -4670,6 +4672,15 @@ inline int writeNoSun(const Alert &alert, const char *site, float batteryVolts, 
     snprintf(words[1], sizeof(words[1]), " Snow was forecast for %s: check for snow first.", weather->snowDays);
     snprintf(words[2], sizeof(words[2]), " Snow was forecast there: check for snow first.");
     closing[0] = closing[1] = closing[2] = "";  // the words say where to look
+  } else if (weather != nullptr && weather->snow == WEATHER_LATE_SNOW) {
+    // Told as it was forecast: where to look stays what the reading says. Its day is what
+    // shows that it came late, so it is not told without.
+    char much[12];
+    describeSnow(weather->snowTenths, much, sizeof(much));
+    snprintf(words[0], sizeof(words[0]), " %s of snow was forecast for %s.", much, weather->snowDays);
+    snprintf(words[1], sizeof(words[1]), " %s of snow was forecast for %s.", much, weather->snowDays);
+    snprintf(words[2], sizeof(words[2]), " Snow was forecast for %s.", weather->snowDays);
+    closing[1] = brief;
   }
   int written = -1;
   for (int i = 0; i < 4; ++i) {
@@ -4702,10 +4713,14 @@ inline int writeNoSun(const Alert &alert, const char *site, float batteryVolts, 
 // of them.
 //
 // `weather` is what the forecast says of the alarm's time, or a null pointer. Snow is named only
-// where it was forecast, with how much and for when, and the text then says to look for it
-// first; where none was forecast the text says so, with the clouds that were. An alarm with sun
-// in bursts goes without, as snow does not come and go by the minute. Where there is no room for
-// all of it, what the forecast says is put more briefly, and goes before the advice does.
+// where it was forecast, with how much and for when. Where some of it was forecast for the day
+// after the last sun, it can be why the sun was lost, and the text says to look for it first
+// (WEATHER_SNOW). Snow that was all forecast for later than that came to a panel that had been
+// without sun for a day: it is told as it was forecast, and where to look stays what the
+// reading says (WEATHER_LATE_SNOW). Where none was forecast the text says so, with the clouds
+// that were. An alarm with sun in bursts goes without, as snow does not come and go by the
+// minute. Where there is no room for all of it, what the forecast says is put more briefly, and
+// goes before the advice does.
 inline void describeAlert(const Alert &alert, const char *site, float batteryVolts, float panelVolts, char *out,
                           size_t size, const AlertWeather *weather = nullptr) {
   if (size == 0) {

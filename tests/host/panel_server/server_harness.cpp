@@ -1149,6 +1149,10 @@ static void testAlarmWeather() {
              dark + " Forecast there: mostly cloudy, no snow. Check its fuse, breaker and cable.");
   CHECK_TEXT(darkText("83161:.0ATAT.0.0", tulsa),
              dark + " 2 in of snow was forecast there for Dec 3: check for snow first.");
+  // Snow of the alarm's own six hours is not why there was no sun the day before: it is told as it
+  // was forecast, and where to look is what the panel's input read.
+  CHECK_TEXT(darkText("83161:.0.T.T.0A0", tulsa),
+             dark + " 1 in of snow was forecast for Dec 4. Check its fuse, breaker and cable.");
   // Snow from before the last sun is not why there has been none since.
   CHECK_TEXT(darkText("83157:.0KT.T.0.0.T.T.0.0", tulsa),
              dark + " Forecast there: mostly cloudy, no snow. Check its fuse, breaker and cable.");
@@ -1204,24 +1208,39 @@ static void testAlarmWeather() {
   CHECK_TEXT(darkText("83161:.0.T.T.0.0", tulsa, kNoTime, 0.0), dark + " Check its fuse, breaker and cable.");
 
   // The repeat a day later speaks of its own 50 hours: of the snow of the first of them too.
-  freshServer();
-  gNow = 1796371290.0 + 86400.0;
-  ClientMetadata *meta = findOrCreateClientMetadata(kSilas);
-  CHECK(meta != nullptr);
-  if (!meta) return;
-  strlcpy(meta->weather, "83161:.0AT.T.0.0.G.G.0.0", sizeof(meta->weather));
-  meta->longitude = tulsa;
-  alarmNote("{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":1796457600,\"alert\":\"panel_dark\","
-            "\"h\":50,\"avMax\":10.4,\"bv\":12.21,\"av\":0.2,\"ic\":0,\"se\":true}",
-            1796457660.0);
-  CHECK_TEXT(gSms.empty() ? "" : gSms.back(),
-             "Silas: no sun on the solar panel for 50 h: it read 10.4V at most (battery 12.2V). 1 in of snow was "
-             "forecast there for Dec 3: check for snow first.");
+  const auto repeatText = [tulsa](const char *weather) -> std::string {
+    freshServer();
+    gNow = 1796371290.0 + 86400.0;
+    ClientMetadata *meta = findOrCreateClientMetadata(kSilas);
+    CHECK(meta != nullptr);
+    if (!meta) return "";
+    strlcpy(meta->weather, weather, sizeof(meta->weather));
+    meta->longitude = tulsa;
+    alarmNote("{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":1796457600,"
+              "\"alert\":\"panel_dark\",\"h\":50,\"avMax\":10.4,\"bv\":12.21,\"av\":0.2,\"ic\":0,\"se\":true}",
+              1796457660.0);
+    return gSms.empty() ? "" : gSms.back();
+  };
+  const std::string repeat = "Silas: no sun on the solar panel for 50 h: it read 10.4V at most (battery 12.2V).";
+  CHECK_TEXT(repeatText("83161:.0AT.T.0.0.G.G.0.0"),
+             repeat + " 1 in of snow was forecast there for Dec 3: check for snow first.");
+  // Its sun was at 06:00 UTC on the 3rd. Snow of a period that began less than a day after that can
+  // be why it was lost. Snow that began a day after it, or later, came to a panel that had been
+  // without sun for a day: it is told as it was forecast, and where to look is what the panel's
+  // input read. So is snow of the repeat's own six hours.
+  CHECK_TEXT(repeatText("83161:.0.T.TA0.0.G.G.0.0"),
+             repeat + " 1 in of snow was forecast there for Dec 3: check for snow first.");
+  CHECK_TEXT(repeatText("83161:.0.T.T.0A0.G.G.0.0"),
+             repeat + " 1 in of snow was forecast for Dec 4. Check the panel and its connections.");
+  CHECK_TEXT(repeatText("83161:.0.T.T.0.0.G.G.0A0"),
+             repeat + " 1 in of snow was forecast for Dec 5. Check the panel and its connections.");
+  CHECK_TEXT(repeatText("83161:.0.T.TA0A0.G.G.0A0"),
+             repeat + " 3 in of snow was forecast there for Dec 3 to 5: check for snow first.");
 
   // Sun again, and sun in bursts: the forecast has no say.
   freshServer();
   gNow = 1796389290.0;
-  meta = findOrCreateClientMetadata(kSilas);
+  ClientMetadata *meta = findOrCreateClientMetadata(kSilas);
   strlcpy(meta->weather, "83161:.0ATAT.0.0", sizeof(meta->weather));
   alarmNote(kOkNote, 1796389260.0);
   CHECK_TEXT(gSms.empty() ? "" : gSms.back(),

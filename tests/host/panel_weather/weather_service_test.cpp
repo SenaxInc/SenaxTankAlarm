@@ -1416,6 +1416,15 @@ static void testSnowInAnAlarm() {
            "2 in of snow was forecast there for Dec 22 to 23: check for snow first."},
       {26, "Silas: no sun on the solar panel for 26 h: it read 12.7V at most (battery 11.9V). "
            "Forecast there: cloudy, no snow. Check the panel and its connections."},
+      // The snow began seconds less than a day after the sun of 66 hours ago (it is 18:00:03), and an
+      // hour more after that of 67: to a panel that had been without sun for a day it is told as it
+      // was forecast, and where to look is what the panel's input read.
+      {66, "Silas: no sun on the solar panel for 66 h: it read 12.7V at most (battery 11.9V). "
+           "2 in of snow was forecast there for Dec 22 to 23: check for snow first."},
+      {67, "Silas: no sun on the solar panel for 67 h: it read 12.7V at most (battery 11.9V). "
+           "2 in of snow was forecast for Dec 22 to 23. Check the panel and its wiring."},
+      {74, "Silas: no sun on the solar panel for 74 h: it read 12.7V at most (battery 11.9V). "
+           "2 in of snow was forecast for Dec 22 to 23. Check the panel and its wiring."},
   };
   for (const auto &alarm : kAlarms) {
     alert.hours = alarm.hours;
