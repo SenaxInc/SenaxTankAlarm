@@ -1125,13 +1125,13 @@ struct Bench {
   uint32_t ms = 0;
   uint32_t stepMs = 60000UL;
   float amps = 0.08f;    // out of LOAD: what a TankAlarm takes
-  bool lithium = false;  // what the client's settings say of the battery
+  Chemistry kind = CHEMISTRY_UNKNOWN;  // what the client's settings say of the battery
   bool sends = true;     // false: the notes cannot be made
   std::string told;
 
   void add(float battery, const Reads &r) {
     ms += stepMs;
-    watch.addLoad(battery, amps, loadPart(r), lithium, ms);
+    watch.addLoad(battery, amps, loadPart(r), kind, ms);
     tell();
     watch.addGroup(groupPart(r));
     tell();
@@ -1613,24 +1613,27 @@ static void testLoadNotUsed() {
 }
 
 // A 24 V bank has twice the margins, and a lithium battery half of them: where the client's settings
-// say that it is one, or where the cut-off is one of a lithium battery's.
+// say that it is one, or where they do not tell and the cut-off is one of a lithium battery's. Where
+// they say that it is a lead-acid one, the margins are that one's at any cut-off.
 static void testMarginsByBank() {
   struct Case {
     float cutoff;
-    bool lithium;
+    Chemistry kind;
     float nearV, clearV;
   };
+  static const Chemistry UNKNOWN = CHEMISTRY_UNKNOWN, LEAD = CHEMISTRY_LEAD_ACID, LITHIUM = CHEMISTRY_LITHIUM;
   // The second one with a lithium battery's cut-off that the settings do not name is 12.8 V, on the
   // other of the two scales that the specification leaves open.
   static const Case CASES[] = {
-      {11.5f, false, 0.2f, 0.5f},   {12.28f, false, 0.2f, 0.5f}, {12.32f, false, 0.1f, 0.25f}, {12.8f * SS_SCALE_VOLTAGE_12V / 100.0f, false, 0.1f, 0.25f},
-      {13.1f, false, 0.1f, 0.25f},  {11.5f, true, 0.1f, 0.25f},  {13.1f, true, 0.1f, 0.25f},   {23.0f, false, 0.4f, 1.0f},
-      {24.56f, false, 0.4f, 1.0f},  {24.64f, false, 0.2f, 0.5f}, {26.2f, false, 0.2f, 0.5f},   {23.0f, true, 0.2f, 0.5f},
-      {26.2f, true, 0.2f, 0.5f}};
+      {11.5f, UNKNOWN, 0.2f, 0.5f},  {12.28f, UNKNOWN, 0.2f, 0.5f}, {12.32f, UNKNOWN, 0.1f, 0.25f}, {12.8f * SS_SCALE_VOLTAGE_12V / 100.0f, UNKNOWN, 0.1f, 0.25f},
+      {13.1f, UNKNOWN, 0.1f, 0.25f}, {11.5f, LITHIUM, 0.1f, 0.25f}, {13.1f, LITHIUM, 0.1f, 0.25f},  {23.0f, UNKNOWN, 0.4f, 1.0f},
+      {24.56f, UNKNOWN, 0.4f, 1.0f}, {24.64f, UNKNOWN, 0.2f, 0.5f}, {26.2f, UNKNOWN, 0.2f, 0.5f},   {23.0f, LITHIUM, 0.2f, 0.5f},
+      {26.2f, LITHIUM, 0.2f, 0.5f},  {11.5f, LEAD, 0.2f, 0.5f},     {12.28f, LEAD, 0.2f, 0.5f},     {12.32f, LEAD, 0.2f, 0.5f},
+      {13.1f, LEAD, 0.2f, 0.5f},     {23.0f, LEAD, 0.4f, 1.0f},     {24.64f, LEAD, 0.4f, 1.0f},     {26.2f, LEAD, 0.4f, 1.0f}};
   for (const Case &c : CASES) {
     const float cutoff = volts(rawVolts(c.cutoff));
     Bench b;
-    b.lithium = c.lithium;
+    b.kind = c.kind;
     b.polls(10, cutoff + c.nearV + 0.01f, ON, c.cutoff);
     CHECK_TEXT(b.take(), "");
     b.polls(2, cutoff + c.nearV - 0.01f, ON, c.cutoff);
@@ -1982,7 +1985,7 @@ static void testTwoParts() {
   all.chargeTenths = 80;
   all.loadTenths = 70;
   Bench load;
-  load.watch.addLoad(11.4f, 0.08f, all, false, 0);
+  load.watch.addLoad(11.4f, 0.08f, all, CHEMISTRY_UNKNOWN, 0);
   CHECK_TEXT(blockOf(load), "{\"chg\":{\"ls\":3,\"cut\":2,\"lvd\":11.5}}");
   CHECK_NUM(load.watch.owed(), EVENT_CUT);
   load.watch.told(EVENT_CUT);
@@ -1998,7 +2001,7 @@ static void testTwoParts() {
   // The totals two hours later: of the second part too.
   all.chargeTenths = 95;
   all.loadTenths = 73;
-  load.watch.addLoad(11.4f, 0.08f, all, false, 7200000UL);
+  load.watch.addLoad(11.4f, 0.08f, all, CHEMISTRY_UNKNOWN, 7200000UL);
   CHECK_TEXT(blockOf(load), head + tail);
   load.watch.addGroup(groupPart(all));
   CHECK_TEXT(blockOf(load), head + ",\"ai\":15,\"aih\":2,\"ao\":3,\"aoh\":2" + tail);
@@ -2034,7 +2037,7 @@ static void testWarningBeforeItsCutoff() {
     warning.state = WARNING;
     rest.hasCutoff = c.then > 0.0f;
     rest.cutoff = rawVolts(c.then);
-    b.watch.addLoad(11.7f, b.amps, warning, false, 120000UL);
+    b.watch.addLoad(11.7f, b.amps, warning, CHEMISTRY_UNKNOWN, 120000UL);
     const auto note = [&b]() {
       CHECK_NUM(b.watch.owed(), EVENT_NEAR);
       JsonDocument doc;
@@ -3407,13 +3410,17 @@ static void testBlockWithoutARegister() {
 // The alarm's note and its text
 // ---------------------------------------------------------------------------------------------
 
-static std::string textOf(const Alert &alert, const char *site, size_t size = 160) {
-  std::vector<char> out(size + 8, '#');
-  describeAlert(alert, site, out.data(), size);
-  for (size_t i = size; i < out.size(); ++i) {
-    CHECK(out[i] == '#');
+// An alarm's text in a room of `size` characters, a text message's unless another is given. Nothing
+// is written before the room or after it.
+static std::string textOf(const Alert &alert, const char *site, size_t size = ALERT_SMS_MAX) {
+  std::vector<char> out(8 + size + 8, '#');
+  describeAlert(alert, site, out.data() + 8, size);
+  bool kept = true;
+  for (size_t i = 0; i < 8; ++i) {
+    kept = kept && out[i] == '#' && out[8 + size + i] == '#';
   }
-  return out.data();
+  CHECK(kept);
+  return size > 0 ? out.data() + 8 : "";
 }
 
 static void testNotes() {
@@ -3497,9 +3504,16 @@ static void testTexts() {
   const Words all = words(SS_ARRAY_FAULT_KNOWN, SS_LOAD_FAULT_KNOWN, SS_ALARM_KNOWN);
   CHECK_TEXT(textOf(alertOf(EVENT_FAULT, 28.66f, 0.0f, all), "Silas"),
              "Silas: the solar charger reports: short circuit on LOAD, overload on LOAD, charger overheated, battery voltage too high, +10 more (battery 28.7V).");
+  // An email has the room to name them all.
+  CHECK_TEXT(textOf(alertOf(EVENT_FAULT, 28.66f, 0.0f, all), "Silas", ALERT_TEXT_MAX),
+             "Silas: the solar charger reports: short circuit on LOAD, overload on LOAD, charger overheated, battery voltage too high, "
+             "panel voltage too high, charge current too high, charging transistor shorted, LOAD transistor shorted, "
+             "charger transistor open, charger miswired, charger software fault, charger temperature sensor failed, "
+             "battery temperature sensor lost, battery temperature sensor miswired (battery 28.7V).");
 
-  // Whole in the 160 characters of the server's buffer, whatever the site's name, and in the
-  // smaller ones not past the end.
+  // Whole in the 160 characters of a text message, whatever the site's name, and in the smaller ones
+  // not past the end. With the room of an email it says the same, but for the faults that a text
+  // message only counts, and for a warning's long sentence where a text message has the short one.
   static const Words FAULTS[] = {words(0, 0, 0), words(0, SS_LOAD_FAULT_HEATSINK_HOT, 0), words(SS_ARRAY_FAULT_RTS_SHORTED, 0, SS_ALARM_RTS_MISWIRE), all};
   for (size_t length = 0; length <= 70; ++length) {
     const std::string site(length, 'n');
@@ -3511,6 +3525,24 @@ static void testTexts() {
           CHECK(text.size() < 160);
           CHECK_TEXT(text.substr(text.size() - 1), ".");
           CHECK_TEXT(text.substr(0, length < 47 ? length + 2 : 47), length < 47 ? site + ": " : site.substr(0, 47));
+          const std::string mail = textOf(a, site.c_str(), ALERT_TEXT_MAX);
+          const auto counts = [](const std::string &t) {
+            return t.find(" more") != std::string::npos || t.find(" faults") != std::string::npos;
+          };
+          const bool shortened = text.find("is close to switching") != std::string::npos;
+          CHECK(!counts(mail));
+          CHECK(mail.find("is close to switching") == std::string::npos);
+          if (counts(text)) {
+            CHECK(event == EVENT_FAULT && (&faults == &FAULTS[3] || (&faults == &FAULTS[2] && length > 40)));
+            CHECK(mail.size() > text.size());
+          } else if (shortened) {
+            CHECK(event == EVENT_NEAR && length > 30);
+            CHECK(mail.size() >= 160 && mail.find(site + ": ") == 0);
+            CHECK(mail.find("and this TankAlarm with it if LOAD feeds it.") != std::string::npos);
+          } else {
+            CHECK_TEXT(mail, text);
+          }
+          CHECK(counts(text) || event != EVENT_FAULT || &faults != &FAULTS[3]);
           if (length % 10 == 0) {
             for (size_t size = 1; size < 160; size += 7) {
               textOf(a, site.c_str(), size);
@@ -3519,6 +3551,94 @@ static void testTexts() {
         }
       }
     }
+  }
+
+  // The longest text there is has room in ALERT_TEXT_MAX: every condition that raises an alarm by its
+  // name, in the table's order, after a site's name of 47 characters and before the highest voltage
+  // that a note can give (readAlert()).
+  std::string names;
+  uint32_t alerts = 0;
+  for (uint8_t i = 0; i < CONDITION_COUNT; ++i) {
+    if (CONDITIONS[i].alert) {
+      names += (names.empty() ? "" : ", ") + std::string(CONDITIONS[i].name);
+      alerts |= 1ul << i;
+    }
+  }
+  Alert longest = alertOf(EVENT_FAULT, 40.0f, 0.0f);
+  longest.faults = alerts;
+  const std::string site47(47, 'W'), site70(70, 'W');
+  const std::string whole = site47 + ": the solar charger reports: " + names + " (battery 40.0V).";
+  CHECK(whole.size() < ALERT_TEXT_MAX);
+  CHECK_TEXT(textOf(longest, site47.c_str(), ALERT_TEXT_MAX), whole);
+  CHECK_TEXT(textOf(longest, site70.c_str(), ALERT_TEXT_MAX), whole);
+  CHECK_TEXT(textOf(longest, site47.c_str(), whole.size() + 1), whole);  // the room that it needs, and no more
+  CHECK(textOf(longest, site47.c_str(), whole.size()).find(" lost, +1 more (battery 40.0V).") != std::string::npos);
+  longest.faults = 0xFFFFFFFFul;  // also the bits of the conditions that raise none, and of none at all
+  CHECK_TEXT(textOf(longest, site47.c_str(), ALERT_TEXT_MAX), whole);
+
+  // In any room: nothing is written past it, the text is whole (it ends as the alarm's text does) or
+  // fills the room, and more room never names fewer faults. Any set of faults is named in the table's
+  // order, with the count of those that have no room.
+  uint32_t seed = 20261222u;
+  const auto next = [&seed]() {
+    seed = seed * 1664525u + 1013904223u;
+    return seed >> 8;
+  };
+  for (int round = 0; round < 60; ++round) {
+    Alert a = alertOf(EVENT_FAULT, round % 3 == 0 ? 0.0f : 12.34f, 0.0f);
+    a.faults = round == 0 ? alerts : round == 1 ? 0 : alertsOf(next() & next());
+    const std::string site(round % 4 == 0 ? 47 : next() % 20, 's');
+    const std::string end = round % 3 == 0 ? "." : " (battery 12.3V).";
+    std::vector<std::string> set;
+    for (uint8_t i = 0; i < CONDITION_COUNT; ++i) {
+      if (((a.faults >> i) & 1u) != 0) {
+        set.push_back(CONDITIONS[i].name);
+      }
+    }
+    const std::string head = site + ": the solar charger reports: ";
+    size_t namedBefore = 0;
+    for (size_t size = 1; size <= ALERT_TEXT_MAX; ++size) {
+      const std::string text = textOf(a, site.c_str(), size);
+      CHECK(text.size() < size);
+      const bool ends = text.size() >= head.size() + end.size() && text.compare(text.size() - end.size(), end.size(), end) == 0;
+      CHECK(ends || text.size() == size - 1);
+      CHECK_TEXT(text.substr(0, head.size()), head.substr(0, text.size()));
+      if (!ends) {
+        continue;
+      }
+      // What is between the head and the end: the first names of the set, and the count of the others.
+      const std::string middle = text.substr(head.size(), text.size() - head.size() - end.size());
+      size_t named = 0;
+      std::string want;
+      while (named < set.size() && middle.compare(0, (want + (named > 0 ? ", " : "") + set[named]).size(),
+                                                  want + (named > 0 ? ", " : "") + set[named]) == 0) {
+        want += (named > 0 ? ", " : "") + set[named];
+        ++named;
+      }
+      const size_t others = set.size() - named;
+      if (set.empty()) {
+        want = "a fault";
+      } else if (others > 0) {
+        want = named > 0 ? want + ", +" + std::to_string(others) + " more" : std::to_string(others) + " faults";
+      }
+      if (middle != want) {
+        // No room for the count either, in under ten characters: then the words for no fault named.
+        CHECK_NUM(named, 0);
+        CHECK_TEXT(middle, "a fault");
+        CHECK(size < head.size() + 10 + end.size());
+        continue;
+      }
+      CHECK(named >= namedBefore);
+      namedBefore = named;
+      if (size == ALERT_TEXT_MAX) {
+        CHECK_NUM(named, set.size());
+      }
+    }
+  }
+  // No room at all: nothing is written, before or after the place.
+  for (uint8_t event = EVENT_NONE; event <= EVENT_FAULT; ++event) {
+    longest.event = (Event)event;
+    CHECK_TEXT(textOf(longest, "Silas", 0), "");
   }
 }
 
@@ -5635,7 +5755,7 @@ static void testFromEndToEnd() {
       bus.asked.clear();
       b.ms += 60000UL;
       const Reads reads = readRound(&rounds, &bus);
-      b.watch.addLoad(battery, b.amps, loadPart(reads), b.lithium, b.ms);
+      b.watch.addLoad(battery, b.amps, loadPart(reads), b.kind, b.ms);
       b.watch.addGroup(groupPart(reads));
       const uint32_t at = T0 + minute * 60;
       while (b.watch.owed() != EVENT_NONE) {

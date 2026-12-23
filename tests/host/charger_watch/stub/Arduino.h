@@ -38,6 +38,9 @@ static HostSerial Serial;
 
 static uint32_t hostMillis = 0;
 static inline unsigned long millis() { return hostMillis; }
+// The microseconds go with them, and the test says where in its millisecond the time is.
+static uint32_t hostMicrosIn = 0;
+static inline unsigned long micros() { return (uint32_t)(hostMillis * 1000UL + hostMicrosIn); }
 static inline void delay(unsigned long ms) { hostMillis += (uint32_t)ms; }
 
 // newlib's strlcpy(), which not every PC's C library has.

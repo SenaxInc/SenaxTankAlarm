@@ -188,6 +188,7 @@ struct FakeNotecard {
   static const int ANSWERS = NO_BODY + 1;
   uint32_t takesMs = 0;  // how long a request holds the loop
   unsigned tries = 0, requests = 0;  // notes that were tried, and requests that went out
+  std::string lastBody;              // of the last note that went out, taken or not, without the stamps
   // The other request, for its UID: it gives it, or has none yet; or it does not answer; or there is no
   // memory for the request.
   enum UidAnswer { GIVES_UID, HAS_NONE, NO_UID_ANSWER, NO_UID_REQUEST } uidAnswer = GIVES_UID;
@@ -217,6 +218,7 @@ struct FakeNotecard {
     }
     CHECK(!request->file.empty() && request->body != nullptr);  // whole
     ++requests;
+    lastBody = request->body->text.substr(0, request->body->text.size() - std::min(request->body->text.size(), STAMPS.size())) + "}";
     CHECK(Watchdog::get_instance().lastMs == hostMillis);  // kicked right before it
     hostMillis += takesMs;
     gKickOwed = true;
@@ -353,6 +355,8 @@ static void startClient(uint32_t timeoutMs = 1000) {
   fillCharger();
   gGivenUpMs = 0;
   hostMillis = 5000;
+  hostMicrosIn = 0;
+  gChargerAlarmRun = 0;  // a start of the client
   Serial.printed.clear();
   gLog.clear();
   gNotes.clear();
@@ -1293,16 +1297,19 @@ static void testAlarmNotes() {
   nextPolls(6);
   // The one of LOAD's was told, and the others raise no alarm. The report has them all.
   CHECK_NUM(gNotes.size(), 1);
-  // Without a time, the note has how long the client had run at the poll that showed it (below).
-  CHECK_TEXT(gNotes[0].json, "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":0,\"up\":2160,\"alert\":\"charger_fault\","
+  // Without a time, the note has how long the client had run at the poll that showed it, and the
+  // mark of this run of the client: the microseconds that it had run when it made the note (below).
+  const std::string run = "\"run\":" + std::to_string((uint32_t)(gNotes.empty() ? 0 : gNotes[0].atMs * 1000UL) | 1UL) + ",";
+  CHECK_TEXT(gNotes[0].json, "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":0,\"up\":2160," + run + "\"alert\":\"charger_fault\","
                              "\"flt\":[16,0,0],\"bv\":12.8}");
+  CHECK(gNotes[0].atMs >= 2160000UL && gNotes[0].atMs < 2161000UL);
   CHECK(block().find("\"flt\":[16,66,192],") != std::string::npos);
   // That LOAD is on again is told once it has lasted an hour.
   nextPolls(54);
   CHECK_NUM(gNotes.size(), 1);
   nextPoll();
   CHECK_NUM(gNotes.size(), 2);
-  CHECK_TEXT(gNotes[1].json, "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":0,\"up\":5520,\"alert\":\"load_on\",\"lvd\":11.5,"
+  CHECK_TEXT(gNotes[1].json, "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":0,\"up\":5520," + run + "\"alert\":\"load_on\",\"lvd\":11.5,"
                              "\"bv\":12.8,\"se\":true}");
 
   // Nothing on LOAD: the faults alone.
@@ -1319,16 +1326,19 @@ static void testAlarmNotes() {
 // A client whose clock is not set: its alarms have no time, and two that say the same of the same
 // voltages would be one note, word for word, which the server takes once (charger::Undated). A
 // warning, its all-clear and the warning again are three notes all the same: each has how long the
-// client had run at the poll that showed it, and the two warnings differ in that alone. With a clock
-// the time tells them apart, and the note has no such figure.
+// client had run at the poll that showed it, and the two warnings differ in that alone. They have the
+// same mark of the client's run, which is of the time at which the first of them was made. With a
+// clock the time tells them apart, and the note has neither figure.
 static void testAlarmsWithoutAClock() {
   for (bool clock : {false, true}) {
     startClient();
+    hostMicrosIn = 617;
     gClockAtStart = clock ? T0 : 0.0;
     gWire.registers[0x1C] = rawVolts(11.5f);
     beginCharger();
     nextPolls(3);
-    std::string warnings[2], without[2];
+    CHECK_NUM(gChargerAlarmRun, 0);
+    std::string warnings[2], without[2], run;
     for (int time = 0; time < 2; ++time) {
       gNotes.clear();
       gWire.registers[0x08] = rawVolts(11.68f);
@@ -1343,10 +1353,17 @@ static void testAlarmsWithoutAClock() {
       char when[48];
       if (clock) {
         snprintf(when, sizeof(when), "\"t\":%u,", (unsigned)T0 + ran);
+        CHECK_NUM(gChargerAlarmRun, 0);
       } else {
         snprintf(when, sizeof(when), "\"t\":0,\"up\":%u,", ran);
+        if (time == 0) {
+          // The first note of the run: the mark is of its making, and never 0.
+          CHECK_NUM(gChargerAlarmRun, (uint32_t)(gNotes[0].atMs * 1000UL + 617) | 1UL);
+          CHECK_NUM(gChargerAlarmRun % 1000, 617);
+          run = "\"run\":" + std::to_string(gChargerAlarmRun) + ",";
+        }
       }
-      CHECK_TEXT(gNotes[0].json, std::string("{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",") + when +
+      CHECK_TEXT(gNotes[0].json, std::string("{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",") + when + run +
                                      "\"alert\":\"load_cut_near\",\"lvd\":11.5,\"bv\":11.68,\"se\":true}");
       warnings[time] = gNotes[0].json;
       without[time] = gNotes[0].json;
@@ -1356,15 +1373,88 @@ static void testAlarmsWithoutAClock() {
       // An hour at half a volt above the cut-off, and it is over.
       gNotes.clear();
       gWire.registers[0x08] = rawVolts(12.1f);
+      hostMicrosIn = 100 + (uint32_t)time;  // the time within the millisecond is another by now
       nextPolls(62);
       CHECK_NUM(gNotes.size(), 1);
       CHECK(gNotes.size() == 1 && gNotes[0].json.find("\"alert\":\"load_cut_clear\"") != std::string::npos);
       CHECK(gNotes.size() == 1 && (gNotes[0].json.find("\"t\":0,\"up\":") != std::string::npos) == !clock);
       CHECK(gNotes.size() == 1 && (gNotes[0].json.find("\"up\"") != std::string::npos) == !clock);
+      CHECK(gNotes.size() == 1 && (gNotes[0].json.find("\"run\"") != std::string::npos) == !clock);
+      CHECK(gNotes.size() == 1 && (clock || gNotes[0].json.find("," + run + "\"alert\"") != std::string::npos));
     }
     CHECK(warnings[0] != warnings[1]);
     CHECK_TEXT(without[0], without[1]);
   }
+}
+
+// The time that a client had run starts over with the client, and one that runs from LOAD starts
+// again after every cut-off. Before its clock is set, it can find the controller's warning in the
+// reading of its start, as the run before did: at the same second, with the same voltages. The two
+// notes differ in the run's mark alone, which is of the microsecond at which each run made its first
+// such note. (Two runs that come to the same microsecond too make the same note.)
+static void testAlarmsWithoutAClockAfterARestart() {
+  std::string notes[3], without[3];
+  const uint32_t within[3] = {250, 252, 250};
+  for (int run = 0; run < 3; ++run) {
+    startClient();
+    hostMicrosIn = within[run];
+    gClockAtStart = 0.0;
+    gWire.registers[0x1A] = LOAD_STATE_LVD_WARNING;
+    gWire.registers[0x08] = rawVolts(11.3f);
+    beginCharger();
+    CHECK_NUM(gNotes.size(), 1);
+    if (gNotes.size() != 1) {
+      return;
+    }
+    notes[run] = gNotes[0].json;
+    const std::string mark = "\"run\":" + std::to_string((uint32_t)(gNotes[0].atMs * 1000UL + within[run]) | 1UL) + ",";
+    CHECK_TEXT(notes[run], "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":0,\"up\":5," + mark +
+                               "\"alert\":\"load_cut_near\",\"bv\":11.3,\"se\":true}");
+    without[run] = notes[run];
+    if (without[run].find(mark) != std::string::npos) {
+      without[run].erase(without[run].find(mark), mark.size());
+    }
+  }
+  CHECK(notes[0] != notes[1]);
+  CHECK_TEXT(without[0], without[1]);
+  CHECK_TEXT(without[1], "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":0,\"up\":5,\"alert\":\"load_cut_near\",\"bv\":11.3,"
+                         "\"se\":true}");
+  CHECK_TEXT(notes[0], notes[2]);
+
+  // A note that is lost and made again has the mark of the first time, so that it is the same note
+  // where the same poll showed its alarm: if the first one reached the server after all, the server
+  // takes the two for one. The fault here was read once, and is over at the polls after it.
+  startClient();
+  hostMicrosIn = 333;
+  gClockAtStart = 0.0;
+  beginCharger();
+  nextPolls(6);  // every group of registers was read once
+  CHECK(gNotes.empty());
+  gWire.registers[0x12] = SS_ARRAY_FAULT_ARRAY_HVD;
+  notecard.answer = FakeNotecard::NO_ANSWER;
+  gBufferTakesIt = false;
+  int polls = 0;
+  while (notecard.requests == 0 && polls < 8) {
+    nextPoll();
+    ++polls;
+  }
+  CHECK_NUM(notecard.requests, 1);
+  const std::string first = notecard.lastBody;
+  const uint32_t mark = gChargerAlarmRun;
+  CHECK_NUM(mark, (uint32_t)(hostMillis * 1000UL + 333) | 1UL);
+  CHECK(first.find("\"t\":0,\"up\":" + std::to_string(hostMillis / 1000) + ",\"run\":" + std::to_string(mark) + ",\"alert\":\"charger_fault\"") !=
+        std::string::npos);
+  gWire.registers[0x12] = 0;
+  hostMicrosIn = 777;
+  nextPolls(3);
+  CHECK(gNotes.empty());
+  CHECK(notecard.requests >= 3);
+  CHECK_TEXT(notecard.lastBody, first);
+  notecard.answer = FakeNotecard::TAKES_IT;
+  nextPoll();
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK(gNotes.size() == 1 && gNotes[0].json == first);
+  CHECK_NUM(gChargerAlarmRun, mark);
 }
 
 // The reading that the reader takes as it starts goes to the watch as a poll's does, once, in setup().
@@ -1541,22 +1631,38 @@ static void testLoadsAlarmGoesFirst() {
 }
 
 // How close is close goes by the battery that the settings name, and by a cut-off that is of LOAD's
-// present current: 0.15 V above it is near for a lead-acid battery, and not for a lithium one.
+// present current: 0.15 V above it is near for a lead-acid battery, and not for a lithium one. With a
+// cut-off as high as a lithium battery's, the battery is taken for one where the settings do not
+// tell: they say AGM where nobody entered a type, and some types are no bank at a SunSaver. Flooded,
+// gel and sealed are there only where somebody chose them, and keep a lead-acid battery's margin.
 static void testAlarmByTheBattery() {
   struct Case {
     BatteryType type;
-    float above;  // of the cut-off
+    float above;   // of the cut-off
     bool near;
+    float cutoff;  // 0: the 11.12 V that the charger has here
   };
-  for (const Case &c : {Case{BATTERY_TYPE_AGM, 0.15f, true}, Case{BATTERY_TYPE_NONE, 0.15f, true}, Case{BATTERY_TYPE_CUSTOM, 0.15f, true},
-                        Case{BATTERY_TYPE_LIFEPO4, 0.15f, false}, Case{BATTERY_TYPE_LI_ION, 0.15f, false},
-                        Case{BATTERY_TYPE_LIFEPO4, 0.05f, true}, Case{BATTERY_TYPE_AGM, 0.25f, false}}) {
+  for (const Case &c : {Case{BATTERY_TYPE_AGM, 0.15f, true, 0.0f},      Case{BATTERY_TYPE_NONE, 0.15f, true, 0.0f},
+                        Case{BATTERY_TYPE_CUSTOM, 0.15f, true, 0.0f},   Case{BATTERY_TYPE_LIPO, 0.15f, true, 0.0f},
+                        Case{BATTERY_TYPE_FLOODED, 0.15f, true, 0.0f},  Case{BATTERY_TYPE_GEL, 0.15f, true, 0.0f},
+                        Case{BATTERY_TYPE_SLA, 0.15f, true, 0.0f},      Case{BATTERY_TYPE_LIFEPO4, 0.15f, false, 0.0f},
+                        Case{BATTERY_TYPE_LI_ION, 0.15f, false, 0.0f},  Case{BATTERY_TYPE_LIFEPO4, 0.05f, true, 0.0f},
+                        Case{BATTERY_TYPE_AGM, 0.25f, false, 0.0f},     Case{BATTERY_TYPE_AGM, 0.15f, false, 12.5f},
+                        Case{BATTERY_TYPE_NONE, 0.15f, false, 12.5f},   Case{BATTERY_TYPE_CUSTOM, 0.15f, false, 12.5f},
+                        Case{BATTERY_TYPE_LIPO, 0.15f, false, 12.5f},   Case{BATTERY_TYPE_AGM, 0.05f, true, 12.5f},
+                        Case{BATTERY_TYPE_FLOODED, 0.15f, true, 12.5f}, Case{BATTERY_TYPE_GEL, 0.15f, true, 12.5f},
+                        Case{BATTERY_TYPE_SLA, 0.15f, true, 12.5f},     Case{BATTERY_TYPE_FLOODED, 0.25f, false, 12.5f},
+                        Case{BATTERY_TYPE_LIFEPO4, 0.15f, false, 12.5f}, Case{BATTERY_TYPE_LI_ION, 0.05f, true, 12.5f}}) {
     startClient();
     gConfig.batteryMonitor.batteryType = c.type;
-    gWire.registers[0x08] = (uint16_t)(3768 + rawVolts(c.above));
+    if (c.cutoff > 0.0f) {
+      gWire.registers[0x1C] = rawVolts(c.cutoff);
+    }
+    gWire.registers[0x08] = (uint16_t)(gWire.registers[0x1C] + rawVolts(c.above));
     beginCharger();
     nextPolls(5);
     CHECK_NUM(gNotes.size(), c.near ? 1 : 0);
+    CHECK(gNotes.empty() || gNotes[0].json.find("\"alert\":\"load_cut_near\"") != std::string::npos);
   }
   // The register of the cut-off falls silent, and a pump draws 3 A from LOAD: whether the battery is
   // near it is not known then, and the controller's own warning, which counts, goes without it.
@@ -2176,6 +2282,8 @@ static void testWhereTheUidIsAskedFor() {
 }
 
 int main() {
+  // As the sketch starts, before startClient() stands in for a start: no mark of the run yet.
+  CHECK_NUM(gChargerAlarmRun, 0);
   testFirstStart();
   testWhatIsAsked();
   testNoCharge();
@@ -2193,6 +2301,7 @@ int main() {
   testWatchdogIsKicked();
   testAlarmNotes();
   testAlarmsWithoutAClock();
+  testAlarmsWithoutAClockAfterARestart();
   testTheStartsReading();
   testLoadsAlarmGoesFirst();
   testAlarmByTheBattery();

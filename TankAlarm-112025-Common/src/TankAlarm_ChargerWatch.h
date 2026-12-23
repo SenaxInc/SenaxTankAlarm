@@ -29,8 +29,8 @@
  *     Nothing of this is said while no current was seen at LOAD since the client's start.
  *     The battery's voltage and the cut-off are read on the same scale, so the unsettled x100 /
  *     x96.667 question does not touch the comparison, and the margins by 3 % only, but for a cut-off
- *     just above LITHIUM_CUTOFF_V where nobody entered the battery's type (see there). The cut-off
- *     can move with the current that LOAD gives (CUTOFF_AMPS).
+ *     just above LITHIUM_CUTOFF_V where the settings do not tell the battery's kind (see there). The
+ *     cut-off can move with the current that LOAD gives (CUTOFF_AMPS).
  *   - the faults and alarms (CONDITIONS), as they are now and as the controller keeps them for its
  *     day. The ones that need someone raise "charger_fault" once, when they appear, and the alarm
  *     names those alone that no alarm has named; the others are only in the daily report.
@@ -475,14 +475,23 @@ static const float LOAD_USED_A = 0.05f;
 // "Near" and "clear" for a 12 V bank, in volts above the cut-off, and twice that for a 24 V one.
 // A lead-acid battery that nothing charges loses about 0.1 V a day down there: two days' notice.
 // The voltage of a lithium battery hardly moves between nearly full and nearly empty: half of it
-// there, or it would be near on most nights. The client's settings say which battery it is. Where
-// nobody entered it they say AGM, so a cut-off above LITHIUM_CUTOFF_V makes it a lithium one too: a
-// lead-acid battery's is hardly ever set so high. (12.8 V is above it also where the scale, see
+// there, or it would be near on most nights. The client's settings say which battery it is
+// (Chemistry). Where they do not tell, a cut-off above LITHIUM_CUTOFF_V makes it a lithium one too:
+// a lead-acid battery's is hardly ever set so high. (12.8 V is above it also where the scale, see
 // above, makes 12.37 V of it. One set between 12.3 V and 12.72 V is not, if these readings are 3 %
 // low: the margins are then a lead-acid battery's, twice as wide, until its type is entered.)
 static const float NEAR_V = 0.2f;
 static const float CLEAR_V = 0.5f;
 static const float LITHIUM_CUTOFF_V = 12.3f;
+// What the client's settings say of the battery. They say AGM where nobody entered a type, so AGM
+// tells nothing, and neither does a type that is no kind of 12 V or 24 V bank: the cut-off decides
+// then. A lead-acid type that only a person can have set (flooded, gel, sealed) is taken at its
+// word: its margins are a lead-acid battery's, however high its cut-off is set.
+enum Chemistry : uint8_t {
+  CHEMISTRY_UNKNOWN   = 0,
+  CHEMISTRY_LEAD_ACID = 1,
+  CHEMISTRY_LITHIUM   = 2
+};
 // So long between the first poll that shows "near" and the one that makes a warning of it. Polls come a
 // minute apart by default, but can be set to 5 seconds, and one can be due right after the reading that
 // the reader made at its start: a battery that sags while a pump starts is not one that runs down.
@@ -542,9 +551,9 @@ class Watch {
   // A poll, its battery voltage, its LOAD current (NAN where the poll did not read it) and what was
   // read of LOAD after it (Rounds::readLoad()). `nowMs`: when the poll's reading came to the client,
   // by its millis(), taken before those reads of LOAD: NEAR_SEC and CLEAR_SEC are between polls, and
-  // an answer of LOAD's registers that takes seconds is no part of them. `lithium`: the client's
-  // settings say that the battery is one.
-  void addLoad(float batteryVolts, float loadAmps, const Reads &r, bool lithium, uint32_t nowMs) {
+  // an answer of LOAD's registers that takes seconds is no part of them. `battery`: what the
+  // client's settings say that the battery is.
+  void addLoad(float batteryVolts, float loadAmps, const Reads &r, Chemistry battery, uint32_t nowMs) {
     missed();
     if (isfinite(loadAmps) && loadAmps >= LOAD_USED_A) {
       _s.loadUsed = true;
@@ -565,7 +574,7 @@ class Watch {
       } else if ((uint32_t)(nowMs - _s.onSinceMs) >= CLEAR_SEC * 1000UL) {
         _s.lasting = true;
       }
-      noteState(batteryVolts, lithium, nowMs);
+      noteState(batteryVolts, battery, nowMs);
       if (_s.state == LOAD_STATE_ON && !_s.loadUsed) {
         _s.wentOff = false;  // nothing hung on it: that is no news when something does, some day
       }
@@ -819,7 +828,7 @@ class Watch {
     return _s.wentOff ? EVENT_ON : _s.cutTold != CUT_NONE ? EVENT_CLEAR : EVENT_NONE;
   }
 
-  void noteState(float batteryVolts, bool lithium, uint32_t nowMs) {
+  void noteState(float batteryVolts, Chemistry battery, uint32_t nowMs) {
     switch (_s.state) {
       case LOAD_STATE_LVD:
         setCut(CUT_OFF);
@@ -856,7 +865,9 @@ class Watch {
     }
     _s.unseenPolls = 0;
     const float bank = _s.cutoffVolts > SOLAR_24V_SYSTEM_MIN_V ? 2.0f : 1.0f;
-    const float scale = lithium || _s.cutoffVolts > LITHIUM_CUTOFF_V * bank ? 0.5f * bank : bank;
+    const bool lithium = battery == CHEMISTRY_LITHIUM ||
+                         (battery == CHEMISTRY_UNKNOWN && _s.cutoffVolts > LITHIUM_CUTOFF_V * bank);
+    const float scale = lithium ? 0.5f * bank : bank;
     const float above = batteryVolts - _s.cutoffVolts;
     if (_s.cut == CUT_NONE) {
       if (!known || above > NEAR_V * scale) {
@@ -1037,9 +1048,20 @@ inline bool readAlert(JsonObjectConst note, Alert *out) {
   return true;
 }
 
-// The text of an alarm, in `size` characters (160 on the server). `site` is the site's name or the
-// client's id.
+// Room for an alarm's text in a text message, and for the longest text there is: a fault's, with a
+// site's name of 47 characters, the battery's voltage, and every condition that raises an alarm by
+// its name (tests/host/charger_watch holds it against CONDITIONS).
+static const size_t ALERT_SMS_MAX = 160;
+static const size_t ALERT_TEXT_MAX = 480;
+
+// The text of an alarm, in `size` characters with its end. `site` is the site's name or the client's
+// id. The server gives a text message ALERT_SMS_MAX, where an alarm of many faults names those that
+// fit and counts the others ("+2 more"), and an email ALERT_TEXT_MAX, where it names them all, and
+// where a warning with a long name has room for its whole sentence.
 inline void describeAlert(const Alert &a, const char *site, char *out, size_t size) {
+  if (size == 0) {
+    return;
+  }
   char battery[24] = "", cutoff[24] = "";
   if (a.batteryVolts > 0.0f) {
     snprintf(battery, sizeof(battery), "battery %.1fV", (double)a.batteryVolts);
@@ -1074,12 +1096,18 @@ inline void describeAlert(const Alert &a, const char *site, char *out, size_t si
       snprintf(out, size, "%.47s: the solar charger's LOAD output is on again%s%s%s.", site, open, battery, close);
       break;
     case EVENT_FAULT: {
-      // The conditions in the room that the rest leaves.
-      char named[128];
-      n = snprintf(out, size, "%.47s: the solar charger reports: %s%s%s.", site, open, battery, close);
-      const size_t room = n >= 0 && (size_t)n < size ? size - (size_t)n : 1;
-      nameConditions(alertsOf(a.faults), named, room < sizeof(named) ? room : sizeof(named));
-      snprintf(out, size, "%.47s: the solar charger reports: %s%s%s%s.", site, named[0] ? named : "a fault", open, battery, close);
+      // The conditions in the room that the rest leaves, written in their place.
+      char tail[40];
+      snprintf(tail, sizeof(tail), "%s%s%s.", open, battery, close);
+      n = snprintf(out, size, "%.47s: the solar charger reports: ", site);
+      const size_t head = n >= 0 && (size_t)n < size ? (size_t)n : size - 1;
+      const size_t rest = strlen(tail);
+      nameConditions(alertsOf(a.faults), out + head, size - head > rest ? size - head - rest : 1);
+      if (out[head] == '\0') {
+        snprintf(out + head, size - head, "a fault");
+      }
+      const size_t named = strlen(out + head);
+      snprintf(out + head + named, size - head - named, "%s", tail);
       break;
     }
     default:

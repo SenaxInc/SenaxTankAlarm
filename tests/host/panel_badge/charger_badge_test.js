@@ -12,6 +12,10 @@
 // panelBadge()'s line of the page opens and closes the details of both. So the two lines run
 // together here, with made-up elements for the listener: each badge has details of its own.
 // panel_badge_test.js checks the contrast of the colours.
+//
+// At its end the test runs the two functions that tell of the RS-485 link to the charger, the site
+// page's solarBadge() and the client console's solarHealthHtml(): they say nothing of the charger's
+// set points.
 
 'use strict';
 
@@ -288,6 +292,77 @@ checkEq('(i) the panel\'s beside it', press('panel', 'dev:7'), 'true &#9652; sho
 checkEq('(i) both open', all(), 'open/open closed/closed');
 checkEq('(i) pressed again: hidden', press('charger', 'dev:7'), 'false &#9662; hidden');
 checkEq('(i) the panel\'s stays open', all(), 'open/closed closed/closed');
+
+// ---------------------------------------------------------------------------
+// (j) Nothing about the charger's set points
+// ---------------------------------------------------------------------------
+
+// The RS-485 badge on the site page and the solar column of the client console showed "setpoints
+// verified" where a client's telemetry had scSpv = 1 (the API's "spv"). Clients up to v2.4.0 send it
+// for reads at register numbers that are not the set points', and the firmware after it sends none:
+// the pages say nothing of it, whatever the field holds. The two functions are read from the sketch
+// (the second is in another page), each from its name to the brace that ends it.
+function functionOf(name) {
+  const text = fs.readFileSync(SKETCH, 'utf8');
+  const head = 'function ' + name + '(';
+  const start = text.indexOf(head);
+  if (start < 0 || text.indexOf(head, start + 1) >= 0) throw new Error('expected one ' + name + '() in ' + SKETCH);
+  let depth = 0;
+  let quote = '';
+  for (let i = text.indexOf('{', start); i < text.length; i++) {
+    const c = text[i];
+    if (quote) {
+      if (c === '\\') i++;
+      else if (c === quote) quote = '';
+    } else if (c === "'" || c === '"') {
+      quote = c;
+    } else if (c === '{') {
+      depth++;
+    } else if (c === '}' && --depth === 0) {
+      return text.slice(start, i + 1);
+    }
+  }
+  throw new Error(name + '() does not end in ' + SKETCH);
+}
+
+const solar = { escapeHtml: sandbox.escapeHtml };
+vm.createContext(solar);
+vm.runInContext(functionOf('solarBadge') + '\n' + functionOf('solarHealthHtml') +
+                '\nthis.fns = { badge: solarBadge, health: solarHealthHtml };', solar);
+
+const LINKS = [
+  { init: 0 },
+  { init: 1, ok: 1, last: 1, ever: 1 },
+  { init: 1, ok: 1, last: 1, ever: 0 },
+  { init: 1, ok: 1, last: 0, ever: 1, err: 'to', resMs: 1000 },
+  { init: 1, ok: 1, last: 0, ever: 1 },
+  { init: 1, ok: 0, last: 0, ever: 0, err: 'crc', maddr: 8 },
+  { init: 1, ok: 0, last: 0, ever: 0 },
+  { init: 1, ok: 0, last: 0, ever: 1, err: 'to', resMs: 1000, lastOkS: 600, impl: 1 },
+  { init: 1, ok: 0, last: 0, ever: 1 },
+];
+let shown = 0;
+for (const link of LINKS) {
+  const plain = { badge: solar.fns.badge({ sol: link }), health: solar.fns.health({ sol: link }) };
+  for (const kind of ['badge', 'health']) {
+    checkEq('(j) ' + kind + ' is drawn: ' + JSON.stringify(link), plain[kind].indexOf('<span') >= 0, true);
+    checkEq('(j) ' + kind + ' says nothing of set points: ' + JSON.stringify(link), /set ?-?points?|verified/i.test(plain[kind]), false);
+    for (const spv of [0, 1, true, 'x']) {
+      const withIt = Object.assign({ spv: spv }, link);
+      checkEq('(j) ' + kind + ' with spv ' + JSON.stringify(spv) + ': ' + JSON.stringify(link),
+              solar.fns[kind]({ sol: withIt }), plain[kind]);
+    }
+    shown++;
+  }
+}
+checkEq('(j) both functions, in every state of the link', shown, 2 * LINKS.length);
+checkEq('(j) a healthy link is still told as one', solar.fns.badge({ sol: LINKS[1] }).indexOf('>RS-485 OK</span>') >= 0 &&
+        solar.fns.badge({ sol: LINKS[1] }).indexOf('title="Comm healthy. Link has succeeded since boot."') >= 0, true);
+checkEq('(j) and in the console', solar.fns.health({ sol: LINKS[1] }),
+        '<span style="color:#10b981;font-weight:500;" title="RS-485 / SunSaver Modbus: OK">OK</span>');
+checkEq('(j) no client, no badge', solar.fns.badge({}) + '|' + solar.fns.health(null), '|<span style="color:var(--muted);">--</span>');
+// And no page of the server has the words.
+checkEq('(j) no page says it', /set ?-?points? verified/i.test(fs.readFileSync(SKETCH, 'utf8')), false);
 
 console.log('charger_badge: ' + checks + ' checks, ' + failures + ' failures');
 process.exit(failures === 0 ? 0 : 1);

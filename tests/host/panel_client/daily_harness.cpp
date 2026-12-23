@@ -540,7 +540,7 @@ static void poll(unsigned long ms, float batteryV, float panelV, float chargeA) 
 // (noteChargerPoll()).
 static void chargerPoll(float batteryV, float loadA, const charger::Reads &r, unsigned long ms) {
   gMillis = ms;
-  gChargerWatch.addLoad(batteryV, loadA, r, false, (uint32_t)ms);
+  gChargerWatch.addLoad(batteryV, loadA, r, charger::CHEMISTRY_UNKNOWN, (uint32_t)ms);
   gChargerWatch.addGroup(r);
 }
 // A day of polls a minute apart from `fromMs`: `sunMin` minutes of sun, then dark up to 24 hours.
@@ -3579,7 +3579,7 @@ static bool cutIsNewsNow() {
   r.hasState = r.hasCutoff = true;
   r.cutoff = 3768;
   r.state = LOAD_STATE_LVD;
-  watch.addLoad(11.0f, 0.0f, r, false, (uint32_t)(6 * kMin));
+  watch.addLoad(11.0f, 0.0f, r, charger::CHEMISTRY_UNKNOWN, (uint32_t)(6 * kMin));
   return watch.owed() == charger::EVENT_CUT;
 }
 

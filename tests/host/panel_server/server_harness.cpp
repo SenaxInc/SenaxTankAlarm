@@ -234,6 +234,7 @@ static std::string gCardRefusing;  // a note whose body has this text is refused
 static std::vector<std::string> gEmailTries;
 static int gCardRequests = 0;
 static int gNewRequestsToFail = 0;
+static int gNewRequestsFirst = 0;  // so many requests are made before those fail
 static int gParsesToFail = 0;
 static int gFileAddsToFail = 0;  // the next so many JAddStringToObject() have no memory for what they add
 static int gSyncAddsToFail = 0;  // the same of JAddBoolToObject()
@@ -293,7 +294,9 @@ static const char *JGetString(J *j, const char *key) {
 static void stampSchemaVersion(J *) {}
 struct NotecardStub {
   J *newRequest(const char *name) {
-    if (gNewRequestsToFail > 0) {
+    if (gNewRequestsToFail > 0 && gNewRequestsFirst > 0) {
+      --gNewRequestsFirst;
+    } else if (gNewRequestsToFail > 0) {
       --gNewRequestsToFail;
       return nullptr;
     }
@@ -840,7 +843,7 @@ static void freshServer() {
   gVersionDevice = kServerUid;
   gUidLookups = 0;
   gCardTrace.clear();
-  gNewRequestsToFail = 0;
+  gNewRequestsToFail = gNewRequestsFirst = 0;
   gParsesToFail = 0;
   gFileAddsToFail = 0;
   gSyncAddsToFail = 0;
@@ -13358,6 +13361,45 @@ static void testChargerAlarmsWithoutATimeTwice() {
     CHECK_TEXT(newTexts(), kOffText);
   }
 
+  // The running time starts over with the client, and one that runs from LOAD starts again after a
+  // cut-off. Still without a clock, it can find the warning again at the same second of its run and
+  // at the same voltages. Its note has the mark of its run ("run"), which is another than the first
+  // run's: another note, and told as the warning that it is. (The review's twentieth round: with the
+  // running time alone it was the first run's note, word for word, and left out.) Two runs with the
+  // same mark still are one note. A note of either run that comes a second time is known.
+  for (const bool otherMark : {true, false}) {
+    const auto ofRun = [](const char *alert, uint32_t up, uint32_t run) {
+      std::string note = chargerNote(0U - kDay0, alert, ",\"lvd\":11.5");
+      note.insert(note.find(",\"alert\""), ",\"up\":" + std::to_string(up) + ",\"run\":" + std::to_string(run));
+      return note;
+    };
+    const std::string first = ofRun("load_cut_near", 5, 5300251), clear = ofRun("load_cut_clear", 3665, 5300251);
+    const std::string again = ofRun("load_cut_near", 5, otherMark ? 5300253 : 5300251);
+    CHECK(first.find("\"t\":0,\"up\":5,\"run\":5300251,\"alert\":\"load_cut_near\"") != std::string::npos);
+    CHECK((first == again) == !otherMark);
+    freshServer();
+    comes(first, 100);
+    CHECK_TEXT(newTexts(), kNearText);
+    comes(clear, 3760);
+    CHECK_TEXT(newTexts(), kClearText);
+    const std::string cleared = "{\"at\":1796374960,\"ls\":1,\"lvd\":11.5}";
+    const std::string warned = "{\"at\":1796378620,\"ls\":1,\"cut\":1,\"lvd\":11.5}";
+    gSerial.clear();
+    comes(again, 7420);
+    CHECK_TEXT(newTexts(), otherMark ? kNearText : "");
+    CHECK_TEXT(chargerJson(), otherMark ? warned : cleared);
+    CHECK((gSerial.find(kAgainLine) == std::string::npos) == otherMark);
+    uint32_t at = 7500;
+    for (const std::string *note : {&again, &first, &clear, &first, &again, &clear}) {
+      gSerial.clear();
+      comes(*note, at += 60);
+      CHECK_TEXT(newTexts(), "");
+      CHECK_TEXT(chargerJson(), otherMark ? warned : cleared);
+      CHECK_TEXT(chargerOwed(), "");
+      CHECK(gSerial.find(std::string(kAgainLine) + ": it went by its note's time, not by one of its own\n") != std::string::npos);
+    }
+  }
+
   // An alarm with a time of its own is not held against these: it is another note, and so is another
   // client's. (Its own note a second time is known by its body alone: testChargerAlarmsTwice().)
   freshServer();
@@ -14442,6 +14484,15 @@ static void testTextFailed() {
   gCardReplies = {CARD_ERR, CARD_ERR, CARD_ERR, CARD_ERR};
   CHECK(sendSmsAlert("Message") == 0);  // nobody asks
   CHECK(gCardReplies.empty());
+  // No answer for the first number: the second is asked all the same. (Only a text that keeps its
+  // numbers for a later try ends there: testChargerTextWithoutAnAnswer().)
+  for (const CardReply second : {CARD_SILENT, CARD_ERR}) {
+    gCardReplies = {CARD_SILENT, second, CARD_OK};
+    gSmsTo.clear();
+    failed = false;
+    CHECK(sendSmsAlert("Message", nullptr, "smsAlertRecipients", &failed) == 1 && failed);
+    CHECK(gCardReplies.empty() && gSmsTo == (std::vector<std::string>{"+15550000002"}));
+  }
   // Nothing to say, and nobody to say it to: not worth another try.
   static const char *const kNobody[] = {"", "{}", "{\"contacts\":[{\"id\":\"c1\",\"phone\":\"+15550000001\"}],\"smsAlertRecipients\":[\"c9\"]}",
                                         "{\"contacts\":[{\"id\":\"c1\",\"phone\":\"\"}],\"smsAlertRecipients\":[\"c1\"]}",
@@ -14637,7 +14688,7 @@ static void testChargerTextToSomeNumbers() {
         for (unsigned n = 0; n < 3; ++n) {
           if (((missing >> n) & 1u) == 0) continue;
           if (((set >> n) & 1u) != 0) {
-            gCardReplies.insert(gCardReplies.end(), {CARD_ERR, CARD_SILENT});
+            gCardReplies.insert(gCardReplies.end(), {CARD_SILENT, CARD_ERR});  // the last word is an answer: on to the next number
           } else {
             gCardReplies.push_back(CARD_OK);
             has.push_back(kNumbers[n]);
@@ -14872,6 +14923,209 @@ static void testChargerTextToSomeNumbers() {
   passesAfter(300000);
   CHECK(gSmsTo.size() == 12 && gSmsTo.back() == "+15550000010" && chargerOwed().empty());
   gConfig.smsPrimary[0] = gConfig.smsSecondary[0] = '\0';
+}
+
+// A Notecard that gives no answer at all for a number, at both of the two requests or at the second:
+// the text's try ends with that number, and those after it get the text at the next try, five minutes
+// later. Each of them would else hold the server for as long as the Notecard's library waits for two
+// answers, up to twenty requests in one pass of loop(). Each number has the text once in the end.
+// (An error is an answer: the next number is tried at once, see testChargerTextToSomeNumbers().)
+static void testChargerTextWithoutAnAnswer() {
+  static const char *const kNoAnswerLine = "SMS: no answer from the Notecard - the numbers that are left get the text at the next try\n";
+  const auto numberOf = [](unsigned n) { return "+1555000" + std::to_string(1000 + n); };
+  const auto listed = [&numberOf](unsigned count) {
+    std::string json = "{\"contacts\":[{\"id\":\"m\",\"email\":\"ops@example.com\"}", ids;
+    for (unsigned n = 0; n < count; ++n) {
+      json += ",{\"id\":\"" + std::to_string(n) + "\",\"phone\":\"" + numberOf(n) + "\"}";
+      ids += std::string(ids.empty() ? "\"" : ",\"") + std::to_string(n) + "\"";
+    }
+    setContacts((json + "],\"smsAlertRecipients\":[" + ids + "],\"emailAlertRecipients\":[\"m\"]}").c_str());
+  };
+  struct Way {
+    CardReply first, second;
+    bool ends;  // the try, at this number
+  };
+  static const Way kWays[] = {{CARD_SILENT, CARD_SILENT, true}, {CARD_ERR, CARD_SILENT, true}, {CARD_SILENT, CARD_ERR, false},
+                              {CARD_ERR, CARD_ERR, false}};
+  for (const Way &way : kWays) {
+    for (unsigned silent = 0; silent < 4; ++silent) {
+      freshServer();
+      siteKnown(kSilas, "Silas");
+      gSmsSketch = true;
+      listed(4);
+      gCardReplies.assign(silent, CARD_OK);
+      gCardReplies.insert(gCardReplies.end(), {way.first, way.second});
+      gCardRequests = 0;
+      gSerial.clear();
+      chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
+      // The numbers before it have the text. Where the try ended, nothing was asked for those after
+      // it: the next request is the email's.
+      std::vector<std::string> has;
+      for (unsigned n = 0; n < 4; ++n) {
+        if (n < silent || (n > silent && !way.ends)) has.push_back(numberOf(n));
+      }
+      CHECK(gSmsTo == has && gCardReplies.empty() && gEmails.size() == 1);
+      CHECK(gCardRequests == (int)((way.ends ? silent + 2 : 5) + 1));
+      CHECK((gSerial.find(kNoAnswerLine) != std::string::npos) == way.ends);
+      CHECK_TEXT(chargerOwed(), "load_cut_near:t");
+      // Five minutes later the Notecard answers: the numbers that lack the text get it, and nobody
+      // else.
+      passAfter(299999);
+      CHECK(gSmsTo == has);
+      gCardRequests = 0;
+      passAfter(1);
+      for (unsigned n = silent; n < 4; ++n) {
+        if (n == silent || way.ends) has.push_back(numberOf(n));
+      }
+      CHECK(gSmsTo == has && has.size() == 4 && gEmails.size() == 1);
+      CHECK(gCardRequests == (int)(way.ends ? 4 - silent : 1));
+      CHECK_TEXT(chargerOwed(), "");
+      passesAfter(600000);
+      CHECK(gSms.size() == 4 && gLiveJ == 0 && gOpenFiles == 0);
+      for (const std::string &text : gSms) {
+        CHECK_TEXT(text + "\n", kNearText);
+      }
+    }
+  }
+
+  // No answer to a number's first request, and no memory for its second: the last request that was
+  // made got no answer, and the try ends there as well.
+  freshServer();
+  siteKnown(kSilas, "Silas");
+  gSmsSketch = true;
+  listed(3);
+  gCardReplies = {CARD_SILENT};
+  gNewRequestsFirst = 1;
+  gNewRequestsToFail = 1;
+  gCardRequests = 0;
+  gSerial.clear();
+  chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
+  CHECK(gSmsTo.empty() && gCardRequests == 2 && gEmails.size() == 1 && gNewRequestsToFail == 0 && gCardReplies.empty());
+  CHECK(gSerial.find(kNoAnswerLine) != std::string::npos);
+  CHECK_TEXT(chargerOwed(), "load_cut_near:t");
+  passesAfter(300000);
+  CHECK(gSmsTo.size() == 3 && gSmsTo[0] == numberOf(0) && gSmsTo[2] == numberOf(2) && chargerOwed().empty() && gLiveJ == 0);
+
+  // No memory for either of a number's requests is no silence of the Notecard's: nothing was asked of
+  // it, and the next number is.
+  freshServer();
+  siteKnown(kSilas, "Silas");
+  gSmsSketch = true;
+  listed(3);
+  gNewRequestsToFail = 2;
+  gSerial.clear();
+  chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
+  CHECK(gSmsTo == (std::vector<std::string>{numberOf(1), numberOf(2)}) && gEmails.size() == 1 && gNewRequestsToFail == 0);
+  CHECK(gSerial.find(kNoAnswerLine) == std::string::npos);
+  CHECK_TEXT(chargerOwed(), "load_cut_near:t");
+  passesAfter(300000);
+  CHECK(gSmsTo.size() == 3 && gSmsTo[2] == numberOf(0) && chargerOwed().empty() && gLiveJ == 0);
+
+  // A Notecard that answers nothing for as long as it takes: ten numbers are owed the text, and each
+  // try asks for the first of them twice and for nobody else. (Twenty requests before, at every try.)
+  freshServer();
+  siteKnown(kSilas, "Silas");
+  gSmsSketch = true;
+  listed(10);
+  gCardReplies.assign(200, CARD_SILENT);
+  gCardRequests = 0;
+  chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
+  CHECK(gCardRequests == (int)(4));  // the text's two, and the email's two
+  CHECK_TEXT(chargerOwed(), "load_cut_near:te");
+  for (int pass = 1; pass <= 6; ++pass) {
+    const int before = gCardRequests;
+    passAfter(pass == 1 ? 300000 : 100);
+    CHECK(gCardRequests - before <= 2);
+  }
+  CHECK(gCardRequests == (int)(8));  // both of them once more, each in a pass of its own
+  passAfter(300000);
+  passAfter(100);
+  CHECK(gCardRequests == (int)(12));
+  CHECK(gSms.empty() && gEmails.empty());
+  // It answers again: all ten get the text, in the order of the list, and the email goes out.
+  gCardReplies.clear();
+  passesAfter(300000);
+  CHECK(gSmsTo.size() == 10 && gSmsTo[0] == numberOf(0) && gSmsTo[9] == numberOf(9) && gEmails.size() == 1);
+  CHECK_TEXT(chargerOwed(), "");
+  CHECK(gLiveJ == 0 && gOpenFiles == 0);
+}
+
+// An alarm of many faults at once: the text message names those that fit into its 160 characters and
+// counts the others, and the email names them all (charger::ALERT_TEXT_MAX). The email is the only word
+// of a fault that is over before the next daily report. An email that is owed says the same when it is
+// tried again. Where all fits, the two say the same.
+static void testChargerEmailNamesEveryFault() {
+  char all[80];
+  snprintf(all, sizeof(all), ",\"flt\":[%u,%u,%lu]", (unsigned)SS_ARRAY_FAULT_KNOWN, (unsigned)SS_LOAD_FAULT_KNOWN,
+           (unsigned long)SS_ALARM_KNOWN);
+  static const char *const kEveryFault =
+      "short circuit on LOAD, overload on LOAD, charger overheated, battery voltage too high, panel voltage too high, "
+      "charge current too high, charging transistor shorted, LOAD transistor shorted, charger transistor open, charger miswired, "
+      "charger software fault, charger temperature sensor failed, battery temperature sensor lost, "
+      "battery temperature sensor miswired (battery 11.7V).";
+  for (const bool named : {true, false}) {
+    // The client's id stands for a site that has no name, and can have 47 characters.
+    const std::string id = named ? kSilas : "dev:" + std::string(43, '8');
+    const std::string site = named ? "Silas" : id;
+    const auto noteOf = [&](uint32_t at, const char *alert, const char *more) {
+      std::string note = chargerNote(at, alert, more);
+      note.replace(note.find(kSilas), strlen(kSilas), id);
+      if (!named) {
+        note.replace(note.find("\"s\":\"Silas\""), strlen("\"s\":\"Silas\""), "\"s\":\"\"");
+      }
+      return note;
+    };
+    std::string note = noteOf(0, "charger_fault", all);
+    freshServer();
+    if (named) siteKnown(kSilas, "Silas");
+    gNow = (double)kDay0 + 30;
+    alarmNote(note.c_str(), gNow - 10.0);
+    CHECK(gSms.size() == 1 && gEmails.size() == 1);
+    if (gSms.size() != 1 || gEmails.size() != 1) {
+      return;
+    }
+    CHECK(gSms[0].size() < 160 && gSms[0].find(site + ": the solar charger reports: short circuit on LOAD") == 0);
+    CHECK(gSms[0].find(named ? ", battery voltage too high, +10 more (battery 11.7V)." : ", overload on LOAD, +12 more (battery 11.7V).") !=
+          std::string::npos);
+    CHECK_TEXT(gEmails[0].message, site + ": the solar charger reports: " + kEveryFault);
+    CHECK(gEmails[0].message.size() > 400 && gEmails[0].message.size() < charger::ALERT_TEXT_MAX);
+    CHECK_TEXT(gEmails[0].subject, "TankAlarm Alert");
+
+    // Refused, and tried again: the same words.
+    freshServer();
+    if (named) siteKnown(kSilas, "Silas");
+    gCardRefusing = "TankAlarm";  // in every email's subject
+    gNow = (double)kDay0 + 30;
+    alarmNote(note.c_str(), gNow - 10.0);
+    CHECK(gSms.size() == 1 && gEmails.empty());
+    CHECK_TEXT(chargerOwed(id.c_str()), "charger_fault:e");
+    CHECK(gEmailTries.size() == 2 && gEmailTries[0] == site + ": the solar charger reports: " + kEveryFault);
+    gCardRefusing.clear();
+    passesAfter(300000);
+    CHECK(gSms.size() == 1 && gEmails.size() == 1);
+    CHECK(gEmails.size() == 1 && gEmails[0].message == site + ": the solar charger reports: " + kEveryFault);
+    CHECK_TEXT(chargerOwed(id.c_str()), "");
+
+    // A warning of the cut-off has its long sentence in the email where the text message has room for
+    // the short one alone: with an id of 47 characters.
+    freshServer();
+    if (named) siteKnown(kSilas, "Silas");
+    note = noteOf(4000, "load_cut_near", ",\"lvd\":11.5");
+    gNow = (double)kDay0 + 4030;
+    alarmNote(note.c_str(), gNow - 10.0);
+    CHECK(gSms.size() == 1 && gEmails.size() == 1);
+    const std::string sentence = site + ": battery 11.7V; at 11.5V the solar charger switches its LOAD output off, and this TankAlarm with it "
+                                        "if LOAD feeds it.";
+    CHECK(gEmails.size() == 1 && gEmails[0].message == sentence);
+    CHECK(gSms.size() == 1 && gSms[0] == (named ? sentence : site + ": the solar charger is close to switching its LOAD output off (battery 11.7V)."));
+    CHECK(gSms.size() == 1 && gSms[0].size() < 160);
+  }
+  // Two faults have room in either.
+  freshServer();
+  siteKnown(kSilas, "Silas");
+  chargerAlarm(0, "charger_fault", ",\"flt\":[0,3,0]");
+  CHECK_TEXT(newTexts(), "Silas: the solar charger reports: short circuit on LOAD, overload on LOAD (battery 11.7V).\n");
+  CHECK(gLiveJ == 0 && gOpenFiles == 0);
 }
 
 static void testChargerInDailyReports() {
@@ -15732,6 +15986,8 @@ int main() {
   testTextFailed();
   testChargerTextWhileTheContactsChange();
   testChargerTextToSomeNumbers();
+  testChargerTextWithoutAnAnswer();
+  testChargerEmailNamesEveryFault();
   testChargerInDailyReports();
   testClientListChargers();
   testChargerThatIsSilent();

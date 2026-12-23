@@ -938,6 +938,9 @@ static charger::Watch gChargerWatch;
 // The last reading of the charger that went to them, by the time it was taken. A good one that the
 // solar reader holds and that is not this one is of the reader's start: see noteChargerStartRead().
 static uint32_t gChargerReadMillis = 0;
+// The mark of this run of the client in its alarms without a time (sendChargerAlarm()): 0 until the
+// first of them is made.
+static uint32_t gChargerAlarmRun = 0;
 
 // Battery voltage monitoring via Notecard (when wired directly to battery)
 static BatteryData gBatteryData;
@@ -1795,6 +1798,7 @@ static bool savePanelDay();
 static void logSolarHardwareTestHeartbeat(unsigned long now);
 static void logSolarPollSnapshot(unsigned long now, SolarAlertType alertType);
 static bool appendSolarDataToDaily(JsonDocument &doc);
+static charger::Chemistry chargerBattery();
 static void noteChargerPoll();
 static void noteChargerStartRead();
 static bool sendOwedChargerAlarms();
@@ -8311,6 +8315,22 @@ static bool appendSolarDataToDaily(JsonDocument &doc) {
 // The charger's other registers (TankAlarm_ChargerWatch.h)
 // ============================================================================
 
+// What the settings say of the battery, for the watch's margins (charger::Watch::addLoad()). They
+// say AGM where nobody entered a type, so AGM tells nothing, and no more does a type that is no 12 V
+// or 24 V bank at a SunSaver: the cut-off's height decides then (charger::LITHIUM_CUTOFF_V). The
+// other lead-acid types are in the settings only where a person chose them, and are taken at their
+// word.
+static charger::Chemistry chargerBattery() {
+  const BatteryType type = gConfig.batteryMonitor.batteryType;
+  if (batteryIsLithium(type)) {
+    return charger::CHEMISTRY_LITHIUM;
+  }
+  if (type == BATTERY_TYPE_FLOODED || type == BATTERY_TYPE_GEL || type == BATTERY_TYPE_SLA) {
+    return charger::CHEMISTRY_LEAD_ACID;
+  }
+  return charger::CHEMISTRY_UNKNOWN;
+}
+
 // Called after every poll. After one that succeeded, a few more of the charger's registers are read
 // (SolarManager::lastPollClean()), LOAD's first, and what the watch owes the server is sent before
 // the others are read: any request can go without an answer for up to 4 seconds, and a client that
@@ -8329,7 +8349,7 @@ static void noteChargerPoll() {
     const uint32_t polledMs = (uint32_t)millis();
     const charger::Reads load = gChargerRounds.readLoad(gSolarManager);
     gChargerWatch.addLoad(data.batteryVoltage, data.loadCurrentRead ? data.loadCurrent : NAN, load,
-                          batteryIsLithium(gConfig.batteryMonitor.batteryType), polledMs);
+                          chargerBattery(), polledMs);
   } else {
     gChargerWatch.missed();
   }
@@ -8400,8 +8420,17 @@ static bool sendChargerAlarm(charger::Event event) {
     // word: a warning, its all-clear and the warning again. The server takes a note that it has had,
     // in the twelve hours before, for that one brought a second time (charger::Undated), and would
     // leave the second warning out. So such a note has how long the client had run at that poll, in
-    // seconds: another figure for an alarm that another poll showed.
+    // seconds: another figure for an alarm that another poll showed. That figure starts over with the
+    // client, and one that runs from LOAD starts again after each cut-off, so the note also has a mark
+    // of this run: the microseconds that the client had run when it made the first such note (never
+    // 0, which says that there is none yet). All of a run's notes have the same one, also a note that
+    // is made again. Another run has the same one only where it made its first such note in the same
+    // two microseconds of its own time, which micros() counts anew every 71.6 minutes.
+    if (gChargerAlarmRun == 0) {
+      gChargerAlarmRun = (uint32_t)micros() | 1UL;
+    }
     note["up"] = shownMs / 1000UL;
+    note["run"] = gChargerAlarmRun;
   }
   charger::writeAlert(event, gChargerWatch, note);
   if (event == charger::EVENT_FAULT ? gConfig.solarCharger.alertOnFault : gConfig.solarCharger.alertOnLowBattery) {
