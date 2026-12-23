@@ -740,7 +740,7 @@ static void testOnlyAfterACleanPoll() {
   CHECK(asked().find("1A") == std::string::npos);
   CHECK_TEXT(block(), "{\"chg\":{}}");
   uint16_t word = 0;
-  CHECK_NUM(gSolarManager.readExtra(0x1A, &word), SolarManager::EXTRA_READ_MISSED);
+  CHECK_NUM(gSolarManager.readExtra(0x1A, &word), SolarManager::EXTRA_READ_NOT_ASKED);
   CHECK_TEXT(asked(), "");
 
   // A battery voltage that cannot be one: the poll failed, though all of it was answered. The line is
@@ -753,7 +753,7 @@ static void testOnlyAfterACleanPoll() {
     CHECK(!gSolarManager.lastPollClean());
     CHECK_TEXT(asked(), POLL);
     word = 7;
-    CHECK_NUM(gSolarManager.readExtra(0x1A, &word), SolarManager::EXTRA_READ_MISSED);
+    CHECK_NUM(gSolarManager.readExtra(0x1A, &word), SolarManager::EXTRA_READ_NOT_ASKED);
     CHECK_NUM(word, 7);
     CHECK_TEXT(asked(), "");
   }
@@ -778,7 +778,7 @@ static void testOnlyAfterACleanPoll() {
     CHECK(gSolarManager.pollUnderWay() && gSolarManager.getData().lastPollOk);
     CHECK(!gSolarManager.lastPollClean());
     word = 7;
-    CHECK_NUM(gSolarManager.readExtra(0x1A, &word), SolarManager::EXTRA_READ_MISSED);
+    CHECK_NUM(gSolarManager.readExtra(0x1A, &word), SolarManager::EXTRA_READ_NOT_ASKED);
     CHECK_NUM(word, 7);
     CHECK_TEXT(asked(), "");
     // The poll goes on in the next pass, and the others follow once it has succeeded.
@@ -860,10 +860,11 @@ static void testWhatIsARefusal() {
     startClient();
     gWire.refusal = c.text;
     beginCharger();
-    // After a refusal the next register can be asked for, and after no answer none is.
+    // After a refusal the next register can be asked for, and after no answer none is: the reader
+    // says that it made no request, which is another thing than a request without an answer.
     uint16_t word = 0;
     CHECK_NUM(gSolarManager.readExtra(0x1D, &word), c.refusal ? SolarManager::EXTRA_READ_REFUSED : SolarManager::EXTRA_READ_MISSED);
-    CHECK_NUM(gSolarManager.readExtra(0x1C, &word), c.refusal ? SolarManager::EXTRA_READ_OK : SolarManager::EXTRA_READ_MISSED);
+    CHECK_NUM(gSolarManager.readExtra(0x1C, &word), c.refusal ? SolarManager::EXTRA_READ_OK : SolarManager::EXTRA_READ_NOT_ASKED);
     CHECK_TEXT(asked(), c.refusal ? "1D 1C" : "1D");
     // One of the poll's own: the other function follows at once after a refusal, or with the next try.
     gWire.registers.erase(0x09);
@@ -899,9 +900,9 @@ static void testWhatALateReplyDoes() {
   gWire.replyMsOf[0] = 1500;
   word = 7;
   CHECK_NUM(gSolarManager.readExtra(0x1C, &word), SolarManager::EXTRA_READ_MISSED);
-  CHECK_NUM(gSolarManager.readExtra(0x1A, &word), SolarManager::EXTRA_READ_MISSED);
+  CHECK_NUM(gSolarManager.readExtra(0x1A, &word), SolarManager::EXTRA_READ_NOT_ASKED);
   hostMillis += 60000;
-  CHECK_NUM(gSolarManager.readExtra(0x1A, &word), SolarManager::EXTRA_READ_MISSED);  // not before the next poll
+  CHECK_NUM(gSolarManager.readExtra(0x1A, &word), SolarManager::EXTRA_READ_NOT_ASKED);  // not before the next poll
   CHECK_NUM(word, 7);
   CHECK_TEXT(asked(), "1C");
   nextPoll();
@@ -1188,6 +1189,34 @@ static void testSlowAnswers() {
   // One register of a group in a round: after two times round, the second fault word of the day's and
   // two of the temperatures.
   CHECK_TEXT(block(), "{\"chg\":{\"ls\":1,\"flt\":[0,64,0],\"fltp\":1,\"ta\":[19,19],\"th\":33}}");
+
+  // Answers that take long for a while, and then come at once again. In those polls the time was over
+  // after LOAD's state, or after its cut-off: what follows was not asked for, which says nothing of
+  // those registers. So the first poll after them asks for all of them, the cut-off too (three rounds
+  // in which it gave no answer would leave it out of the next five), and for the group whose turn it
+  // was when the answers began to take long.
+  for (uint32_t replyMs : {1000u, 2000u, 3900u}) {
+    for (int slow : {1, 2, 3, 4, 10}) {
+      startClient(4000);
+      beginCharger();
+      nextPolls(2);
+      asked();
+      gWire.replyMs = replyMs;
+      for (int poll = 0; poll < slow; ++poll) {
+        nextPoll();
+        CHECK_TEXT(asked(), POLL + (replyMs == 1000 ? " 1A 1C" : " 1A"));
+        CHECK(gSolarManager.lastPollClean());
+        CHECK(gChargerWatch.stateKnown());
+      }
+      gWire.replyMs = 60;
+      for (int poll = 3; poll <= 3 + charger::Rounds::GROUPS; ++poll) {
+        nextPoll();
+        CHECK_TEXT(asked(), POLL + " " + after(poll));
+        checkPollIsTrue();
+      }
+      CHECK(gNotes.empty());
+    }
+  }
 }
 
 // The longest that the reader leaves the watchdog are two requests, for a register that is asked for by
@@ -1264,16 +1293,17 @@ static void testAlarmNotes() {
   nextPolls(6);
   // The one of LOAD's was told, and the others raise no alarm. The report has them all.
   CHECK_NUM(gNotes.size(), 1);
-  CHECK_TEXT(gNotes[0].json, "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":0,\"alert\":\"charger_fault\",\"flt\":[16,0,0],"
-                             "\"bv\":12.8}");
+  // Without a time, the note has how long the client had run at the poll that showed it (below).
+  CHECK_TEXT(gNotes[0].json, "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":0,\"up\":2160,\"alert\":\"charger_fault\","
+                             "\"flt\":[16,0,0],\"bv\":12.8}");
   CHECK(block().find("\"flt\":[16,66,192],") != std::string::npos);
   // That LOAD is on again is told once it has lasted an hour.
   nextPolls(54);
   CHECK_NUM(gNotes.size(), 1);
   nextPoll();
   CHECK_NUM(gNotes.size(), 2);
-  CHECK_TEXT(gNotes[1].json, "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":0,\"alert\":\"load_on\",\"lvd\":11.5,\"bv\":12.8,"
-                             "\"se\":true}");
+  CHECK_TEXT(gNotes[1].json, "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":0,\"up\":5520,\"alert\":\"load_on\",\"lvd\":11.5,"
+                             "\"bv\":12.8,\"se\":true}");
 
   // Nothing on LOAD: the faults alone.
   startClient();
@@ -1284,6 +1314,57 @@ static void testAlarmNotes() {
   nextPolls(12);
   CHECK_NUM(gNotes.size(), 1);
   CHECK(gNotes[0].json.find("\"charger_fault\"") != std::string::npos);
+}
+
+// A client whose clock is not set: its alarms have no time, and two that say the same of the same
+// voltages would be one note, word for word, which the server takes once (charger::Undated). A
+// warning, its all-clear and the warning again are three notes all the same: each has how long the
+// client had run at the poll that showed it, and the two warnings differ in that alone. With a clock
+// the time tells them apart, and the note has no such figure.
+static void testAlarmsWithoutAClock() {
+  for (bool clock : {false, true}) {
+    startClient();
+    gClockAtStart = clock ? T0 : 0.0;
+    gWire.registers[0x1C] = rawVolts(11.5f);
+    beginCharger();
+    nextPolls(3);
+    std::string warnings[2], without[2];
+    for (int time = 0; time < 2; ++time) {
+      gNotes.clear();
+      gWire.registers[0x08] = rawVolts(11.68f);
+      nextPolls(2);
+      CHECK_NUM(gNotes.size(), 1);
+      if (gNotes.size() != 1) {
+        return;
+      }
+      // The poll's time: it began with a whole minute, and the note went out within the second.
+      const unsigned ran = (unsigned)(hostMillis / 1000);
+      CHECK_NUM(ran % 60, 0);
+      char when[48];
+      if (clock) {
+        snprintf(when, sizeof(when), "\"t\":%u,", (unsigned)T0 + ran);
+      } else {
+        snprintf(when, sizeof(when), "\"t\":0,\"up\":%u,", ran);
+      }
+      CHECK_TEXT(gNotes[0].json, std::string("{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",") + when +
+                                     "\"alert\":\"load_cut_near\",\"lvd\":11.5,\"bv\":11.68,\"se\":true}");
+      warnings[time] = gNotes[0].json;
+      without[time] = gNotes[0].json;
+      if (without[time].find(when) != std::string::npos) {
+        without[time].erase(without[time].find(when), strlen(when));
+      }
+      // An hour at half a volt above the cut-off, and it is over.
+      gNotes.clear();
+      gWire.registers[0x08] = rawVolts(12.1f);
+      nextPolls(62);
+      CHECK_NUM(gNotes.size(), 1);
+      CHECK(gNotes.size() == 1 && gNotes[0].json.find("\"alert\":\"load_cut_clear\"") != std::string::npos);
+      CHECK(gNotes.size() == 1 && (gNotes[0].json.find("\"t\":0,\"up\":") != std::string::npos) == !clock);
+      CHECK(gNotes.size() == 1 && (gNotes[0].json.find("\"up\"") != std::string::npos) == !clock);
+    }
+    CHECK(warnings[0] != warnings[1]);
+    CHECK_TEXT(without[0], without[1]);
+  }
 }
 
 // The reading that the reader takes as it starts goes to the watch as a poll's does, once, in setup().
@@ -2111,6 +2192,7 @@ int main() {
   testSlowAnswers();
   testWatchdogIsKicked();
   testAlarmNotes();
+  testAlarmsWithoutAClock();
   testTheStartsReading();
   testLoadsAlarmGoesFirst();
   testAlarmByTheBattery();

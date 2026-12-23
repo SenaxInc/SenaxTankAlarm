@@ -648,9 +648,9 @@ static void testNoMonitors() {
     CHECK(gNotes[0].sync);
     CHECK_TEXT(gNotes[0].json,
                "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"t\":1796486400,\"p\":0,\"m\":false,\"v\":12.6,\"vs\":\"mppt\","
-               "\"solar\":{\"commOk\":1,\"scInit\":1,\"bv\":12.6,\"av\":0.3,\"ic\":0,\"bvMin\":12.6,\"bvMax\":13.2,\"chg\":{},\"at\":1796486430,"
+               "\"solar\":{\"commOk\":1,\"scInit\":1,\"bv\":12.6,\"av\":0.3,\"ic\":0,\"bvMin\":12.6,\"bvMax\":13.2,"
                "\"panel\":{\"seen\":1439,\"sun\":599,\"vMax\":18.4,\"wMax\":39.6,\"wh\":395.7,\"pk\":39.6,"
-               "\"prof\":\"9999............................9999999999999999\"}},"
+               "\"prof\":\"9999............................9999999999999999\"},\"chg\":{},\"at\":1796486430},"
                "\"sig\":{\"bars\":1,\"rssi\":-89,\"rsrp\":-112,\"rsrq\":-14,\"rat\":\"lte\"},\"alarms\":[],\"sensors\":[],"
                "\"_sv\":1,\"fv\":\"" FIRMWARE_VERSION "\"}");
   }
@@ -702,9 +702,9 @@ static void testOneMonitor() {
     CHECK(gNotes[0].sync);
     CHECK_TEXT(gNotes[0].json,
                "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"t\":1796486400,\"p\":0,\"m\":false,\"v\":12.6,\"vs\":\"mppt\","
-               "\"solar\":{\"commOk\":1,\"scInit\":1,\"bv\":12.6,\"av\":0.3,\"ic\":0,\"bvMin\":12.6,\"bvMax\":13.2,\"chg\":{},\"at\":1796486430,"
+               "\"solar\":{\"commOk\":1,\"scInit\":1,\"bv\":12.6,\"av\":0.3,\"ic\":0,\"bvMin\":12.6,\"bvMax\":13.2,"
                "\"panel\":{\"seen\":1439,\"sun\":599,\"vMax\":18.4,\"wMax\":39.6,\"wh\":395.7,\"pk\":39.6,"
-               "\"prof\":\"9999............................9999999999999999\"}},"
+               "\"prof\":\"9999............................9999999999999999\"},\"chg\":{},\"at\":1796486430},"
                "\"sig\":{\"bars\":1,\"rssi\":-89,\"rsrp\":-112,\"rsrq\":-14,\"rat\":\"lte\"},\"alarms\":[],"
                "\"sensors\":[{\"n\":\"Tank 1\",\"k\":1,\"ot\":\"tank\",\"st\":\"analog\",\"vt\":2.5,\"lvl\":40,\"cap\":96,\"t\":1796399880}],"
                "\"_sv\":1,\"fv\":\"" FIRMWARE_VERSION "\"}");
@@ -734,9 +734,9 @@ static void testUseInTheReport() {
     CHECK(gNotes[0].sync);
     CHECK_TEXT(gNotes[0].json,
                "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"t\":1796486400,\"p\":0,\"m\":false,\"v\":12.6,\"vs\":\"mppt\","
-               "\"solar\":{\"commOk\":1,\"scInit\":1,\"bv\":12.6,\"av\":0.3,\"ic\":0,\"bvMin\":12.6,\"bvMax\":13.2,\"chg\":{},\"at\":1796486430,"
+               "\"solar\":{\"commOk\":1,\"scInit\":1,\"bv\":12.6,\"av\":0.3,\"ic\":0,\"bvMin\":12.6,\"bvMax\":13.2,"
                "\"panel\":{\"seen\":1439,\"sun\":599,\"vMax\":18.4,\"wMax\":39.6,\"use\":30.8,\"wh\":395.7,\"pk\":39.6,"
-               "\"prof\":\"9999............................9999999999999999\"}},"
+               "\"prof\":\"9999............................9999999999999999\"},\"chg\":{},\"at\":1796486430},"
                "\"sig\":{\"bars\":1,\"rssi\":-89,\"rsrp\":-112,\"rsrq\":-14,\"rat\":\"lte\"},\"alarms\":[],"
                "\"sensors\":[{\"n\":\"Tank 1\",\"k\":1,\"ot\":\"tank\",\"st\":\"analog\",\"vt\":2.5,\"lvl\":40,\"cap\":96,\"t\":1796399880}],"
                "\"_sv\":1,\"fv\":\"" FIRMWARE_VERSION "\"}");
@@ -771,7 +771,7 @@ static void testUseInTheReport() {
   if (gNotes.size() == 1) {
     const std::string &json = gNotes[0].json;
     CHECK(json.find(",\"wMax\":19999.9,\"use\":479999.9,\"dark\":65535,\"wh\":123456.7,\"pk\":12345.6,\"prof\":\"9" +
-                    std::string(47, '4') + "\"}},") != std::string::npos);
+                    std::string(47, '4') + "\"},\"chg\":{},\"at\":1796400030},") != std::string::npos);
     CHECK(json.find("\"sensors\":[{\"n\":\"Tank 1\",\"k\":1,") != std::string::npos);
     // The part as appendDailyMonitor() measured it, before publishNote() and the report's end
     // added "m", "_sv" and "fv".
@@ -1141,8 +1141,8 @@ static void testLibraryDownAndTheFlashCopy() {
   printNotes("library down, the copy read at the start");
   CHECK_NUM(gNotes.size(), 1);
   if (gNotes.size() == 1) {
-    CHECK(gNotes[0].json.find("\"solar\":{\"commOk\":0,\"scInit\":0,\"chg\":{},\"at\":1796486430,"
-                              "\"panel\":{\"seen\":1333,\"sun\":500,\"vMax\":18.4,\"wMax\":39.6}}") != std::string::npos);
+    CHECK(gNotes[0].json.find("\"solar\":{\"commOk\":0,\"scInit\":0,"
+                              "\"panel\":{\"seen\":1333,\"sun\":500,\"vMax\":18.4,\"wMax\":39.6},\"chg\":{},\"at\":1796486430}") != std::string::npos);
   }
   CHECK_NUM(gPanelWatch.today().seenSec, 0);
   CHECK_NUM(gWrites, 1);
@@ -1709,6 +1709,18 @@ static const char *const kNotSentLog = "Daily report not sent: out of memory, tr
 static const char *const kHeldOverLog = "Solar panel: day's figures held over, out of memory";
 static const char *const kHeldOverPrint =
     "Solar panel: no memory for the day's figures in the daily report; they go with the next one\n";
+// ... and the same of the charger's day (appendChargerDayToDaily()).
+static const char *const kChargerHeldLog = "Solar charger: day's figures held over, out of memory";
+static const char *const kChargerHeldPrint =
+    "Solar charger: no memory for the day's figures in the daily report; they go with the next one\n";
+// What the charger's watch would write into a report now, as the solar block's "chg".
+static std::string chargerDayNow() {
+  TestJsonDocument doc;
+  gChargerWatch.writeDay(doc.to<JsonObject>(), true);
+  std::string text;
+  serializeJson(doc["chg"], text);
+  return text;
+}
 
 static bool sameNotes(const std::vector<Note> &a, const std::vector<Note> &b) {
   if (a.size() != b.size()) {
@@ -1722,11 +1734,13 @@ static bool sameNotes(const std::vector<Note> &a, const std::vector<Note> &b) {
   return true;
 }
 
-// What the server acts on in a first part: the note without the panel's day, the sensors and what
-// comes after them. The panel's day goes to `panel` ("" when the note has none) and the list of
-// latched alarms to `alarms` ("(none)" when the note has no list).
-static std::string actedOn(const std::string &json, std::string &panel, std::string &alarms) {
+// What the server acts on in a first part: the note without the panel's day, the charger's, the
+// sensors and what comes after them. The panel's day goes to `panel` ("" when the note has none),
+// the list of latched alarms to `alarms` ("(none)" when the note has no list), and the charger's
+// day with its time to `charger`, as "<chg> at <at>" ("" when the note has neither of the two).
+static std::string actedOn(const std::string &json, std::string &panel, std::string &alarms, std::string &charger) {
   panel.clear();
+  charger.clear();
   alarms = "(none)";
   TestJsonDocument doc;
   if (deserializeJson(doc, json) || !doc.is<JsonObject>()) {
@@ -1736,6 +1750,14 @@ static std::string actedOn(const std::string &json, std::string &panel, std::str
   if (!solar.isNull() && !solar["panel"].isNull()) {
     serializeJson(solar["panel"], panel);
     solar.remove("panel");
+  }
+  if (!solar.isNull() && (!solar["chg"].isNull() || !solar["at"].isNull())) {
+    std::string at;
+    serializeJson(solar["chg"], charger);
+    serializeJson(solar["at"], at);
+    charger += " at " + at;
+    solar.remove("chg");
+    solar.remove("at");
   }
   if (doc["alarms"].is<JsonArray>()) {
     alarms.clear();
@@ -1748,6 +1770,10 @@ static std::string actedOn(const std::string &json, std::string &panel, std::str
   std::string rest;
   serializeJson(doc, rest);
   return rest;
+}
+static std::string actedOn(const std::string &json, std::string &panel, std::string &alarms) {
+  std::string charger;
+  return actedOn(json, panel, alarms, charger);
 }
 
 // Clients for the cases below. Each has two hours of polls behind it, one with sun and one
@@ -1815,9 +1841,43 @@ static void clientNoMonitors() {
   start(0, false);
   twoHoursOfPolls();
 }
+// Three monitors, and a day of the charger's other registers: LOAD on, its cut-off, a fault that is
+// over, amp hours, a sweep and the temperatures.
+static const char *const kChargerDay = "{\"ls\":1,\"lvd\":11.12,\"flt\":[0,2,0],\"ai\":31,\"aih\":2,\"ao\":1,\"aoh\":2,\"pm\":55.1,"
+                                       "\"vmp\":17.5,\"voc\":21.4,\"ta\":[4,19],\"th\":31,\"tb\":[-3,-3]}";
+static void clientWithChargerDay() {
+  clientThreeMonitors();
+  const unsigned long now = gMillis;
+  charger::Reads r;
+  memset(&r, 0, sizeof(r));
+  r.hasState = r.hasCutoff = r.hasSweep = r.hasHeatsink = r.hasAmbient = r.hasRemote = r.hasCharge = r.hasLoad = true;
+  r.liveRead = r.dayRead = charger::ALL_WORDS;
+  r.state = LOAD_STATE_ON;
+  r.cutoff = 3768;
+  r.chargeTenths = 41230;
+  r.loadTenths = 9120;
+  r.vmp = 5931;
+  r.pmax = 3643;
+  r.voc = 7254;
+  r.heatsink = 31;
+  r.ambient = 4;
+  r.remote = (uint8_t)-3;
+  chargerPoll(kSunB, 0.07f, r, 2 * kMin);
+  r.pmax = 3650;
+  r.ambient = 19;
+  r.live.load = SS_LOAD_FAULT_OVERCURRENT;
+  chargerPoll(kSunB, 0.07f, r, 3 * kMin);
+  r.live.load = 0;
+  r.chargeTenths += 31;
+  r.loadTenths += 1;
+  chargerPoll(kDarkB, 0.07f, r, gLastPollMs);
+  gMillis = now;
+}
 
 struct MemoryTally {
   unsigned runs, givenUp, withDay, withoutDay;
+  unsigned withCharger, withoutCharger;  // of those sent: with the charger's day, and without it
+  unsigned chargerAlone;                 // ... without it, and with the panel's day
   unsigned leftOut;  // of those sent: with a monitor that no part had the memory for
   unsigned movedOn;  // of those sent: with every monitor, in more parts than the report has with all its memory
   unsigned asked;    // of those sent: the last monitor was left out, and the client asked for the sync itself
@@ -1953,13 +2013,16 @@ static unsigned checkMoreMarks(const std::vector<Note> &notes, bool lastLeftOut)
 // there on (a heap that is used up), and once (one block that was not to be had). What goes out
 // is either nothing at all, and then nothing of the day was started over and the report is as
 // it would have been at the next try; or a first part that holds all that the server acts on,
-// with the whole list of latched alarms, and the panel's day whole or not at all.
+// with the whole list of latched alarms, the panel's day whole or not at all, and after it the
+// charger's day with its time, whole or not at all. Neither of the two days holds the report back,
+// and the one that it did not carry goes on.
 static void sweepFirstPart(const char *title, void (*make)(), const char *alarmsWant, MemoryTally &tally) {
   printf("== memory fails at each allocation in turn: %s\n", title);
   // With all the memory it asks for.
   make();
   const uint32_t seenBefore = gPanelWatch.today().seenSec;
   CHECK_NUM(seenBefore, 7200);
+  const std::string chargerDayBefore = chargerDayNow();
   reportPass(true);
   const std::vector<Note> whole = gNotes;
   CHECK(!gDailyReportGivenUp);
@@ -1967,9 +2030,17 @@ static void sweepFirstPart(const char *title, void (*make)(), const char *alarms
   if (whole.empty()) {
     return;
   }
-  std::string wholePanel, wholeAlarms;
-  const std::string wholeRest = actedOn(whole[0].json, wholePanel, wholeAlarms);
+  std::string wholePanel, wholeAlarms, wholeCharger;
+  const std::string wholeRest = actedOn(whole[0].json, wholePanel, wholeAlarms, wholeCharger);
   CHECK_TEXT(wholeAlarms, alarmsWant);
+  // The charger's day as the watch had it, at the report's second; the solar block ends with the two.
+  CHECK_TEXT(wholeCharger, chargerDayBefore + " at 1796400030");
+  CHECK(whole[0].json.find("},\"chg\":" + chargerDayBefore + ",\"at\":1796400030},") != std::string::npos);
+  // The report ended that day: what the watch has now is of now alone.
+  const std::string chargerDayAfter = chargerDayNow();
+  CHECK_TEXT(chargerDayAfter, make == clientWithChargerDay ? "{\"ls\":1,\"lvd\":11.12}" : "{}");
+  CHECK_TEXT(chargerDayBefore, make == clientWithChargerDay ? kChargerDay : "{}");
+  CHECK_NUM(logsSaying(kChargerHeldLog), 0);
   // Its monitors' entries: every monitor that is in the report, each once, none left out.
   const Entries wholeEntries = entriesOf(whole);
   CHECK(wholeEntries.parse && wholeEntries.inOrder);
@@ -1998,7 +2069,7 @@ static void sweepFirstPart(const char *title, void (*make)(), const char *alarms
   CHECK(sameNotes(gNotes, whole));
   CHECK(!checkSync());
 
-  bool followedHeldOver = false;
+  bool followedHeldOver = false, followedChargerHeld = false;
   for (int once = 0; once <= 1; ++once) {
     bool swept = false;
     for (long k = 0; k < 20000 && !swept; ++k) {
@@ -2056,6 +2127,10 @@ static void sweepFirstPart(const char *title, void (*make)(), const char *alarms
         CHECK_NUM(logsSaying(kNotSentLog), 1);
         CHECK_NUM(logsSaying(kHeldOverLog), 0);
         CHECK_NUM(countText(gSerial, kHeldOverPrint), 0);
+        // The charger's day was not asked for, and goes on.
+        CHECK_NUM(logsSaying(kChargerHeldLog), 0);
+        CHECK_NUM(countText(gSerial, kChargerHeldPrint), 0);
+        CHECK_TEXT(chargerDayNow(), chargerDayBefore);
         for (uint8_t i = 0; i < gConfig.monitorCount; ++i) {
           CHECK(gMonitorState[i].lastDailySentValue == 0.0f);  // no monitor is marked as sent
         }
@@ -2089,11 +2164,20 @@ static void sweepFirstPart(const char *title, void (*make)(), const char *alarms
         continue;
       }
       CHECK_TEXT(gNotes[0].file, DAILY_FILE);
-      std::string panel, alarms;
-      const std::string rest = actedOn(gNotes[0].json, panel, alarms);
+      std::string panel, alarms, charger;
+      const std::string rest = actedOn(gNotes[0].json, panel, alarms, charger);
       CHECK_TEXT(alarms, alarmsWant);
       CHECK_TEXT(rest, wholeRest);
       CHECK(panel.empty() || panel == wholePanel);
+      // The charger's day with its time: both or neither, and not where the panel's day, which comes
+      // before it, found no memory. Carried, it ended; else it goes on, and the client says so once.
+      CHECK(charger.empty() || charger == wholeCharger);
+      CHECK(charger.empty() || !panel.empty());
+      CHECK_TEXT(chargerDayNow(), charger.empty() ? chargerDayBefore : chargerDayAfter);
+      CHECK_NUM(logsSaying(kChargerHeldLog), charger.empty() ? 1 : 0);
+      CHECK_NUM(countText(gSerial, kChargerHeldPrint), charger.empty() ? 1 : 0);
+      ++(charger.empty() ? tally.withoutCharger : tally.withCharger);
+      tally.chargerAlone += charger.empty() && !panel.empty() ? 1 : 0;
       CHECK_NUM(triesNotSent(), 0);
       CHECK_NUM(logsSaying(kNotSentLog), 0);
       CHECK_NUM(gDailyReportTries, 0);
@@ -2168,13 +2252,16 @@ static void sweepFirstPart(const char *title, void (*make)(), const char *alarms
           reportPass(true);
           CHECK(!gNotes.empty());
           if (!gNotes.empty()) {
-            std::string nextPanel, nextAlarms;
-            actedOn(gNotes[0].json, nextPanel, nextAlarms);
+            std::string nextPanel, nextAlarms, nextCharger;
+            actedOn(gNotes[0].json, nextPanel, nextAlarms, nextCharger);
             CHECK_TEXT(withoutProfile(nextPanel), "{\"seen\":180,\"sun\":60,\"vMax\":18.4,\"wMax\":39.6}");
             CHECK(nextPanel.find(",\"prof\":\"") != std::string::npos);
             CHECK_TEXT(nextAlarms, alarmsWant);
             CHECK(!checkSync());
+            // ... and the charger's day, which was held over with it. (The clock stands still here.)
+            CHECK_TEXT(nextCharger, wholeCharger);
           }
+          CHECK_TEXT(chargerDayNow(), chargerDayAfter);
           CHECK_NUM(gPanelWatch.today().seenSec, 0);
           CHECK(gPanelDayReportPassed);
           CHECK_NUM(gWrites, writesBefore + 1);
@@ -2187,6 +2274,26 @@ static void sweepFirstPart(const char *title, void (*make)(), const char *alarms
         CHECK(gPanelDayReportPassed);
         CHECK_NUM(logsSaying(kHeldOverLog), 0);
         CHECK_NUM(countText(gSerial, kHeldOverPrint), 0);
+      }
+      if (once && charger.empty() && !panel.empty() && !followedChargerHeld) {
+        // The charger's day alone was held over. The next report, at the same second, has it whole
+        // and ends it; the panel's day, which this one carried, is not told again. (The last of the
+        // pass: the client is made anew for the next.)
+        followedChargerHeld = true;
+        gNotes.clear();
+        gSerial.clear();
+        sendDailyReport();
+        CHECK(!gNotes.empty());
+        if (!gNotes.empty()) {
+          std::string nextPanel, nextAlarms, nextCharger;
+          actedOn(gNotes[0].json, nextPanel, nextAlarms, nextCharger);
+          CHECK_TEXT(nextCharger, wholeCharger);
+          CHECK_TEXT(nextPanel, "");
+          CHECK_TEXT(nextAlarms, alarmsWant);
+        }
+        CHECK_TEXT(chargerDayNow(), chargerDayAfter);
+        CHECK_NUM(countText(gSerial, kChargerHeldPrint), 0);
+        printf("  the charger's day alone was held over, and the next report had it: %s\n", wholeCharger.c_str());
       }
     }
     CHECK(swept);
@@ -2207,19 +2314,37 @@ static void testFirstPartWithoutMemory() {
       {"eight monitors, several parts, two in alarm", clientEightMonitors,
        "[{\"k\":3,\"hi\":true,\"lo\":false},{\"k\":7,\"hi\":false,\"lo\":true}]"},
       {"no monitor at all", clientNoMonitors, "[]"},
+      {"three monitors, and a day of the charger's other registers", clientWithChargerDay,
+       "[{\"k\":1,\"hi\":true,\"lo\":false},{\"k\":3,\"hi\":false,\"lo\":true}]"},
   };
-  MemoryTally all = {0, 0, 0, 0, 0, 0, 0, 0};
+  MemoryTally all = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+  unsigned notSentPlain = 0, notSentWithCharger = 0;
   for (const Client &client : kClients) {
-    MemoryTally tally = {0, 0, 0, 0, 0, 0, 0, 0};
+    MemoryTally tally = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     sweepFirstPart(client.title, client.make, client.alarms, tally);
+    notSentPlain = client.make == clientThreeMonitors ? tally.givenUp : notSentPlain;
+    notSentWithCharger = client.make == clientWithChargerDay ? tally.givenUp : notSentWithCharger;
     printf("  %u passes with a failed allocation: %u not sent, %u sent with the panel's day, %u sent without it;"
-           " of those sent, %u left a monitor out and %u took more parts; in %u the client asked for the sync itself\n",
-           tally.runs, tally.givenUp, tally.withDay, tally.withoutDay, tally.leftOut, tally.movedOn, tally.asked);
+           " of those sent, %u left a monitor out and %u took more parts; in %u the client asked for the sync itself;"
+           " %u had the charger's day, %u not (%u of them had the panel's)\n",
+           tally.runs, tally.givenUp, tally.withDay, tally.withoutDay, tally.leftOut, tally.movedOn, tally.asked,
+           tally.withCharger, tally.withoutCharger, tally.chargerAlone);
     CHECK(tally.givenUp > 0);
     CHECK(tally.withDay > 0);
     CHECK_NUM(tally.unmarked, 0);
     CHECK_NUM(tally.givenUp + tally.withDay + tally.withoutDay, tally.runs);
     CHECK(tally.asked <= tally.leftOut);
+    // The charger's day goes with a report that is sent, or not: never where the panel's day did not.
+    CHECK_NUM(tally.withCharger + tally.withoutCharger, tally.withDay + tally.withoutDay);
+    CHECK_NUM(tally.withoutCharger, tally.withoutDay + tally.chargerAlone);
+    CHECK(tally.withCharger > 0);
+#if ARDUINOJSON_POOL_CAPACITY <= 16
+    // With pools this small a day of the charger's registers reaches into another pool, so some
+    // pass runs out of memory inside it: the report goes out with the panel's day and without it.
+    if (client.make == clientWithChargerDay) {
+      CHECK(tally.chargerAlone > 0);
+    }
+#endif
     if (client.make == clientEightMonitors) {
       // Its report has a second part, whose document runs out of memory in some pass. In some
       // the heap is used up from there on: the monitors of that part are all left out, the
@@ -2244,6 +2369,9 @@ static void testFirstPartWithoutMemory() {
     all.givenUp += tally.givenUp;
     all.withDay += tally.withDay;
     all.withoutDay += tally.withoutDay;
+    all.withCharger += tally.withCharger;
+    all.withoutCharger += tally.withoutCharger;
+    all.chargerAlone += tally.chargerAlone;
     all.leftOut += tally.leftOut;
     all.movedOn += tally.movedOn;
     all.unmarked += tally.unmarked;
@@ -2257,6 +2385,11 @@ static void testFirstPartWithoutMemory() {
   // runs out of memory inside it.
   CHECK(all.withoutDay > 0);
 #endif
+  // The charger's day holds no report back: the client that has one gives its report up in as many
+  // passes as the same client without one, however much memory that day asks for. (It is written
+  // after the first part was found whole.)
+  CHECK(notSentPlain > 0);
+  CHECK_NUM(notSentWithCharger, notSentPlain);
 }
 
 // The profile of the last 24 hours goes with the panel's day, whole or not at all
@@ -2984,7 +3117,7 @@ static void testLargestFirstPartFits() {
         const std::string &json = gNotes[0].json;
         CHECK(gNotes[0].file == DAILY_FILE && gNotes[0].sync);
         CHECK(json.find(",\"wMax\":19999.9,\"use\":479999.9,\"dark\":65535,\"wh\":123456.7,\"pk\":12345.6,\"prof\":\"9" +
-                        std::string(47, '4') + "\"}},") != std::string::npos);
+                        std::string(47, '4') + "\"},\"chg\":{") != std::string::npos);
         CHECK(json.find("\"p\":0,\"m\":false,") != std::string::npos);
         CHECK(json.find("\"sensors\":[],\"_sv\"") != std::string::npos);
         if (json.size() > longest[up].size()) {
@@ -3004,7 +3137,8 @@ static void testLargestFirstPartFits() {
     // is there at its full length: 47 quotes of the device's id, 31 of the site's name, 7 of the
     // radio's technology, 95 of the Notecard's codes for a time without contact and, without a link,
     // the last error's, two characters each.
-    CHECK(text.find(std::string(up ? kFullCharger : kFullChargerDay) + ",\"at\":1796400030,\"panel\":{") != std::string::npos);
+    // The charger's day, with its time, is the last of the solar block, after the panel's.
+    CHECK(text.find("\"}," + std::string(up ? kFullCharger : kFullChargerDay) + ",\"at\":1796400030},") != std::string::npos);
     CHECK_NUM(countText(text, "\\\""), 47 + 31 + 7 + 95 + (up ? 0 : SOLAR_ERROR_TEXT_ROOM - 1));
     CHECK_NUM(countText(text, "{\"k\":"), MAX_MONITORS);
     // The profile at its longest, after a comma: 84 characters (testProfileSizes()).
@@ -3224,10 +3358,12 @@ static void testChargerInTheReport() {
     const std::string client = std::string("{\"c\":\"") + (report < GIVES_IT ? "dev:Silas tank" : uidBefore) + "\",";
     CHECK(gNotes.empty() || gNotes[0].json.rfind(client, 0) == 0);
     // The rest of the solar block is there under the label too, as it is on a client of before these
-    // readings: the block ends with the battery's figures and its time.
+    // readings. The time to the second goes with the charger's day alone, and the two are the block's
+    // last.
     CHECK(gNotes.empty() || (gNotes[0].json.find("\"chg\"") == std::string::npos) == (report < GIVES_IT));
+    CHECK(gNotes.empty() || (gNotes[0].json.find("\"at\":") == std::string::npos) == (report < GIVES_IT));
     CHECK(gNotes.empty() || report >= GIVES_IT || gNotes[0].json.find("\"solar\":{\"commOk\":1,\"scInit\":1,\"bv\":") != std::string::npos);
-    CHECK(gNotes.empty() || report >= GIVES_IT || gNotes[0].json.find(",\"at\":1796400030},") != std::string::npos);
+    CHECK(gNotes.empty() || report < GIVES_IT || gNotes[0].json.find("},\"at\":1796400030},\"sig\":{") != std::string::npos);
     const bool asked = report == SILENT || report == WITHOUT_IT || report == GIVES_IT;
     CHECK_NUM(gRequests.size(), asked ? 1 : 0);
     CHECK(!asked || (gRequests[0].name == "hub.get" && gRequests[0].notesBefore == 0));
@@ -3249,7 +3385,7 @@ static void testChargerInTheReport() {
     chargerPoll(kSunB, 0.07f, r, 62 * kMin);
     gSolarManager._data.communicationOk = way == 1;
     gSolarManager._initialized = way == 0;
-    const char *const block = way == 0 ? "\"solar\":{\"commOk\":0,\"scInit\":1," : "\"solar\":{\"commOk\":0,\"scInit\":0,";
+    const char *const block = way == 0 ? "\"solar\":{\"commOk\":0,\"scInit\":1," : "\"solar\":{\"commOk\":0,\"scInit\":0";
     for (bool known : {false, false, true}) {
       gNotecardUid = known ? uidBefore : "";
       gNotes.clear();
@@ -3260,6 +3396,7 @@ static void testChargerInTheReport() {
       CHECK_TEXT(gNotes.empty() ? "" : chargerIn(gNotes[0].json),
                  known ? "\"chg\":{\"ai\":23,\"aih\":1,\"ao\":0,\"aoh\":1,\"ta\":[19,19],\"th\":31}" : "");
       CHECK(gNotes.empty() || (gNotes[0].json.find("\"chg\"") == std::string::npos) == !known);
+      CHECK(gNotes.empty() || (gNotes[0].json.find("\"at\":") == std::string::npos) == !known);
       CHECK_NUM(gRequests.size(), 1);
       gRequestsExpected += 1;
     }
@@ -3278,6 +3415,247 @@ static void testChargerInTheReport() {
   sendDailyReport();
   CHECK_NUM(gNotes.size(), 0);
   CHECK_NUM(gRequests.size(), 0);
+}
+
+// The charger's day and its time go into the solar block whole or not at all
+// (appendChargerDayToDaily()): the document is filled up to every place before a pool's end and
+// past it, and then the heap gives a few blocks more, or none. Either both are there, as the watch
+// has them, or neither is, the document is marked as out of memory, and the client says once that
+// the day is held over.
+static void testChargerDayWholeOrNotAtAll() {
+  printf("== the charger's day in a solar block that has no memory for it\n");
+  clientWithChargerDay();
+  const std::string day = kChargerDay;
+  CHECK_TEXT(chargerDayNow(), day);
+  const auto textOf = [](JsonObject solar) {
+    std::string text;
+    serializeJson(solar, text);
+    return text;
+  };
+  unsigned whole = 0, heldOver = 0, longestRun = 0;
+  for (int fails = -1; fails <= 1; fails += 2) {  // the heap stays empty from there on, or one allocation fails
+    for (long left = 0; left <= 12; ++left) {
+      unsigned run = 0;
+      for (unsigned pad = 0; pad < 2 * ARDUINOJSON_POOL_CAPACITY + 40; ++pad) {
+        TestJsonDocument doc;
+        JsonObject solar = doc["solar"].to<JsonObject>();
+        solar["commOk"] = 1;
+        JsonArray filler = doc["pad"].to<JsonArray>();
+        for (unsigned i = 0; i < pad; ++i) {
+          filler.add(i);
+        }
+        CHECK(!doc.overflowed());
+        gSerial.clear();
+        gSerialLogs.clear();
+        heapLeft(left, fails);
+        const bool carried = appendChargerDayToDaily(doc, 1796400030UL);
+        const long failed = gAlloc.failed;
+        heapLeft(-1);
+        // Held over exactly where an allocation failed.
+        CHECK(carried == (failed == 0));
+        if (carried) {
+          ++whole;
+          run = 0;
+          CHECK_TEXT(textOf(solar), "{\"commOk\":1,\"chg\":" + day + ",\"at\":1796400030}");
+          CHECK(!doc.overflowed());
+          CHECK_NUM(countText(gSerial, kChargerHeldPrint), 0);
+          CHECK_NUM(logsSaying(kChargerHeldLog), 0);
+        } else {
+          ++heldOver;
+          longestRun = std::max(longestRun, ++run);
+          CHECK_TEXT(textOf(solar), "{\"commOk\":1}");
+          CHECK(doc.overflowed());
+          CHECK_NUM(countText(gSerial, kChargerHeldPrint), 1);
+          CHECK_NUM(logsSaying(kChargerHeldLog), 1);
+          CHECK_NUM(gSerialLogs.size(), 1);
+        }
+        CHECK_NUM(filler.size(), pad);
+      }
+    }
+  }
+  printf("  pools of %d slots: whole in %u documents, held over in %u (up to %u in a row)\n", (int)ARDUINOJSON_POOL_CAPACITY, whole,
+         heldOver, longestRun);
+  CHECK(whole > 0 && heldOver > 0);
+  // The day and its time take more than one slot, so more than one place in a row has no room for them.
+  CHECK(longestRun > 1);
+
+  // A document that had run out before gets neither, whatever memory there is by now.
+  {
+    TestJsonDocument doc;
+    JsonObject solar = doc["solar"].to<JsonObject>();
+    solar["commOk"] = 1;
+    heapLeft(0);
+    doc["lost"] = std::string(2000, 'x');
+    heapLeft(-1);
+    CHECK(doc.overflowed());
+    gSerial.clear();
+    gSerialLogs.clear();
+    CHECK(!appendChargerDayToDaily(doc, 1796400030UL));
+    CHECK_TEXT(textOf(solar), "{\"commOk\":1}");
+    CHECK_NUM(countText(gSerial, kChargerHeldPrint), 1);
+    CHECK_NUM(logsSaying(kChargerHeldLog), 1);
+  }
+  // Without a clock the day goes without its time, and is whole by itself.
+  {
+    TestJsonDocument doc;
+    JsonObject solar = doc["solar"].to<JsonObject>();
+    solar["commOk"] = 1;
+    CHECK(appendChargerDayToDaily(doc, 0));
+    CHECK_TEXT(textOf(solar), "{\"commOk\":1,\"chg\":" + day + "}");
+  }
+  // After a link that went down, or a library that did not come up again, the day alone is told:
+  // nothing of now, and the faults with the mark that there may be others.
+  for (int way = 0; way < 2; ++way) {
+    gSolarManager._data.communicationOk = way == 1;
+    gSolarManager._initialized = way == 0;
+    TestJsonDocument doc;
+    JsonObject solar = doc["solar"].to<JsonObject>();
+    CHECK(appendChargerDayToDaily(doc, 1796400030UL));
+    CHECK_TEXT(textOf(solar), "{\"chg\":{\"flt\":[0,2,0],\"fltp\":1,\"ai\":31,\"aih\":2,\"ao\":1,\"aoh\":2,\"pm\":55.1,\"vmp\":17.5,\"voc\":21.4,"
+                              "\"ta\":[4,19],\"th\":31,\"tb\":[-3,-3]},\"at\":1796400030}");
+  }
+  gSolarManager._data.communicationOk = true;
+  gSolarManager._initialized = true;
+  // Nothing is written, and nothing is held over, where there is no solar block, or where the report
+  // goes out under the device label: there the day goes on for another reason (sendDailyReport()).
+  {
+    TestJsonDocument doc;
+    doc["c"] = gDeviceUID;
+    gSerial.clear();
+    CHECK(appendChargerDayToDaily(doc, 1796400030UL));
+    std::string text;
+    serializeJson(doc, text);
+    CHECK_TEXT(text, std::string("{\"c\":\"") + gDeviceUID + "\"}");
+    char uidBefore[sizeof(gDeviceUID)], storedBefore[sizeof(gConfig.deviceUid)];
+    memcpy(uidBefore, gDeviceUID, sizeof(gDeviceUID));
+    memcpy(storedBefore, gConfig.deviceUid, sizeof(storedBefore));
+    CHECK(haveDeviceUid());
+    strcpy(gDeviceUID, "Silas tank");
+    gConfig.deviceUid[0] = '\0';
+    JsonObject solar = doc["solar"].to<JsonObject>();
+    solar["commOk"] = 1;
+    heapLeft(0);
+    CHECK(appendChargerDayToDaily(doc, 1796400030UL));
+    heapLeft(-1);
+    CHECK_TEXT(textOf(solar), "{\"commOk\":1}");
+    CHECK(!doc.overflowed());
+    CHECK_NUM(countText(gSerial, kChargerHeldPrint), 0);
+    memcpy(gDeviceUID, uidBefore, sizeof(gDeviceUID));
+    memcpy(gConfig.deviceUid, storedBefore, sizeof(storedBefore));
+  }
+  CHECK_TEXT(chargerDayNow(), day);  // the helper itself ends no day
+}
+
+// A client whose LOAD went off at the low battery, which it told, and is on again since a few minutes:
+// nothing is owed, and a report made now says that LOAD is on.
+static void clientAfterACutThatWasTold() {
+  wipeFlash();
+  start(1, true);
+  gNotes.clear();
+  gLostNotes.clear();
+  poll(kMin, kSunB, kSunP, kSunA);
+  charger::Reads r;
+  memset(&r, 0, sizeof(r));
+  r.hasState = r.hasCutoff = true;
+  r.cutoff = 3768;
+  r.state = LOAD_STATE_ON;
+  chargerPoll(kSunB, 0.07f, r, 2 * kMin);  // something runs from LOAD
+  r.state = LOAD_STATE_LVD;
+  chargerPoll(11.0f, 0.0f, r, 3 * kMin);
+  CHECK(gChargerWatch.owed() == charger::EVENT_CUT);
+  gChargerWatch.told(charger::EVENT_CUT);
+  r.state = LOAD_STATE_ON;
+  chargerPoll(kSunB, 0.07f, r, 4 * kMin);
+  chargerPoll(kSunB, 0.07f, r, 5 * kMin);
+  CHECK(gChargerWatch.owed() == charger::EVENT_NONE);
+  CHECK_TEXT(chargerDayNow(), "{\"ls\":1,\"lvd\":11.12}");
+}
+// Whether LOAD that goes off now is news to the client's watch: it is after a report that said that
+// LOAD was on again, as the server shows it on from then (charger::Watch::finishDay()). Asked of a copy.
+static bool cutIsNewsNow() {
+  charger::Watch watch = gChargerWatch;
+  charger::Reads r;
+  memset(&r, 0, sizeof(r));
+  r.hasState = r.hasCutoff = true;
+  r.cutoff = 3768;
+  r.state = LOAD_STATE_LVD;
+  watch.addLoad(11.0f, 0.0f, r, false, (uint32_t)(6 * kMin));
+  return watch.owed() == charger::EVENT_CUT;
+}
+
+// What a report says of LOAD counts only where it went out with the charger's day. One that had no
+// memory for the day, or whose first part was lost, said it to nobody: a later report that ends the day
+// without a word of the charger, as the solar block was switched off meanwhile, does not go by it
+// (charger::Watch::holdDayOver(); found by a bug planted in the lines of the review's nineteenth round).
+static void testChargerDayNotCarriedSaysNothingOfLoad() {
+  printf("== what a report said of LOAD where it went out without the charger's day\n");
+  // The report that ends the day without the solar block.
+  const auto reportWithoutTheBlock = []() {
+    gConfig.solarCharger.includeInDailyReport = false;
+    gNotes.clear();
+    sendDailyReport();
+    CHECK_NUM(gNotes.size(), 1);
+    CHECK(gNotes.size() == 1 && gNotes[0].json.find("\"solar\"") == std::string::npos);
+  };
+  // It went out with the day: LOAD was said to be on, and that counts once.
+  clientAfterACutThatWasTold();
+  CHECK(!cutIsNewsNow());
+  sendDailyReport();
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK_TEXT(gNotes.size() == 1 ? chargerIn(gNotes[0].json) : "", "\"chg\":{\"ls\":1,\"lvd\":11.12}");
+  CHECK(cutIsNewsNow());
+  reportWithoutTheBlock();
+  CHECK(cutIsNewsNow());
+
+  // No memory for the day, in a solar block filled up to each place before a pool's end, with a heap
+  // that gives no block more, or a few: where the day was written and taken out again, nothing was said.
+  unsigned heldOver = 0, whole = 0;
+  for (unsigned n = 0; n < 4 * (ARDUINOJSON_POOL_CAPACITY + 40); ++n) {
+    const unsigned pad = n / 4;
+    const long left = (long)(n % 4);
+    clientAfterACutThatWasTold();
+    {
+      TestJsonDocument doc;
+      JsonObject solar = doc["solar"].to<JsonObject>();
+      solar["commOk"] = 1;
+      JsonArray filler = doc["pad"].to<JsonArray>();
+      for (unsigned i = 0; i < pad; ++i) {
+        filler.add(i);
+      }
+      CHECK(!doc.overflowed());
+      heapLeft(left);
+      const bool carried = appendChargerDayToDaily(doc, 1796400030UL);
+      heapLeft(-1);
+      CHECK(!cutIsNewsNow());  // the helper ends no day
+      if (carried) {
+        // As sendDailyReport() does once the part is safe.
+        ++whole;
+        gChargerWatch.finishDay();
+        CHECK(cutIsNewsNow());
+        continue;
+      }
+      ++heldOver;
+    }
+    reportWithoutTheBlock();
+    CHECK(!cutIsNewsNow());
+  }
+  CHECK(heldOver > 0 && whole > 0);
+
+  // The first part, with the day in it, is lost: neither the Notecard nor the note buffer took it.
+  for (const bool lost : {true, false}) {
+    clientAfterACutThatWasTold();
+    if (lost) {
+      gLostParts = {0};
+    }
+    sendDailyReport();
+    gLostParts.clear();
+    CHECK_NUM(gLostNotes.size(), lost ? 1 : 0);
+    CHECK_TEXT(chargerIn(lost && !gLostNotes.empty() ? gLostNotes[0] : gNotes.empty() ? "" : gNotes[0].json), "\"chg\":{\"ls\":1,\"lvd\":11.12}");
+    CHECK(cutIsNewsNow() == !lost);
+    reportWithoutTheBlock();
+    CHECK(cutIsNewsNow() == !lost);
+  }
+  gConfig.solarCharger.includeInDailyReport = true;
 }
 
 // One minute of loop(): a poll, and the pass that looks whether a report is due (duePass(), which
@@ -3367,9 +3745,9 @@ static void testReportTriedAgain() {
     // the three half hours of sun whole, at the power that their polls read: 59.4 Wh.
     CHECK_TEXT(gNotes[0].json,
                "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"t\":1796405400,\"p\":0,\"m\":false,\"v\":13.2,\"vs\":\"mppt\","
-               "\"solar\":{\"commOk\":1,\"scInit\":1,\"bv\":13.2,\"av\":18.4,\"ic\":3,\"bvMin\":13.2,\"bvMax\":13.2,\"chg\":{},\"at\":1796405430,"
+               "\"solar\":{\"commOk\":1,\"scInit\":1,\"bv\":13.2,\"av\":18.4,\"ic\":3,\"bvMin\":13.2,\"bvMax\":13.2,"
                "\"panel\":{\"seen\":89,\"sun\":89,\"vMax\":18.4,\"wMax\":39.6,\"wh\":59.4,\"pk\":39.6,"
-               "\"prof\":\"--------------------------------999-------------\"}},"
+               "\"prof\":\"--------------------------------999-------------\"},\"chg\":{},\"at\":1796405430},"
                "\"sig\":{\"bars\":1,\"rssi\":-89,\"rsrp\":-112,\"rsrq\":-14,\"rat\":\"lte\"},"
                "\"alarms\":[{\"k\":1,\"hi\":true,\"lo\":false}],"
                "\"sensors\":[{\"n\":\"Tank 1\",\"k\":1,\"ot\":\"tank\",\"st\":\"analog\",\"vt\":2.5,\"lvl\":40,\"cap\":96,\"t\":1796399880}],"
@@ -4213,6 +4591,8 @@ int main() {
   testLargestEntryFits();
   testLargestFirstPartFits();
   testChargerInTheReport();
+  testChargerDayWholeOrNotAtAll();
+  testChargerDayNotCarriedSaysNothingOfLoad();
   testReportTriedAgain();
   testReportGivenUpForTheDay();
   testChargerOnlyIsConfigured();

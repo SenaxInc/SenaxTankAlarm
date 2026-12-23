@@ -405,10 +405,13 @@ public:
   // After a request without an answer it asks for nothing until the next poll, or until
   // lastPollClean() has said yes again. Nor once its requests since the last poll have taken
   // SOLAR_EXTRA_BUDGET_MS together, until the next poll.
+  // Where it asks for nothing it says so, apart from a request that got no answer: the one says
+  // nothing of the register, and the other counts against it (charger::Rounds).
   enum ExtraRead : uint8_t {
-    EXTRA_READ_MISSED  = 0,  // No answer, or none that could be read, or nothing was asked
-    EXTRA_READ_REFUSED = 1,  // The controller answered that it does not give this register
-    EXTRA_READ_OK      = 2
+    EXTRA_READ_MISSED    = 0,  // No answer to the request, or none that could be read
+    EXTRA_READ_REFUSED   = 1,  // The controller answered that it does not give this register
+    EXTRA_READ_OK        = 2,
+    EXTRA_READ_NOT_ASKED = 3   // No request was made, for one of the reasons above
   };
   ExtraRead readExtra(uint16_t address, uint16_t *word);
 

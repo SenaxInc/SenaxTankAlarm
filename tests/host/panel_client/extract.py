@@ -273,7 +273,8 @@ assert report.index('  const uint32_t reportEpoch = ') < report.index('  while (
 solar_at = report.index('appendSolarDataToDaily(doc)')
 # In the first part: all that master builds, the list of latched alarms last; then the document
 # is asked whether it ran out of memory, and a report that did is given up before anything is
-# published; then the panel's day; then the sensors.
+# published; then the panel's day, and the charger's, neither of which the report waits for; then
+# the sensors.
 once(report, '        JsonArray alarmsArr = doc["alarms"].to<JsonArray>();\n', 'sendDailyReport()')
 give_up = ('      if (doc.overflowed()) {\n'
            '        Serial.println(F("Daily report not sent: out of memory for its first part"));\n'
@@ -291,8 +292,27 @@ assert report.count('doc.overflowed()') == 2, report.count('doc.overflowed()')
 alarms_at = report.index('        JsonArray alarmsArr = doc["alarms"].to<JsonArray>();\n')
 check_at = report.index(give_up)
 panel_at = report.index('      appendPanelDayToDaily(doc, reportEpoch);\n')
+once(report, '      chargerDayHeldOver = !appendChargerDayToDaily(doc, second);\n', 'sendDailyReport()')
+charger_at = report.index('      chargerDayHeldOver = !appendChargerDayToDaily(doc, second);\n')
 sensors_at = report.index('    JsonArray sensors = doc["sensors"].to<JsonArray>();\n')
-assert solar_at < alarms_at < check_at < panel_at < sensors_at, 'the order of the first part'
+assert solar_at < alarms_at < check_at < panel_at < charger_at < sensors_at, 'the order of the first part'
+# The charger's day ("chg", with its time "at") is written in that one place and nowhere before the
+# check: the solar block's own function has none of it, and the day ends only where it was carried.
+assert code.count('appendChargerDayToDaily(') == 2, code.count('appendChargerDayToDaily(')  # the definition and the call
+assert code.count('gChargerWatch.writeDay(') == 1 and 'gChargerWatch.writeDay(' in function('appendChargerDayToDaily')
+assert code.count('["at"]') == 1 and '    solar.remove("at");\n    solar.remove("chg");\n' in function('appendChargerDayToDaily')
+once(report, '  if (firstPartSafe && haveDeviceUid()) {\n    if (!chargerDayHeldOver) {\n      gChargerWatch.finishDay();\n    }\n',
+     'sendDailyReport()')
+assert code.count('gChargerWatch.finishDay()') == 2, code.count('gChargerWatch.finishDay()')  # and of a report with nothing in it
+# What a report said of LOAD counts only where the report carried it: the day is held over where the
+# first part had no memory for it, whether it was written and taken out again or not tried, and where
+# that part is lost or went out under the label (daily_harness.cpp runs all of them).
+assert code.count('gChargerWatch.holdDayOver()') == 2, code.count('gChargerWatch.holdDayOver()')
+once(function('appendChargerDayToDaily'),
+     '    solar.remove("at");\n    solar.remove("chg");\n  }\n  gChargerWatch.holdDayOver();\n', 'appendChargerDayToDaily()')
+once(code_of(report), '      gChargerWatch.finishDay();\n    }\n    gNotecardLink.gapTold();\n  } else {\n'
+                      '    gChargerWatch.holdDayOver();\n  }\n}', 'sendDailyReport()')
+assert code_of(report).rstrip().endswith('    gChargerWatch.holdDayOver();\n  }\n}'), 'the end of sendDailyReport()'
 for earlier in ['      appendBatteryDataToDaily(doc);\n', '        JsonObject powerObj = doc["power"].to<JsonObject>();\n',
                 '        JsonObject sigObj = doc["sig"].to<JsonObject>();\n',
                 '        JsonObject linkObj = doc["link"].to<JsonObject>();\n', '    doc["p"] = part;',
@@ -303,11 +323,13 @@ for earlier in ['      appendBatteryDataToDaily(doc);\n', '        JsonObject po
 # that place as the part goes out (daily_harness.cpp runs it with memory that fails).
 assert report.index('    doc["p"] = part;') < report.index('    doc["m"] = false;\n') < solar_at
 assert report.count('doc["m"] = ') == 2, report.count('doc["m"] = ')
-# Between the check and the panel's day there is nothing but comment, and the day is the last
-# of the block: the block ends right after it, and the sensors follow.
+# Between the check and the panel's day there is nothing but comment, and the two days are the last
+# of the block, the charger's after the panel's: the block ends right after them, and the sensors
+# follow.
 between_them = report[check_at + len(give_up):panel_at]
 assert all(line.lstrip().startswith('//') for line in between_them.split('\n') if line.strip()), between_them
-once(report, '      appendPanelDayToDaily(doc, reportEpoch);\n    }\n\n    JsonArray sensors = doc["sensors"].to<JsonArray>();\n',
+once(report, '      appendPanelDayToDaily(doc, reportEpoch);\n      chargerDayHeldOver = !appendChargerDayToDaily(doc, second);\n'
+             '    }\n\n    JsonArray sensors = doc["sensors"].to<JsonArray>();\n',
      'sendDailyReport()')
 # Nothing is published, counted or started over before the check.
 for later in ['    const bool safe = publishNote(DAILY_FILE, doc, syncNow, &sent);\n', '  gCurrentLoopI2cErrors = 0;\n',
@@ -593,7 +615,7 @@ assert solar_code.count('  if (_data.lastPollOk) {\n    Serial.println(') == 1  
 assert solar_code.count('lastPollOk') == 5, solar_code.count('lastPollOk')
 extra_at = solar_code.index('SolarManager::ExtraRead SolarManager::readExtra(uint16_t address, uint16_t *word) {\n')
 extra_code = solar_code[extra_at:solar_code.index('\n}\n', extra_at)]
-once(extra_code, '  if (!_initialized || !_data.lastPollOk || _pollTries != 0) {\n    return EXTRA_READ_MISSED;\n  }\n', 'readExtra()')
+once(extra_code, '  if (!_initialized || !_data.lastPollOk || _pollTries != 0) {\n    return EXTRA_READ_NOT_ASKED;\n  }\n', 'readExtra()')
 assert extra_code.count('_data') == 1, 'readExtra() touches the poll\'s data'
 assert solar_code.count('    _data.firstReadMillis = _data.lastReadMillis;\n') == 1
 assert solar_code.count('readRegisters()') == 4, solar_code.count('readRegisters()')  # two definitions (one a stub), two calls

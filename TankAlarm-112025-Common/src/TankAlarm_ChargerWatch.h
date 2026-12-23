@@ -247,6 +247,10 @@ class Rounds {
   // LOAD's state and its cut-off come before the groups, and a round ends at the first request
   // without an answer. So one of the two that gave none in this many rounds in a row is left out of
   // the next GROUPS - 1, again and again until it answers: the groups are read all the same.
+  // A round ends as well where the reader makes no request (SolarManager::EXTRA_READ_NOT_ASKED: the
+  // answers before it took all the time that the reads beside a poll have). That says nothing of the
+  // register: it counts as no round without an answer, and a group of which nothing was asked for
+  // keeps its turn.
   static const uint8_t SILENT_ROUNDS = 3;
 
   Rounds() : _turn(0), _lap(0), _cutoffLeft(false) {
@@ -271,7 +275,7 @@ class Rounds {
     // The controller's own warning needs no cut-off, and LOAD can go off at any moment: the cut-off
     // is left to the second part.
     _cutoffLeft = r.hasState && r.state == LOAD_STATE_LVD_WARNING;
-    if (got != SolarManager::EXTRA_READ_MISSED && !_cutoffLeft) {
+    if (!over(got) && !_cutoffLeft) {
       readCutoff(bus, &r);
     }
     return r;
@@ -279,8 +283,8 @@ class Rounds {
 
   // ... and the second the group whose turn it is, after a cut-off that the first left. Not where the
   // first ended without an answer: the group would lose its turn, which it keeps too where that
-  // cut-off gets none. The turn goes on where a read of the group itself fails, so that one group
-  // cannot keep the others from being read.
+  // cut-off gets none, and where no request of its own was made. The turn goes on where a read of
+  // the group itself fails, so that one group cannot keep the others from being read.
   template <class Bus>
   Reads readGroup(Bus &bus) {
     Reads r;
@@ -289,18 +293,18 @@ class Rounds {
       return r;
     }
     const uint8_t turn = _turn;
-    _turn = (uint8_t)((turn + 1) % GROUPS);
+    Asked<Bus> asked = {bus, false};
     uint16_t w[6] = {0, 0, 0, 0, 0, 0};
     switch (turn) {
       case 0: {
         static const uint16_t LIVE[4] = {SS_REG_ARRAY_FAULT, SS_REG_LOAD_FAULT, SS_REG_ALARM_HI, SS_REG_ALARM_LO};
-        r.liveRead = readFaults(bus, LIVE, &r.live);
+        r.liveRead = readFaults(asked, LIVE, &r.live);
         break;
       }
       case 1: {
         static const uint16_t DAY[4] = {SS_REG_ARRAY_FAULT_DAILY, SS_REG_LOAD_FAULT_DAILY, SS_REG_ALARM_DAILY_HI,
                                         SS_REG_ALARM_DAILY_LO};
-        r.dayRead = readFaults(bus, DAY, &r.day);
+        r.dayRead = readFaults(asked, DAY, &r.day);
         break;
       }
       case 2: {
@@ -309,7 +313,7 @@ class Rounds {
         // voltage with another power. (The totals' high words are read twice for the like, below.)
         static const uint16_t SWEEP[6] = {SS_REG_SWEEP_VMP, SS_REG_SWEEP_PMAX, SS_REG_SWEEP_VOC,
                                           SS_REG_SWEEP_VMP, SS_REG_SWEEP_PMAX, SS_REG_SWEEP_VOC};
-        r.hasSweep = readAll(bus, SWEEP, 6, w) && w[0] == w[3] && w[1] == w[4] && w[2] == w[5];
+        r.hasSweep = readAll(asked, SWEEP, 6, w) && w[0] == w[3] && w[1] == w[4] && w[2] == w[5];
         r.vmp = w[0];
         r.pmax = w[1];
         r.voc = w[2];
@@ -317,7 +321,7 @@ class Rounds {
       }
       case 3: {
         static const uint16_t TEMPS[3] = {SS_REG_HEATSINK_TEMP, SS_REG_AMBIENT_TEMP, SS_REG_REMOTE_TEMP};
-        const uint8_t read = readEach(bus, TEMPS, 3, w);
+        const uint8_t read = readEach(asked, TEMPS, 3, w);
         r.hasHeatsink = (read & 1u) != 0;
         r.hasAmbient = (read & 2u) != 0;
         r.hasRemote = (read & 4u) != 0;
@@ -328,19 +332,22 @@ class Rounds {
       }
       case 4: {
         static const uint16_t CHARGE[3] = {SS_REG_CHARGE_AH_HI, SS_REG_CHARGE_AH_LO, SS_REG_CHARGE_AH_HI};
-        r.hasCharge = readAll(bus, CHARGE, 3, w) && w[0] == w[2];
+        r.hasCharge = readAll(asked, CHARGE, 3, w) && w[0] == w[2];
         r.chargeTenths = ((uint32_t)w[0] << 16) | w[1];
         break;
       }
       default: {
         static const uint16_t LOAD[3] = {SS_REG_LOAD_AH_HI, SS_REG_LOAD_AH_LO, SS_REG_LOAD_AH_HI};
-        r.hasLoad = readAll(bus, LOAD, 3, w) && w[0] == w[2];
+        r.hasLoad = readAll(asked, LOAD, 3, w) && w[0] == w[2];
         r.loadTenths = ((uint32_t)w[0] << 16) | w[1];
         break;
       }
     }
-    if (_turn == 0) {
-      ++_lap;
+    if (asked.any) {
+      _turn = (uint8_t)((turn + 1) % GROUPS);
+      if (_turn == 0) {
+        ++_lap;
+      }
     }
     return r;
   }
@@ -350,6 +357,21 @@ class Rounds {
     uint8_t silent;  // rounds in a row in which the register gave no answer
     uint8_t rest;    // rounds that still go without it
   };
+  // The bus, and whether a request was made of it.
+  template <class Bus>
+  struct Asked {
+    Bus &bus;
+    bool any;
+    SolarManager::ExtraRead readExtra(uint16_t address, uint16_t *word) {
+      const SolarManager::ExtraRead got = bus.readExtra(address, word);
+      any = any || got != SolarManager::EXTRA_READ_NOT_ASKED;
+      return got;
+    }
+  };
+  // After these the round is over: a request that got no answer, and one that was not made.
+  static bool over(SolarManager::ExtraRead got) {
+    return got == SolarManager::EXTRA_READ_MISSED || got == SolarManager::EXTRA_READ_NOT_ASKED;
+  }
   // One of the two registers that come before the groups; as if refused while it is left out.
   template <class Bus>
   static SolarManager::ExtraRead readFirst(Bus &bus, uint16_t address, Answers *a, uint16_t *word) {
@@ -358,6 +380,9 @@ class Rounds {
       return SolarManager::EXTRA_READ_REFUSED;
     }
     const SolarManager::ExtraRead got = bus.readExtra(address, word);
+    if (got == SolarManager::EXTRA_READ_NOT_ASKED) {
+      return got;  // nothing was asked of the register, so nothing is known of it
+    }
     if (got != SolarManager::EXTRA_READ_MISSED) {
       a->silent = 0;
     } else if (a->silent + 1 < SILENT_ROUNDS) {
@@ -368,12 +393,12 @@ class Rounds {
     return got;
   }
 
-  // LOAD's cut-off. False where the request got no answer.
+  // LOAD's cut-off. False where the round is over: the request got no answer, or none was made.
   template <class Bus>
   bool readCutoff(Bus &bus, Reads *r) {
     const SolarManager::ExtraRead got = readFirst(bus, SS_REG_LOAD_CUTOFF, &_cutoff, &r->cutoff);
     r->hasCutoff = got == SolarManager::EXTRA_READ_OK;
-    return got != SolarManager::EXTRA_READ_MISSED;
+    return !over(got);
   }
 
   // One request for each register, as the polls make them. Returns a bit for each that was given,
@@ -386,7 +411,7 @@ class Rounds {
     for (uint8_t n = 0; n < count; ++n) {
       const uint8_t i = (uint8_t)((_lap + n) % count);
       const SolarManager::ExtraRead got = bus.readExtra(addresses[i], &out[i]);
-      if (got == SolarManager::EXTRA_READ_MISSED) {
+      if (over(got)) {
         break;
       }
       read |= (uint8_t)(got == SolarManager::EXTRA_READ_OK ? 1u << i : 0u);
@@ -676,6 +701,10 @@ class Watch {
       writeRange(_s.remoteMin, _s.remoteMax, out["tb"].to<JsonArray>());
     }
   }
+  // The report that writeDay() wrote into went out without the day, or not at all: the day goes on, and
+  // what that report would have said of LOAD was said to nobody. A day that ends later without a report
+  // of its own (finishDay()) does not go by it.
+  void holdDayOver() { _s.saidOn = false; }
   // The daily report went out, or there is none to send: a new day begins. Where the report said that
   // LOAD is on, and no alarm has told yet that it is so again, LOAD that goes off once more is news.
   void finishDay() {
@@ -723,7 +752,7 @@ class Watch {
     uint8_t unseenPolls;            // since the last one that showed how the battery stands to the cut-off
     bool wentOff;                   // LOAD, at the cut-off, since the last event of its that was told
     bool lasting;                   // it has been on for CLEAR_SEC since then
-    bool saidOn;                    // by the daily report that writeDay() made, for finishDay()
+    bool saidOn;                    // by the daily report that writeDay() made, for finishDay(); not once held over
     bool nearing, clearing;         // on the way to CUT_NEAR, or from it, since the times above
     bool loadUsed, cutoffStands;
     // Faults
@@ -1523,7 +1552,7 @@ inline Counted readCounted(JsonVariantConst tenths, JsonVariantConst hours) {
   return counted;
 }
 
-// The time of the newest note, one that told of the charger or a daily report without a word of it.
+// The time of the newest note that told of the charger, or said that nothing of it could be read.
 inline uint32_t heardAt(const Record &r) {
   uint32_t at = loadAt(r) > r.dayAt ? loadAt(r) : r.dayAt;
   for (uint8_t i = 0; i < CONDITION_COUNT; ++i) {
@@ -1534,13 +1563,16 @@ inline uint32_t heardAt(const Record &r) {
 
 // A daily report's "chg", of time `at`, into the record. An empty one says that the client could read
 // nothing of its charger in the day: how LOAD stands is not known then either, nor is it by one of a
-// controller that was starting up. The same goes for a report without one, of a client's firmware of
-// before these readings, but that tells of no charger. It is kept also where none was heard of yet, as
-// after a restart of the server, for a report from before it that comes later. Of a report that is not
-// newer than the last one, only LOAD's state, its cut-off and the faults are taken, where no newer note
-// had them.
+// controller that was starting up. A report without one says nothing of the charger, and leaves the
+// record as it is: of a client's firmware of before these readings, of a client that had no memory for
+// the block and sends the day with its next report, or of one that went by a label that is another
+// client's id. Of a report that is not newer than the last one, only LOAD's state, its cut-off and the
+// faults are taken, where no newer note had them.
 inline void noteDay(JsonObjectConst chg, uint32_t at, Record *r) {
-  r->told = r->told || !chg.isNull();
+  if (chg.isNull()) {
+    return;
+  }
+  r->told = true;
   const uint8_t state = chg["ls"] | (uint8_t)0xFF, cut = chg["cut"] | (uint8_t)CUT_NONE;
   if (state > LOAD_STATE_START && state <= LOAD_STATE_DISCONNECT) {
     noteLoad(state, cut <= CUT_OFF ? cut : (uint8_t)CUT_NONE, at, r);

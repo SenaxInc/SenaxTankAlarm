@@ -16659,21 +16659,20 @@ static void handleDaily(JsonDocument &doc, double epoch) {
 
   // The solar charger's own readings of the day: LOAD's state and cut-off, the faults, the amp hours,
   // the panel's best sweep and the temperatures (TankAlarm_ChargerWatch.h). "chg" is there also where
-  // nothing was read of the charger, and empty. A solar block without it is of a client's firmware of
-  // before these readings, which matters where a charger was heard of before, or is by an older note
-  // that comes later. Not of a report that reached the server before, as above: one without a time of
-  // its own takes the time of the note that brings it, and would pass for a newer one the second time.
-  // (Two reports without one can be alike. A client makes such ones only until its Notecard has first
-  // reached Notehub, where that gets the time: they come together, and the second says nothing new.)
-  // The block has the report's time to the second, "at", as the charger's alarms have theirs; `t` is
-  // cut to the minute.
-  if (!dailySolar.isNull()) {
+  // nothing was read of the charger, and empty: that says that how the charger is was not known.
+  // A solar block without it says nothing of the charger, and what the server has of one stays as it
+  // is, each part by its own time: it is of a client's firmware of before these readings, of a client
+  // that had no memory for it (its next report has the day), or of one that went by its device label,
+  // which can be another client's id. Not of a report that reached the server before, as above: one
+  // without a time of its own takes the time of the note that brings it, and would pass for a newer
+  // one the second time. (Two reports without one can be alike. A client makes such ones only until
+  // its Notecard has first reached Notehub, where that gets the time: they come together, and the
+  // second says nothing new.) With "chg" the block has the report's time to the second, "at", as the
+  // charger's alarms have theirs; `t` is cut to the minute.
+  const JsonObjectConst chg = dailySolar["chg"].as<JsonObjectConst>();
+  if (!chg.isNull()) {
     const uint32_t report = panelday::reportHash(doc.as<JsonVariantConst>());
-    const JsonObjectConst chg = dailySolar["chg"].as<JsonObjectConst>();
-    ClientMetadata *meta = nullptr;
-    if (!gChargerReportsTaken.has(report)) {
-      meta = chg.isNull() ? findClientMetadata(clientUid) : findOrCreateClientMetadata(clientUid);
-    }
+    ClientMetadata *meta = gChargerReportsTaken.has(report) ? nullptr : findOrCreateClientMetadata(clientUid);
     if (meta) {
       gChargerReportsTaken.add(report);
       const double reported = dailySolar["at"] | (doc["t"] | 0.0);

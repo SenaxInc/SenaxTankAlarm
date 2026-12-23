@@ -131,7 +131,7 @@ For the Client as a whole there is no `k`:
 | `y` | Other fields |
 |-----|--------------|
 | `solar` | `alert` (`battery_low`, `battery_critical`, `battery_high`, `no_charge`, `comm_fail`, `panel_dark`, `panel_ok`), and the charger's voltages and current (`bv`, `av`, `ic`) |
-| `solar` (after v2.4.0) | `alert` (`load_cut_near`, `load_cut`, `load_cut_clear`, `load_on`, `charger_fault`), the battery's voltage `bv`, and `lvd`, the voltage at which the charger switches its LOAD output off (where the Client knows it), or for `charger_fault` the faults that are new, `flt` |
+| `solar` (after v2.4.0) | `alert` (`load_cut_near`, `load_cut`, `load_cut_clear`, `load_on`, `charger_fault`), the battery's voltage `bv`, and `lvd`, the voltage at which the charger switches its LOAD output off (where the Client knows it), or for `charger_fault` the faults that are new, `flt`. Where the Client's clock is not set (`t` is 0) also `up`, the seconds that the Client had run when it found the alarm |
 | `battery` | `alert` (`low`, `critical`, `high`, `declining`, `recovered`), `v` |
 | `battery_failure` | The battery stays empty, and the Client goes on as one without a battery: `v`, `failCount` |
 | `power` | A new power state: `from`, `to` (`NORMAL`, `ECO`, `LOW_POWER`, `CRITICAL_HIBERNATE`), `v`, `dur` (seconds in the old state) |
@@ -156,7 +156,7 @@ The last five of the solar alerts are the charger's own. Their `t` is to the sec
 | Field | Meaning |
 |-------|---------|
 | `p`, `m` | The part of the report, from 0, and whether more follow. A part is at most 960 bytes; the sensors that do not fit go into the next one. |
-| `solar` | The charger, with `panel`: the solar panel's day (its fields are described at the top of `TankAlarm_PanelDay.h`). While the charger does not answer it holds `"commOk": 0` and error counts. After v2.4.0 also `at`, the report's time to the second, and `chg`: what the charger says of itself ([its fields](../../TankAlarm-112025-Client-BluesOpta/README.md#the-chargers-own-alarms-and-figures)). |
+| `solar` | The charger, with `panel`: the solar panel's day (its fields are described at the top of `TankAlarm_PanelDay.h`). While the charger does not answer it holds `"commOk": 0` and error counts. After v2.4.0 also `chg`, what the charger says of itself ([its fields](../../TankAlarm-112025-Client-BluesOpta/README.md#the-chargers-own-alarms-and-figures)), and with it `at`, the report's time to the second. A block without `chg` says nothing of the charger: a Client that had no memory for it sends the day's figures with its next report. |
 | `battery` | Voltage now, and the lowest and highest since the last report |
 | `power` | Only outside the state `NORMAL`: `state`, `v`, `sleepMs`, `stateDurSec` |
 | `sig` | From v2.4.0 on, and only while the cellular signal is very weak (1 of 4 bars): `bars`, `rssi`, `rsrp`, `rsrq` and `rat` from the Notecard's `card.wireless`. A report without it means that the signal is better, or not known. |

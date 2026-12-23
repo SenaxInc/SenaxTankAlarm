@@ -480,8 +480,15 @@ struct FakeBus {
   std::map<int, std::map<uint16_t, uint16_t>> after;  // what changes after a request, by its number
   std::vector<uint16_t> asked;
   bool unanswered = false;                      // a request of this round got no answer
+  int makes = -1;                               // the requests that it still makes; -1: every one
+  int notMade = 0;                              // the calls for which it made none
 
   SolarManager::ExtraRead readExtra(uint16_t address, uint16_t *word) {
+    if (makes == 0) {
+      ++notMade;
+      return SolarManager::EXTRA_READ_NOT_ASKED;  // as the reader, once its requests have taken their time
+    }
+    makes -= makes > 0 ? 1 : 0;
     const int number = (int)asked.size();
     asked.push_back(address);
     if (number == missAt || silent.count(address)) {
@@ -840,6 +847,118 @@ static void testRoundsWithASilentRegister() {
         snprintf(name, sizeof(name), "%02X", (unsigned)address);
         CHECK(bus.takeAsked().find(name) != std::string::npos);
       }
+    }
+  }
+}
+
+// A request that the reader does not make (SolarManager::EXTRA_READ_NOT_ASKED: the answers before it
+// took all the time that the reads beside a poll have) ends the round as one without an answer does.
+// But it says nothing of its register: it is no round without an answer, and a group of which nothing
+// was asked for keeps its turn.
+static void testRoundsWithRequestsNotMade() {
+  // The reader makes `made` requests in each of `slow` rounds, after `before` whole ones, and then
+  // every one again: all of them are asked for at once, and the group is the one whose turn it was.
+  // A part of a round asks the reader for nothing more once it has made no request: of LOAD's two the
+  // first part, and of the group the second.
+  for (int made = 0; made <= 2; ++made) {
+    for (int before = 0; before <= Rounds::GROUPS + 1; ++before) {
+      for (int slow : {1, 2, 3, 4, 7, 20}) {
+        FakeBus bus;
+        fill(&bus);
+        Rounds rounds;
+        for (int round = 0; round < before; ++round) {
+          readRound(&rounds, &bus);
+        }
+        bus.takeAsked();
+        for (int round = 0; round < slow; ++round) {
+          bus.makes = made;
+          bus.notMade = 0;
+          const Reads r = readRound(&rounds, &bus);
+          CHECK_NUM(bus.notMade, made == 2 ? 1 : 2);
+          CHECK_TEXT(bus.takeAsked(), made == 0 ? "" : made == 1 ? "1A" : "1A 1C");
+          CHECK(r.hasState == (made >= 1) && r.hasCutoff == (made >= 2));
+          CHECK(r.liveRead == 0 && r.dayRead == 0 && !r.hasSweep && !r.hasHeatsink && !r.hasAmbient && !r.hasRemote &&
+                !r.hasCharge && !r.hasLoad);
+        }
+        bus.makes = -1;
+        for (int round = 0; round < 2 * Rounds::GROUPS; ++round) {
+          const int turn = before + round;
+          const Reads r = readRound(&rounds, &bus);
+          CHECK_TEXT(bus.takeAsked(), roundOf(turn / Rounds::GROUPS, turn % Rounds::GROUPS));
+          CHECK(r.hasState && r.hasCutoff && hasGroup(r, turn % Rounds::GROUPS));
+        }
+      }
+    }
+  }
+  // A group that was asked for one register or more had its turn, as after a request without an
+  // answer: one that takes long does not keep the others from being read.
+  for (int made = 3; made <= 8; ++made) {
+    FakeBus bus;
+    fill(&bus);
+    Rounds rounds;
+    for (int round = 0; round < 3 * Rounds::GROUPS; ++round) {
+      bus.makes = made;
+      bus.notMade = 0;
+      const Reads r = readRound(&rounds, &bus);
+      const std::string all = roundOf(round / Rounds::GROUPS, round % Rounds::GROUPS);
+      CHECK_NUM(bus.notMade, all.size() <= (size_t)(3 * made - 1) ? 0 : 1);
+      CHECK_TEXT(bus.takeAsked(), all.substr(0, std::min(all.size(), (size_t)(3 * made - 1))));
+      CHECK(r.hasState && r.hasCutoff);
+      CHECK(hasGroup(r, round % Rounds::GROUPS) == (all.size() <= (size_t)(3 * made - 1)));
+    }
+  }
+  // A register that gives no answer where it is asked for: only those rounds count, three in a row
+  // of them, whatever lies between. Here every other round has LOAD's state alone, and the cut-off is
+  // silent: left out after its third request, for five rounds, in which the groups are read where
+  // they are asked for.
+  {
+    FakeBus bus;
+    fill(&bus);
+    bus.silent.insert(0x1C);
+    Rounds rounds;
+    std::string asked;
+    for (int round = 0; round < 12; ++round) {
+      bus.makes = round % 2 == 1 ? 1 : -1;
+      const Reads r = readRound(&rounds, &bus);
+      asked += bus.takeAsked() + "|";
+      CHECK(r.hasState && !r.hasCutoff);
+    }
+    CHECK_TEXT(asked, "1A 1C|1A|1A 1C|1A|1A 1C|1A|1A 12 1B 23 24|1A|1A 2F 30 31 32|1A|1A 1C|1A|");
+  }
+  // ... and one that answers is never left out for the rounds in which it was not asked for, however
+  // many they are. (LOAD's state, of a reader that makes no request at all, and the cut-off.)
+  for (int made = 0; made <= 1; ++made) {
+    FakeBus bus;
+    fill(&bus);
+    Rounds rounds;
+    for (int round = 0; round < 40; ++round) {
+      bus.makes = round % 8 == 7 ? -1 : made;
+      const Reads r = readRound(&rounds, &bus);
+      const std::string all = roundOf(0, round / 8);
+      CHECK_TEXT(bus.takeAsked(), round % 8 == 7 ? all : made == 0 ? "" : "1A");
+      CHECK(r.hasCutoff == (round % 8 == 7));
+    }
+  }
+  // At the controller's own warning the cut-off is left to the second part, and is not asked for
+  // there: the same, and the group keeps its turn.
+  for (int made = 1; made <= 2; ++made) {
+    FakeBus bus;
+    fill(&bus);
+    bus.words[0x1A] = LOAD_STATE_LVD_WARNING;
+    Rounds rounds;
+    for (int round = 0; round < 10; ++round) {
+      bus.makes = made;
+      bus.notMade = 0;
+      const Reads r = readRound(&rounds, &bus);
+      CHECK_NUM(bus.notMade, 1);
+      CHECK_TEXT(bus.takeAsked(), made == 1 ? "1A" : "1A 1C");
+      CHECK(r.hasState && r.hasCutoff == (made == 2) && !hasGroup(r, 0));
+    }
+    bus.makes = -1;
+    for (int round = 0; round < Rounds::GROUPS + 1; ++round) {
+      const Reads r = readRound(&rounds, &bus);
+      CHECK_TEXT(bus.takeAsked(), roundOf(round / Rounds::GROUPS, round % Rounds::GROUPS));
+      CHECK(r.hasState && r.hasCutoff && hasGroup(r, round % Rounds::GROUPS));
     }
   }
 }
@@ -1404,6 +1523,26 @@ static void testCutAfterReport() {
       CHECK_TEXT(report(&b), "{\"chg\":{\"lvd\":11.5}}");
     } else {
       b.watch.finishDay();
+    }
+    b.poll(11.40f, OFF, 11.50f);
+    CHECK_TEXT(b.take(), "");
+  }
+  // Nor is a report that had it on and went out without the charger's part, or not at all
+  // (holdDayOver()): what it would have said was said to nobody, also for a later day that ends without
+  // a report. The day's figures go on.
+  for (int ends = 0; ends < 3; ++ends) {
+    b.polls(10, 12.70f, ON, 11.50f);
+    JsonDocument held;
+    b.watch.writeDay(held.to<JsonObject>(), true);
+    CHECK_TEXT(jsonOf(held), "{\"chg\":{\"ls\":1,\"lvd\":11.5}}");
+    b.watch.holdDayOver();
+    b.poll(11.40f, OFF, 11.50f);
+    CHECK_TEXT(b.take(), "");
+    b.polls(10, 12.70f, ON, 11.50f);
+    if (ends == 0) {
+      b.watch.finishDay();
+    } else if (ends == 1) {
+      CHECK_TEXT(report(&b, false), NOTHING);
     }
     b.poll(11.40f, OFF, 11.50f);
     CHECK_TEXT(b.take(), "");
@@ -3100,6 +3239,18 @@ static void testTemperatures() {
   CHECK_TEXT(report(&b), "{\"chg\":{\"ta\":[-22,-18],\"th\":-19,\"tb\":[-23,-17]}}");
   b.add(12.6f, temps(30, 30, 30));
   CHECK_TEXT(blockOf(b), "{\"chg\":{\"ta\":[30,30],\"th\":30,\"tb\":[30,30]}}");
+  // A day that is held over, as its report went out without it, goes on as it was (holdDayOver()): the
+  // next report has all of it.
+  b.add(12.6f, temps(31, 29, 30));
+  JsonDocument held;
+  b.watch.writeDay(held.to<JsonObject>(), true);
+  CHECK_TEXT(jsonOf(held), "{\"chg\":{\"ta\":[29,30],\"th\":31,\"tb\":[30,30]}}");
+  b.watch.holdDayOver();
+  CHECK_TEXT(blockOf(b), "{\"chg\":{\"ta\":[29,30],\"th\":31,\"tb\":[30,30]}}");
+  b.add(12.6f, temps(33, 28, 30));
+  CHECK_TEXT(report(&b), "{\"chg\":{\"ta\":[28,30],\"th\":33,\"tb\":[30,30]}}");
+  b.add(12.6f, temps(30, 30, 30));
+  CHECK_TEXT(blockOf(b), "{\"chg\":{\"ta\":[30,30],\"th\":30,\"tb\":[30,30]}}");
   // Each counts by itself, where the charger gave it.
   static const char *const EACH[8] = {"",
                                       "\"th\":7",
@@ -3458,7 +3609,11 @@ static void testRecordOfAlarms() {
   noteAlert(alertOf(EVENT_FAULT, 12.7f, 0.0f, words(0, SS_LOAD_FAULT_OVERCURRENT, 0)), T0 + 9500, &r);
   noteAlert(alertOf(EVENT_FAULT, 12.7f, 0.0f, words(SS_ARRAY_FAULT_ARRAY_HVD, 0, 0)), T0 + 9400, &r);
   CHECK_TEXT(pageOf(r), "{\"chg\":{\"at\":1798009500,\"ls\":1,\"cut\":1,\"lvd\":11.5,\"flt\":\"overload on LOAD, panel voltage too high\",\"al\":1,\"fltp\":1}}");
+  // (A report without a block for the charger says nothing of it: testDayWithoutAWord().)
+  const std::string before = pageOf(r);
   noteDay(JsonObjectConst(), T0 + 9600, &r);
+  CHECK_TEXT(pageOf(r), before);
+  CHECK(dayOf(&r, T0 + 9600, "{\"chg\":{}}"));
   noteAlert(alertOf(EVENT_FAULT, 12.7f, 0.0f, words(0, SS_LOAD_FAULT_OVERCURRENT, 0)), T0 + 9700, &r);
   CHECK_TEXT(pageOf(r), "{\"chg\":{\"at\":1798009700,\"flt\":\"overload on LOAD\",\"al\":1,\"fltp\":1}}");
   CHECK(dayOf(&r, T0 + 9800, "{\"chg\":{\"flt\":[0,2,0]}}"));
@@ -3467,8 +3622,8 @@ static void testRecordOfAlarms() {
 
 static void testRecordOfDays() {
   Record r = newRecord();
-  CHECK(dayOf(&r, T0 - 60, "{}"));
-  CHECK(dayOf(&r, T0 - 50, "{\"chg\":7}"));
+  CHECK(!dayOf(&r, T0 - 60, "{}"));
+  CHECK(!dayOf(&r, T0 - 50, "{\"chg\":7}"));
   CHECK_TEXT(pageOf(r), "{}");
   const char *day = "{\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[0,0,1],\"ai\":66126,\"ao\":5016,\"pm\":49,\"vmp\":17.1,\"voc\":21.3,"
                     "\"ta\":[-10,4],\"th\":23,\"tb\":[2,9]}}";
@@ -5256,20 +5411,60 @@ static void testAmpHoursOfADay() {
   }
 }
 
-// A daily report whose solar block has no "chg": the client could read nothing of its charger, or
-// never does. Where the server has heard of the charger, nothing is known of it from then on, as after
-// a report that says nothing; what is owed stays owed.
+// A daily report whose solar block has no "chg" says nothing of the charger: it is of a client's
+// firmware of before these readings, of a client that had no memory for the block and sends the day
+// with its next report, or of one that went by a label that is another client's id. The record stays
+// as it is, whatever it holds and whenever the report is of.
+// One whose "chg" is empty says that the client could read nothing of its charger. Where the server
+// has heard of the charger, nothing is known of it from then on; what is owed stays owed.
 static void testDayWithoutAWord() {
-  Record never = newRecord();
-  for (int day = 0; day < 3; ++day) {
-    CHECK(dayOf(&never, T0 + (uint32_t)day * DAY, "{}"));
-    CHECK_TEXT(pageOf(never), "{}");
-  }
-
   const Alert nearCut = alertOf(EVENT_NEAR, 11.6f, 11.5f), fault = alertOf(EVENT_FAULT, 12.6f, 0.0f, words(0, SS_LOAD_FAULT_OVERCURRENT, 0));
   const char *const FULL = "{\"chg\":{\"ls\":1,\"lvd\":11.5,\"flt\":[0,2,0],\"ai\":85,\"aih\":24,\"ao\":18,\"aoh\":24,\"pm\":49,\"vmp\":17.1,"
                            "\"voc\":21.3,\"ta\":[-10,4],\"th\":23,\"tb\":[2,9]}}";
-  for (const char *silent : {"{}", "{\"chg\":null}", "{\"chg\":\"\"}", "{\"chg\":[]}", "{\"chg\":{}}"}) {
+  static const uint32_t TIMES[] = {0, T0 - DAY, T0, T0 + 60, T0 + DAY, T0 + 3 * DAY};
+  for (const char *wordless : {"{}", "{\"chg\":null}", "{\"chg\":\"\"}", "{\"chg\":[]}", "{\"chg\":7}"}) {
+    // A server that never heard of a charger there does not hear of one now.
+    Record never = newRecord(), kept;
+    memcpy(&kept, &never, sizeof(kept));
+    for (uint32_t at : TIMES) {
+      CHECK(!dayOf(&never, at, wordless));
+      CHECK(memcmp(&never, &kept, sizeof(kept)) == 0);
+      CHECK_TEXT(pageOf(never, T0 + 3 * DAY), "{}");
+    }
+    // After a report, an alarm of LOAD's, one of the faults, and an alarm that is held and owed:
+    // whatever it was that told of the charger stands, by its own time.
+    for (int heard = 0; heard < 4; ++heard) {
+      Record r = newRecord();
+      if (heard == 0) {
+        CHECK(dayOf(&r, T0, FULL));
+      } else {
+        noteAlert(heard == 1 ? nearCut : fault, T0, &r);
+      }
+      if (heard == 3) {
+        hold(fault, T0, T0 + 5, &r);
+        CHECK(owe(fault, T0, BY_TEXT, &r) && owe(fault, T0, BY_EMAIL, &r) && owesAny(r));
+      }
+      memcpy(&kept, &r, sizeof(kept));
+      const std::string soon = pageOf(r, T0 + 3600), later = pageOf(r, T0 + 3 * DAY);
+      CHECK(soon.find(heard == 1 ? "\"cut\":1" : "\"flt\":\"overload on LOAD\"") != std::string::npos);
+      for (uint32_t at : TIMES) {
+        CHECK(!dayOf(&r, at, wordless));
+        CHECK(memcmp(&r, &kept, sizeof(kept)) == 0);
+        CHECK_TEXT(pageOf(r, T0 + 3600), soon);
+        CHECK_TEXT(pageOf(r, T0 + 3 * DAY), later);
+        CHECK(owesAny(r) == (heard == 3));
+      }
+      // ... and a newer report with a block is taken as it would have been without that one.
+      Record with = r, without;
+      memcpy(&without, &kept, sizeof(without));
+      CHECK(dayOf(&with, T0 + 2 * DAY, "{\"chg\":{\"ls\":1,\"lvd\":11.4}}"));
+      CHECK(dayOf(&without, T0 + 2 * DAY, "{\"chg\":{\"ls\":1,\"lvd\":11.4}}"));
+      CHECK_TEXT(pageOf(with, T0 + 2 * DAY + 60), pageOf(without, T0 + 2 * DAY + 60));
+    }
+  }
+
+  const char *const silent = "{\"chg\":{}}";
+  {
     // After a report, an alarm of LOAD's, one of the faults: whatever it was that told of the charger.
     for (int heard = 0; heard < 3; ++heard) {
       Record r = newRecord();
@@ -5301,7 +5496,7 @@ static void testDayWithoutAWord() {
     for (int late = 0; late < 3; ++late) {
       Record r = newRecord();
       CHECK(dayOf(&r, T0 + DAY, silent));
-      CHECK_TEXT(pageOf(r), strcmp(silent, "{\"chg\":{}}") == 0 ? "{\"chg\":{\"at\":1798086400}}" : "{}");
+      CHECK_TEXT(pageOf(r), "{\"chg\":{\"at\":1798086400}}");
       if (late == 0) {
         CHECK(!dayOf(&r, T0, FULL));
       } else {
@@ -5472,6 +5667,7 @@ int main() {
   testRoundsPassOverARefusal();
   testRoundsTakeWhatWasGiven();
   testRoundsWithASilentRegister();
+  testRoundsWithRequestsNotMade();
   testRoundsLeaveTheCutoff();
   testRoundsHoldWhatBelongsTogether();
   testNearByVoltage();

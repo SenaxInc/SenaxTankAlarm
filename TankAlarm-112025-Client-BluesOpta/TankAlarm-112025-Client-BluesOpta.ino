@@ -8177,15 +8177,44 @@ static void sendSolarAlarm(SolarAlertType alertType) {
   Serial.println(F("Solar alarm sent to server"));
 }
 
-// The charger's day so far, into the daily report's solar block as "chg" (charger::Watch::writeDay()).
+// The charger's day so far, into the daily report's solar block as "chg" (charger::Watch::writeDay()):
+// LOAD's state and cut-off, the day's faults and alarms, the amp hours, the panel's best sweep and the
+// temperatures. Of now only while the charger answers: after a link that went down, or a library that
+// did not come up again (new settings, a firmware update that was not taken), it is what the day had
+// brought before that. With it goes the time to the second, "at": the server goes by it where one of
+// the charger's alarms is of the same minute, as those have their time to the second
+// (sendChargerAlarm()) and the report's `t` is cut to the minute.
 // Not into a report that goes out under the device label: the server takes none of those, or files it
 // as another client's where the label looks like a UID (haveDeviceUid()), and that client's charger
 // would then be told of this one's faults and LOAD. The charger's alarms wait for the UID as well
 // (sendChargerAlarm()), and the day goes on until a report has gone out under it (sendDailyReport()).
-static void appendChargerDayToDaily(JsonObject solar, bool linkUp) {
-  if (haveDeviceUid()) {
-    gChargerWatch.writeDay(solar, linkUp);
+//
+// The two go into the report whole or not at all, as the panel's day does and after it
+// (appendPanelDayToDaily()): a document that has no memory for them goes out without them, and so
+// does one that had run out before. The report is not held back for them, and the server takes a solar
+// block without "chg" as no word of the charger, where an empty one says that nothing of it could be
+// read. False then: the charger's day does not end with this report, the next one has it, and what
+// this one would have said of LOAD was said to nobody (charger::Watch::holdDayOver()).
+static bool appendChargerDayToDaily(JsonDocument &doc, uint32_t second) {
+  JsonObject solar = doc["solar"].as<JsonObject>();
+  if (solar.isNull() || !haveDeviceUid()) {
+    return true;
   }
+  if (!doc.overflowed()) {
+    gChargerWatch.writeDay(solar, gSolarManager.isInitialized() && gSolarManager.getData().communicationOk);
+    if (second > 0) {
+      solar["at"] = second;
+    }
+    if (!doc.overflowed()) {
+      return true;
+    }
+    solar.remove("at");
+    solar.remove("chg");
+  }
+  gChargerWatch.holdDayOver();
+  Serial.println(F("Solar charger: no memory for the day's figures in the daily report; they go with the next one"));
+  addSerialLog("Solar charger: day's figures held over, out of memory");
+  return false;
 }
 
 // Append solar charger data to daily report (called from sendDailyReport)
@@ -8203,9 +8232,6 @@ static bool appendSolarDataToDaily(JsonDocument &doc) {
     JsonObject solarFail = doc["solar"].to<JsonObject>();
     solarFail["commOk"] = 0;
     solarFail["scInit"] = 0;
-    // What the charger's other registers brought today, before the library failed to come up again:
-    // it is started anew for new settings, and after a firmware update that was not taken.
-    appendChargerDayToDaily(solarFail, false);
     return true;
   }
   
@@ -8240,8 +8266,6 @@ static bool appendSolarDataToDaily(JsonDocument &doc) {
     // distinguish "never worked since reboot" (likely wiring/baud/slave problem) from
     // "was working then degraded".
     solarFail["scOkEver"] = (data.firstReadMillis > 0) ? 1 : 0;
-    // What the charger's other registers brought today, before the link went down.
-    appendChargerDayToDaily(solarFail, false);
     return true;
   }
   
@@ -8277,11 +8301,9 @@ static bool appendSolarDataToDaily(JsonDocument &doc) {
 
   // Omitted: healthy, battOk (derivable from bv thresholds); cs (charge state string)
   // commOk is implicit (if this data exists, comm is OK)
-  
-  // The charger's other registers: LOAD's state and cut-off, the day's faults and alarms, the amp
-  // hours, the panel's best sweep and the temperatures, as "chg" (TankAlarm_ChargerWatch.h).
-  appendChargerDayToDaily(solar, true);
 
+  // The charger's other registers ("chg", TankAlarm_ChargerWatch.h) join the block later, once all
+  // that the server acts on is in the report: appendChargerDayToDaily().
   return true;
 }
 
@@ -8370,7 +8392,17 @@ static bool sendChargerAlarm(charger::Event event) {
   // within a minute, and the server goes by these times where the notes arrive in another order.
   // The time of the poll that showed it last, as the voltages are, and not of a note that is late.
   // An integer all the same, 0 while the clock is not set.
-  note["t"] = panelEpochAgo((uint32_t)millis() - gChargerWatch.sightOf(event).ms);
+  const uint32_t shownMs = gChargerWatch.sightOf(event).ms;
+  const uint32_t shown = panelEpochAgo((uint32_t)millis() - shownMs);
+  note["t"] = shown;
+  if (shown == 0) {
+    // Without a time, two alarms that say the same of the same voltages would be one note, word for
+    // word: a warning, its all-clear and the warning again. The server takes a note that it has had,
+    // in the twelve hours before, for that one brought a second time (charger::Undated), and would
+    // leave the second warning out. So such a note has how long the client had run at that poll, in
+    // seconds: another figure for an alarm that another poll showed.
+    note["up"] = shownMs / 1000UL;
+  }
   charger::writeAlert(event, gChargerWatch, note);
   if (event == charger::EVENT_FAULT ? gConfig.solarCharger.alertOnFault : gConfig.solarCharger.alertOnLowBattery) {
     note["se"] = true;
@@ -10203,6 +10235,7 @@ static void sendDailyReport() {
   bool firstPartSafe = false;    // the one with the solar block is
   bool sentAny = false;          // a part is with the Notecard
   bool lastPartSynced = false;   // the last one is, and asked it for a sync
+  bool chargerDayHeldOver = false;  // the first part had no memory for the charger's day
   uint8_t leftOutForMemory = 0;  // monitors that were left out for lack of memory
 
   // Best available voltage for daily report:
@@ -10235,12 +10268,9 @@ static void sendDailyReport() {
     
     // Include solar charger data in the first part of the daily report
     if (part == 0) {
+      // The time to the second, for the charger's part of the solar block (appendChargerDayToDaily()).
       const uint32_t second = panelEpochAgo(0);
-      if (appendSolarDataToDaily(doc) && second > 0) {
-        // The server goes by it where one of the charger's alarms is of the same minute: they have
-        // their time to the second (sendChargerAlarm()), and `t` is cut to the minute.
-        doc["solar"]["at"] = second;
-      }
+      appendSolarDataToDaily(doc);
       // Fix 11: appendBatteryDataToDaily now sources from MPPT/Vin via
       // getEffectiveBatteryVoltage() and never touches the Notecard, so it is safe to run
       // on all platforms (the previous Fix 10 Opta compile guard is no longer needed).
@@ -10315,12 +10345,15 @@ static void sendDailyReport() {
         gPanelDayHeldOver = true;
         return;
       }
-      // The solar panel's day, into the solar block that appendSolarDataToDaily() made. It is
-      // the last of the first part's block: all of the block that the server acts on is whole
-      // by now, and so is the mark of more parts, and the day's figures and its profile are taken
-      // out again when they do not fit. The document then stays marked as out of memory, and each
-      // monitor's entry, which comes after, goes into a later part (appendDailyMonitor()).
+      // The solar panel's day, into the solar block that appendSolarDataToDaily() made, and after
+      // it the charger's. They are the last of the first part's block: all of the block that the
+      // server acts on is whole by now, and so is the mark of more parts, and each of the two is
+      // taken out again when it does not fit. The document then stays marked as out of memory, and
+      // each monitor's entry, which comes after, goes into a later part (appendDailyMonitor()). The
+      // panel's day comes first: held over, it would be told as one longer day with the next, and
+      // the charger's day loses nothing by that but a day's delay.
       appendPanelDayToDaily(doc, reportEpoch);
+      chargerDayHeldOver = !appendChargerDayToDaily(doc, second);
     }
 
     JsonArray sensors = doc["sensors"].to<JsonArray>();
@@ -10451,10 +10484,16 @@ static void sendDailyReport() {
   // ... and what the charger's other registers brought, and the longest time without contact with
   // Notehub, unless the part that had them is lost, or went out under the device label, which the server
   // does not take and which has no "chg" (appendChargerDayToDaily()): the faults, the amp hours, the
-  // panel's best sweep, the temperatures and "link" then go with the next report.
+  // panel's best sweep, the temperatures and "link" then go with the next report. So does the
+  // charger's day of a part that had no memory for it.
   if (firstPartSafe && haveDeviceUid()) {
-    gChargerWatch.finishDay();
+    if (!chargerDayHeldOver) {
+      gChargerWatch.finishDay();
+    }
     gNotecardLink.gapTold();
+  } else {
+    // What the lost part said of LOAD was said to nobody (charger::Watch::holdDayOver()).
+    gChargerWatch.holdDayOver();
   }
 }
 

@@ -600,13 +600,13 @@ SolarManager::ExtraRead SolarManager::readExtra(uint16_t address, uint16_t *word
   // Only beside a poll that succeeded, which is what lastPollClean() says: after one that failed, and
   // while one is under way, nothing is asked for here either, whoever calls.
   if (!_initialized || !_data.lastPollOk || _pollTries != 0) {
-    return EXTRA_READ_MISSED;
+    return EXTRA_READ_NOT_ASKED;
   }
   if (sSolarUnanswered || (_cachedHoldingFC != 3 && _cachedHoldingFC != 4)) {
-    return EXTRA_READ_MISSED;  // a late reply can still come, or no poll has found the function code
+    return EXTRA_READ_NOT_ASKED;  // a late reply can still come, or no poll has found the function code
   }
   if (sSolarExtraMs >= SOLAR_EXTRA_BUDGET_MS) {
-    return EXTRA_READ_MISSED;  // the answers are slow, and the loop has waited for them long enough
+    return EXTRA_READ_NOT_ASKED;  // the answers are slow, and the loop has waited for them long enough
   }
   TANKALARM_WATCHDOG_KICK(Watchdog::get_instance());
   const uint32_t askedMs = (uint32_t)millis();
@@ -788,7 +788,7 @@ void SolarManager::resetModbusErrorStats() {}
 bool SolarManager::lastPollClean() const { return false; }
 SolarManager::ExtraRead SolarManager::readExtra(uint16_t address, uint16_t *word) {
   (void)address; (void)word;
-  return EXTRA_READ_MISSED;
+  return EXTRA_READ_NOT_ASKED;
 }
 // R1/R5 (v2.0.53) no-op stubs for the non-Opta build branch.
 const char* SolarManager::getLastModbusErrorTag() const { return ""; }
