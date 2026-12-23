@@ -61,7 +61,7 @@ The route **ClientToServerRelay** copies each of these files into the file with 
 |------|------|---------------|
 | `telemetry.qo` | A reading: the first one after a start or a new configuration, one that moved by the sensor's report threshold, and one that somebody asked for (**Update** on the dashboard) | Only when asked for |
 | `alarm.qo` | An alarm begins or ends, a sensor fails or works again, something is wrong with the battery, the charger or the solar panel | Yes |
-| `daily.qo` | The daily report, in one or more parts | With the last part |
+| `daily.qo` | The daily report, in one or more parts. After v2.4.0 also the log that a SunSaver keeps of its days ([below](#the-solar-chargers-own-log)) | With the last part; the log when the Server asked for it |
 | `unload.qo` | A tank was emptied (only with [unload tracking](UNLOAD_TRACKING_GUIDE.md)) | Yes |
 | `config_ack.qo` | The answer to a configuration, and the result of a firmware update | Yes |
 | `relay_forward.qo` | An alarm here should switch a relay of another Client | Yes |
@@ -166,6 +166,29 @@ The last five of the solar alerts are the charger's own. Their `t` is to the sec
 
 All but `c`, `s`, `t`, `p`, `m` and `sensors` are in part 0 only.
 
+#### The solar charger's own log
+
+After v2.4.0 a Client that reads a SunSaver MPPT also sends the log that the charger keeps by itself, about one record for each of its last 30 days. The records come in this file, in notes of their own that are no part of a report:
+
+```json
+{"c": "dev:860000000000001", "s": "North Lease", "y": "chglog", "t": 1781506791, "p": 8, "m": true,
+ "log": {"h": 20345, "ago": 620, "n": 16, "b": ["AE9zAAAAEJQTCwCwAKsAAAAAGwMAXAAAAIwAAAAAAAA"]},
+ "_sv": 1, "fv": "2.4.1"}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `y` | `chglog` marks the note. A daily report has no `y` |
+| `t` | The time of the note, to the second (0 while the Client's clock is not set) |
+| `log.h`, `log.ago` | The charger's hourmeter, and how many seconds before `t` the Client read it. With the two the Server gives the records their dates |
+| `log.n` | Which of the log's 32 places the records are from: a bit for each, place 0 the lowest |
+| `log.b` | Those records, in the order of the bits: the 16 registers of each as the charger gave them, the higher byte of each first, in base64 |
+| `log.all` | 1 when these are all the records that the log has |
+| `log.no` | In place of `n` and `b`, when the Server asked and the Client has no log to send: 1 the charger answers that it has none, 2 the charger does not answer, or the Client does not read one |
+| `p`, `m` | Always 8 and `true`. A Server with firmware up to v2.4.0 takes such a note for a late part of a daily report. It finds nothing in it, and changes nothing |
+
+All of the log goes out once after a start of the Client (about 1.6 KB), and when the Server asks for it (`telemetry_request`, below). With each daily report goes what is new or has changed since, as a rule one or two records (about 200 bytes). What the registers of a record mean is in `TankAlarm_ChargerLog.h`: the Client makes nothing of them, the Server does.
+
 ### unload.qo
 
 `c`, `s`, `k`, the highest and the lowest level (`pk`, `em`) with the unit `mu`, the time of the peak (`pt`) and of the note (`t`), both readings in mA for a 4-20 mA sensor (`pma`, `ema`), and `"sms": true`, `"email": true` as switched on.
@@ -217,7 +240,7 @@ The Server writes every command into one file, `command.qo`. Two fields in the b
 |---------|-----------|--------------|-----------|
 | `config` | `config.qi` | The whole configuration, `_cv` (its version) and `_ts` (the time it was sent) | **Save to Device**; again every hour, up to 5 times, until the Client answers |
 | `relay` | `relay.qi` | `relay` (1 to 4), `state`, `source`; or `relay_reset_sensor` (the sensor's place, from 0) | A relay forwarded for another Client, `POST /api/relay`, **Clear Relay Alarm** |
-| `telemetry_request` | `telemetry_request.qi` | `request: "telemetry"` | **Update** on a dashboard card |
+| `telemetry_request` | `telemetry_request.qi` | `request: "telemetry"`, or after v2.4.0 `"charger_log"` for the solar charger's own log | **Update** on a dashboard card; **Read charger log** on the site page. The Server also asks for the log by itself, once a day at most, while it has only a part of it, as after its own restart |
 | `sync_request` | `sync_request.qi` | `request: "sync"` | **Request Client Sync** |
 | `serial_request` | `serial_request.qi` | `request: "send_logs"` | The **Serial Monitor** page |
 | `location_request` | `location_request.qi` | `request: "get_location"` | The temperature for a calibration |
