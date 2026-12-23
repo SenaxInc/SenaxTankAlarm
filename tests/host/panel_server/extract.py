@@ -3,7 +3,8 @@
 
     extract.py <repo> <out file>
 
-Whole functions by name, the per-client record, the table of panels, and the parts of loop(),
+Whole functions by name, the per-client record (with the solar charger's), the table of panels, and
+the parts of loop(),
 enableDfuMode(), handleAlarm(), handleDaily(), removeClientData(), sendDailyEmail(), the site
 page's JSON and handleConfigPost() (its answer to settings too large to keep) that the panel work
 touches, each wrapped in a function of its own. Every marker must be found exactly once, so a
@@ -91,10 +92,13 @@ if s.startswith(KIND_TURN, _j):
 else:
     assert s.count('gPanelAlertFirstKind') == 0
     parts.append(s[_i:_j] + KIND_TURN)
+_panel_globals = parts[-1]
+# What the retry of the solar chargers' alarms goes by, which follows them.
+parts.append(between('#define CHARGER_ALARM_RETRY_MS ', '\n', True))
 for name in ['gPanelDaysTryMillis', 'PANEL_DAYS_RETRY_MS', 'gPanelDaysTaken', 'gPanelDaysLoadTries', 'gPanelDaysLoadMillis',
              'PANEL_DAYS_LOAD_TRIES', 'gPanelAlertRefused', 'gPanelAlertRefusedMillis', 'PANEL_ALERT_RETRY_MS',
              'gPanelDaysLackUntil']:
-    assert name in parts[-1], name
+    assert name in _panel_globals, name
 parts.append(between('#ifndef PANEL_DAYS_PATH\n', '#endif\n', True))
 # The file of panel estimates (PR 348), beside it.
 parts.append(between('#ifndef PANEL_ESTIMATES_PATH\n', '#endif\n', True))
@@ -127,6 +131,15 @@ parts.append(function('posix_no_such_file'))
 parts.append(between('static uint8_t sendEmailAlert(const char *subject, const char *message, const char *alarmId = nullptr,\n',
                      'const char *listKey = "emailAlertRecipients");\n', True))
 parts.append(between('#ifndef MAX_EMAIL_ALERT_RECIPIENTS\n', '#endif\n', True))
+# The text of an alarm, whole, under a name of its own: the harness's sendSmsAlert() stands in for it,
+# but for the cases of a text that is not taken.
+parts.append(between('#ifndef MAX_SMS_RECIPIENTS_PER_ALERT\n', '"a text that is owed must know everybody who has it");\n', True))
+assert s.count('static uint8_t sendSmsAlert(const char *message, const char *alarmId = nullptr, '
+               'const char *listKey = "smsAlertRecipients",\n'
+               '                            bool *failed = nullptr, charger::Texted *texted = nullptr);\n') == 1, \
+    'the prototype of sendSmsAlert()'
+texts = function('sendSmsAlert')
+assert texts.startswith('static uint8_t sendSmsAlert(')
 # The Common library's rule for a weak signal (TankAlarm_Utils.h, which itself needs Arduino), by which
 # the signal is kept from a daily report and given to the pages.
 weak = re.findall(r'\nstatic inline bool tankalarm_signalIsWeak\(int bars\) \{\n(?:  [^\n]*\n)*\}\n',
@@ -136,16 +149,19 @@ parts.append(weak[0])
 # The kinds of alert email a panel can owe, in the order they are tried, with what each tells of.
 parts.append(between('static const uint8_t kPanelAlertOwed[PANEL_ALERT_KINDS] = {\n',
                      '"sendOwedPanelAlerts() writes both kinds of email into one buffer");\n', True))
-for name in ['isValidClientUid', 'findClientMetadata', 'findOrCreateClientMetadata', 'findPanelClient',
+for name in ['isValidClientUid', 'fnv1a32', 'findClientMetadata', 'findOrCreateClientMetadata', 'findPanelClient',
              'findOrCreatePanelClient', 'panelEstimateGone', 'notePanelEstimateGone', 'removePanelClient',
              'panelSiteName', 'panelSettingsFor',
              'panelOffsetMinutes', 'notePanelDay', 'holdPanelArrival',
              'takePanelArrival', 'sendOwedPanelAlerts',
              'learnServerUid', 'retryOwedPanelAlerts', 'notePanelAlarm', 'panelSaidOtherwiseSince',
+             'noteChargerAlarm', 'tellNewChargerAlarm', 'tellHeldChargerAlarms', 'tellChargerAlarm',
+             'retryOwedChargerAlarms',
              'addPanelsToDailyEmail', 'savePanelDays', 'savePanelDaysIfDirty',
              'readPanelDays', 'settlePanelDays', 'loadPanelDays', 'retryPanelDaysLoad', 'storeNoteLoad', 'storeMaySave',
              'loadStoreJson', 'readContactsConfig', 'loadContactsConfig',
              'emailListHas', 'addToEmailList', 'sendEmailAlert', 'addPanelStatus', 'addPanelsToClientList',
+             'addChargersToClientList',
              'addEpochSeconds',  # (master's, since PR 345: the list's configurations give their times with it)
              # What the list writes for a client known only from its configuration
              # (master's, since the PR on clients without monitors): its metadata, its
@@ -153,6 +169,10 @@ for name in ['isValidClientUid', 'findClientMetadata', 'findOrCreateClientMetada
              # handleAlarm()'s system alarms call since that PR.
              'addClientMetadataFields', 'configuredMonitorCount', 'configuredOnSolar', 'addConfigOnlyClientFields',
              'noteClientHeard',
+             # The clients' metadata as flash keeps it, for a restart of the server.
+             'saveClientMetadataCache', 'fillClientMetadata', 'loadClientMetadataCache',
+             # Whether two texts are one phone number, for the recipients of an alarm's text.
+             'phoneDigits', 'samePhoneNumber',
              # What a daily report says of the client's signal and of its Notecard's link.
              'noteWrittenAt', 'noteClientSignal', 'logClientLinkGap',
              # The panel estimates (PR 348), whole.
@@ -161,6 +181,8 @@ for name in ['isValidClientUid', 'findClientMetadata', 'findOrCreateClientMetada
              'readPanelEstimates', 'settlePanelEstimates', 'loadPanelEstimates', 'retryPanelEstimatesLoad',
              'takeUpRestoredPanelEstimates']:
     parts.append(function(name))
+
+parts.append(texts.replace('static uint8_t sendSmsAlert(', 'static uint8_t sketchSendSmsAlert(', 1))
 
 # The answer to a client's settings that are too large to keep (handleConfigPost()), with the
 # kinds of outcome of their dispatch and the size that the answer's words give.
@@ -180,7 +202,8 @@ assert LOOSE or function('initializeNotecard').count('\n  learnServerUid(false);
 # setup() takes up the file of panel days, once.
 _i = s.index('\nvoid setup() {') + 1
 assert LOOSE or re.findall(r'\bloadPanelDays\(', code_of(s[_i:body_end(_i)])) == ['loadPanelDays(']
-# loop(): the file when it is still to be taken up, then its write, then the owed alerts. (all
+# loop(): the file when it is still to be taken up, then its write, then the owed alerts, the
+# panels' and the solar chargers'. (all
 # that lies between master's stale client check and its save of the config, so that the comments
 # and empty lines among them can change, and a planted mistake in one of them is still lifted,
 # and run)
@@ -188,15 +211,16 @@ stale_end = '    checkStaleClients();\n  }\n'
 assert s.count(stale_end) == 1, s.count(stale_end)
 _i = s.index(stale_end) + len(stale_end)
 _end = s.index('  if (gConfigDirty) {\n', _i)
-# The passes of the panel estimates (PR 348) follow those of the panel days in that stretch: they
-# begin on the line after retryOwedPanelAlerts().
-_owed = '  retryOwedPanelAlerts();\n'
+# The passes of the panel estimates (PR 348) follow those in that stretch: they begin on the line
+# after retryOwedChargerAlarms().
+_owed = '  retryOwedChargerAlarms();\n'
 assert s.count(_owed, _i, _end) == 1, s.count(_owed, _i, _end)
 _mid = s.index(_owed, _i, _end) + len(_owed)
 passes = s[_i:_mid]
 assert LOOSE or code_of(passes) == ('  retryPanelDaysLoad();\n'
                                     '  savePanelDaysIfDirty(false);\n'
-                                    '  retryOwedPanelAlerts();\n'), passes
+                                    '  retryOwedPanelAlerts();\n'
+                                    '  retryOwedChargerAlarms();\n'), passes
 assert s.index('\nvoid loop() {') < s.index(passes)
 parts.append('static void loopPanels() {\n' + passes + '}\n')
 est_passes = s[_mid:_end]
@@ -280,6 +304,11 @@ if not LOOSE:
         assert between_them == [], ('something stands between the badges and the answer', between_them)
     # Nothing is added to a client's entry before the check any more.
     assert 'pan' not in re.findall(r'clientObj\["(\w+)"\]', page_fn), 'a "pan" is written outside the pass'
+    # Nor are the chargers' readings: the pass calls the one function that writes them, at its end.
+    assert code.count('charger::writePage(') == 1 and function('addChargersToClientList').count('charger::writePage(') == 1
+    assert code.count('addChargersToClientList(') == 3, code.count('addChargersToClientList(')  # prototype, definition, the call
+    assert function('addPanelsToClientList').rstrip().endswith('addChargersToClientList(doc, clientsArr);\n}')
+    assert function('addChargersToClientList').count('doc.overflowed()') == 2  # not gone into after one, and its own
 
 # sendDailyEmail(): from the check of the document that holds the levels, over the panels' lines,
 # to what is left out when the email is too large.

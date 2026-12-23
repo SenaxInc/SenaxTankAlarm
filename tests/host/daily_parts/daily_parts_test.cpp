@@ -482,7 +482,7 @@ static void testClientSketchText(const char *path) {
   const char *sig = block ? strstr(block, "        JsonObject sigObj = doc[\"sig\"].to<JsonObject>();\n") : nullptr;
   const char *alarms = sig ? strstr(sig, "        JsonArray alarmsArr = doc[\"alarms\"].to<JsonArray>();\n") : nullptr;
   const char *blockEnd = alarms ? strstr(alarms, "\n    }\n\n    JsonArray sensors = doc[\"sensors\"].to<JsonArray>();\n") : nullptr;
-  const char *publish = blockEnd ? strstr(blockEnd, "    publishNote(DAILY_FILE, doc, syncNow);\n") : nullptr;
+  const char *publish = blockEnd ? strstr(blockEnd, "    const bool safe = publishNote(DAILY_FILE, doc, syncNow, &sent);\n") : nullptr;
   const char *next = publish ? strstr(publish, "    ++part;\n") : nullptr;
   CHECK(init != nullptr && loop != nullptr && stamp != nullptr && block != nullptr &&
         sig != nullptr && alarms != nullptr && blockEnd != nullptr && publish != nullptr &&

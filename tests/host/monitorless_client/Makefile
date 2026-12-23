@@ -21,7 +21,8 @@
 SUITE_DIR := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
 REPO_ROOT := $(abspath $(SUITE_DIR)/../../..)
 SERVER    ?= $(REPO_ROOT)/TankAlarm-112025-Server-BluesOpta/TankAlarm-112025-Server-BluesOpta.ino
-UTILS_H   ?= $(REPO_ROOT)/TankAlarm-112025-Common/src/TankAlarm_Utils.h
+COMMON_DIR := $(REPO_ROOT)/TankAlarm-112025-Common/src
+UTILS_H   ?= $(COMMON_DIR)/TankAlarm_Utils.h
 BUILD_DIR ?= $(SUITE_DIR)/build
 
 ARDUINOJSON_DIR ?=
@@ -32,7 +33,7 @@ NODE     ?= node
 CXXFLAGS := -std=gnu++14 -Wall -Wextra
 # The lifted code is found in the build folder alone (the test includes it with <>), so a copy
 # left beside the test cannot be built in its place.
-CPPFLAGS  = -I$(SUITE_DIR)/stub -I$(BUILD_DIR) -isystem $(ARDUINOJSON_DIR)
+CPPFLAGS  = -I$(SUITE_DIR)/stub -I$(BUILD_DIR) -I$(COMMON_DIR) -isystem $(ARDUINOJSON_DIR)
 # Only the plain build uses -Werror, as in config_time: the sanitizers' instrumentation makes GCC
 # warn falsely in ArduinoJson (maybe-uninitialized), which that build leaves out.
 SANITIZE := -O1 -g -fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all \
@@ -57,7 +58,8 @@ UTILS_LIFTED  := $(BUILD_DIR)/monitorless_utils.inc
 LIFT_STARTS   := $(SUITE_DIR)/lift_starts.py
 STARTS        := $(BUILD_DIR)/monitorless_starts.inc
 SRC           := $(SUITE_DIR)/monitorless_client_test.cpp
-DEPS          := $(SRC) $(SERVER_LIFTED) $(UTILS_LIFTED) $(STARTS) $(SUITE_DIR)/stub/Arduino.h
+DEPS          := $(SRC) $(SERVER_LIFTED) $(UTILS_LIFTED) $(STARTS) $(SUITE_DIR)/stub/Arduino.h \
+                 $(COMMON_DIR)/TankAlarm_ChargerWatch.h $(COMMON_DIR)/TankAlarm_Solar.h
 PAGES_TEST    := $(SUITE_DIR)/monitorless_pages_test.js
 
 TEST_SAN := $(BUILD_DIR)/monitorless_client_test_san

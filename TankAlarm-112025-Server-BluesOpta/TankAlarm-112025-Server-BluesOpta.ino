@@ -59,6 +59,9 @@
 // Each client's solar panel, day by day, from its daily reports and its panel alarms (it needs
 // ArduinoJson, so TankAlarm_Common.h does not include it; host-tested in tests/host/panel_day)
 #include <TankAlarm_PanelDay.h>
+// Each client's solar charger, from the same notes: LOAD's cut-off, faults, amp hours, the panel's
+// best sweep, temperatures (it needs ArduinoJson too; host-tested in tests/host/charger_watch)
+#include <TankAlarm_ChargerWatch.h>
 // The text of an answer to a browser (host-tested in tests/host/web_answer)
 #include <TankAlarm_WebAnswer.h>
 
@@ -697,7 +700,8 @@ struct ClientMetadata {
   char lastSystemAlarmType[16];  // "solar", "battery", "power", "battery_failure", "solar_sunset", "i2c-error-rate", or ""
   double lastSystemAlarmEpoch;   // When the last system alarm was received
   double lastSystemSmsEpoch;     // When the last system-alarm text and email went out (per-client limit),
-                                 // but for the solar panel's alarm, which has rules of its own (handleAlarm()):
+                                 // but for the solar charger's alarms (noteChargerAlarm()) and the solar
+                                 // panel's, which have rules of their own (handleAlarm()). The panel's:
   double lastPanelSmsEpoch;      // when its last text and email went out,
   bool lastPanelSmsDark;         // whether that one was "panel_dark",
   bool lastPanelAlarmDark;       // whether the newest of its alarms was "panel_dark",
@@ -739,7 +743,9 @@ struct ClientMetadata {
   //   scInit    -> solarInitOk        (R3: ModbusRTUClient.begin() succeeded)
   //   scOk      -> solarCommOk        (5-poll smoothed comm health)
   //   scLast    -> solarLastPollOk    (R6: single-poll truth)
-  //   scSpv     -> solarSetpointsOk   (R4: chemistry setpoints ever read OK)
+  //   scSpv     -> solarSetpointsOk   (R4: chemistry setpoints ever read OK; clients up to v2.4.0.
+  //                                    Kept for the API's "spv", and shown on no page: those clients
+  //                                    read them at register numbers that are not the set points')
   //   scOkEver  -> solarEverOk        (R2: link has succeeded at least once since boot)
   //   scImpl    -> solarImplausible   (CRC-valid frame rejected by plausibility clamp)
   //   scErr     -> solarErrTag        (R1: "to"/"crc"/"ida"/"ifu"/"?")
@@ -761,6 +767,13 @@ struct ClientMetadata {
   uint16_t solarLastMaddr;     // scMaddr
   uint32_t solarLastOkAgoS;    // scLastOkS
   double solarTelemetryEpoch;  // When the above were last updated from telemetry
+
+  // The client's solar charger (TankAlarm_ChargerWatch.h): what its alarms and its last daily report
+  // said of LOAD's cut-off, the charger's faults, the panel's best sweep and the temperatures, which
+  // of its alarms had a text, and what is still to go out. RAM-only; not persisted: after a restart
+  // the client's next daily report or alarm brings the readings again, and a text or an email that
+  // was still to go out is lost.
+  charger::Record solarCharger;
 };
 
 struct SerialLogEntry {
@@ -823,6 +836,14 @@ static uint8_t gPanelClientCount = 0;
 static panelday::ReportsTaken gPanelReportsTaken;
 static_assert(panelday::REPORTS_TAKEN_MAX >= MAX_CLIENT_METADATA,
               "the reports taken must hold a day of reports, one from each client the server keeps");
+// And those whose charger's readings were taken last (handleDaily()), in the same way.
+static panelday::ReportsTaken gChargerReportsTaken;
+// The solar chargers' alarms that went by their notes' times, for want of one of their own that the
+// server takes (noteChargerAlarm()), so that one whose note comes a second time is known. In RAM only.
+static charger::Undated gChargerAlarmsUndated;
+// And those that went by their own times, the last of them, by the hashes of their notes' bodies
+// alone: the body has that time, to the second. In RAM only.
+static panelday::ReportsTaken gChargerAlarmsTaken;
 // The days and the alarms that arrive while the file of panel days is still to be taken up, in
 // the order they arrive. See holdPanelArrival() and settlePanelDays().
 static panelday::Arrivals gPanelWaiting;
@@ -2042,6 +2063,9 @@ static unsigned long gPanelAlertRefusedMillis = 0;
 // the first client, or with one that the table takes in at its end before then.
 static uint8_t gPanelAlertFirst = 0;
 static uint8_t gPanelAlertFirstKind = 0;
+// A text or an email of a solar charger's alarm that was not sent (tellChargerAlarm()) is tried again
+// from loop() this long after its own last try: retryOwedChargerAlarms().
+#define CHARGER_ALARM_RETRY_MS 300000UL
 
 // POSIX file helpers - use tankalarm_ prefixed versions from shared library
 // Keep posix_write_file and posix_read_file locally as they have custom implementations
@@ -2899,7 +2923,7 @@ window.validatePowerCombination=function(){
   }else if(ps==='grid'&&bt==='none'&&vin){
     msg='Voltage Divider on a grid-only install with no battery has nothing useful to read.';
   }else if(ps==='solar_modbus_mppt'&&(bt==='lifepo4'||bt==='li_ion')){
-    msg='SunSaver MPPT has no lithium DIP preset. You MUST load a custom lithium charge profile via Morningstar MSView (USB MeterBus adapter) before connecting the battery — DIP-only lead-acid presets will undercharge LiFePO4 and may damage Li-ion. The firmware will read the setpoints back over Modbus and warn if they still look like a lead-acid preset.';
+    msg='SunSaver MPPT has no lithium DIP preset. You MUST load a custom lithium charge profile via Morningstar MSView (USB MeterBus adapter) before connecting the battery — DIP-only lead-acid presets will undercharge LiFePO4 and may damage Li-ion. The client does not check which profile the charger uses.';
   }
   if(bv===24&&vin){
     const r1=parseFloat(document.getElementById('vinR1').value)||22;
@@ -3471,7 +3495,7 @@ function buildSiteModel(rawClients){const sites={};rawClients.forEach(c=>{const 
 function noMonitorsHeard(cl){return!cl.sensors.length&&cl.monitors===0&&cl.heard>0;}
 function lastSeen(cl){return noMonitorsHeard(cl)?cl.heard:cl.lastUpdate;}
 function clientStatusColor(cl){if(cl.alarm)return'red';const seen=lastSeen(cl);if(!seen||isStale(seen))return'yellow';return'green';}
-function solarHealthHtml(cl){if(!cl||!cl.sol)return'<span style="color:var(--muted);">--</span>';var s=cl.sol;var color,label,info='';if(!s.init){color='#dc2626';label='init FAIL';}else if(s.ok&&s.last){color='#10b981';label='OK';if(s.spv)info=' (setpoints verified)';}else if(s.ok&&!s.last){color='#f59e0b';label='last poll FAIL';if(s.err)info=' err='+s.err;}else{color='#dc2626';if(!s.ever){label='NEVER OK';}else{label='DOWN';if(s.lastOkS)label+=' '+s.lastOkS+'s';}if(s.err)info+=' err='+s.err;if(s.resMs)info+=' '+s.resMs+'ms';if(s.maddr)info+=' reg=0x'+s.maddr.toString(16);if(s.impl)info+=' [impl]';}return '<span style="color:'+color+';font-weight:500;" title="'+escapeHtml('RS-485 / SunSaver Modbus: '+label+info)+'">'+escapeHtml(label)+'</span>'+(info?'<span style="color:var(--muted);font-size:0.75rem;"> '+escapeHtml(info)+'</span>':'');}
+function solarHealthHtml(cl){if(!cl||!cl.sol)return'<span style="color:var(--muted);">--</span>';var s=cl.sol;var color,label,info='';if(!s.init){color='#dc2626';label='init FAIL';}else if(s.ok&&s.last){color='#10b981';label='OK';}else if(s.ok&&!s.last){color='#f59e0b';label='last poll FAIL';if(s.err)info=' err='+s.err;}else{color='#dc2626';if(!s.ever){label='NEVER OK';}else{label='DOWN';if(s.lastOkS)label+=' '+s.lastOkS+'s';}if(s.err)info+=' err='+s.err;if(s.resMs)info+=' '+s.resMs+'ms';if(s.maddr)info+=' reg=0x'+s.maddr.toString(16);if(s.impl)info+=' [impl]';}return '<span style="color:'+color+';font-weight:500;" title="'+escapeHtml('RS-485 / SunSaver Modbus: '+label+info)+'">'+escapeHtml(label)+'</span>'+(info?'<span style="color:var(--muted);font-size:0.75rem;"> '+escapeHtml(info)+'</span>':'');}
 els.siteContainer.addEventListener('click',e=>{const b=e.target.closest('.dc-update,.dc-snooze,.dc-clear,.dc-remove');if(!b||b.disabled)return;const uid=b.dataset.uid||'';if(b.classList.contains('dc-update'))requestUpdate(uid);else if(b.classList.contains('dc-snooze'))snoozeAlarm(uid,parseInt(b.dataset.idx,10)||1,b.dataset.action);else if(b.classList.contains('dc-clear'))clearRelays(uid,parseInt(b.dataset.idx,10)||0);else deleteClient(uid);});
 function renderSites(){const container=els.siteContainer;container.innerHTML='';const siteNames=Object.keys(state.sites).sort();if(!siteNames.length){container.innerHTML='<div class="no-data">No telemetry available yet.</div>';return;}
 siteNames.forEach(siteName=>{const site=state.sites[siteName];const section=document.createElement('div');section.className='site-section';const clientList=Object.values(site.clients);const hasAlarm=clientList.some(c=>c.alarm);const head=document.createElement('div');head.className='site-head';if(hasAlarm)head.style.borderLeft='4px solid var(--danger)';const left=document.createElement('div');left.innerHTML=`<div class="site-name">${escapeHtml(siteName)}</div>`;const right=document.createElement('div');right.className='site-actions';const dots=document.createElement('div');dots.className='client-dots';dots.title='Client status indicators - click to expand';clientList.forEach(cl=>{const dot=document.createElement('span');dot.className='cdot '+clientStatusColor(cl);dot.title=cl.uid;dot.dataset.uid=cl.uid;dot.dataset.site=siteName;dot.addEventListener('click',()=>toggleDotInfo(section,cl,siteName));dots.appendChild(dot);});right.appendChild(dots);const manageBtn=document.createElement('a');manageBtn.className='pill secondary';manageBtn.style.cssText='font-size:0.75rem;padding:3px 10px;';manageBtn.href='/site-config?site='+encodeURIComponent(siteName);manageBtn.textContent='Manage';right.appendChild(manageBtn);head.appendChild(left);head.appendChild(right);section.appendChild(head);const infoSlot=document.createElement('div');infoSlot.className='cdot-info-slot';const shown=clientList.find(cl=>cl.uid===state.expandedDot);if(shown)infoSlot.innerHTML=dotInfoHtml(shown,siteName);section.appendChild(infoSlot);const grid=document.createElement('div');grid.className='data-grid';const allSensors=[];clientList.forEach(cl=>{cl.sensors.forEach(t=>{t._clientUid=cl.uid;t._vinVoltage=cl.vinVoltage;t._updateRequestedEpoch=cl.updateRequestedEpoch||0;t._isSolar=cl.solar;t._sig=cl.sig;allSensors.push(t);});if(!cl.sensors.length){allSensors.push({label:'Configured Client',sensorIndex:'',objectType:'pending',lastUpdate:0,_clientUid:cl.uid,_vinVoltage:cl.vinVoltage,_updateRequestedEpoch:cl.updateRequestedEpoch||0,_isSolar:cl.solar,_noMonitors:noMonitorsHeard(cl),_heard:cl.heard||0,_sig:cl.sig,alarm:false});}});const grouped={};allSensors.forEach(t=>{const ot=t.objectType||'tank';if(!grouped[ot])grouped[ot]=[];grouped[ot].push(t);});const typeOrder=['tank','gas','rpm','flow','engine','pump','pending'];typeOrder.forEach(ot=>{if(!grouped[ot])return;grouped[ot].forEach(t=>{grid.appendChild(renderDataCard(t,siteName));});});Object.keys(grouped).filter(ot=>!typeOrder.includes(ot)).forEach(ot=>{grouped[ot].forEach(t=>{grid.appendChild(renderDataCard(t,siteName));});});section.appendChild(grid);container.appendChild(section);});}
@@ -3553,9 +3577,10 @@ async function fetchLocationInfo(clientUid){if(!clientUid || !els.locationInfo)r
 if(els.refreshSelectedBtn)els.refreshSelectedBtn.addEventListener('click',()=>{if(!state.selected){showToast('Select a client first.',true);return;}triggerManualRefresh(state.selected);});if(els.requestLocationBtn)els.requestLocationBtn.addEventListener('click',()=>{requestLocation(state.selected);});refreshData().then(()=>{if(state.selected)fetchLocationInfo(state.selected);});async function approveDeletion(uid){if(!confirm('Remove client '+uid+' and all its sensor data? This cannot be undone.'))return;try{const res=await fetch('/api/client',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:uid})});const said=await res.text();if(!res.ok){throw new Error(said||'Deletion failed');}showToast(said,said!=='Client removed');state.selected=null;await refreshData();}catch(err){showToast(err.message||'Failed to remove client',true);}}window.approveDeletion=approveDeletion;})();
 </script></body></html>)HTML";
 
-static const char SITE_CONFIG_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Site Configuration - TankAlarm</title><link rel="stylesheet" href="/style.css"><style>.site-title{font-size:1.5rem;font-weight:700;margin:0;}.site-subtitle{color:var(--muted);font-size:0.9rem;margin-top:4px;}.client-grid{display:grid;gap:16px;margin-top:16px;}.client-card{background:var(--card-bg);border:1px solid var(--card-border);border-radius:8px;padding:16px;}.client-card.has-alarm{border-left:4px solid var(--danger);}.client-header{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:12px;}.client-name{font-weight:600;font-size:1.05rem;}.client-uid{font-family:monospace;font-size:0.8rem;color:var(--muted);margin-top:2px;}.sensor-list{display:grid;gap:8px;}.sensor-row{display:flex;justify-content:space-between;align-items:center;padding:8px 12px;background:var(--bg);border-radius:6px;font-size:0.9rem;}.sensor-row.alarm{background:rgba(220,38,38,0.08);}.sensor-level{font-weight:600;font-size:1.1rem;}.sensor-status{font-size:0.85rem;}.uid-table{width:100%;border-collapse:collapse;margin-top:12px;font-size:0.9rem;}.uid-table th,.uid-table td{padding:8px 12px;text-align:left;border-bottom:1px solid var(--card-border);}.uid-table th{font-weight:600;color:var(--muted);font-size:0.8rem;text-transform:uppercase;}.uid-table td code{font-size:0.85rem;cursor:pointer;}.uid-table td code:hover{color:var(--accent);}.copy-toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#10b981;color:#fff;padding:8px 16px;border-radius:6px;font-size:0.85rem;opacity:0;transition:opacity 0.3s;pointer-events:none;}.copy-toast.show{opacity:1;}</style></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill secondary" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;"><div><h1 class="site-title" id="siteTitle">Loading...</h1><p class="site-subtitle" id="siteSubtitle"></p></div><div style="display:flex;gap:8px;flex-wrap:wrap;"><button id="addClientBtn" class="pill">+ Add Client</button><button id="backBtn" class="pill secondary" onclick="window.location.href='/client-console'">Back to Console</button></div></div></div><div class="card"><h2 style="margin-top:0;">Client Devices</h2><div id="clientGrid" class="client-grid"><div class="empty-state">Loading site data...</div></div></div><div class="card"><h2 style="margin-top:0;">Client UID Quick Reference</h2><p style="color:var(--muted);font-size:0.9rem;margin-bottom:8px;">Click any UID to copy it. Use these UIDs for relay target configuration.</p><table class="uid-table"><thead><tr><th>Device Label</th><th>Client UID</th><th>Sensors</th><th>Firmware</th><th>Status</th></tr></thead><tbody id="uidTableBody"></tbody></table></div></main><div id="toast"></div><div class="copy-toast" id="copyToast">UID copied to clipboard</div>)HTML" R"HTML(<script>(async ()=>{const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);function escapeHtml(s){if(!s)return'';return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');}function otaBadge(c){if(!c||!c.otaState||c.otaState==='ok')return '';var col=c.otaState==='pending'?'#f59e0b':'#dc2626';var tgt=c.expectedFw?'&rarr;v'+escapeHtml(c.expectedFw):'';return ' <span title="'+escapeHtml(c.otaDetail||'')+'" style="background:'+col+';color:#fff;padding:1px 5px;border-radius:3px;font-size:0.7rem;white-space:nowrap;">OTA '+escapeHtml(c.otaState)+tgt+'</span>';}
+static const char SITE_CONFIG_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Site Configuration - TankAlarm</title><link rel="stylesheet" href="/style.css"><style>.site-title{font-size:1.5rem;font-weight:700;margin:0;}.site-subtitle{color:var(--muted);font-size:0.9rem;margin-top:4px;}.client-grid{display:grid;grid-template-columns:minmax(0,1fr);gap:16px;margin-top:16px;}.client-card{background:var(--card-bg);border:1px solid var(--card-border);border-radius:8px;padding:16px;}.client-card.has-alarm{border-left:4px solid var(--danger);}.client-header{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:12px;}@media(max-width:720px){.client-header{flex-wrap:wrap;gap:8px;}.client-header>div{flex-wrap:wrap;min-width:0;}}.client-name{font-weight:600;font-size:1.05rem;}.client-uid{font-family:monospace;font-size:0.8rem;color:var(--muted);margin-top:2px;overflow-wrap:anywhere;}.sensor-list{display:grid;gap:8px;}.sensor-row{display:flex;justify-content:space-between;align-items:center;padding:8px 12px;background:var(--bg);border-radius:6px;font-size:0.9rem;}.sensor-row.alarm{background:rgba(220,38,38,0.08);}.sensor-level{font-weight:600;font-size:1.1rem;}.sensor-status{font-size:0.85rem;}.uid-table{width:100%;border-collapse:collapse;margin-top:12px;font-size:0.9rem;}.uid-table th,.uid-table td{padding:8px 12px;text-align:left;border-bottom:1px solid var(--card-border);}.uid-table th{font-weight:600;color:var(--muted);font-size:0.8rem;text-transform:uppercase;}.uid-table td code{font-size:0.85rem;cursor:pointer;}.uid-table td code:hover{color:var(--accent);}.copy-toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#10b981;color:#fff;padding:8px 16px;border-radius:6px;font-size:0.85rem;opacity:0;transition:opacity 0.3s;pointer-events:none;}.copy-toast.show{opacity:1;}</style></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill secondary" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;"><div><h1 class="site-title" id="siteTitle">Loading...</h1><p class="site-subtitle" id="siteSubtitle"></p></div><div style="display:flex;gap:8px;flex-wrap:wrap;"><button id="addClientBtn" class="pill">+ Add Client</button><button id="backBtn" class="pill secondary" onclick="window.location.href='/client-console'">Back to Console</button></div></div></div><div class="card"><h2 style="margin-top:0;">Client Devices</h2><div id="clientGrid" class="client-grid"><div class="empty-state">Loading site data...</div></div></div><div class="card"><h2 style="margin-top:0;">Client UID Quick Reference</h2><p style="color:var(--muted);font-size:0.9rem;margin-bottom:8px;">Click any UID to copy it. Use these UIDs for relay target configuration.</p><table class="uid-table"><thead><tr><th>Device Label</th><th>Client UID</th><th>Sensors</th><th>Firmware</th><th>Status</th></tr></thead><tbody id="uidTableBody"></tbody></table></div></main><div id="toast"></div><div class="copy-toast" id="copyToast">UID copied to clipboard</div>)HTML" R"HTML(<script>(async ()=>{const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);function escapeHtml(s){if(!s)return'';return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');}function otaBadge(c){if(!c||!c.otaState||c.otaState==='ok')return '';var col=c.otaState==='pending'?'#f59e0b':'#dc2626';var tgt=c.expectedFw?'&rarr;v'+escapeHtml(c.expectedFw):'';return ' <span title="'+escapeHtml(c.otaDetail||'')+'" style="background:'+col+';color:#fff;padding:1px 5px;border-radius:3px;font-size:0.7rem;white-space:nowrap;">OTA '+escapeHtml(c.otaState)+tgt+'</span>';}
 function panelBadge(c){if(!c||!c.pan)return '';var p=c.pan;var now=Date.now()/1000;var dayOld=p.day!==undefined&&now-p.day>172800;var hrs=function(m){return (m/60).toFixed(1)+' h';};var fig=p.v===undefined||dayOld?'':' In its last day it read '+p.v.toFixed(1)+' V at most and gave '+p.w.toFixed(1)+' W at best.';var usual=p.usual?' '+hrs(p.usual)+' of sun a day is usual for it.':'';var said=p.txt?' '+p.txt.charAt(0).toUpperCase()+p.txt.slice(1)+'.':'';var useS=p.vd&64?'':p.use?' The site uses about '+p.use+' Wh a day'+(p.bk!==undefined?', so the battery\'s usable charge lasts about '+p.bk.toFixed(1)+' days.':'.'):p.bah&&!(p.vd&32)?' The site\'s use is not measured: that takes the TankAlarm on the charger\'s LOAD output, with readings on 3 days of the last week.':'';var best=p.pk===undefined||!p.lbl||(p.vd&1)&&p.txt?'':' At its best it gave '+p.pk.toFixed(1)+' W for half an hour, against its rated '+p.lbl+' W.';var look=p.st==='weak'?'looks weak':p.st==='small'?'looks too small':p.st==='shade'?'looks shaded':'';var bat=p.st==='bigBattery'?['Battery: too big for the panel',' The battery looks too big for the solar panel.']:p.st==='margin'?['Panel: barely keeps up',' The solar panel barely keeps up with the site\'s use.']:p.st==='backup'?[p.bk!==undefined?'Battery: only '+p.bk.toFixed(1)+' days of backup':'Battery: little backup',' The battery holds few days of the site\'s use.']:null;var m;if(p.st==='noSun')m=['Panel: NO STEADY SUN '+p.h+' h','var(--danger)','No steady sun on the solar panel for '+p.h+' hours of readings.'+fig];else if(p.st==='darkDay')m=[p.sun>0?'Panel: '+p.sun+' min sun last day':'Panel: no sun last day','var(--danger)','Under half an hour of sun on the solar panel in its last day'+(p.sun>0?': '+p.sun+' min.':'.')+fig];else if(p.st==='drop')m=['Panel: dropping out','var(--warn)','The solar panel shows sun for much less of the day than is usual for it'+(p.sun===undefined?'.':': '+hrs(p.sun)+' in its last day.')+usual+said+useS+best+fig];else if(look)m=['Panel: '+look,'var(--warn)',(said||' The solar panel '+look+'.').slice(1)+useS+best+fig];else if(bat)m=[bat[0],'var(--warn)',(said||bat[1]).slice(1)+useS+best+fig];else if(p.st==='ok'&&p.sun===undefined)m=['Panel: not judged','var(--muted)','Readings covered under 20 hours of the last day of the solar panel, too little to judge it.'+said+useS+best+fig];else if(p.st==='ok')m=['Panel OK','var(--ok)','Sun on the solar panel for '+hrs(p.sun)+' in its last day.'+usual+said+useS+best+fig];else return '';if(p.at&&now-p.at>172800)m=['Panel: no recent day','var(--muted)','Nothing heard of the solar panel since '+formatEpoch(p.at)+'. Before that: '+m[0]+'.'];else if(dayOld&&p.st!=='noSun')m=['Panel: no recent day','var(--muted)','No daily report has brought a day of the solar panel since '+formatEpoch(p.day)+'. Before that: '+m[0]+'.'];var est=c.pe,ew='';if(est){if(est.p)ew+=' Estimated from '+est.p[2]+' clear days: about '+Math.round(est.p[0]/10)+' W went into the battery for half an hour at its best'+(est.p[1]>0?' (about '+(est.p[1]/10).toFixed(1)+' A)':'')+'. This is not the panel\'s rated power: enter the rated power printed on the panel.';else if(est.wp==='f')ew+=' Its power is not estimated: the battery fills before the panel\'s best hours.';else if(est.wp==='n')ew+=' Its power is not estimated yet: that takes 3 clear days on which the battery takes all the panel gives.';if(est.o)ew+=' Estimated from '+est.o[1]+' days the battery filled: the panel\'s open-circuit voltage is about '+Math.round(est.o[0]/10)+' V.';else if(est.wo==='n')ew+=' Its open-circuit voltage is not estimated yet: that takes 3 days on which the battery fills.';m[2]+=ew;}var open=panelOpen.has(c.uid);return ' <button type="button" class="panel-badge" data-uid="'+escapeHtml(c.uid)+'" aria-expanded="'+open+'" style="font:inherit;font-size:0.7rem;color:'+m[1]+';background:none;border:1px solid '+m[1]+';border-radius:3px;margin:0 0 0 8px;padding:1px 6px;white-space:nowrap;transform:none;box-shadow:none;">'+escapeHtml(m[0])+' <span aria-hidden="true">'+(open?'&#9652;':'&#9662;')+'</span></button><div'+(open?'':' hidden')+' style="flex-basis:100%;font-size:0.8rem;font-weight:400;color:var(--muted);margin-top:2px;">'+escapeHtml(m[2])+'</div>';}var panelOpen=new Set();document.addEventListener('click',function(e){var b=e.target&&e.target.closest?e.target.closest('.panel-badge'):null;if(!b)return;var open=b.getAttribute('aria-expanded')!=='true';b.setAttribute('aria-expanded',String(open));var g=b.querySelector('span');if(g)g.innerHTML=open?'&#9652;':'&#9662;';if(b.nextElementSibling)b.nextElementSibling.hidden=!open;if(open)panelOpen.add(b.dataset.uid);else panelOpen.delete(b.dataset.uid);});
-function solarBadge(c){if(!c||!c.sol)return '';var s=c.sol;var color,label,tooltip='';if(!s.init){color='var(--danger)';label='RS-485 init FAIL';tooltip='Modbus library failed to initialize at boot. Check serial log.';}else if(s.ok&&s.last){color='#10b981';label='RS-485 OK';tooltip='Comm healthy. '+(s.spv?'Setpoints verified.':'Setpoints not yet read.')+(s.ever?' Link has succeeded since boot.':'');}else if(s.ok&&!s.last){color='#f59e0b';label='RS-485 last poll FAIL';tooltip='Last single poll failed but 5-poll smoothing still up. '+(s.err?'Err='+s.err:'')+(s.resMs?' ('+s.resMs+'ms)':'');}else{color='var(--danger)';if(!s.ever){label='RS-485 NEVER OK';tooltip='No successful poll since boot. '+(s.spv?'':'Setpoints not read. ')+(s.err?'Err='+s.err:'')+(s.maddr?' reg=0x'+s.maddr.toString(16):'');}else{label='RS-485 DOWN'+(s.lastOkS?' '+s.lastOkS+'s':'');tooltip='Link down. '+(s.err?'Err='+s.err:'')+(s.resMs?' ('+s.resMs+'ms)':'')+(s.impl?' [value implausible]':'');}}return ' <span title="'+escapeHtml(tooltip)+'" style="font-size:0.7rem;color:'+color+';margin-left:8px;padding:1px 6px;border:1px solid '+color+';border-radius:3px;white-space:nowrap;">'+escapeHtml(label)+'</span>';}async function expectUpdate(uid){const v=prompt('Expected firmware version for this client (leave blank to use the server build):');if(v===null)return;try{const r=await fetch('/api/ota/expect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:uid,version:(v||'').trim()})});const t=await r.text();showToast(t||(r.ok?'Expectation set':'Failed'),!r.ok);if(r.ok)setTimeout(loadSiteData,500);}catch(e){showToast('Request failed',true);}}function formatNumber(v){return(typeof v==='number'&&isFinite(v))?v.toFixed(1):'--';}function formatEpoch(e){if(!e)return'--';const d=new Date(e*1000);if(isNaN(d.getTime()))return'--';return d.toLocaleString(undefined,{year:'numeric',month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit',hour12:true});}function getQueryParam(n){return new URLSearchParams(window.location.search).get(n)||'';}const siteName=getQueryParam('site');if(!siteName){document.getElementById('siteTitle').textContent='No site specified';document.getElementById('clientGrid').innerHTML='<div class="empty-state">Use ?site=SiteName in the URL or navigate from the Client Console.</div>';return;}document.getElementById('siteTitle').textContent=siteName;document.title=siteName+' - Site Configuration';document.getElementById('addClientBtn').addEventListener('click',()=>{window.location.href='/config-generator?site='+encodeURIComponent(siteName);});function showToast(msg,isErr){const t=document.getElementById('toast');t.textContent=msg;t.style.background=isErr?'#dc2626':'#0284c7';t.classList.add('show');clearTimeout(t._t);t._t=setTimeout(()=>t.classList.remove('show'),Math.max(2500,String(msg).split(/\s+/).length*300));}function copyUid(uid){navigator.clipboard.writeText(uid).then(()=>{const ct=document.getElementById('copyToast');ct.classList.add('show');setTimeout(()=>ct.classList.remove('show'),1500);}).catch(()=>{showToast('Copy failed',true);});}window.copyUid=copyUid;)HTML" R"HTML(async function loadSiteData(){try{const r=await fetch('/api/clients?summary=1');if(!r.ok)throw new Error('Failed to fetch');const raw=await r.json();const srv=raw.srv||{};const allClients=(raw.cs||[]).map(c=>({uid:c.c||'',site:c.s||'Unknown Site',label:c.n||'',sensorIndex:c.k||'',alarm:!!c.a,alarmType:c.at||'',lastUpdate:c.u||0,monitors:c.cm,heard:c.lh||0,currentValue:c.l,sensorMa:c.ma,vinVoltage:c.v,vinVoltageEpoch:c.ve,firmwareVersion:c.fv||'',otaState:c.os||'',expectedFw:c.efv||'',otaDetail:c.od||'',sol:c.sol||null,pan:c.pan||null,pe:c.pe||null,sensorCount:c.tc||0,sensors:(c.ts||[]).map(t=>({label:t.n||'',sensorIndex:t.k||'',userNumber:t.un||0,currentValue:t.l,alarm:!!t.a,alarmType:t.at||'',lastUpdate:t.u||0,sensorType:t.st||'',objectType:t.ot||'',measurementUnit:t.mu||'',contents:t.ct||'',change24h:t.d,fault:t.flt||'',sensorMa:t.ma}))}));const siteClients=allClients.filter(c=>c.site===siteName);const uniqueMap=new Map();siteClients.forEach(c=>{if(!uniqueMap.has(c.uid)){uniqueMap.set(c.uid,{uid:c.uid,monitors:c.monitors,heard:c.heard,label:c.label,alarm:false,vinVoltage:c.vinVoltage,vinVoltageEpoch:c.vinVoltageEpoch,firmwareVersion:c.firmwareVersion,otaState:c.otaState,expectedFw:c.expectedFw,otaDetail:c.otaDetail,sol:c.sol||null,pan:c.pan||null,pe:c.pe||null,sensors:[]});}const entry=uniqueMap.get(c.uid);if(c.sensors&&c.sensors.length){c.sensors.forEach(t=>entry.sensors.push(t));}else if(c.lastUpdate){entry.sensors.push({label:c.label||'',sensorIndex:c.sensorIndex,currentValue:c.currentValue,alarm:c.alarm,alarmType:c.alarmType,lastUpdate:c.lastUpdate,objectType:'',measurementUnit:'',contents:''});}if(c.alarm)entry.alarm=true;entry.sensors.forEach(t=>{if(t.alarm)entry.alarm=true;});});const clients=Array.from(uniqueMap.values());document.getElementById('siteSubtitle').textContent=clients.length+' client device'+(clients.length===1?'':'s')+' at this site';renderClients(clients);renderUidTable(clients);}catch(e){console.error(e);document.getElementById('clientGrid').innerHTML='<div class="empty-state">Error loading site data.</div>';}}function objectTypeLabel(ot){const map={tank:'Tank',gas:'Gas Monitor',engine:'Engine',pump:'Pump',flow:'Flow Meter'};return map[ot]||'Sensor';}function sensorDisplayName(t){const ot=t.objectType||'';const lbl=t.label||objectTypeLabel(ot);return lbl+(t.userNumber?' #'+t.userNumber:'');}function unitLabel(mu,ot){const abr={inches:'in',psi:'psi',rpm:'rpm',gpm:'gpm'};if(mu){const k=mu.toLowerCase();return abr[k]||mu;}if(ot==='gas')return'psi';if(ot==='rpm')return'rpm';if(ot==='flow')return'gpm';return'in';}function noMonitorsHeard(c){return!c.sensors.length&&c.monitors===0&&c.heard>0;}function renderClients(clients){const grid=document.getElementById('clientGrid');grid.innerHTML='';if(!clients.length){grid.innerHTML='<div class="empty-state">No client devices found at this site.</div>';return;})HTML" R"HTML(clients.forEach(client=>{const card=document.createElement('div');card.className='client-card'+(client.alarm?' has-alarm':'');let tanksHtml='';client.sensors.forEach(t=>{const alarmClass=t.alarm?' alarm':'';const statusHtml=t.alarm?`<span class="sensor-status" style="color:var(--danger);font-weight:600;">ALARM: ${escapeHtml(t.alarmType)}</span>`:'<span class="sensor-status status-ok">Normal</span>';const mu=unitLabel(t.measurementUnit,t.objectType);const changeHtml=(typeof t.change24h==='number')?`<span style="font-size:0.8rem;color:var(--muted);">${t.change24h>=0?'+':''}${t.change24h.toFixed(1)} ${mu}/24h</span>`:'';const contentsHtml=t.contents?`<span style="font-size:0.8rem;color:var(--muted);margin-left:6px;">(${escapeHtml(t.contents)})</span>`:'';tanksHtml+=`<div class="sensor-row${alarmClass}"><div><strong>${escapeHtml(sensorDisplayName(t))}</strong>${contentsHtml} ${changeHtml}</div><div style="text-align:right;">${t.fault?`<span class="sensor-level" style="color:var(--danger);">FAULT</span> <small style="color:var(--danger);">${escapeHtml(t.fault)}</small>`:`<span class="sensor-level">${t.sensorType==='digital'?(t.currentValue>0.5?'ON':'OFF'):formatNumber(t.currentValue)}</span> <small style="color:var(--muted)">${t.sensorType==='digital'?'':mu}</small>${(typeof t.sensorMa==='number'&&t.sensorMa>0)?`<div style="font-size:0.75rem;color:var(--muted);">${t.sensorMa.toFixed(2)} mA</div>`:''}`}<div style="font-size:0.8rem;color:var(--muted);">${formatEpoch(t.lastUpdate)}</div></div></div>`;});if(!client.sensors.length){tanksHtml=noMonitorsHeard(client)?`<div class="sensor-row"><div><strong>No monitors</strong></div><div style="font-size:0.8rem;color:var(--muted);">Last heard ${formatEpoch(client.heard)}</div></div>`:'<div class="sensor-row"><div style="color:var(--muted);">Awaiting first report</div></div>';}const voltageHtml=(typeof client.vinVoltage==='number'&&client.vinVoltage>=6.0)?`<span style="font-size:0.85rem;color:var(--muted);">VIN: ${client.vinVoltage.toFixed(2)}V</span>`:'';const versionHtml=client.firmwareVersion?`<span style="font-size:0.75rem;color:var(--muted);margin-left:8px;background:var(--chip);padding:2px 6px;text-transform:lowercase;font-weight:600;">v${escapeHtml(client.firmwareVersion)}</span>`:'';card.innerHTML=`<div class="client-header"><div><div class="client-name" style="display:flex;align-items:center;flex-wrap:wrap;">${escapeHtml(client.label||'Client Device')}${versionHtml}${otaBadge(client)}${solarBadge(client)}${panelBadge(client)}</div><div class="client-uid">${escapeHtml(client.uid)}</div>${voltageHtml}</div><div style="display:flex;gap:6px;"><button class="pill secondary sc-edit" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;">Edit Config</button><button class="pill secondary sc-expect" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;">Expect Update</button><button class="pill secondary sc-remove" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;color:var(--danger);border-color:var(--danger);">Remove Client</button></div></div><div class="sensor-list">${tanksHtml}</div>`;grid.appendChild(card);});}async function deleteClient(uid){if(!confirm('Remove client '+uid+' and all its sensor data? This action cannot be undone.'))return;try{const res=await fetch('/api/client',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:uid})});const said=await res.text();if(!res.ok){throw new Error(said||'Delete failed');}showToast(said,said!=='Client removed');loadSiteData();}catch(err){showToast(err.message||'Failed to remove client',true);}}document.addEventListener('click',e=>{const el=e.target.closest('.sc-edit,.sc-expect,.sc-remove,.sc-uid');if(!el)return;const uid=el.dataset.uid||'';if(el.classList.contains('sc-edit'))window.location.href='/config-generator?uid='+encodeURIComponent(uid);else if(el.classList.contains('sc-expect'))expectUpdate(uid);else if(el.classList.contains('sc-remove'))deleteClient(uid);else copyUid(uid);});function renderUidTable(clients){const tbody=document.getElementById('uidTableBody');tbody.innerHTML='';if(!clients.length){tbody.innerHTML='<tr><td colspan="5" style="text-align:center;color:var(--muted);">No clients at this site.</td></tr>';return;}clients.forEach(client=>{const tr=document.createElement('tr');const hasAlarm=client.sensors.some(t=>t.alarm);const statusHtml=hasAlarm?'<span style="color:var(--danger);font-weight:600;">ALARM</span>':client.sensors.length?'<span class="status-ok">Normal</span>':'<span style="color:var(--muted);">'+(noMonitorsHeard(client)?'No monitors':'Awaiting first report')+'</span>';tr.innerHTML=`<td>${escapeHtml(client.label||'Client Device')}</td><td><code class="sc-uid" data-uid="${escapeHtml(client.uid)}" title="Click to copy">${escapeHtml(client.uid)}</code></td><td>${client.sensors.length}</td><td>${escapeHtml(client.firmwareVersion?'v'+client.firmwareVersion:'--')}${otaBadge(client)}</td><td>${statusHtml}</td>`;tbody.appendChild(tr);});}loadSiteData();setInterval(loadSiteData,30000);})();</script></body></html>)HTML";
+function chargerBadge(c){if(!c||!c.chg)return '';var g=c.chg;var deg=function(t){return Math.round(t*9/5+32);};var span=function(r){return deg(r[0])+(r[0]===r[1]?'':' to '+deg(r[1]))+' \u00b0F';};var m;if(g.cut===2)m=['Charger: LOAD off, low battery','var(--danger)','The battery is low, and the solar charger switched its LOAD output off.'];else if(g.ls>2)m=['Charger: LOAD off','var(--danger)','The solar charger\'s LOAD output is off.'];else if(g.cut===1)m=['Charger: near LOAD cut-off','var(--warn)','The battery is close to the voltage at which the solar charger switches its LOAD output off.'];else if(!g.ls)m=['Charger: LOAD not known','var(--muted)','It is not known whether the solar charger\'s LOAD output is on.'];else m=[g.flt===undefined||g.fltp?'Charger: LOAD on':'Charger OK','var(--ok)','The solar charger\'s LOAD output is on.'];if(g.al&&g.cut!==2){m[0]='Charger: fault';m[1]='var(--danger)';}if(g.lvd)m[2]+=' The cut-off is at '+g.lvd.toFixed(1)+' V.';m[2]+=g.flt?' The charger reports: '+g.flt+'.'+(g.fltp?' Its other faults are not known.':''):g.flt===''?' The charger reports no fault.':' The charger\'s faults are not known.';var ah=[];if(g.aih)ah.push((g.ai/10).toFixed(1)+' Ah went into the battery in '+g.aih+' h');if(g.aoh)ah.push((g.ao/10).toFixed(1)+' Ah went out of LOAD in '+g.aoh+' h');if(ah.length)m[2]+=' Up to its last report '+ah.join(' and ')+'.';if(g.pm!==undefined)m[2]+=' The panel could give '+g.pm.toFixed(1)+' W at the best sweep of its last day, at '+g.vmp.toFixed(1)+' V, and read '+g.voc.toFixed(1)+' V without load.';var heat=[];if(g.ta)heat.push('inside the charger '+span(g.ta));if(g.th!==undefined)heat.push('its heatsink '+deg(g.th)+' \u00b0F at most');if(g.tb)heat.push('at the battery '+span(g.tb));if(heat.length)m[2]+=' Temperatures: '+heat.join(', ')+'.';if(Date.now()/1000-g.at>172800)m=['Charger: no recent report','var(--muted)','Nothing heard of the solar charger since '+formatEpoch(g.at)+'. Before that: '+m[0]+'.'];var id='c|'+c.uid;var open=panelOpen.has(id);return ' <button type="button" class="panel-badge" data-uid="'+escapeHtml(id)+'" aria-expanded="'+open+'" style="font:inherit;font-size:0.7rem;color:'+m[1]+';background:none;border:1px solid '+m[1]+';border-radius:3px;margin:0 0 0 8px;padding:1px 6px;white-space:nowrap;transform:none;box-shadow:none;">'+escapeHtml(m[0])+' <span aria-hidden="true">'+(open?'&#9652;':'&#9662;')+'</span></button><div'+(open?'':' hidden')+' style="flex-basis:100%;font-size:0.8rem;font-weight:400;color:var(--muted);margin-top:2px;">'+escapeHtml(m[2])+'</div>';}
+function solarBadge(c){if(!c||!c.sol)return '';var s=c.sol;var color,label,tooltip='';if(!s.init){color='var(--danger)';label='RS-485 init FAIL';tooltip='Modbus library failed to initialize at boot. Check serial log.';}else if(s.ok&&s.last){color='#10b981';label='RS-485 OK';tooltip='Comm healthy. '+(s.ever?'Link has succeeded since boot.':'');}else if(s.ok&&!s.last){color='#f59e0b';label='RS-485 last poll FAIL';tooltip='Last single poll failed but 5-poll smoothing still up. '+(s.err?'Err='+s.err:'')+(s.resMs?' ('+s.resMs+'ms)':'');}else{color='var(--danger)';if(!s.ever){label='RS-485 NEVER OK';tooltip='No successful poll since boot. '+(s.err?'Err='+s.err:'')+(s.maddr?' reg=0x'+s.maddr.toString(16):'');}else{label='RS-485 DOWN'+(s.lastOkS?' '+s.lastOkS+'s':'');tooltip='Link down. '+(s.err?'Err='+s.err:'')+(s.resMs?' ('+s.resMs+'ms)':'')+(s.impl?' [value implausible]':'');}}return ' <span title="'+escapeHtml(tooltip)+'" style="font-size:0.7rem;color:'+color+';margin-left:8px;padding:1px 6px;border:1px solid '+color+';border-radius:3px;white-space:nowrap;">'+escapeHtml(label)+'</span>';}async function expectUpdate(uid){const v=prompt('Expected firmware version for this client (leave blank to use the server build):');if(v===null)return;try{const r=await fetch('/api/ota/expect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:uid,version:(v||'').trim()})});const t=await r.text();showToast(t||(r.ok?'Expectation set':'Failed'),!r.ok);if(r.ok)setTimeout(loadSiteData,500);}catch(e){showToast('Request failed',true);}}function formatNumber(v){return(typeof v==='number'&&isFinite(v))?v.toFixed(1):'--';}function formatEpoch(e){if(!e)return'--';const d=new Date(e*1000);if(isNaN(d.getTime()))return'--';return d.toLocaleString(undefined,{year:'numeric',month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit',hour12:true});}function getQueryParam(n){return new URLSearchParams(window.location.search).get(n)||'';}const siteName=getQueryParam('site');if(!siteName){document.getElementById('siteTitle').textContent='No site specified';document.getElementById('clientGrid').innerHTML='<div class="empty-state">Use ?site=SiteName in the URL or navigate from the Client Console.</div>';return;}document.getElementById('siteTitle').textContent=siteName;document.title=siteName+' - Site Configuration';document.getElementById('addClientBtn').addEventListener('click',()=>{window.location.href='/config-generator?site='+encodeURIComponent(siteName);});function showToast(msg,isErr){const t=document.getElementById('toast');t.textContent=msg;t.style.background=isErr?'#dc2626':'#0284c7';t.classList.add('show');clearTimeout(t._t);t._t=setTimeout(()=>t.classList.remove('show'),Math.max(2500,String(msg).split(/\s+/).length*300));}function copyUid(uid){navigator.clipboard.writeText(uid).then(()=>{const ct=document.getElementById('copyToast');ct.classList.add('show');setTimeout(()=>ct.classList.remove('show'),1500);}).catch(()=>{showToast('Copy failed',true);});}window.copyUid=copyUid;)HTML" R"HTML(async function loadSiteData(){try{const r=await fetch('/api/clients?summary=1');if(!r.ok)throw new Error('Failed to fetch');const raw=await r.json();const srv=raw.srv||{};const allClients=(raw.cs||[]).map(c=>({uid:c.c||'',site:c.s||'Unknown Site',label:c.n||'',sensorIndex:c.k||'',alarm:!!c.a,alarmType:c.at||'',lastUpdate:c.u||0,monitors:c.cm,heard:c.lh||0,currentValue:c.l,sensorMa:c.ma,vinVoltage:c.v,vinVoltageEpoch:c.ve,firmwareVersion:c.fv||'',otaState:c.os||'',expectedFw:c.efv||'',otaDetail:c.od||'',sol:c.sol||null,pan:c.pan||null,pe:c.pe||null,chg:c.chg||null,sensorCount:c.tc||0,sensors:(c.ts||[]).map(t=>({label:t.n||'',sensorIndex:t.k||'',userNumber:t.un||0,currentValue:t.l,alarm:!!t.a,alarmType:t.at||'',lastUpdate:t.u||0,sensorType:t.st||'',objectType:t.ot||'',measurementUnit:t.mu||'',contents:t.ct||'',change24h:t.d,fault:t.flt||'',sensorMa:t.ma}))}));const siteClients=allClients.filter(c=>c.site===siteName);const uniqueMap=new Map();siteClients.forEach(c=>{if(!uniqueMap.has(c.uid)){uniqueMap.set(c.uid,{uid:c.uid,monitors:c.monitors,heard:c.heard,label:c.label,alarm:false,vinVoltage:c.vinVoltage,vinVoltageEpoch:c.vinVoltageEpoch,firmwareVersion:c.firmwareVersion,otaState:c.otaState,expectedFw:c.expectedFw,otaDetail:c.otaDetail,sol:c.sol||null,pan:c.pan||null,pe:c.pe||null,chg:c.chg||null,sensors:[]});}const entry=uniqueMap.get(c.uid);if(c.sensors&&c.sensors.length){c.sensors.forEach(t=>entry.sensors.push(t));}else if(c.lastUpdate){entry.sensors.push({label:c.label||'',sensorIndex:c.sensorIndex,currentValue:c.currentValue,alarm:c.alarm,alarmType:c.alarmType,lastUpdate:c.lastUpdate,objectType:'',measurementUnit:'',contents:''});}if(c.alarm)entry.alarm=true;entry.sensors.forEach(t=>{if(t.alarm)entry.alarm=true;});});const clients=Array.from(uniqueMap.values());document.getElementById('siteSubtitle').textContent=clients.length+' client device'+(clients.length===1?'':'s')+' at this site';renderClients(clients);renderUidTable(clients);}catch(e){console.error(e);document.getElementById('clientGrid').innerHTML='<div class="empty-state">Error loading site data.</div>';}}function objectTypeLabel(ot){const map={tank:'Tank',gas:'Gas Monitor',engine:'Engine',pump:'Pump',flow:'Flow Meter'};return map[ot]||'Sensor';}function sensorDisplayName(t){const ot=t.objectType||'';const lbl=t.label||objectTypeLabel(ot);return lbl+(t.userNumber?' #'+t.userNumber:'');}function unitLabel(mu,ot){const abr={inches:'in',psi:'psi',rpm:'rpm',gpm:'gpm'};if(mu){const k=mu.toLowerCase();return abr[k]||mu;}if(ot==='gas')return'psi';if(ot==='rpm')return'rpm';if(ot==='flow')return'gpm';return'in';}function noMonitorsHeard(c){return!c.sensors.length&&c.monitors===0&&c.heard>0;}function renderClients(clients){const grid=document.getElementById('clientGrid');grid.innerHTML='';if(!clients.length){grid.innerHTML='<div class="empty-state">No client devices found at this site.</div>';return;})HTML" R"HTML(clients.forEach(client=>{const card=document.createElement('div');card.className='client-card'+(client.alarm?' has-alarm':'');let tanksHtml='';client.sensors.forEach(t=>{const alarmClass=t.alarm?' alarm':'';const statusHtml=t.alarm?`<span class="sensor-status" style="color:var(--danger);font-weight:600;">ALARM: ${escapeHtml(t.alarmType)}</span>`:'<span class="sensor-status status-ok">Normal</span>';const mu=unitLabel(t.measurementUnit,t.objectType);const changeHtml=(typeof t.change24h==='number')?`<span style="font-size:0.8rem;color:var(--muted);">${t.change24h>=0?'+':''}${t.change24h.toFixed(1)} ${mu}/24h</span>`:'';const contentsHtml=t.contents?`<span style="font-size:0.8rem;color:var(--muted);margin-left:6px;">(${escapeHtml(t.contents)})</span>`:'';tanksHtml+=`<div class="sensor-row${alarmClass}"><div><strong>${escapeHtml(sensorDisplayName(t))}</strong>${contentsHtml} ${changeHtml}</div><div style="text-align:right;">${t.fault?`<span class="sensor-level" style="color:var(--danger);">FAULT</span> <small style="color:var(--danger);">${escapeHtml(t.fault)}</small>`:`<span class="sensor-level">${t.sensorType==='digital'?(t.currentValue>0.5?'ON':'OFF'):formatNumber(t.currentValue)}</span> <small style="color:var(--muted)">${t.sensorType==='digital'?'':mu}</small>${(typeof t.sensorMa==='number'&&t.sensorMa>0)?`<div style="font-size:0.75rem;color:var(--muted);">${t.sensorMa.toFixed(2)} mA</div>`:''}`}<div style="font-size:0.8rem;color:var(--muted);">${formatEpoch(t.lastUpdate)}</div></div></div>`;});if(!client.sensors.length){tanksHtml=noMonitorsHeard(client)?`<div class="sensor-row"><div><strong>No monitors</strong></div><div style="font-size:0.8rem;color:var(--muted);">Last heard ${formatEpoch(client.heard)}</div></div>`:'<div class="sensor-row"><div style="color:var(--muted);">Awaiting first report</div></div>';}const voltageHtml=(typeof client.vinVoltage==='number'&&client.vinVoltage>=6.0)?`<span style="font-size:0.85rem;color:var(--muted);">VIN: ${client.vinVoltage.toFixed(2)}V</span>`:'';const versionHtml=client.firmwareVersion?`<span style="font-size:0.75rem;color:var(--muted);margin-left:8px;background:var(--chip);padding:2px 6px;text-transform:lowercase;font-weight:600;">v${escapeHtml(client.firmwareVersion)}</span>`:'';card.innerHTML=`<div class="client-header"><div><div class="client-name" style="display:flex;align-items:center;flex-wrap:wrap;">${escapeHtml(client.label||'Client Device')}${versionHtml}${otaBadge(client)}${solarBadge(client)}${panelBadge(client)}${chargerBadge(client)}</div><div class="client-uid">${escapeHtml(client.uid)}</div>${voltageHtml}</div><div style="display:flex;gap:6px;"><button class="pill secondary sc-edit" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;">Edit Config</button><button class="pill secondary sc-expect" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;">Expect Update</button><button class="pill secondary sc-remove" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;color:var(--danger);border-color:var(--danger);">Remove Client</button></div></div><div class="sensor-list">${tanksHtml}</div>`;grid.appendChild(card);});}async function deleteClient(uid){if(!confirm('Remove client '+uid+' and all its sensor data? This action cannot be undone.'))return;try{const res=await fetch('/api/client',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:uid})});const said=await res.text();if(!res.ok){throw new Error(said||'Delete failed');}showToast(said,said!=='Client removed');loadSiteData();}catch(err){showToast(err.message||'Failed to remove client',true);}}document.addEventListener('click',e=>{const el=e.target.closest('.sc-edit,.sc-expect,.sc-remove,.sc-uid');if(!el)return;const uid=el.dataset.uid||'';if(el.classList.contains('sc-edit'))window.location.href='/config-generator?uid='+encodeURIComponent(uid);else if(el.classList.contains('sc-expect'))expectUpdate(uid);else if(el.classList.contains('sc-remove'))deleteClient(uid);else copyUid(uid);});function renderUidTable(clients){const tbody=document.getElementById('uidTableBody');tbody.innerHTML='';if(!clients.length){tbody.innerHTML='<tr><td colspan="5" style="text-align:center;color:var(--muted);">No clients at this site.</td></tr>';return;}clients.forEach(client=>{const tr=document.createElement('tr');const hasAlarm=client.sensors.some(t=>t.alarm);const statusHtml=hasAlarm?'<span style="color:var(--danger);font-weight:600;">ALARM</span>':client.sensors.length?'<span class="status-ok">Normal</span>':'<span style="color:var(--muted);">'+(noMonitorsHeard(client)?'No monitors':'Awaiting first report')+'</span>';tr.innerHTML=`<td>${escapeHtml(client.label||'Client Device')}</td><td><code class="sc-uid" data-uid="${escapeHtml(client.uid)}" title="Click to copy">${escapeHtml(client.uid)}</code></td><td>${client.sensors.length}</td><td>${escapeHtml(client.firmwareVersion?'v'+client.firmwareVersion:'--')}${otaBadge(client)}</td><td>${statusHtml}</td>`;tbody.appendChild(tr);});}loadSiteData();setInterval(loadSiteData,30000);})();</script></body></html>)HTML";
 
 static void initializeStorage();
 static void ensureConfigLoaded();
@@ -3683,7 +3708,8 @@ static ClientSerialBuffer *findOrCreateClientSerialBuffer(const char *clientUid)
 static void addClientSerialLog(const char *clientUid, const char *message, double timestamp, const char *level = "info", const char *source = "client");
 static SerialRequestResult requestClientSerialLogs(const char *clientUid, String &errorMessage);
 static SensorRecord *upsertSensorRecord(const char *clientUid, uint8_t sensorIndex);
-static uint8_t sendSmsAlert(const char *message, const char *alarmId = nullptr, const char *listKey = "smsAlertRecipients");
+static uint8_t sendSmsAlert(const char *message, const char *alarmId = nullptr, const char *listKey = "smsAlertRecipients",
+                            bool *failed = nullptr, charger::Texted *texted = nullptr);
 static uint8_t sendServerSmsAlert(const char *message);
 static uint8_t sendEmailAlert(const char *subject, const char *message, const char *alarmId = nullptr,
                               bool *failed = nullptr, const char *messageId = nullptr,
@@ -3730,6 +3756,7 @@ static bool panelSaidOtherwiseSince(const char *clientUid, uint32_t at, bool dar
 static void addPanelsToDailyEmail(JsonDocument &doc, double now);
 static void addPanelStatus(JsonObject clientObj, const char *clientUid);
 static void addPanelsToClientList(JsonDocument &doc, JsonArray clientsArr);
+static void addChargersToClientList(JsonDocument &doc, JsonArray clientsArr);
 static PanelClient *findPanelClient(const char *clientUid);
 static PanelClient *findOrCreatePanelClient(const char *clientUid, uint32_t heardAt,
                                             const panelday::ClientPanel *fromFile = nullptr);
@@ -3740,6 +3767,11 @@ static void holdPanelArrival(const panelday::Arrival &arrival);
 static PanelClient *takePanelArrival(const panelday::Arrival &arrival);
 static uint8_t sendOwedPanelAlerts(PanelClient &client, uint8_t fromKind, uint8_t toKind, uint8_t *refused);
 static void retryOwedPanelAlerts();
+static bool noteChargerAlarm(ClientMetadata &meta, JsonDocument &doc, double epoch);
+static void tellNewChargerAlarm(ClientMetadata &meta, const char *site, charger::Alert alert, uint32_t at);
+static void tellHeldChargerAlarms(ClientMetadata &meta);
+static void tellChargerAlarm(ClientMetadata &meta, uint8_t kind, uint8_t way);
+static void retryOwedChargerAlarms();
 static void unlinkPanelClient(uint8_t at);
 static void foldPanelEstimates(PanelClient &held);
 static bool notePanelEstimateInputs(PanelClient &held);
@@ -6130,6 +6162,8 @@ void loop() {
   // The panel alert emails that a daily report just made due (notePanelDay()), those that were
   // not sent, and those that days which waited owe
   retryOwedPanelAlerts();
+  // And the solar charger alarms' texts and emails that were not sent
+  retryOwedChargerAlarms();
 
   // The panel estimates: their file when it could not be read whole when the panel days were
   // taken up, the settings of the estimates not read since the start or a restore (and then the
@@ -13938,7 +13972,8 @@ static void sendClientDataJson(EthernetClient &client, const String &query) {
       respondStatus(client, 500, F("Client data too large"));
       return;
     }
-    // The solar panels' badges, last of all: the list is whole, and they must not cost it.
+    // The solar panels' badges and the chargers' readings, last of all: the list is whole, and they
+    // must not cost it.
     addPanelsToClientList(doc, clientsArr);
     respondJson(client, doc);
     return;
@@ -13978,7 +14013,8 @@ static void sendClientDataJson(EthernetClient &client, const String &query) {
     return;
   }
 
-  // The solar panels' badges, last of all: the list is whole, and they must not cost it.
+  // The solar panels' badges and the chargers' readings, last of all: the list is whole, and they must
+  // not cost it.
   addPanelsToClientList(doc, clientsArr);
   respondJson(client, doc);
 }
@@ -16283,6 +16319,209 @@ static void handleTelemetry(JsonDocument &doc, double epoch) {
   recordTelemetrySnapshot(clientUid, siteName, sensorIndex, recordHeight, newLevel, noteVin, telemetryEpoch);
 }
 
+// A client's solar alarm about its charger: its LOAD output, from which a TankAlarm may run, is close
+// to being switched off at a low battery, was, or is out of it again; or the charger has a fault.
+// False when the note is another alarm's. What it says is kept with the client, for the site page
+// (TankAlarm_ChargerWatch.h), also when the client asks for no text ("se").
+// The text and the email stand apart from the limit that the client's other system alarms share, as
+// the solar panel's do: the client tells each of these alarms once, and the warning that LOAD is about
+// to be switched off can be the last that a client running from it says. What is not told is one
+// that came late, after a newer note that says otherwise, and what was told less than 12 hours ago, as
+// a client that restarted would say again (charger::wantsText(), and for each fault newsOf()). The
+// second kind is kept (charger::hold()): a late note can show that it was news (tellHeldChargerAlarms()).
+// An alarm goes by its own time, so one whose note comes twice says the same both times. One without
+// a time of its own that the server takes, of a client whose clock is not set yet or is too far ahead,
+// goes by its note's, and would be a newer alarm the second time: it is known by its body, and taken
+// once (charger::Undated). Neither time need be in the order in which the client found its alarms: a
+// note that waited in the client's flash goes out after a newer one. So each alarm says of which run of
+// its client it is and how long that run had gone, and of one run the one that was found later is the
+// newer word here, whichever note came last and whichever of them has a time of its own
+// (charger::runTime()). A daily report's part on the charger says both as well, and has its place
+// among the run's alarms.
+static bool noteChargerAlarm(ClientMetadata &meta, JsonDocument &doc, double epoch) {
+  charger::Alert alert;
+  if (!charger::readAlert(doc.as<JsonObjectConst>(), &alert)) {
+    return false;
+  }
+  const double now = currentEpoch();
+  const double reported = doc["t"] | 0.0;
+  uint32_t at = panelday::noteTime(reported, epoch, now);
+  // The same note again? Then it was taken, and brings nothing: what was told of it is not told again,
+  // however long ago that was. One that went by its own time is known by its body, which has that
+  // time. One that went by its note's time is known by its body and that time, also where the time of
+  // its own is one that the server takes by now.
+  const uint32_t reached = panelday::noteTime(0.0, epoch, now);
+  const uint32_t body = panelday::reportHash(doc.as<JsonVariantConst>());
+  const bool byItsNote = gChargerAlarmsUndated.has(body, reached);
+  if (byItsNote || gChargerAlarmsTaken.has(body)) {
+    Serial.print(F("Solar charger alarm of "));
+    Serial.print(meta.clientUid);
+    Serial.println(byItsNote ? F(" came a second time and is left out: it went by its note's time, not by one of its own")
+                             : F(" came a second time and is left out"));
+    return true;
+  }
+  const bool ownTime = panelday::isTime(reported) && at == (uint32_t)reported;
+  if (ownTime) {
+    gChargerAlarmsTaken.add(body);
+  } else {
+    gChargerAlarmsUndated.keep(body, reached);
+  }
+  // Of one run of its client the alarm that the client found later is the newer one, whichever note
+  // reached Notehub last: one that waited in the client's flash goes out after a newer one. And where
+  // the client numbers its runs ("rn"), what a run said is older than all that a later run says: the
+  // note that waited can be of the run before, which the server never heard of.
+  if (doc["run"].is<uint32_t>() && doc["up"].is<uint32_t>()) {
+    at = charger::runTime(doc["run"].as<uint32_t>(), doc["up"].as<uint32_t>(), at, ownTime, &meta.solarCharger.runs,
+                          doc["rn"] | (uint32_t)0);
+  }
+  charger::noteAlert(alert, at, &meta.solarCharger);
+  if (doc["se"] | false) {
+    // Of an alarm that tells of two faults one can be news, and the other not.
+    const bool news = charger::wantsText(alert, at, (uint32_t)now, meta.solarCharger);
+    charger::hold(alert, at, (uint32_t)now, doc["s"] | "", &meta.solarCharger);
+    if (news) {
+      tellNewChargerAlarm(meta, doc["s"] | "", alert, at);
+    } else {
+      Serial.println(F("Solar charger alarm text and email not sent: told lately, or a newer note came before it"));
+    }
+  }
+  tellHeldChargerAlarms(meta);
+  return true;
+}
+
+// An alarm that is news gets its text and its email, of the faults with those that are. They name
+// the site that the alarm's note gives, which is kept with each of the two for the tries that follow
+// the first (charger::owe()).
+static void tellNewChargerAlarm(ClientMetadata &meta, const char *site, charger::Alert alert, uint32_t at) {
+  alert.faults = charger::newsOf(alert.faults, at, (uint32_t)currentEpoch(), meta.solarCharger);
+  for (uint8_t way = 0; way < charger::WAYS; ++way) {
+    if (charger::owe(alert, at, way, site, &meta.solarCharger)) {
+      tellChargerAlarm(meta, charger::kindOf(alert.event), way);
+    }
+  }
+}
+
+// After a note of the client's was taken, an alarm or a daily report: it can have come late, and show
+// that what was not told, as told lately, is news after all: the last alarm of LOAD's, or a fault. It
+// is told under the site that its own note gave, which was kept with it (charger::hold()): the note
+// that shows it to be news can be of the client under another name.
+static void tellHeldChargerAlarms(ClientMetadata &meta) {
+  charger::Alert alert;
+  uint32_t at;
+  const char *site = "";
+  while (charger::tellsHeld((uint32_t)currentEpoch(), &alert, &at, &site, &meta.solarCharger)) {
+    tellNewChargerAlarm(meta, site, alert, at);
+  }
+}
+
+// Sends the text, or the email, that is owed of a client's solar charger. What is not sent (the
+// Notecard does not take it, or the contacts cannot be read) stays owed, in the client's record, and
+// loop() tries it again: a text for those of its numbers that it did not go out to. So does an alarm
+// that comes while the server's clock is not set, and an email while the server's own device UID,
+// which its message id begins with, is not known. Every try names the same site: the one that the
+// note of what is owed gave (charger::Owed::site), as the texts of the client's other system alarms
+// name their note's. A newer note of another kind does not change it, also where the client has
+// another name by then. The server knows a site by itself only of a client whose settings it holds
+// or that has a sensor (panelSiteName()): that one where the note gave none, and else the client's
+// device UID.
+static void tellChargerAlarm(ClientMetadata &meta, uint8_t kind, uint8_t way) {
+  charger::Owed &owed = meta.solarCharger.owed[kind][way];
+  const char *site = owed.site[0] != '\0' ? owed.site : panelSiteName(meta.clientUid);
+  bool failed = true;
+  const double now = currentEpoch();
+  const bool uidKnown = way == charger::BY_TEXT || gServerUid[0] != '\0' || (now > 0.0 && learnServerUid(true));
+  if (now > 0.0 && uidKnown) {
+    // Without the faults that are over by now, though others that joined them are not.
+    owed.alert.faults = charger::standing(owed.alert.faults, owed.at, meta.solarCharger);
+    // A text message has its 160 characters: of many faults it names those that fit and counts the
+    // others. An email has the room to name them all, and is the only word of a fault that is over
+    // before the next daily report.
+    char message[charger::ALERT_TEXT_MAX];
+    charger::describeAlert(owed.alert, site[0] != '\0' ? site : meta.clientUid, message,
+                           way == charger::BY_TEXT ? charger::ALERT_SMS_MAX : sizeof(message));
+    uint8_t queued;
+    if (way == charger::BY_TEXT) {
+      queued = sendSmsAlert(message, nullptr, "smsAlertRecipients", &failed, &owed.texted);
+    } else {
+      // The email has the same message id at every try, for the reason that the panel alerts' have
+      // (sendOwedPanelAlerts()), as long as it names the same faults, also where a newer alarm of the
+      // same ones joined it meanwhile (charger::owe()). With others it is another email, also where
+      // its time is the one of an email that went out before, and so it is where a fault that it names
+      // was over in between, or LOAD was another way: it tells that this came back (charger::mailTime()).
+      // An alarm that has no time takes the one of its first try.
+      if (owed.mailAt == 0) {
+        owed.mailAt = (uint32_t)now;
+      }
+      char messageId[sizeof(gServerUid) + sizeof(meta.clientUid) + 48];
+      snprintf(messageId, sizeof(messageId), "%s-%s-%s-%u-%x", gServerUid, charger::EVENT_NAMES[owed.alert.event],
+               meta.clientUid, (unsigned)charger::mailTime(owed, meta.solarCharger),
+               (unsigned)charger::alertsOf(owed.alert.faults));
+      queued = sendEmailAlert("TankAlarm Alert", message, nullptr, &failed, messageId);
+    }
+    // The wait for the Notecard's answer can take most of the watchdog's time. A Notecard that takes
+    // a request and then says nothing holds it for longer, by the library's own tries, at this request
+    // as at any other of this server's: the watchdog restarts the server then, and what is owed here,
+    // which is in RAM, is lost with that restart.
+    dfuKickWatchdog();
+    if (queued > 0) {
+      charger::noteTold(owed.alert, owed.at, (uint32_t)now, &meta.solarCharger);
+    }
+  }
+  if (!failed) {
+    owed.alert.event = charger::EVENT_NONE;
+    return;
+  }
+  owed.triedMs = (uint32_t)millis();
+  Serial.print(F("Solar charger alarm of "));
+  Serial.print(meta.clientUid);
+  Serial.print(way == charger::BY_TEXT ? F(": text") : F(": email"));
+  Serial.print(!uidKnown               ? F(" waits for this server's device UID, trying again in ")
+               : owed.texted.count > 0 ? F(" not sent to all of its numbers, trying again in ")
+                                       : F(" not sent, trying again in "));
+  Serial.print(CHARGER_ALARM_RETRY_MS / 60000UL);
+  Serial.println(F(" minutes"));
+}
+
+// From loop(): what is owed of the solar chargers' alarms, each text and email CHARGER_ALARM_RETRY_MS
+// after its own last try, so that others that keep failing do not hold it back. One a pass, as it can
+// hold the loop for most of the watchdog's time: of those that are due, the one that has waited the
+// longest. One that a newer note contradicts by now is owed no more. Not while the server is paused,
+// its Notecard is known not to answer, or its clock is not set.
+static void retryOwedChargerAlarms() {
+  if (gPaused || !gNotecardAvailable || currentEpoch() <= 0.0) {
+    return;
+  }
+  const uint32_t nowMs = (uint32_t)millis();
+  ClientMetadata *next = nullptr;
+  uint8_t nextKind = 0, nextWay = 0;
+  uint32_t longest = 0;
+  for (uint8_t i = 0; i < gClientMetadataCount; ++i) {
+    charger::Record &record = gClientMetadata[i].solarCharger;
+    for (uint8_t kind = 0; kind < charger::KINDS; ++kind) {
+      for (uint8_t way = 0; way < charger::WAYS; ++way) {
+        charger::Owed &owed = record.owed[kind][way];
+        if (owed.alert.event == charger::EVENT_NONE) {
+          continue;
+        }
+        if (charger::overruled(owed.alert, owed.at, record)) {
+          owed.alert.event = charger::EVENT_NONE;
+          continue;
+        }
+        const uint32_t waited = nowMs - owed.triedMs;
+        if (waited >= CHARGER_ALARM_RETRY_MS && waited > longest) {
+          next = &gClientMetadata[i];
+          nextKind = kind;
+          nextWay = way;
+          longest = waited;
+        }
+      }
+    }
+  }
+  if (next != nullptr) {
+    tellChargerAlarm(*next, nextKind, nextWay);
+  }
+}
+
 static void handleAlarm(JsonDocument &doc, double epoch) {
   const char *clientUid = doc["c"] | "";
   const char *type = doc["y"] | "";
@@ -16328,6 +16567,10 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
     Serial.print(F(": "));
     Serial.println(type);
     addServerSerialLog("System alarm received", "warn", "alarm");
+    // The solar charger's own alarms, with rules of their own for the text and the email
+    if (meta && !isPanelAlarm && strcmp(type, "solar") == 0 && noteChargerAlarm(*meta, doc, epoch)) {
+      return;
+    }
     // SMS for system alarms if client flagged as critical (se=true)
     // BugFix v1.6.2 (I-14): Rate-limit system alarm SMS — they previously bypassed
     // the per-sensor rate limiter, allowing SMS floods from rapid power transitions.
@@ -16646,15 +16889,19 @@ static ClientMetadata *findOrCreateClientMetadata(const char *clientUid) {
     return meta;
   }
   
-  // Maximum capacity reached - evict stalest entry (oldest vinVoltageEpoch)
+  // Maximum capacity reached - evict stalest entry (oldest vinVoltageEpoch). One that has a text or an
+  // email of its solar charger still to go out, which would be lost with it, goes only where all have.
   uint8_t evictIdx = 0;
   double oldestEpoch = 1e18;
+  bool evictOwes = true;
   for (uint8_t i = 0; i < gClientMetadataCount; ++i) {
+    const bool owes = charger::owesAny(gClientMetadata[i].solarCharger);
     double epoch = gClientMetadata[i].vinVoltageEpoch;
     if (epoch <= 0.0) epoch = 0.0;  // Prioritize removing entries with no voltage data
-    if (epoch < oldestEpoch) {
+    if (owes == evictOwes ? epoch < oldestEpoch : evictOwes) {
       oldestEpoch = epoch;
       evictIdx = i;
+      evictOwes = owes;
     }
   }
   
@@ -16758,6 +17005,41 @@ static void handleDaily(JsonDocument &doc, double epoch) {
       const uint32_t end = panelday::noteTime(reported, epoch, currentEpoch());
       notePanelDay(clientUid, dailySolar["panel"].as<JsonObjectConst>(), end, report,
                    panelday::isTime(reported) && end == (uint32_t)reported);
+    }
+  }
+
+  // The solar charger's own readings of the day: LOAD's state and cut-off, the faults, the amp hours,
+  // the panel's best sweep and the temperatures (TankAlarm_ChargerWatch.h). "chg" is there also where
+  // nothing was read of the charger, and empty: that says that how the charger is was not known.
+  // A solar block without it says nothing of the charger, and what the server has of one stays as it
+  // is, each part by its own time: it is of a client's firmware of before these readings, of a client
+  // that had no memory for it (its next report has the day), or of one that went by its device label,
+  // which can be another client's id. Not of a report that reached the server before, as above: one
+  // without a time of its own takes the time of the note that brings it, and would pass for a newer
+  // one the second time. (Two reports without one are not alike: each says how long its client had
+  // run, below.) With "chg" the block has the report's time to the second, "at", as the charger's
+  // alarms have theirs; `t` is cut to the minute. And as they do, it says of which run of its client
+  // it is and how long that run had gone, "run" and "up": the report goes in the order of its run
+  // among the alarms (charger::runTime()). An alarm's note that waited in the client's flash can be
+  // from before the client's clock was set, and goes by its note's time: after a report that the
+  // client made later it is the older word all the same, and a report that comes after it is the
+  // newer one, also where its own time is the earlier of the two. So it is with an alarm of the run
+  // before, where the client numbers its runs, "rn": the report of a later run is the newer word.
+  const JsonObjectConst chg = dailySolar["chg"].as<JsonObjectConst>();
+  if (!chg.isNull()) {
+    const uint32_t report = panelday::reportHash(doc.as<JsonVariantConst>());
+    ClientMetadata *meta = gChargerReportsTaken.has(report) ? nullptr : findOrCreateClientMetadata(clientUid);
+    if (meta) {
+      gChargerReportsTaken.add(report);
+      const double reported = dailySolar["at"] | (doc["t"] | 0.0);
+      uint32_t at = panelday::noteTime(reported, epoch, currentEpoch());
+      if (dailySolar["run"].is<uint32_t>() && dailySolar["up"].is<uint32_t>()) {
+        at = charger::runTime(dailySolar["run"].as<uint32_t>(), dailySolar["up"].as<uint32_t>(), at,
+                              panelday::isTime(reported) && at == (uint32_t)reported, &meta->solarCharger.runs,
+                              dailySolar["rn"] | (uint32_t)0);
+      }
+      charger::noteDay(chg, at, &meta->solarCharger);
+      tellHeldChargerAlarms(*meta);
     }
   }
 
@@ -18206,7 +18488,8 @@ static_assert(panelday::DARK_DAY_SUN_MIN == 30 && panelday::JUDGED_SEEN_MIN == 2
 // site page would then show no client at all. When the memory gives out in here, the badges are
 // all taken out again and the list goes without them. The panel estimates ("pe",
 // addPanelEstimateStatus()) follow in a second pass, once every badge is in: when the memory gives
-// out in that pass, only the estimates are taken out again, and the badges stay.
+// out in that pass, only the estimates are taken out again, and the badges stay. The solar chargers'
+// readings come after both, where the memory held for them (addChargersToClientList()).
 static void addPanelsToClientList(JsonDocument &doc, JsonArray clientsArr) {
   for (JsonObject clientObj : clientsArr) {
     addPanelStatus(clientObj, clientObj["c"] | "");
@@ -18226,6 +18509,33 @@ static void addPanelsToClientList(JsonDocument &doc, JsonArray clientsArr) {
     Serial.println(F("[ERROR] No memory for the panel estimates - client list sent without them"));
     for (JsonObject clientObj : clientsArr) {
       clientObj.remove("pe");
+    }
+  }
+  addChargersToClientList(doc, clientsArr);
+}
+
+// The solar chargers' own readings in the client list ("chg", charger::writePage()), of which the site
+// page makes the charger's badge: of every client in it that the server has some of. After all that the
+// panels have there, for the reason that those come last: they must not cost the list, nor what it had
+// before them. When the memory gives out in here, they are all taken out again and the list goes without
+// them: its clients then show no charger badge, where the answer would otherwise be an error and the
+// dashboard and the site page would show no client at all. Not gone into where it gave out before, on
+// the estimates: a document says only that it ran out of memory once, and not on what.
+static void addChargersToClientList(JsonDocument &doc, JsonArray clientsArr) {
+  if (doc.overflowed()) {
+    return;
+  }
+  const uint32_t now = (uint32_t)currentEpoch();
+  for (JsonObject clientObj : clientsArr) {
+    const ClientMetadata *meta = findClientMetadata(clientObj["c"] | "");
+    if (meta) {
+      charger::writePage(meta->solarCharger, now, clientObj);
+    }
+  }
+  if (doc.overflowed()) {
+    Serial.println(F("[ERROR] No memory for the solar chargers' readings - client list sent without them"));
+    for (JsonObject clientObj : clientsArr) {
+      clientObj.remove("chg");
     }
   }
 }
@@ -19918,6 +20228,7 @@ static void handleEmailOptOutPost(EthernetClient &client, const String &body) {
 #ifndef MAX_SMS_RECIPIENTS_PER_ALERT
 #define MAX_SMS_RECIPIENTS_PER_ALERT 10  // cost guard: one Twilio SMS per recipient per alert
 #endif
+static_assert(MAX_SMS_RECIPIENTS_PER_ALERT + 2 <= charger::Texted::MAX, "a text that is owed must know everybody who has it");
 
 // #313-6: server-event SMS (power loss, OTA problems, stale clients, tests) use the
 // dedicated serverSmsRecipients list when it has entries; otherwise they fall back to
@@ -19933,13 +20244,32 @@ static uint8_t sendServerSmsAlert(const char *message) {
   return sendSmsAlert(message, nullptr);
 }
 
-static uint8_t sendSmsAlert(const char *message, const char *alarmId, const char *listKey) {
+// Returns how many recipients the text was queued for. `failed`, when given, says whether it is worth
+// another try later: true when the Notecard did not take it for one of them, and when the contacts
+// could not be read or do not parse, also where the server's own numbers got it instead; false when
+// there is nobody left to send it to, and for a number that makes the note too large for its buffer
+// (which another try would not change). `texted`, for such tries, has the recipients that the text went
+// to before, who do not get it again; those that it goes to now are added. Once it is full nobody else
+// gets the text. Such a text also ends at the first number whose last request the Notecard did not
+// answer: each number after it would hold loop() for as long again as the Notecard's library takes to
+// give two requests up, and gets the text at the next try instead. No answer of the Notecard's is what
+// the library says of it, an answer of its own with "{io}" in its error, which it makes after tries of
+// its own, each of up to 30 seconds (n_request.c); or no answer at all, where it has no memory for one.
+// What the Notecard itself refuses says nothing of the next number, which is asked.
+static uint8_t sendSmsAlert(const char *message, const char *alarmId, const char *listKey, bool *failed,
+                            charger::Texted *texted) {
+  if (failed) {
+    *failed = false;
+  }
   if (!message || message[0] == '\0') {
     return 0;
   }
 
   JsonDocument contactsDoc;
-  bool loaded = loadContactsConfig(contactsDoc);
+  const TankAlarmStored contactsFound = readContactsConfig(contactsDoc);
+  const bool loaded = (contactsFound == TANKALARM_STORED_READ);
+  // Contacts that were not read, or do not parse: who is to get the text is not known.
+  bool tryAgain = (contactsFound == TANKALARM_STORED_UNREAD || contactsFound == TANKALARM_STORED_DAMAGED);
 
   // Resolve recipient phone numbers (contacts first; legacy fallback below). Pointers
   // reference contactsDoc/gConfig storage, both alive for the whole function.
@@ -20008,11 +20338,21 @@ static uint8_t sendSmsAlert(const char *message, const char *alarmId, const char
   }
 
   if (numberCount == 0) {
+    if (failed) {
+      *failed = tryAgain;
+    }
     return 0;  // nothing configured (or all recipients filtered out)
   }
 
   uint8_t queued = 0;
   for (uint8_t n = 0; n < numberCount; ++n) {
+    // By its digits, as samePhoneNumber() compares: by the next try the number may be written another way.
+    char digits[24] = {0};
+    phoneDigits(numbers[n], digits, sizeof(digits));
+    const uint32_t number = fnv1a32(digits, strlen(digits));
+    if (texted && (texted->has(number) || texted->full())) {
+      continue;
+    }
     JsonDocument doc;
     doc["message"] = message;
     doc["to"] = numbers[n];
@@ -20025,6 +20365,7 @@ static uint8_t sendSmsAlert(const char *message, const char *alarmId, const char
       // Without its words, or without its number, it would go out and count as sent.
       Serial.println(F("ERROR: No memory for the SMS - recipient skipped"));
       logTransmission("", "", "sms", "error", "No memory for the message");
+      tryAgain = true;
       continue;
     }
     if (len == 0 || len >= sizeof(buffer)) {
@@ -20037,6 +20378,7 @@ static uint8_t sendSmsAlert(const char *message, const char *alarmId, const char
     // SMS-7 (07062026): one bounded retry when the Notecard transaction fails. WDT kicked
     // before every attempt — up to MAX_SMS_RECIPIENTS_PER_ALERT x2 Notecard transactions.
     bool sent = false;
+    bool unanswered = false;  // the last request that was made got no answer from the Notecard
     for (uint8_t attempt = 0; attempt < 2 && !sent; ++attempt) {
       dfuKickWatchdog();
       if (attempt > 0) {
@@ -20046,8 +20388,13 @@ static uint8_t sendSmsAlert(const char *message, const char *alarmId, const char
       if (!req) {
         continue;
       }
-      JAddStringToObject(req, "file", "sms.qo");
-      JAddBoolToObject(req, "sync", true);
+      if (!JAddStringToObject(req, "file", "sms.qo") || !JAddBoolToObject(req, "sync", true)) {
+        // No memory for the file's name, or for the sync. The Notecard would take the note all the
+        // same: into its default file, while the route takes its texts from sms.qo, or to keep it
+        // until its next sync (NOTECARD_FORCED_SYNC_INTERVAL_MS).
+        JDelete(req);
+        continue;
+      }
       J *body = JParse(buffer);
       if (!body) {
         JDelete(req);  // our own serialized JSON failed to parse — retry won't help
@@ -20055,8 +20402,13 @@ static uint8_t sendSmsAlert(const char *message, const char *alarmId, const char
       }
       stampSchemaVersion(body);
       JAddItemToObject(req, "body", body);
+      if (!JGetObjectItem(req, "body")) {
+        JDelete(req);  // no memory to put the body in: JAddItemToObject() has freed it
+        continue;
+      }
 
       J *smsRsp = notecard.requestAndResponse(req);
+      unanswered = smsRsp == nullptr || strstr(JGetString(smsRsp, "err"), "{io}") != nullptr;
       if (smsRsp) {
         const char *smsErr = JGetString(smsRsp, "err");
         if (!smsErr || smsErr[0] == '\0') {
@@ -20074,6 +20426,15 @@ static uint8_t sendSmsAlert(const char *message, const char *alarmId, const char
     }
     if (sent) {
       queued++;
+      if (texted) {
+        texted->add(number);
+      }
+    } else {
+      tryAgain = true;
+      if (texted && unanswered) {
+        Serial.println(F("SMS: no answer from the Notecard - the numbers that are left get the text at the next try"));
+        break;
+      }
     }
   }
 
@@ -20085,6 +20446,9 @@ static uint8_t sendSmsAlert(const char *message, const char *alarmId, const char
     Serial.print(queued);
     Serial.print(F(" recipient(s): "));
     Serial.println(message);
+  }
+  if (failed) {
+    *failed = tryAgain;
   }
   return queued;
 }
@@ -20340,13 +20704,13 @@ static uint8_t sendEmailAlert(const char *subject, const char *message, const ch
     if (!req) {
       continue;
     }
-    if (!JAddStringToObject(req, "file", "email.qo")) {
-      // No memory for the file's name. The Notecard would take the note all the same, into its
-      // default file, and the route takes its emails from email.qo.
+    if (!JAddStringToObject(req, "file", "email.qo") || !JAddBoolToObject(req, "sync", true)) {
+      // No memory for the file's name, or for the sync. The Notecard would take the note all the
+      // same: into its default file, while the route takes its emails from email.qo, or to keep it
+      // until its next sync (NOTECARD_FORCED_SYNC_INTERVAL_MS).
       JDelete(req);
       continue;
     }
-    JAddBoolToObject(req, "sync", true);
     J *body = JParse(buffer);
     if (!body) {
       JDelete(req);
