@@ -638,12 +638,97 @@ static void testDaysOfAClient() {
   CHECK(page(uidOf(1)).find("\"open\":false,\"whole\":false,\"no\":2,\"days\":[]}") != std::string::npos);
 }
 
+// ---------------------------------------------------------------------------------------------
+// Notes that come late
+// ---------------------------------------------------------------------------------------------
+// One that had to wait at the client comes after newer ones, and Notehub gives it a later time than
+// theirs. Its own time says how old it is: it brings the days that no newer note told of.
+static void testLateLog() {
+  Client client(kSilas);
+  client.live(0);
+  const std::string start = client.note(0, true);
+  freshServer();
+  for (uint32_t day = 1; day <= 3; ++day) {
+    client.live(day);
+    arrives(client.note(day, false), T0 + day * DAY + 12010);
+  }
+  CHECK(daysOf(page()).size() == 3 && page().find("\"whole\":false") != std::string::npos);
+  arrives(start, T0 + 3 * DAY + 20000);
+  const std::vector<std::string> days = daysOf(page());
+  CHECK(days.size() == 32 && page().find("\"whole\":true") != std::string::npos);
+  // They are those of the charger, as all of the log that was read on the last day has them.
+  const std::string last = client.note(3, true);
+  freshServer();
+  arrives(last, T0 + 3 * DAY + 20000);
+  CHECK(days == daysOf(page()));
+  // A client's clock that is far ahead counts for nothing: such a note goes by the time at Notehub, and
+  // does not outdate those after it.
+  const std::string time = "\"t\":" + std::to_string(T0 + 12000), ahead = "\"t\":" + std::to_string(T0 + 30 * DAY);
+  std::string wrong = start;
+  CHECK(wrong.find(time) != std::string::npos);
+  wrong.replace(wrong.find(time), time.size(), ahead);
+  freshServer();
+  arrives(wrong, T0 + 12010);
+  CHECK(daysOf(page()).size() == 32 && daysOf(page()) != days);
+  arrives(last, T0 + 3 * DAY + 20000);
+  CHECK(days == daysOf(page()));
+}
+
+// A request is open until the client answers it. What the client made before it, all of the log after a
+// start or its answer to the request before, is no answer to it, whenever it comes; nor is a second copy
+// of such a note. (By as much as the two clocks can differ, a note from just before it is taken for one.)
+static void testAnswerFromBeforeTheRequest() {
+  const std::string open = "\"open\":true", closed = "\"open\":false";
+  const auto note = [](const char *log, uint32_t at) {
+    return std::string("{\"c\":\"") + kSilas + "\",\"t\":" + std::to_string(at) + ",\"log\":{" + log + "}}";
+  };
+  const char *const logs[] = {"\"h\":20001,\"ago\":600,\"all\":1,\"n\":8,\"b\":[\"AE4gAAAAD+QSrADqADgAAAAAAAAAAAAAAAAAAAAAAAA\"]",
+                              "\"all\":1,\"n\":0,\"b\":[]", "\"no\":1", "\"no\":2"};
+  const char *const news = "\"n\":16,\"b\":[\"AE44AAAAD+QSrADqADgAAAAAAAAAAAAAAAAAAAAAAAA\"]";
+  for (const char *log : logs) {
+    const uint32_t asked = T0 + DAY;
+    for (uint32_t before : {DAY, HOUR, 601u}) {
+      freshServer();
+      gNow = asked;
+      CHECK_TEXT(read(), kAsked);
+      const std::string late = note(log, asked - before);
+      arrives(note(news, asked + 30), asked + 40);  // nor are the news that came since
+      arrives(late, asked + 60);
+      CHECK(page().find(open) != std::string::npos);
+      CHECK_TEXT(read(), kAlready);
+      arrives(note(log, asked + 90), asked + 100);
+      CHECK(page().find(closed) != std::string::npos);
+      // Asked again after its answer: a second copy of either is no answer to that.
+      gNow = asked + 2 * HOUR;
+      CHECK_TEXT(read(), kAsked);
+      arrives(late, asked + 2 * HOUR + 10);
+      arrives(note(log, asked + 90), asked + 2 * HOUR + 20);
+      CHECK(page().find(open) != std::string::npos);
+      CHECK_TEXT(read(), kAlready);
+      CHECK(gCardNotes.size() == 2);
+    }
+    freshServer();
+    gNow = asked;
+    CHECK_TEXT(read(), kAsked);
+    arrives(note(log, asked - 600), asked + 60);
+    CHECK(page().find(closed) != std::string::npos);
+    // The server had no clock when it asked: it cannot tell, and takes the next one for the answer.
+    freshServer();
+    gNow = 0.0;
+    CHECK_TEXT(read(), kAsked);
+    arrives(note(log, asked - DAY), asked);
+    CHECK(page().find(closed) != std::string::npos);
+  }
+}
+
 int main() {
   testRequest();
   testTable();
   testGet();
   testPost();
   testDaysOfAClient();
+  testLateLog();
+  testAnswerFromBeforeTheRequest();
   restartServer();
   CHECK(gLiveJ == 0);
   printf("charger_log_server: %lu checks, %lu failures\n", gChecks, gFailures);

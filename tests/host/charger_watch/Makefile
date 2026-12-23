@@ -71,7 +71,8 @@ WATCH_FLAGS := -DPROFILE='"$(PROFILE)"' -DSOLAR_HEADER='"$(COMMON_DIR)/TankAlarm
 # stub/ comes first, for its Arduino.h.
 CLIENT_SRC   := $(SUITE_DIR)/charger_client_test.cpp
 CLIENT_DEPS  := $(CLIENT_SRC) $(LIFTED) $(HEADERS) $(COMMON_DIR)/TankAlarm_Solar.cpp $(COMMON_DIR)/TankAlarm_Battery.h \
-                $(SUITE_DIR)/../panel_client/failing_alloc.h $(wildcard $(SUITE_DIR)/stub/*.h)
+                $(COMMON_DIR)/TankAlarm_PanelDay.h $(SUITE_DIR)/../panel_client/failing_alloc.h \
+                $(wildcard $(SUITE_DIR)/stub/*.h)
 CLIENT_FLAGS := -I$(SUITE_DIR)/stub -I$(BUILD_DIR) -DCLIENT_SKETCH='"$(SKETCH)"'
 
 WATCH_SAN  := $(BUILD_DIR)/charger_watch_test_san

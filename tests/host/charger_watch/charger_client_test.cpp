@@ -90,6 +90,7 @@ class Watchdog {
 #include "TankAlarm_Battery.h"
 #include "TankAlarm_ChargerLog.h"
 #include "TankAlarm_ChargerWatch.h"
+#include "TankAlarm_PanelDay.h"  // panelday::isTime()
 
 // ---------------------------------------------------------------------------------------------
 // The sketch's functions, and stand-ins for what they use of it
@@ -3075,8 +3076,7 @@ static uint32_t runSeconds() { return hostMillis / 1000; }
 static std::string logNote(uint32_t places) {
   JsonDocument log;
   gChargerLog.write(log.to<JsonObject>(), places, runSeconds());
-  const uint32_t second = gClockAtStart > 0.0 ? (uint32_t)currentEpoch() : 0;
-  return "{\"c\":\"" + std::string(UID) + "\",\"s\":\"Silas\",\"y\":\"chglog\",\"t\":" + std::to_string(second) +
+  return "{\"c\":\"" + std::string(UID) + "\",\"s\":\"Silas\",\"y\":\"chglog\",\"t\":" + std::to_string((uint32_t)currentEpoch()) +
          ",\"p\":8,\"m\":true,\"log\":" + jsonOf(log) + "}";
 }
 // The polls until the pass through the log that is on, or that comes next, has ended.
@@ -3602,20 +3602,63 @@ static void testLargestLogNote() {
   CHECK(line.size() > 1700 && line.size() + 20 < 2048);
 }
 
-// The note's time is to the second, and 0 while the clock is not set. How long ago the hourmeter was read
-// goes by the client's own run, past the end of millis() too.
-static void testLogAcrossTheWrapAndWithoutAClock() {
+// None is made before the clock is set, or while it has what the server takes for no time, also where the
+// note buffer alone would take the note: the server puts these notes in the order of their times. What is
+// owed waits, and so does the server's request; and the Notecard is not asked for its UID for nothing.
+static void testLogWaitsForTheClock() {
+  for (bool ask : {false, true}) {
+    for (int answer : {FakeNotecard::TAKES_IT, FakeNotecard::AN_ERROR}) {
+      for (double clock : {0.0, 86400.0}) {
+        startClientWithLog(4);
+        gClockAtStart = clock;
+        gConfig.deviceUid[0] = '\0';
+        strcpy(gDeviceUID, "Tank farm");
+        notecard.answer = (FakeNotecard::Answer)answer;
+        beginCharger();
+        gChargerLogAsked = ask;
+        pollsToTheEnd();
+        pollForTelemetryRequests();
+        sendChargerLogNews(true);  // a report of a client that never had the time
+        CHECK(gNotes.empty() && notecard.tries == 0 && notecard.lookUps == 0);
+        CHECK(gChargerLog.wholeOwed() && gChargerLog.unsent() == 15 && gChargerLogAsked == ask);
+        // With the time it goes: at the next look at the requests, or after the next pass through the log.
+        gClockAtStart = T0;
+        if (ask) {
+          pollForTelemetryRequests();
+        } else {
+          pollsToTheEnd();
+        }
+        CHECK_NUM(gNotes.size(), 1);
+        CHECK_TEXT(gNotes[0].json, logNote(15));
+        CHECK(gNotes[0].sync == ask && gNotes[0].buffered == (answer == FakeNotecard::AN_ERROR));
+        CHECK(!gChargerLog.wholeOwed() && gChargerLog.unsent() == 0 && !gChargerLogAsked);
+        // Nor a note with the news alone, nor an answer while the Notecard is away.
+        writeRecord(4, 20096);
+        setHours(20101);
+        pollsToTheEnd();
+        gClockAtStart = clock;
+        sendChargerLogNews(true);
+        gNotecardAvailable = false;
+        gChargerLogAsked = true;
+        answerChargerLogRequest();
+        CHECK(gNotes.size() == 1 && gChargerLogAsked && gChargerLog.unsent() == 16);
+      }
+    }
+  }
+}
+
+// How long ago the hourmeter was read goes by the client's own run, past the end of millis() too.
+static void testLogAcrossTheWrap() {
   startClientWithLog(2);
   beginCharger();
   gNotecardAvailable = false;
   pollsToTheEnd();
   gNotecardAvailable = true;
-  gClockAtStart = 0.0;
   hostMillis += 90500;
   sendChargerLogNews(true);
   CHECK_NUM(gNotes.size(), 1);
-  CHECK(gNotes[0].json.find("\"t\":0,\"p\":8,\"m\":true,\"log\":{\"h\":20029,\"ago\":90,") != std::string::npos ||
-        gNotes[0].json.find("\"t\":0,\"p\":8,\"m\":true,\"log\":{\"h\":20029,\"ago\":91,") != std::string::npos);
+  CHECK(gNotes[0].json.find(",\"log\":{\"h\":20029,\"ago\":90,") != std::string::npos ||
+        gNotes[0].json.find(",\"log\":{\"h\":20029,\"ago\":91,") != std::string::npos);
 
   // The passes go on across the time when millis() starts over.
   startClientWithLog(2);
@@ -3761,7 +3804,8 @@ int main() {
   testRequestsThatWait();
   testLogUntilItIsSafe();
   testLargestLogNote();
-  testLogAcrossTheWrapAndWithoutAClock();
+  testLogWaitsForTheClock();
+  testLogAcrossTheWrap();
   testLoop();
   testWhereTheUidIsAskedFor();
   printf("charger_client: %lu checks, %lu failures\n", gChecks, gFailures);

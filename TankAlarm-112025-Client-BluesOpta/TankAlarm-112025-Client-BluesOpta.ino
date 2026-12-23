@@ -8641,7 +8641,14 @@ static bool sendChargerAlarm(charger::Event event) {
 // because the charger gives none, the note says that (chargerlog::Reader::write()). False when no note
 // was made, or it is lost: the records then go with a later one.
 // Not under the device label, for which the server has no client (haveDeviceUid()).
+// Nor before the clock is set: the server puts these notes in the order of their times. One without a
+// time would go by when it reached Notehub, and where it had to wait in the note buffer, that is after
+// newer ones (publishNote()): the log as it was at the start would take the place of the days since. The
+// Notecard has the time from its first session after it was switched on, and no note goes out before that.
 static bool sendChargerLog(bool all, bool syncNow) {
+  if (!panelday::isTime(currentEpoch())) {
+    return false;
+  }
   if (!haveDeviceUid() && gNotecardAvailable) {
     lookUpDeviceUid();
   }

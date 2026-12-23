@@ -14219,7 +14219,10 @@ static void handleChargerLogNote(JsonDocument &doc, double epoch) {
   const double now = currentEpoch();
   ChargerLog *log = findOrCreateChargerLog(clientUid, now);
   const JsonObjectConst said = doc["log"].as<JsonObjectConst>();
-  const bool taken = log && log->copy.take(said, panelday::noteTime(doc["t"] | 0.0, epoch, now));
+  // The client's own time of it, which every note of the log has (sendChargerLog() in its sketch): it can
+  // come late, after newer ones.
+  const uint32_t when = panelday::noteTime(doc["t"] | 0.0, epoch, now);
+  const bool taken = log && log->copy.take(said, when);
   Serial.print(F("Solar charger's log from "));
   Serial.print(clientUid);
   Serial.println(taken ? F(": taken") : log ? F(": not one that this server reads") : F(": no room for it"));
@@ -14227,7 +14230,11 @@ static void handleChargerLogNote(JsonDocument &doc, double epoch) {
     return;
   }
   if (chargerlog::answers(said)) {
-    log->open = false;
+    // One from before the request is no answer to it. The two clocks can differ by as much as the server
+    // lets a client's be ahead of its own.
+    if ((double)when + panelday::CLOCK_AHEAD_SEC >= (double)log->askedAt) {
+      log->open = false;
+    }
   } else if (!log->copy.whole() && now > 0.0 &&
              (log->askedAt == 0 || now - (double)log->askedAt >= (double)CHARGER_LOG_ASK_AGAIN_SEC)) {
     // A part of a log of which the rest is not here: the server was started since the client sent it all.
