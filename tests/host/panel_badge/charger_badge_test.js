@@ -176,6 +176,14 @@ checkBadge('(d) an alarm, LOAD off', { at: AT, ls: 4, flt: BAD, al: 1 }, 'Charge
 checkBadge('(d) an alarm, near the cut-off', { at: AT, ls: 1, cut: 1, lvd: 11.5, flt: BAD, al: 1 }, 'Charger: fault', DANGER,
            NEAR + ' The cut-off is at 11.5 V. The charger reports: ' + BAD + '.');
 checkBadge('(d) an alarm, LOAD not known', { at: AT, flt: BAD, al: 1 }, 'Charger: fault', DANGER, UNKNOWN + ' The charger reports: ' + BAD + '.');
+// Every fault and alarm at once, as the server names them all (charger::writePage(),
+// CONDITION_NAMES_MAX): each of them is in the details, which have no limit of their own.
+const EVERY = 'short circuit on LOAD, overload on LOAD, charger overheated, battery voltage too high, panel voltage too high, ' +
+              'charge current too high, charging transistor shorted, LOAD transistor shorted, charger transistor open, charger miswired, ' +
+              'charger software fault, charger temperature sensor failed, battery temperature sensor lost, ' +
+              'battery temperature sensor miswired, charger hot, restart due for new settings, not calibrated, current reading off';
+checkEq('(d) every one of them is 440 characters', EVERY.length, 440);
+checkBadge('(d) every one of them', { at: AT, ls: 1, flt: EVERY, al: 1 }, 'Charger: fault', DANGER, ON + ' The charger reports: ' + EVERY + '.');
 // The battery has cut the power: that comes first.
 checkBadge('(d) an alarm, off by the battery', { at: AT, ls: 3, cut: 2, lvd: 11.5, flt: BAD, al: 1 }, 'Charger: LOAD off, low battery', DANGER,
            CUT + ' The cut-off is at 11.5 V. The charger reports: ' + BAD + '.');

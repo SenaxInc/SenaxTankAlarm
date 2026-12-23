@@ -158,6 +158,9 @@ static const Condition CONDITIONS[] = {
 };
 static const uint8_t CONDITION_COUNT = (uint8_t)(sizeof(CONDITIONS) / sizeof(CONDITIONS[0]));
 static_assert(sizeof(CONDITIONS) / sizeof(CONDITIONS[0]) <= 32, "a set of conditions is a word of 32 bits");
+// Room for all of them by their names at once, with the commas between them and the end mark
+// (nameConditions(); tests/host/charger_watch holds it against CONDITIONS).
+static const size_t CONDITION_NAMES_MAX = 441;
 
 // Of a set of conditions, those that raise an alarm.
 inline uint32_t alertsOf(uint32_t set) {
@@ -192,7 +195,8 @@ inline Words bitsOf(uint32_t set, const Words &w) {
   return shared(w, bits);
 }
 
-// Their names, with commas, in `size` characters: those that do not fit are counted ("+2 more").
+// Their names, with commas, in `size` characters: those that do not fit are counted ("+2 more"), and
+// CONDITION_NAMES_MAX has room for any set of them.
 inline void nameConditions(uint32_t set, char *out, size_t size) {
   if (size == 0) {
     return;
@@ -1213,6 +1217,19 @@ inline void keepSite(const char *site, char into[SITE_MAX]) {
   into[length] = '\0';
 }
 
+// An alarm of the faults that is held back (hold()), by its note: the note's time (0: none), the
+// battery's voltage in it and the site that it gave.
+struct HeldNote {
+  uint32_t at;
+  float batteryVolts;
+  char site[SITE_MAX];
+};
+// As many of them are kept, the newest ones. Of each fault the newest alarm that names it is held, so
+// there can be as many notes as faults. But an alarm names all the faults that its client had not told
+// of yet: more than one or two notes at a time need a client that starts again and again, each time
+// with other faults.
+static const uint8_t HELD_NOTES = 4;
+
 struct Owed {
   Alert alert;        // EVENT_NONE: nothing is owed
   uint32_t at;        // its time (0: none came with it, and the server's clock was not set)
@@ -1414,13 +1431,14 @@ struct Record {
   uint32_t cutToldAt, cutToldOf;
   uint32_t faultToldAt[CONDITION_COUNT], faultToldOf[CONDITION_COUNT];
   // What alarms said that was not told, as the same had been a short time ago (hold()): of LOAD the newest
-  // one and its time (EVENT_NONE: there is none), of the faults for each the time of the newest one that
-  // names it (0: none), and the battery's voltage of the last of them. With LOAD's one the site that
-  // its note gave, and with the faults that of the last of them (keepSite()).
+  // one and its time (EVENT_NONE: there is none), with the site that its note gave (keepSite()); of the
+  // faults for each the time of the newest one that names it (0: none), and the notes of those newest
+  // ones, each with its battery's voltage and its site (keepHeld()): what is told of them later can be
+  // of the older of two (tellsHeld()).
   Alert held;
   uint32_t heldAt, faultHeldAt[CONDITION_COUNT];
-  float faultHeldVolts;
-  char heldSite[SITE_MAX], faultHeldSite[SITE_MAX];
+  char heldSite[SITE_MAX];
+  HeldNote faultHeld[HELD_NOTES];
   Owed owed[KINDS][WAYS];
   RunClocks runs;      // the order of the alarms within the client's last runs (runTime())
 };
@@ -1501,8 +1519,15 @@ inline void noteLoad(uint8_t state, uint8_t cut, uint32_t at, Record *r) {
 // And of its cut-off. An alarm of LOAD's or a daily report that gives none (0) says that the client
 // knows none: LOAD's current is another one than when it was read (CUTOFF_AMPS), say. The one that the
 // server has is then none any more either.
+// Of two notes of one time the last that comes, as for LOAD's state, but one that gives none takes
+// none away that the other one gives: which of them the client made first is not known, and what it
+// knew in that second is the cut-off. The charger's own warning goes out before its cut-off is read
+// (Rounds::readLoad()), and a daily report that the client makes in the same second of its run, after
+// that read, names it (runTime() puts the two at one time): the warning's note can be the later one
+// to come. And a report that was made before a poll of its second can name none where the poll's alarm
+// does.
 inline void noteCutoff(float cutoffVolts, uint32_t at, Record *r) {
-  if (at >= r->cutoffAt) {
+  if (at > r->cutoffAt || (at == r->cutoffAt && cutoffVolts > 0.0f)) {
     r->cutoffAt = at;
     r->cutoffVolts = cutoffVolts;
   }
@@ -1627,21 +1652,58 @@ inline bool join(const Alert &a, uint32_t at, Alert *into, uint32_t *intoAt) {
   return newer;
 }
 
+// The time by which a kept note counts among the others: its own while a fault's newest held alarm is of
+// it, and 0 once none is, or where there is no note.
+inline uint32_t heldSince(const HeldNote &note, const Record &r) {
+  for (uint32_t heldAt : r.faultHeldAt) {
+    if (heldAt == note.at) {
+      return note.at;
+    }
+  }
+  return 0;
+}
+// The note of a held alarm of the faults, of time `at`: its voltage and its site, kept for the faults
+// whose newest held alarm it is. In the place of the one of its own time (of two of one time, the last
+// that comes), else in one that no fault goes by any more, else in that of the oldest note, unless it is
+// older than that one itself. The faults of a note that is not kept are held all the same, and what is
+// told of them alone has no voltage, and names the site by which the server knows the client
+// (tellsHeld()).
+inline void keepHeld(float batteryVolts, uint32_t at, const char *site, Record *r) {
+  HeldNote *into = &r->faultHeld[0];
+  for (HeldNote &note : r->faultHeld) {
+    if (note.at == at) {
+      into = &note;
+      break;
+    }
+    if (heldSince(note, *r) < heldSince(*into, *r)) {
+      into = &note;
+    }
+  }
+  if (heldSince(*into, *r) > at) {
+    return;
+  }
+  into->at = at;
+  into->batteryVolts = batteryVolts;
+  keepSite(site, into->site);
+}
+
 // What an alarm that asks for a text and an email says that was told a short time ago is kept: a note that
 // comes late can still show that it was otherwise in between. After noteAlert(), and before what is news of
 // it is told. With it the site that its note gives: the note that shows it to be news can be of another.
+// Of the faults each goes by the newest alarm that names it, and that alarm's note is kept where it is the
+// newest one of a fault: a late note can show one fault to be news and not another, of a newer alarm. (One
+// without a time is the newest of none: noteNewest().)
 inline void hold(const Alert &a, uint32_t at, uint32_t now, const char *site, Record *r) {
   if (a.event == EVENT_FAULT) {
     const uint32_t known = a.faults & ~notTold(a.faults, now, *r);
-    bool newest = known != 0;
-    for (uint32_t heldAt : r->faultHeldAt) {
-      newest = newest && at >= heldAt;
+    noteNewest(known, at, r->faultHeldAt);
+    bool newest = false;
+    for (uint8_t i = 0; i < CONDITION_COUNT; ++i) {
+      newest = newest || (((known >> i) & 1u) != 0 && at != 0 && r->faultHeldAt[i] == at);
     }
     if (newest) {
-      r->faultHeldVolts = a.batteryVolts;
-      keepSite(site, r->faultHeldSite);
+      keepHeld(a.batteryVolts, at, site, r);
     }
-    noteNewest(known, at, r->faultHeldAt);
   } else if (toldLately(a.event, now, *r) && join(a, at, &r->held, &r->heldAt)) {
     keepSite(site, r->heldSite);
   }
@@ -1650,6 +1712,9 @@ inline void hold(const Alert &a, uint32_t at, uint32_t now, const char *site, Re
 // `now`: LOAD's event, where nothing newer of LOAD was told since, or those faults that an alarm of after
 // that names. It is then kept no more. To be asked until it says no, as both can have come of the one note.
 // `*site` is the site that the note of what is told gave (in the record: to be used before the next note).
+// Of the faults the time, the voltage and the site are those of the newest note among the ones whose
+// faults are told: another fault's alarm that stays held can be newer, and is of another voltage, and of
+// another site where the client has another name by then.
 inline bool tellsHeld(uint32_t now, Alert *a, uint32_t *at, const char **site, Record *r) {
   if (r->held.event != EVENT_NONE && changedSince(*r)) {
     *a = r->held;
@@ -1662,8 +1727,7 @@ inline bool tellsHeld(uint32_t now, Alert *a, uint32_t *at, const char **site, R
   }
   memset(a, 0, sizeof(*a));
   a->event = EVENT_FAULT;
-  a->batteryVolts = r->faultHeldVolts;
-  *site = r->faultHeldSite;
+  *site = "";
   *at = 0;
   for (uint8_t i = 0; i < CONDITION_COUNT; ++i) {
     uint32_t *heldAt = &r->faultHeldAt[i];
@@ -1671,6 +1735,12 @@ inline bool tellsHeld(uint32_t now, Alert *a, uint32_t *at, const char **site, R
       a->faults |= 1ul << i;
       *at = *heldAt > *at ? *heldAt : *at;
       *heldAt = 0;
+    }
+  }
+  for (const HeldNote &note : r->faultHeld) {
+    if (note.at == *at) {
+      a->batteryVolts = note.batteryVolts;
+      *site = note.site;
     }
   }
   return wantsText(*a, *at, now, *r);
@@ -1871,12 +1941,13 @@ inline void writePage(const Record &r, uint32_t now, JsonObject client) {
   if (r.cutoffVolts > 0.0f && r.cutoffAt >= from) {
     out["lvd"] = rounded(r.cutoffVolts, 100.0);
   }
-  // The faults by name, "" where there are none. Where not all of them are known, those that are, with a
-  // mark that there may be others; nothing where none is.
+  // The faults by name, every one of them, as the page is where someone looks up which they are; ""
+  // where there are none. Where not all of them are known, those that are, with a mark that there may be
+  // others; nothing where none is.
   const uint32_t faults = faultsSince(from, r);
   const bool allRead = r.faultsReadAt != 0 && r.faultsReadAt >= from;
   if (faults != 0 || allRead) {
-    char named[200];
+    char named[CONDITION_NAMES_MAX];
     nameConditions(faults, named, sizeof(named));
     out["flt"] = named;
     if (alertsOf(faults) != 0) {

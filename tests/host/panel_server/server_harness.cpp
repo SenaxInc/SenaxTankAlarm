@@ -13929,6 +13929,70 @@ static void testChargerReportsInTheRunsOrder() {
 // daily report, the first of them from before the client's clock was set or all with a time. Their
 // notes reach the server in every order, each some seconds to ten minutes after the one before, and
 // after the last of them the site page has LOAD as the client found it last.
+// The cut-off of a warning and of a daily report that are of one second of the client's run (the review's
+// twenty-ninth round). The charger's own warning goes out before its cut-off is read, and names none
+// where the client had none that stands; a report that the client makes in the same second, after that
+// read, names it. The two go by one time (charger::runTime()), and the site page has the cut-off
+// whichever of the notes comes last: the warning's, coming after the report's, took it off the page
+// until the next report.
+static void testChargerCutoffOfOneSecond() {
+  static const uint32_t kRun = 5300251, kUp = 7200;
+  static const char *const kNear = "{\"ls\":2,\"cut\":1,\"lvd\":11.5,\"flt\":[0,0,0]}";
+  static const char *const kNoCutoffText =
+      "Silas: battery 11.7V; the solar charger is about to switch its LOAD output off, and this TankAlarm with it if LOAD feeds it.\n";
+  const std::string ran = ",\"up\":" + std::to_string(kUp) + ",\"run\":" + std::to_string(kRun);
+  // The warning, with its time `t` seconds after kDay0 or without one, as it reaches Notehub `at` seconds
+  // after kDay0 and the server 10 seconds later.
+  const auto warningComes = [&ran](long t, uint32_t at) {
+    std::string note = chargerNote(t >= 0 ? (uint32_t)t : 0U - kDay0, "load_cut_near");
+    note.insert(note.find(",\"alert\""), ran);
+    gNow = (double)kDay0 + at + 10;
+    alarmNote(note.c_str(), (double)kDay0 + at);
+  };
+  const auto reportComes = [&ran](long t, uint32_t at) {
+    gNow = (double)kDay0 + at + 10;
+    const std::string json = std::string("{\"c\":\"") + kSilas + "\",\"s\":\"Silas\",\"t\":" +
+                             std::to_string(t >= 0 ? (kDay0 + (uint32_t)t) / 60 * 60 : 0) +
+                             ",\"p\":0,\"v\":11.7,\"vs\":\"mppt\",\"solar\":{\"bv\":11.7,\"av\":0.3,\"chg\":" + kNear +
+                             (t >= 0 ? ",\"at\":" + std::to_string(kDay0 + (uint32_t)t) : "") + ran + "},\"sensors\":[],\"m\":false}";
+    dailyHandled(json.c_str(), (double)kDay0 + at);
+  };
+  for (bool reportLast : {false, true}) {
+    for (bool own : {true, false}) {       // whether the client's clock was set
+      for (long second : {7300L, 7301L}) {  // the report's, by the client's clock: the warning's, or the next
+        freshServer();
+        for (bool report : {!reportLast, reportLast}) {
+          const uint32_t at = report == reportLast ? 7312 : 7310;
+          if (report) {
+            reportComes(own ? second : -1, at);
+          } else {
+            warningComes(own ? 7300 : -1, at);
+          }
+        }
+        // The warning is told, once. The page has LOAD near its cut-off by both, and the cut-off.
+        CHECK_TEXT(newTexts(), kNoCutoffText);
+        const uint32_t time = own ? (uint32_t)second : 7310;
+        CHECK_TEXT(chargerJson(), "{\"at\":" + std::to_string(kDay0 + time) + (reportLast ? ",\"ls\":2" : ",\"ls\":1") +
+                                      ",\"cut\":1,\"lvd\":11.5,\"flt\":\"\"}");
+        const ClientMetadata *silas = findClientMetadata(kSilas);
+        CHECK(silas != nullptr && silas->solarCharger.cutoffVolts == 11.5f && silas->solarCharger.cutoffAt == kDay0 + time);
+        CHECK_TEXT(chargerOwed(), "");
+        CHECK(gLiveJ == 0 && gOpenFiles == 0);
+      }
+    }
+  }
+  // A warning of a later poll that names none is the newer word, and the page has none then.
+  freshServer();
+  reportComes(7300, 7310);
+  warningComes(7300, 7312);
+  CHECK_TEXT(newTexts(), kNoCutoffText);
+  std::string later = chargerNote(7360, "load_cut_near");
+  later.insert(later.find(",\"alert\""), ",\"up\":" + std::to_string(kUp + 60) + ",\"run\":" + std::to_string(kRun));
+  gNow = (double)kDay0 + 7380;
+  alarmNote(later.c_str(), gNow - 10.0);
+  CHECK_TEXT(chargerJson(), "{\"at\":" + std::to_string(kDay0 + 7360) + ",\"ls\":1,\"cut\":1,\"flt\":\"\"}");
+}
+
 static void testChargerRunsAtRandom() {
   uint32_t seed = 23;
   const auto random = [&seed](uint32_t below) {
@@ -14784,6 +14848,42 @@ static void testChargerFaultHeldBack() {
     CHECK(gLiveJ == 0 && gOpenFiles == 0);
   }
 
+  // Two alarms that are held back, each of another fault, from the client under two names and at two
+  // voltages, in whichever order they come. A late report shows only one of the two faults to have been
+  // over in between: its text has the site and the voltage of that fault's own alarm, also where that is
+  // the older of the two. (The review's twenty-ninth round: one voltage and one site were kept for all
+  // the held alarms of the faults, the newest one's.)
+  const auto alarmAs = [&](uint32_t at, uint32_t later, const char *flt, const char *site, const char *volts) {
+    std::string note = chargerNote(at, "charger_fault", flt);
+    note.replace(note.find("\"s\":\"Silas\""), strlen("\"s\":\"Silas\""), std::string("\"s\":\"") + site + "\"");
+    note.replace(note.find("\"bv\":11.68"), strlen("\"bv\":11.68"), std::string("\"bv\":") + volts);
+    gNow = (double)kDay0 + comes + later;
+    alarmNote(note.c_str(), gNow - 10.0);
+  };
+  for (bool newerFirst : {false, true}) {
+    for (bool olderIsNews : {true, false}) {
+      freshServer();
+      alarm(0, 0, "charger_fault", ",\"flt\":[16,1,0]");
+      CHECK_TEXT(newTexts(), "Silas: the solar charger reports: short circuit on LOAD, panel voltage too high (battery 11.7V).\n");
+      for (bool newer : {newerFirst, !newerFirst}) {
+        if (newer) {
+          alarmAs(30 * HOUR, 40, ",\"flt\":[16,0,0]", "Silas north", "12.94");
+        } else {
+          alarmAs(27 * HOUR, 30, ",\"flt\":[0,1,0]", "Silas west", "12.31");
+        }
+      }
+      CHECK_TEXT(newTexts(), "");
+      const std::string older = "Silas west: the solar charger reports: short circuit on LOAD (battery 12.3V).\n";
+      const std::string newer = "Silas north: the solar charger reports: panel voltage too high (battery 12.9V).\n";
+      report(25 * HOUR, 60, olderIsNews ? "{\"ls\":1,\"flt\":[16,0,0]}" : shortToo);
+      CHECK_TEXT(newTexts(), olderIsNews ? older : newer);
+      report(26 * HOUR, 80, none);
+      CHECK_TEXT(newTexts(), olderIsNews ? newer : older);
+      CHECK_TEXT(chargerOwed(), "");
+      CHECK(gLiveJ == 0 && gOpenFiles == 0);
+    }
+  }
+
   // An alarm that is news in one fault and not in the other, and one of LOAD's: the one report brings a
   // text of either kind.
   freshServer();
@@ -15243,9 +15343,16 @@ static void testChargerAlarmNamesItsNotesSite() {
   CHECK_TEXT(findClientMetadata(kSilas)->solarCharger.owed[charger::OF_LOAD][charger::BY_TEXT].site, "Silas");
   CHECK_TEXT(findClientMetadata(kSilas)->solarCharger.owed[charger::OF_LOAD][charger::BY_EMAIL].site, "Silas");
   CHECK_TEXT(findClientMetadata(kSilas)->solarCharger.heldSite, "Silas");
+  chargerAlarm(7200, "charger_fault", ",\"flt\":[0,1,0]");
+  chargerAlarm(10800, "charger_fault", ",\"flt\":[0,1,0]");
+  const charger::HeldNote &ofFault = findClientMetadata(kSilas)->solarCharger.faultHeld[0];
+  CHECK(ofFault.at == kDay0 + 10800 && fabsf(ofFault.batteryVolts - 11.68f) < 0.001f && strcmp(ofFault.site, "Silas") == 0);
   gClientMetadataCount = 0;
   ClientMetadata *next = findOrCreateClientMetadata(kSecondClient);
-  CHECK(next == &gClientMetadata[0] && next->solarCharger.heldSite[0] == '\0' && next->solarCharger.faultHeldSite[0] == '\0');
+  CHECK(next == &gClientMetadata[0] && next->solarCharger.heldSite[0] == '\0');
+  for (const charger::HeldNote &note : next->solarCharger.faultHeld) {
+    CHECK(note.at == 0 && note.batteryVolts == 0.0f && note.site[0] == '\0');
+  }
   for (const auto &kind : next->solarCharger.owed) {
     for (const charger::Owed &owed : kind) {
       CHECK(owed.site[0] == '\0');
@@ -15889,6 +15996,12 @@ static void testChargerEmailNamesEveryFault() {
     CHECK_TEXT(gEmails[0].message, site + ": the solar charger reports: " + kEveryFault);
     CHECK(gEmails[0].message.size() > 400 && gEmails[0].message.size() < charger::ALERT_TEXT_MAX);
     CHECK_TEXT(gEmails[0].subject, "TankAlarm Alert");
+    // And so does the client list, for the site page's badge, with those that raise no alarm: all
+    // eighteen, where it named those that fit into 200 characters and counted the others.
+    const std::string every = std::string(kEveryFault).substr(0, strlen(kEveryFault) - strlen(" (battery 11.7V).")) +
+                              ", charger hot, restart due for new settings, not calibrated, current reading off";
+    CHECK(every.size() == charger::CONDITION_NAMES_MAX - 1);
+    CHECK_TEXT(chargerJson(id.c_str()), "{\"at\":" + std::to_string(kDay0) + ",\"flt\":\"" + every + "\",\"al\":1,\"fltp\":1}");
 
     // Refused, and tried again: the same words.
     freshServer();
@@ -16768,6 +16881,7 @@ int main() {
   testChargerAlarmsWithoutATimeTwice();
   testChargerAlarmsOfOneRun();
   testChargerReportsInTheRunsOrder();
+  testChargerCutoffOfOneSecond();
   testChargerRunsAtRandom();
   testChargerAlarmsWithoutATimeTwiceAtRandom();
   testChargerAlarmsRefused();
