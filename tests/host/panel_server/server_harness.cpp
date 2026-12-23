@@ -1237,7 +1237,31 @@ static void testAlarmWeather() {
   CHECK_TEXT(repeatText("83161:.0.T.TA0A0.G.G.0A0"),
              repeat + " 3 in of snow was forecast there for Dec 3 to 5: check for snow first.");
 
-  // Sun again, and sun in bursts: the forecast has no say.
+  // An alarm that tells of sun in bursts: snow does not come and go by the minute, so it is told as
+  // it was forecast, that of the first day as that of the alarm's own six hours, and where to look
+  // stays what the bursts say. Of a forecast without snow, and without a forecast, the text is the
+  // one that there was before.
+  const char *const kBurstNote =
+      "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":1796371200,\"alert\":\"panel_dark\","
+      "\"h\":26,\"avMax\":18.5,\"sunM\":12,\"bv\":12.64,\"av\":0.21,\"ic\":0,\"se\":true}";
+  const std::string bursts = "Silas: no steady sun on the solar panel for 26 h, only 12 min in bursts (battery 12.6V).";
+  CHECK_TEXT(darkText("83161:.0ATAT.0.0", tulsa, kBurstNote),
+             bursts + " 2 in of snow was forecast for Dec 3. Look for a loose connection.");
+  CHECK_TEXT(darkText("83161:.0.T.T.0A0", tulsa, kBurstNote),
+             bursts + " 1 in of snow was forecast for Dec 4. Look for a loose connection.");
+  // Of two days: with how much in the 159 characters that there are, and without where it takes one more.
+  CHECK_TEXT(darkText("83161:.0AT.T.0A0", tulsa, kBurstNote),
+             bursts + " 2 in of snow was forecast for Dec 3 to 4. Look for a loose connection.");
+  CHECK_TEXT(darkText("83161:.0zT.T.0z0", tulsa, kBurstNote),
+             bursts + " Snow was forecast for Dec 3 to 4. Look for a loose connection.");
+  for (const char *weather : {"83161:.0.T.T.0.0", "83157:.0KT.T.0.0.T.T.0.0", "83161:.0-----.0.0", ""}) {
+    CHECK_TEXT(darkText(weather, tulsa, kBurstNote), bursts + " Look for a loose or corroded connection.");
+  }
+  gWeatherEnabled = false;
+  CHECK_TEXT(darkText("83161:.0ATAT.0.0", tulsa, kBurstNote), bursts + " Look for a loose or corroded connection.");
+  gWeatherEnabled = true;
+
+  // Sun again: the forecast has no say.
   freshServer();
   gNow = 1796389290.0;
   ClientMetadata *meta = findOrCreateClientMetadata(kSilas);

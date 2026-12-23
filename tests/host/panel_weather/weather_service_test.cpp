@@ -1410,24 +1410,35 @@ static void testSnowInAnAlarm() {
   alert.panelMaxV = 12.7f;
   const struct {
     uint16_t hours;
+    uint16_t sunMin;  // of sun in bursts
     const char *text;
   } kAlarms[] = {
-      {50, "Silas: no sun on the solar panel for 50 h: it read 12.7V at most (battery 11.9V). "
-           "2 in of snow was forecast there for Dec 22 to 23: check for snow first."},
-      {26, "Silas: no sun on the solar panel for 26 h: it read 12.7V at most (battery 11.9V). "
-           "Forecast there: cloudy, no snow. Check the panel and its connections."},
+      {50, 0, "Silas: no sun on the solar panel for 50 h: it read 12.7V at most (battery 11.9V). "
+              "2 in of snow was forecast there for Dec 22 to 23: check for snow first."},
+      {26, 0, "Silas: no sun on the solar panel for 26 h: it read 12.7V at most (battery 11.9V). "
+              "Forecast there: cloudy, no snow. Check the panel and its connections."},
       // The snow began seconds less than a day after the sun of 66 hours ago (it is 18:00:03), and an
       // hour more after that of 67: to a panel that had been without sun for a day it is told as it
       // was forecast, and where to look is what the panel's input read.
-      {66, "Silas: no sun on the solar panel for 66 h: it read 12.7V at most (battery 11.9V). "
-           "2 in of snow was forecast there for Dec 22 to 23: check for snow first."},
-      {67, "Silas: no sun on the solar panel for 67 h: it read 12.7V at most (battery 11.9V). "
-           "2 in of snow was forecast for Dec 22 to 23. Check the panel and its wiring."},
-      {74, "Silas: no sun on the solar panel for 74 h: it read 12.7V at most (battery 11.9V). "
-           "2 in of snow was forecast for Dec 22 to 23. Check the panel and its wiring."},
+      {66, 0, "Silas: no sun on the solar panel for 66 h: it read 12.7V at most (battery 11.9V). "
+              "2 in of snow was forecast there for Dec 22 to 23: check for snow first."},
+      {67, 0, "Silas: no sun on the solar panel for 67 h: it read 12.7V at most (battery 11.9V). "
+              "2 in of snow was forecast for Dec 22 to 23. Check the panel and its wiring."},
+      {74, 0, "Silas: no sun on the solar panel for 74 h: it read 12.7V at most (battery 11.9V). "
+              "2 in of snow was forecast for Dec 22 to 23. Check the panel and its wiring."},
+      // An alarm that tells of sun in bursts: the snow is told as it was forecast, that of the first
+      // day (50 hours) as that of a later one (74), with the bursts' own advice. Two days of it leave
+      // no room for how much. Of a forecast without snow such an alarm says nothing.
+      {50, 19, "Silas: no steady sun on the solar panel for 50 h, only 19 min in bursts (battery 11.9V). "
+               "Snow was forecast for Dec 22 to 23. Look for a loose connection."},
+      {74, 12, "Silas: no steady sun on the solar panel for 74 h, only 12 min in bursts (battery 11.9V). "
+               "Snow was forecast for Dec 22 to 23. Look for a loose connection."},
+      {26, 19, "Silas: no steady sun on the solar panel for 26 h, only 19 min in bursts (battery 11.9V). "
+               "Look for a loose or corroded connection."},
   };
   for (const auto &alarm : kAlarms) {
     alert.hours = alarm.hours;
+    alert.sunMin = alarm.sunMin;
     const uint32_t at = (uint32_t)currentEpoch();
     panelweather::weatherOf(silas->weather, at, alarm.hours, at - alarm.hours * 3600u, silas->longitude, &weather);
     panelday::describeAlert(alert, "Silas", 11.9f, 12.4f, text, sizeof(text), &weather);
