@@ -697,15 +697,35 @@ static void testGoodRequest() {
   CHECK(out.seconds > 0.9 && out.seconds < 1.2);
   CHECK(gLog.size() == 1 && logged("info", "GET /points/36.15,-95.99: HTTP 200 in "));
 
-  // A forecast of the size of the service's, over a line with 100 ms to and from it and 2 KB at a time.
+  // A forecast of the size of the service's (about 300 KB), over a line with 100 ms to and from it and
+  // 2 KB at a time: three quarters of the time that a request is given (NWS_REQUEST_BUDGET_MS).
   gNetwork.packet = 2144;
   gNetwork.packetMs = 100;
   gServe = [](const std::string &) {
-    return http(200, "{\"other\":\"" + std::string(130000, 'x') + "\"," + std::string(kPoints).substr(1));
+    return http(200, "{\"other\":\"" + std::string(300000, 'x') + "\"," + std::string(kPoints).substr(1));
   };
   out = request();
-  CHECK(out.status == 200 && out.whole && out.seconds > 6.0 && out.seconds < 8.0);
+  CHECK(out.status == 200 && out.whole && out.seconds > 14.0 && out.seconds < 16.0);
   CHECK_TEXT(out.answer, "{\"gridId\":\"TSA\",\"gridX\":47,\"gridY\":98}");
+
+  // The limit on an answer's length (NWS_HTTP_BODY_MAX) has room for one with an entry for each
+  // hour in every layer that the service filled in December 2026 (about 840 KB), here over a line
+  // as fast as the server's own. A longer one than the limit is not taken for a whole one.
+  gNetwork.packet = 8192;
+  gNetwork.packetMs = 10;
+  gServe = [](const std::string &) {
+    return http(200, "{\"other\":\"" + std::string(840000, 'x') + "\"," + std::string(kPoints).substr(1));
+  };
+  out = request();
+  CHECK(out.status == 200 && out.whole && out.seconds < 3.0);
+  CHECK_TEXT(out.answer, "{\"gridId\":\"TSA\",\"gridX\":47,\"gridY\":98}");
+  CHECK(!logged("warn", ": HTTP 200, incomplete in "));
+  gServe = [](const std::string &) {
+    return http(200, "{\"other\":\"" + std::string(1100000, 'x') + "\"," + std::string(kPoints).substr(1));
+  };
+  out = request();
+  CHECK(out.status == 200 && !out.whole && out.seconds < 3.0);
+  CHECK(logged("warn", ": HTTP 200, incomplete in "));
 
   // The answer is there at its end, whether or not the service closes the connection.
   gNetwork = Network();

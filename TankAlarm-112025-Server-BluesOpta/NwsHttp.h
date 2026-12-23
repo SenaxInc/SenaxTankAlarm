@@ -2,7 +2,7 @@
 // the connection: the request's text, a reader for the answer, and the service's dates (server)
 //
 // The reader decodes Content-Length, chunked and close-delimited bodies from any byte source and
-// hands them to ArduinoJson as they come in, so an answer of 130 KB needs no room of its own.
+// hands them to ArduinoJson as they come in, so an answer of 300 KB needs no room of its own.
 // This header has no Arduino or mbed dependency: tests/host/nws_http drives it with answers
 // made up for each case.
 
@@ -26,7 +26,7 @@
 #define NWS_HTTP_LINE_MAX 192          // longer header lines are cut (only status, length and encodings are read)
 #endif
 #ifndef NWS_HTTP_BODY_MAX
-#define NWS_HTTP_BODY_MAX 524288UL     // a body longer than this is abandoned (a forecast is about 130 KB)
+#define NWS_HTTP_BODY_MAX 1048576UL    // a body longer than this is abandoned (a forecast is about 300 KB)
 #endif
 
 // ============================================================================

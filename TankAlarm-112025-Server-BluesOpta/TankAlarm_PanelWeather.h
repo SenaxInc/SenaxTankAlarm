@@ -223,7 +223,7 @@ inline bool readInterval(const char *text, uint32_t *start, uint32_t *seconds) {
   return true;
 }
 
-// The parts of the service's answer that are used: about a tenth of its 130 KB.
+// The parts of the service's answer that are used: about a seventh of its 300 KB.
 inline void forecastFilter(JsonDocument *filter) {
   filter->clear();
   (*filter)["properties"]["snowfallAmount"] = true;
