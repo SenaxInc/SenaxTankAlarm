@@ -594,10 +594,15 @@ void SolarManager::resetModbusErrorStats() {
   sSolarErrOther = 0;
 }
 
-bool SolarManager::lastPollClean() const { return _data.lastPollOk && solarLineQuiet(); }
+bool SolarManager::lastPollClean() const { return _data.lastPollOk && _pollTries == 0 && solarLineQuiet(); }
 
 SolarManager::ExtraRead SolarManager::readExtra(uint16_t address, uint16_t *word) {
-  if (!_initialized || sSolarUnanswered || (_cachedHoldingFC != 3 && _cachedHoldingFC != 4)) {
+  // Only beside a poll that succeeded, which is what lastPollClean() says: after one that failed, and
+  // while one is under way, nothing is asked for here either, whoever calls.
+  if (!_initialized || !_data.lastPollOk || _pollTries != 0) {
+    return EXTRA_READ_MISSED;
+  }
+  if (sSolarUnanswered || (_cachedHoldingFC != 3 && _cachedHoldingFC != 4)) {
     return EXTRA_READ_MISSED;  // a late reply can still come, or no poll has found the function code
   }
   if (sSolarExtraMs >= SOLAR_EXTRA_BUDGET_MS) {

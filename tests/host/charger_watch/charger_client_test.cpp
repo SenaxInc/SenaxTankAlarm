@@ -743,7 +743,8 @@ static void testOnlyAfterACleanPoll() {
   CHECK_NUM(gSolarManager.readExtra(0x1A, &word), SolarManager::EXTRA_READ_MISSED);
   CHECK_TEXT(asked(), "");
 
-  // A battery voltage that cannot be one: the poll failed, though all of it was answered.
+  // A battery voltage that cannot be one: the poll failed, though all of it was answered. The line is
+  // quiet, and the reader itself asks for nothing beside such a poll, whoever calls it.
   startClient();
   beginCharger();
   gWire.registers[0x08] = 100;
@@ -751,11 +752,43 @@ static void testOnlyAfterACleanPoll() {
     nextPoll();
     CHECK(!gSolarManager.lastPollClean());
     CHECK_TEXT(asked(), POLL);
+    word = 7;
+    CHECK_NUM(gSolarManager.readExtra(0x1A, &word), SolarManager::EXTRA_READ_MISSED);
+    CHECK_NUM(word, 7);
+    CHECK_TEXT(asked(), "");
   }
   // The next one that succeeds goes on with the group whose turn it was.
   gWire.registers[0x08] = 4236;
   nextPoll();
   CHECK_TEXT(asked(), POLL + " " + after(1));
+
+  // A poll that is under way. Its first try ended with a refusal, after which the line is quiet at
+  // once, and until the poll is over the data are those of the poll before it, a good one: nothing
+  // is asked for beside it either, at once or later.
+  for (uint32_t laterMs : {0u, 100u, (uint32_t)SOLAR_LATE_REPLY_MS, 30000u}) {
+    startClient();
+    beginCharger();
+    nextPolls(2);
+    asked();
+    gWire.registers.erase(0x0B);
+    hostMillis = (hostMillis / POLL_MS + 1) * POLL_MS;
+    CHECK(!loopPass(hostMillis));
+    CHECK_TEXT(asked(), "08 09 0B 04:0B");
+    hostMillis += laterMs;
+    CHECK(gSolarManager.pollUnderWay() && gSolarManager.getData().lastPollOk);
+    CHECK(!gSolarManager.lastPollClean());
+    word = 7;
+    CHECK_NUM(gSolarManager.readExtra(0x1A, &word), SolarManager::EXTRA_READ_MISSED);
+    CHECK_NUM(word, 7);
+    CHECK_TEXT(asked(), "");
+    // The poll goes on in the next pass, and the others follow once it has succeeded.
+    gWire.registers[0x0B] = 911;
+    hostMillis += TICK_MS;
+    CHECK(loopPass(hostMillis));
+    CHECK_TEXT(asked(), "04:08 " + POLL + " " + after(3));
+    CHECK(gSolarManager.lastPollClean());
+    checkPollIsTrue();
+  }
 }
 
 // The first of the other registers that gets no answer is the last one of its poll. The poll itself
@@ -1458,6 +1491,100 @@ static void testAlarmByTheBattery() {
   CHECK(gNotes[0].json.find("\"load_cut_near\",\"lvd\":11.12,") != std::string::npos);
 }
 
+// The passes of loop() up to the end of the next poll, at whatever interval the polls come. Returns
+// when the poll's reading was taken.
+static uint32_t pollWhenDue() {
+  for (int pass = 0; pass < 40000 && !loopPass(hostMillis); ++pass) {
+    hostMillis += TICK_MS;
+  }
+  CHECK(gSolarManager.getData().lastPollOk);
+  return gSolarManager.getData().lastReadMillis;
+}
+
+// The 30 seconds that a warning waits for are between two readings of the battery. The watch goes by
+// the time at which a poll's reading comes to it, which is taken before LOAD's own registers are read:
+// an answer of theirs that takes seconds is no time between two readings, and the note has the time
+// of the poll.
+static void testWarningGoesByThePollsTimes() {
+  const std::string head = "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":";
+  const std::string near = ",\"alert\":\"load_cut_near\",\"lvd\":11.5,\"bv\":11.68,\"se\":true}";
+  // What a slow answer is of: LOAD's state, its cut-off, or neither.
+  enum { NONE = 0, STATE = 4, CUTOFF = 5 };  // the requests' numbers in a pass, after the poll's four
+  for (int slow : {NONE, STATE, CUTOFF}) {
+    // Polls 28 seconds apart, and a slow answer after the second that shows the battery near the
+    // cut-off: the pass ends over 30 seconds after the first of them, and the readings are 28 apart.
+    startClient(4000);
+    gConfig.solarCharger.pollIntervalSec = 28;
+    gWire.registers[0x1C] = rawVolts(11.5f);
+    beginCharger();
+    pollWhenDue();
+    gWire.registers[0x08] = rawVolts(11.68f);
+    asked();
+    const uint32_t firstMs = pollWhenDue();
+    CHECK(gNotes.empty());
+    asked();
+    if (slow != NONE) {
+      gWire.replyMsOf[(size_t)slow] = slow == STATE ? 3000 : 2500;
+    }
+    const uint32_t secondMs = pollWhenDue();
+    CHECK(secondMs - firstMs >= 28000 && secondMs - firstMs < 28000 + TICK_MS);
+    CHECK((hostMillis - firstMs > 30000) == (slow != NONE));
+    CHECK(gNotes.empty());
+    // The third is 56 seconds after the first, and its note has the time of the poll though the
+    // answers after it took 2 seconds and more.
+    asked();
+    gWire.replyMsOf[STATE] = 1990;
+    gWire.replyMsOf[CUTOFF] = 2500;
+    const uint32_t thirdMs = pollWhenDue();
+    CHECK_NUM(gNotes.size(), 1);
+    CHECK(gNotes[0].atMs - thirdMs >= 4490);
+    CHECK_TEXT(gNotes[0].json, head + std::to_string((uint32_t)(T0 + thirdMs / 1000.0)) + near);
+    CHECK((uint32_t)(T0 + gNotes[0].atMs / 1000.0) - (uint32_t)(T0 + thirdMs / 1000.0) >= 4);
+
+    // Polls 30 seconds apart, and a slow answer after the first of the two: the warning comes with the
+    // second all the same.
+    startClient(4000);
+    gConfig.solarCharger.pollIntervalSec = 30;
+    gWire.registers[0x1C] = rawVolts(11.5f);
+    beginCharger();
+    pollWhenDue();
+    gWire.registers[0x08] = rawVolts(11.68f);
+    asked();
+    if (slow != NONE) {
+      gWire.replyMsOf[(size_t)slow] = slow == STATE ? 1990 : 2500;
+    }
+    const uint32_t oneMs = pollWhenDue();
+    CHECK(gNotes.empty());
+    const uint32_t twoMs = pollWhenDue();
+    CHECK(twoMs - oneMs >= 30000 && twoMs - oneMs < 30000 + TICK_MS);
+    CHECK_NUM(gNotes.size(), 1);
+    if (gNotes.size() == 1) {
+      CHECK_TEXT(gNotes[0].json, head + std::to_string((uint32_t)(T0 + twoMs / 1000.0)) + near);
+    }
+  }
+
+  // A reading of the reader's start can come to the watch a while after it was taken: after a firmware
+  // staging that failed it comes with the next pass, and a daily report can be written in between,
+  // without it. An alarm of it has the time at which it came, which is after that report's: by the
+  // reading's own the server would take the report for the newer word.
+  startClient();
+  beginCharger();
+  nextPolls(2);
+  gSolarManager.end();
+  gWire.registers[0x1A] = LOAD_STATE_LVD_WARNING;
+  CHECK(gSolarManager.begin(gConfig.solarCharger));
+  const uint32_t readMs = gSolarManager.getData().lastReadMillis;
+  hostMillis += 20000;
+  const std::string report = block();
+  CHECK(report.find("\"ls\":1,") != std::string::npos);
+  const uint32_t passMs = hostMillis;
+  CHECK(passMs - readMs == 20000);
+  CHECK(!loopPass(hostMillis));
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK_TEXT(gNotes[0].json,
+             head + std::to_string((uint32_t)(T0 + passMs / 1000.0)) + ",\"alert\":\"load_cut_near\",\"lvd\":11.12,\"bv\":12.5,\"se\":true}");
+}
+
 // publishNote() says whether the note is safe: with the Notecard, or else in the note buffer, and which
 // of the two to one who asks. For a note that fits its own buffer, and for a longer one, which takes
 // memory from the heap; with `sync` and without. A request that there was not the memory to make whole
@@ -1975,6 +2102,7 @@ int main() {
   testTheStartsReading();
   testLoadsAlarmGoesFirst();
   testAlarmByTheBattery();
+  testWarningGoesByThePollsTimes();
   testWhetherANoteIsSafe();
   testAlarmUntilItIsSafe();
   testAlarmWaitsForTheUid();

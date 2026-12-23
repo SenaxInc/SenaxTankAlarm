@@ -583,14 +583,18 @@ assert solar.count('  if (success) {\n    _data = nextData;\n    _data.communica
                    '    _data.lastReadMillis = millis();\n') == 1, 'the time of a read that succeeded'
 assert solar_code.count('    _data.lastPollOk = true;\n') == 1 and solar_code.count('    _data.lastPollOk = false;') == 1, 'lastPollOk'
 assert solar_code.count('lastPollOk = ') == 2 and solar_code.count('lastReadMillis = ') == 1, 'who sets lastPollOk and lastReadMillis'
-# ... and lastPollClean() alone reads the mark there. noteChargerPoll(), which loop() calls between a
-# poll, or a start's reading, and the panel's watch, goes by it, and what it then reads (readExtra())
-# leaves the poll's data as they are.
-once(solar_code, 'bool SolarManager::lastPollClean() const { return _data.lastPollOk && solarLineQuiet(); }\n', 'the solar reader')
+# ... and lastPollClean() and readExtra() alone read the mark there. noteChargerPoll(), which loop()
+# calls between a poll, or a start's reading, and the panel's watch, goes by the first, and what it
+# then reads (readExtra()) leaves the poll's data as they are: it looks at the mark and at nothing
+# else of them.
+once(solar_code, 'bool SolarManager::lastPollClean() const { return _data.lastPollOk && _pollTries == 0 && solarLineQuiet(); }\n',
+     'the solar reader')
 assert solar_code.count('  if (_data.lastPollOk) {\n    Serial.println(') == 1  # begin() says how its read went
-assert solar_code.count('lastPollOk') == 4, solar_code.count('lastPollOk')
+assert solar_code.count('lastPollOk') == 5, solar_code.count('lastPollOk')
 extra_at = solar_code.index('SolarManager::ExtraRead SolarManager::readExtra(uint16_t address, uint16_t *word) {\n')
-assert '_data' not in solar_code[extra_at:solar_code.index('\n}\n', extra_at)], 'readExtra() touches the poll\'s data'
+extra_code = solar_code[extra_at:solar_code.index('\n}\n', extra_at)]
+once(extra_code, '  if (!_initialized || !_data.lastPollOk || _pollTries != 0) {\n    return EXTRA_READ_MISSED;\n  }\n', 'readExtra()')
+assert extra_code.count('_data') == 1, 'readExtra() touches the poll\'s data'
 assert solar_code.count('    _data.firstReadMillis = _data.lastReadMillis;\n') == 1
 assert solar_code.count('readRegisters()') == 4, solar_code.count('readRegisters()')  # two definitions (one a stub), two calls
 assert solar_code.count('  } while (!readRegisters());\n') == 1 and solar_code.count('  return readRegisters();\n') == 1

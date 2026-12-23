@@ -8287,9 +8287,16 @@ static void noteChargerPoll() {
   const SolarData &data = gSolarManager.getData();
   gChargerReadMillis = data.lastReadMillis;
   if (gSolarManager.lastPollClean()) {
+    // The time that the watch goes by, taken as the reading comes to it and before LOAD's own
+    // registers are read: an answer of theirs can take seconds, and those are none between two
+    // readings of the battery (charger::NEAR_SEC). For a poll it is the poll's own time. A reading
+    // of the reader's start can come here a pass after it was taken (noteChargerStartRead()), and
+    // has the time at which it comes: an alarm of it is then dated after a daily report that was
+    // written in between and without it, which the server would else take for the newer word.
+    const uint32_t polledMs = (uint32_t)millis();
     const charger::Reads load = gChargerRounds.readLoad(gSolarManager);
     gChargerWatch.addLoad(data.batteryVoltage, data.loadCurrentRead ? data.loadCurrent : NAN, load,
-                          batteryIsLithium(gConfig.batteryMonitor.batteryType), (uint32_t)millis());
+                          batteryIsLithium(gConfig.batteryMonitor.batteryType), polledMs);
   } else {
     gChargerWatch.missed();
   }

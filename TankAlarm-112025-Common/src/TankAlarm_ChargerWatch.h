@@ -510,8 +510,10 @@ class Watch {
   }
 
   // A poll, its battery voltage, its LOAD current (NAN where the poll did not read it) and what was
-  // read of LOAD after it (Rounds::readLoad()), at `nowMs` of the client's millis(); `lithium`: the
-  // client's settings say that the battery is one.
+  // read of LOAD after it (Rounds::readLoad()). `nowMs`: when the poll's reading came to the client,
+  // by its millis(), taken before those reads of LOAD: NEAR_SEC and CLEAR_SEC are between polls, and
+  // an answer of LOAD's registers that takes seconds is no part of them. `lithium`: the client's
+  // settings say that the battery is one.
   void addLoad(float batteryVolts, float loadAmps, const Reads &r, bool lithium, uint32_t nowMs) {
     missed();
     if (isfinite(loadAmps) && loadAmps >= LOAD_USED_A) {

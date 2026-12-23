@@ -393,11 +393,15 @@ public:
   // request without an answer until SOLAR_LATE_REPLY_MS have passed: neither by the poll, which
   // goes on then, nor beside it (readExtra()), which is for after such a poll alone. Once they have,
   // this says yes again. A poll that succeeds leaves nothing under way, so that what matters most can
-  // be read right after it.
+  // be read right after it. While a poll is under way (pollUnderWay()) this says no: a try of it
+  // failed, and the data are still those of the poll before it, which may have been a good one.
   bool lastPollClean() const;
 
   // Reads one register beside the poll's own, by the function code that the polls found. It
   // leaves the poll's figures alone: the error counts, the last error and the response time.
+  // It asks for nothing after a poll that failed (one whose battery voltage cannot be one failed
+  // too, though all of it was answered), nor while a poll is under way: it sees to that itself, also
+  // for a caller that did not ask lastPollClean().
   // After a request without an answer it asks for nothing until the next poll, or until
   // lastPollClean() has said yes again. Nor once its requests since the last poll have taken
   // SOLAR_EXTRA_BUDGET_MS together, until the next poll.
