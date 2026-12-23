@@ -5497,123 +5497,286 @@ static void testAnyOrder() {
   CHECK(alarms > 10000 && reports == 4 * 3000 && unknown > 100 && inPart > 100);
 }
 
-// Alarms without a time of their own go by the times at which their notes reached Notehub, and of one
-// run of a client by the order in which the client found them (runTime()): each says of which run it is
-// and how long that had gone. (The review's twenty-first round: a warning that waited in the client's
-// flash went out after the all-clear that the Notecard took at once, and was the newer word of the two.)
-static void testRunsInOrder() {
-  // Of no run, or at no time that the server knows: as it is, and nothing is kept of it.
-  RunClock clock = {0, 0, 0};
-  CHECK(runTime(0, 500, T0, &clock) == T0 && runTime(7, 500, 0, &clock) == 0);
-  CHECK(clock.run == 0 && clock.up == 0 && clock.at == 0);
-  // A run's first alarm goes by its note's time.
-  CHECK(runTime(7, 4000, T0, &clock) == T0);
-  CHECK(clock.run == 7 && clock.up == 4000 && clock.at == T0);
-  // One that the client found 3900 seconds before it, whose note comes after: 3900 seconds earlier,
-  CHECK(runTime(7, 100, T0 + 5, &clock) == T0 - 3900 && runTime(7, 3999, T0 + 3600, &clock) == T0 - 1);
-  // ... or by its note's time where that is earlier still.
-  CHECK(runTime(7, 100, T0 - 3899, &clock) == T0 - 3900 && runTime(7, 100, T0 - 3900, &clock) == T0 - 3900);
-  CHECK(runTime(7, 100, T0 - 3901, &clock) == T0 - 3901 && runTime(7, 0, 1, &clock) == 1);
-  // The run's newest is still the one that it was.
-  CHECK(clock.run == 7 && clock.up == 4000 && clock.at == T0);
-  // Another of the same poll is no older than it,
-  CHECK(runTime(7, 4000, T0 - 30, &clock) == T0 && clock.up == 4000 && clock.at == T0);
-  CHECK(runTime(7, 4000, T0 + 30, &clock) == T0 + 30 && clock.up == 4000 && clock.at == T0 + 30);
-  // ... and one of a later poll is newer by a second at least, whichever note reached Notehub first.
-  CHECK(runTime(7, 4001, T0 + 30, &clock) == T0 + 31 && clock.up == 4001 && clock.at == T0 + 31);
-  CHECK(runTime(7, 4060, T0 - 500, &clock) == T0 + 32 && clock.up == 4060 && clock.at == T0 + 32);
-  CHECK(runTime(7, 9000, T0 + 33, &clock) == T0 + 33 && clock.up == 9000 && clock.at == T0 + 33);
-  CHECK(runTime(7, 9060, T0 + 5000, &clock) == T0 + 5000 && clock.run == 7 && clock.up == 9060 && clock.at == T0 + 5000);
+// A client's runs as the server keeps them (RunClocks), the run heard of last first, with the times
+// in seconds from T0: "7 began -4000: 100 at -3900, 4000 at +0; 9 began +7150: 50 at +7200". "" where
+// none is kept.
+static std::string runsText(const RunClocks &clocks) {
+  const auto from = [](uint32_t at) {
+    char text[24];
+    snprintf(text, sizeof(text), "%+ld", (long)((int64_t)at - (int64_t)T0));
+    return std::string(text);
+  };
+  std::string out;
+  for (const RunClock &clock : clocks.runs) {
+    if (clock.run == 0) {
+      CHECK(clock.began == 0 && clock.count == 0);
+      continue;
+    }
+    out += (out.empty() ? "" : "; ") + std::to_string(clock.run) + " began " + from(clock.began) + ":";
+    for (uint8_t i = 0; i < clock.count; ++i) {
+      out += (i == 0 ? " " : ", ") + std::to_string(clock.ups[i]) + " at " + from(clock.ats[i]);
+    }
+  }
+  return out;
+}
 
-  // Back by a week at the most from its note's time. Beyond that it goes by its note's time, and
-  // the order starts anew with it.
+// The alarms of one run of a client go by the order in which the client found them (runTime()): each
+// says of which run it is and how long that had gone, and that is their order whatever times they come
+// with. (The review's twenty-first round: a warning without a time that waited in the client's flash
+// went out after the all-clear that the Notecard took at once, and was the newer word of the two. Its
+// twenty-second: so it was after an all-clear with a time of its own, and after an alarm of another
+// run in between.)
+static void testRunsInOrder() {
+  // Of no run, at no time that the server knows, or with a running time that is no shorter than all
+  // time: as it is, and nothing is kept of it.
+  RunClocks clocks = RunClocks();
+  CHECK(runTime(0, 500, T0, false, &clocks) == T0 && runTime(0, 500, T0, true, &clocks) == T0);
+  CHECK(runTime(7, 500, 0, false, &clocks) == 0 && runTime(7, 0, 0, true, &clocks) == 0);
+  CHECK(runTime(7, T0, T0, true, &clocks) == T0 && runTime(7, T0 + 9, T0, false, &clocks) == T0);
+  CHECK_TEXT(runsText(clocks), "");
+  CHECK_NUM(RUN_CLOCKS, 3);
+  CHECK_NUM(RUN_MARKS, 4);
+
+  // A run's first alarm goes by its note's time, and the run began `up` before that at the latest.
+  CHECK(runTime(7, 4000, T0, false, &clocks) == T0);
+  CHECK_TEXT(runsText(clocks), "7 began -4000: 4000 at +0");
+  // One that the client found 3900 seconds before it, whose note comes after: 3900 seconds earlier.
+  CHECK(runTime(7, 100, T0 + 5, false, &clocks) == T0 - 3900);
+  // One between the two, whose note is an hour late: a second before the newer one, as its poll was.
+  CHECK(runTime(7, 3999, T0 + 3600, false, &clocks) == T0 - 1);
+  CHECK_TEXT(runsText(clocks), "7 began -4000: 100 at -3900, 3999 at -1, 4000 at +0");
+  // A note that came before its poll can have been, by the others, says that the run began earlier,
+  CHECK(runTime(7, 50, T0 - 3960, false, &clocks) == T0 - 3960);
+  CHECK_TEXT(runsText(clocks), "7 began -4010: 50 at -3960, 100 at -3900, 3999 at -1, 4000 at +0");
+  // ... and the next one goes by that beginning. Four are kept: the oldest gives way.
+  CHECK(runTime(7, 200, T0 + 100, false, &clocks) == T0 - 3810);
+  CHECK_TEXT(runsText(clocks), "7 began -4010: 100 at -3900, 200 at -3810, 3999 at -1, 4000 at +0");
+  // One that is older than all that are kept goes by an earlier time than the oldest of them, and
+  // is not kept.
+  CHECK(runTime(7, 60, T0 + 100, false, &clocks) == T0 - 3950 && runTime(7, 99, T0 - 3000, false, &clocks) == T0 - 3911);
+  CHECK_TEXT(runsText(clocks), "7 began -4010: 100 at -3900, 200 at -3810, 3999 at -1, 4000 at +0");
+  // Another of the newest one's poll goes by the same time, whenever its note came,
+  CHECK(runTime(7, 4000, T0 - 30, false, &clocks) == T0 && runTime(7, 4000, T0 + 30, false, &clocks) == T0);
+  CHECK_TEXT(runsText(clocks), "7 began -4030: 100 at -3900, 200 at -3810, 3999 at -1, 4000 at +0");
+  // ... and one of a later poll is the newer by a second at least, whichever note came first.
+  CHECK(runTime(7, 4001, T0 + 30, false, &clocks) == T0 + 1);
+  CHECK(runTime(7, 4060, T0 - 500, false, &clocks) == T0 + 2);
+  CHECK_TEXT(runsText(clocks), "7 began -4560: 3999 at -1, 4000 at +0, 4001 at +1, 4060 at +2");
+  // One whose note comes when its poll was, by the run's beginning, goes by its note's time, and one
+  // whose note comes later than that by its poll's: a minute after the last one's.
+  CHECK(runTime(7, 9000, T0 + 4440, false, &clocks) == T0 + 4440);
+  CHECK(runTime(7, 9060, T0 + 9999, false, &clocks) == T0 + 4500);
+  CHECK_TEXT(runsText(clocks), "7 began -4560: 4001 at +1, 4060 at +2, 9000 at +4440, 9060 at +4500");
+
+  // An alarm with a time of its own goes by that, and says when the run began: here an hour after an
+  // alarm whose note was ten minutes late.
+  clocks = RunClocks();
+  CHECK(runTime(7, 4000, T0 + 600, false, &clocks) == T0 + 600);
+  CHECK(runTime(7, 7600, T0 + 3600, true, &clocks) == T0 + 3600);
+  CHECK_TEXT(runsText(clocks), "7 began -4000: 4000 at +600, 7600 at +3600");
+  // Those without one that come after it go by the times of their polls, whenever their notes come,
+  CHECK(runTime(7, 100, T0 + 3700, false, &clocks) == T0 - 3900 && runTime(7, 9000, T0 + 9000, false, &clocks) == T0 + 5000);
+  // ... but for the order: after the one that went by its late note, by a second. (Its poll was at
+  // T0 + 100.)
+  CHECK(runTime(7, 4100, T0 + 3800, false, &clocks) == T0 + 601);
+  CHECK_TEXT(runsText(clocks), "7 began -4000: 4000 at +600, 4100 at +601, 7600 at +3600, 9000 at +5000");
+
+  // The warning that waited in the client's flash, from before its clock was set, comes after the
+  // all-clear, which has a time of its own: it goes by the time of its poll, an hour before.
+  clocks = RunClocks();
+  CHECK(runTime(7, 3700, T0 + 3600, true, &clocks) == T0 + 3600);
+  CHECK(runTime(7, 100, T0 + 5000, false, &clocks) == T0);
+  CHECK_TEXT(runsText(clocks), "7 began -100: 100 at +0, 3700 at +3600");
+  // The other way about, the warning's note came so late that its time is after the all-clear's own:
+  // an alarm with a time gives way to the order as well, and is the newer by a second.
+  clocks = RunClocks();
+  CHECK(runTime(7, 100, T0 + 5000, false, &clocks) == T0 + 5000);
+  CHECK(runTime(7, 3700, T0 + 3600, true, &clocks) == T0 + 5001);
+  CHECK_TEXT(runsText(clocks), "7 began -100: 100 at +5000, 3700 at +5001");
+  // And it is the older of two where the client found it first, also with a time that is the later
+  // one (the client's clock and Notehub's need not agree to the second).
+  clocks = RunClocks();
+  CHECK(runTime(7, 3700, T0, false, &clocks) == T0);
+  CHECK(runTime(7, 3690, T0 + 5, true, &clocks) == T0 - 1);
+  // Two of one poll, the second with a time (its note was made again once the clock was set): no
+  // earlier than the first.
+  CHECK(runTime(7, 3700, T0 - 20, true, &clocks) == T0 && runTime(7, 3700, T0 + 20, true, &clocks) == T0 + 20);
+  CHECK_TEXT(runsText(clocks), "7 began -3720: 3690 at -1, 3700 at +20");
+  // Another of the poll of the only one that is kept: one of them is kept, not two.
+  clocks = RunClocks();
+  CHECK(runTime(7, 500, T0, false, &clocks) == T0 && runTime(7, 500, T0 + 9, false, &clocks) == T0);
+  CHECK_TEXT(runsText(clocks), "7 began -500: 500 at +0");
+  // One between two that are kept, with a time of its own that is later than the newer one's: a
+  // second before that one, and not at the older one's time.
+  clocks = RunClocks();
+  CHECK(runTime(7, 100, T0, false, &clocks) == T0 && runTime(7, 3700, T0 + 3600, false, &clocks) == T0 + 3600);
+  CHECK(runTime(7, 7300, T0 + 7200, false, &clocks) == T0 + 7200);
+  CHECK(runTime(7, 2000, T0 + 3700, true, &clocks) == T0 + 3599);
+  CHECK_TEXT(runsText(clocks), "7 began -100: 100 at +0, 2000 at +3599, 3700 at +3600, 7300 at +7200");
+
+  // No second between its neighbours' times, as after two notes that came together: by the older
+  // one's, and the newer of those two because it comes later. Where the two have one time, by that.
+  clocks = RunClocks();
+  CHECK(runTime(7, 100, T0, false, &clocks) == T0 && runTime(7, 3700, T0, false, &clocks) == T0 + 1);
+  CHECK(runTime(7, 200, T0 + 9, false, &clocks) == T0 && runTime(7, 300, T0 + 9, false, &clocks) == T0);
+  CHECK_TEXT(runsText(clocks), "7 began -3700: 100 at +0, 200 at +0, 300 at +0, 3700 at +1");
+  CHECK(runTime(7, 150, T0 + 9, false, &clocks) == T0);
+  CHECK_TEXT(runsText(clocks), "7 began -3700: 150 at +0, 200 at +0, 300 at +0, 3700 at +1");
+
+  // No further than a week from its time. Beyond that the alarm goes by its time, and the run's
+  // order starts anew with it.
   CHECK_NUM(RUN_BACK_SEC, 604800);
-  clock = {7, 10 * 86400, T0};
-  CHECK(runTime(7, 4 * 86400, T0 + 86400, &clock) == T0 - 6 * 86400 && clock.up == 10 * 86400 && clock.at == T0);
-  CHECK(runTime(7, 4 * 86400, T0 + 86401, &clock) == T0 + 86401);
-  CHECK(clock.run == 7 && clock.up == 4 * 86400 && clock.at == T0 + 86401);
+  for (const uint32_t late : {(uint32_t)86400, (uint32_t)86401}) {
+    clocks = RunClocks();
+    CHECK(runTime(7, 10 * 86400, T0, false, &clocks) == T0);
+    CHECK(runTime(7, 4 * 86400, T0 + late, false, &clocks) == (late == 86400 ? T0 - 6 * 86400 : T0 + 86401));
+    CHECK_TEXT(runsText(clocks), late == 86400 ? "7 began -864000: 345600 at -518400, 864000 at +0" : "7 began -259199: 345600 at +86401");
+  }
   // So it is after the client's millis() started over, 49.7 days into its run: the alarm with the
   // small running time is the newer one.
-  clock = {7, 4294900, T0};
-  CHECK(runTime(7, 33, T0 + 100, &clock) == T0 + 100 && clock.up == 33 && clock.at == T0 + 100);
-  CHECK(runTime(7, 93, T0 + 150, &clock) == T0 + 150 && clock.up == 93 && clock.at == T0 + 150);
-  // An alarm of another run goes by its note's time, and so does the next of the first run: between two
-  // runs there is no order but that.
-  CHECK(runTime(9, 5, T0 + 140, &clock) == T0 + 140 && clock.run == 9 && clock.up == 5 && clock.at == T0 + 140);
-  CHECK(runTime(7, 20, T0 + 145, &clock) == T0 + 145 && clock.run == 7 && clock.up == 20 && clock.at == T0 + 145);
-  // No time is made up that is none: a kept time that is no later than the two polls were apart.
-  clock = {7, 5000, 4000};
-  CHECK(runTime(7, 10, 4500, &clock) == 4500 && clock.up == 10 && clock.at == 4500);
-  clock = {7, 5000, 4990};
-  CHECK(runTime(7, 10, 4995, &clock) == 4995 && clock.up == 10 && clock.at == 4995);
-  clock = {7, 5000, 4991};
-  CHECK(runTime(7, 10, 4995, &clock) == 1 && clock.up == 5000 && clock.at == 4991);
-  // A record of nothing has no run.
-  const Record none = newRecord();
-  CHECK(none.runClock.run == 0 && none.runClock.up == 0 && none.runClock.at == 0);
+  clocks = RunClocks();
+  CHECK(runTime(7, 4294900, T0, false, &clocks) == T0);
+  CHECK(runTime(7, 33, T0 + 100, false, &clocks) == T0 + 100);
+  CHECK_TEXT(runsText(clocks), "7 began +67: 33 at +100");
+  CHECK(runTime(7, 93, T0 + 150, false, &clocks) == T0 + 150);
+  CHECK_TEXT(runsText(clocks), "7 began +57: 33 at +100, 93 at +150");
+  // And for an alarm with a time of its own that the order would put a week later, after one whose
+  // note came eight days late.
+  for (const uint32_t late : {(uint32_t)(7 * 86400 + 99), (uint32_t)(7 * 86400 + 100)}) {
+    clocks = RunClocks();
+    CHECK(runTime(7, 100, T0 + late, false, &clocks) == T0 + late);
+    CHECK(runTime(7, 200, T0 + 100, true, &clocks) == (late == 7 * 86400 + 99 ? T0 + late + 1 : T0 + 100));
+    CHECK_TEXT(runsText(clocks), late == 7 * 86400 + 99 ? "7 began -100: 100 at +604899, 200 at +604900" : "7 began -100: 200 at +100");
+  }
 
-  // A run's alarms of LOAD in every order of arrival, each note reaching Notehub when it was made or
-  // up to two hours later, or within seconds of the newest: how LOAD stands at the end is what the
-  // client found last, that alarm stands, and what an older one says otherwise is over. No alarm is
-  // put before its poll, or later than a second for each alarm of the run after the last of the
-  // run's notes reached Notehub, and an older one never after its own note's time.
+  // Three runs are kept, the one that was heard of last first. An alarm of the run before, whose note
+  // comes after one of the next run, goes by its own run's order: a warning before its all-clear,
+  clocks = RunClocks();
+  CHECK(runTime(7, 3700, T0, false, &clocks) == T0);
+  CHECK(runTime(9, 50, T0 + 7200, false, &clocks) == T0 + 7200);
+  CHECK(runTime(7, 100, T0 + 7260, false, &clocks) == T0 - 3600);
+  CHECK_TEXT(runsText(clocks), "7 began -3700: 100 at -3600, 3700 at +0; 9 began +7150: 50 at +7200");
+  // ... and one that it found later by the time of its poll, which is before the next run's alarm.
+  CHECK(runTime(7, 4000, T0 + 7300, false, &clocks) == T0 + 300);
+  CHECK(runTime(11, 5, T0 + 9000, false, &clocks) == T0 + 9000);
+  CHECK_TEXT(runsText(clocks), "11 began +8995: 5 at +9000; 7 began -3700: 100 at -3600, 3700 at +0, 4000 at +300; 9 began +7150: 50 at +7200");
+  // A fourth run takes the place of the one that was heard of longest ago,
+  CHECK(runTime(13, 5, T0 + 9100, false, &clocks) == T0 + 9100);
+  CHECK_TEXT(runsText(clocks), "13 began +9095: 5 at +9100; 11 began +8995: 5 at +9000; 7 began -3700: 100 at -3600, 3700 at +0, 4000 at +300");
+  // ... and an alarm of that one starts its order anew: by its note's time, though it is the older.
+  CHECK(runTime(9, 10, T0 + 9200, false, &clocks) == T0 + 9200);
+  CHECK_TEXT(runsText(clocks), "9 began +9190: 10 at +9200; 13 began +9095: 5 at +9100; 11 began +8995: 5 at +9000");
+  // One client's record has no other's runs, and a record of nothing has none.
+  const Record none = newRecord();
+  CHECK_TEXT(runsText(none.runs), "");
+  CHECK_NUM(sizeof(RunClocks), 132);
+
+  // A run's alarms of LOAD in every order of arrival. The client's clock is set from one of them on,
+  // from the first, or not at all: those from then on have a time of their own, their poll's. The note
+  // of one without reaches Notehub when it was made or up to two hours later, or the older ones in a
+  // row after the newest (out of the client's flash), or all of them in one second and the next.
+  // Each goes by the time that the rule gives it, made up here again from all of the run's alarms so
+  // far. No alarm is put before its poll, or later than a second for each alarm of the run after the
+  // last of their times. Of two, the one that the client found later is the newer, by its time, or
+  // at one time because it came later; so how LOAD stands at the end is what the client found last,
+  // that alarm stands, and what an older one says otherwise is over. (But for an alarm between two
+  // that went by one and the same second: there is no time for it.) After an alarm with a time of its
+  // own came first, every alarm of the run goes by the time of its poll.
   static const Event kEvents[] = {EVENT_NEAR, EVENT_CUT, EVENT_CLEAR, EVENT_ON};
   struct Sent {
-    uint32_t up, made, reached;
+    uint32_t up, made, time;
+    bool own;
     Alert alert;
   };
   // (From a seed of its own, so that the runs are the same ones however the compiler rounded in the
   // tests before this one, and the figures below can be told.)
   const uint32_t seedBefore = gSeed;
-  gSeed = 21;
-  unsigned long orders = 0, wrongByTheNotes = 0, moved = 0;
-  for (int run = 0; run < 400; ++run) {
-    const size_t count = 2 + randomBelow(4);
+  gSeed = 22;
+  unsigned long orders = 0, wrongByTheTimes = 0, moved = 0, ownMoved = 0, noRoom = 0;
+  for (int run = 0; run < 1400; ++run) {
+    const size_t count = 2 + randomBelow(RUN_MARKS - 1);
     const uint32_t start = T0 + randomBelow(86400), mark = randomBelow(0x7FFFFFFFul) * 2 + 1;
+    const uint32_t clockKind = randomBelow(3);
+    const size_t clockFrom = clockKind == 0 ? count : clockKind == 1 ? 0 : randomBelow((uint32_t)count + 1);
     std::vector<Sent> notes;
     uint32_t up = randomBelow(600);
-    for (size_t i = 0; i < count; ++i, up += 30 + randomBelow(3 * 3600)) {
-      notes.push_back({up, start + up, 0, alertOf(kEvents[randomBelow(4)], 11.6f, 11.5f)});
+    for (size_t i = 0; i < count; ++i) {
+      notes.push_back({up, start + up, 0, i >= clockFrom, alertOf(kEvents[randomBelow(4)], 11.6f, 11.5f)});
+      up += randomBelow(4) == 0 ? 1 + randomBelow(3) : 30 + randomBelow(3 * 3600);
     }
-    // In half of them the older ones waited in the client's flash, and went out in a row after the
-    // newest, which the Notecard took at once.
-    const bool flushed = randomBelow(2) == 0;
-    notes[count - 1].reached = notes[count - 1].made + (flushed ? randomBelow(3) : randomBelow(7200));
-    for (size_t i = 0; i + 1 < count; ++i) {
-      notes[i].reached = flushed ? notes[count - 1].reached + 1 + (uint32_t)i : notes[i].made + randomBelow(7200);
+    const uint32_t way = randomBelow(3);
+    const uint32_t newestReached = notes[count - 1].made + (way == 0 ? randomBelow(3) : randomBelow(7200));
+    uint32_t last = 0;
+    for (size_t i = 0; i < count; ++i) {
+      const uint32_t reached = i + 1 == count ? newestReached
+                               : way == 0 ? newestReached + 1 + (uint32_t)i
+                               : way == 1 ? notes[i].made + randomBelow(7200) : newestReached + randomBelow(2);
+      notes[i].time = notes[i].own ? notes[i].made : reached;
+      last = notes[i].time > last ? notes[i].time : last;
     }
     const Sent newest = notes.back();
-    uint32_t last = 0;
-    for (const Sent &note : notes) {
-      last = note.reached > last ? note.reached : last;
-    }
+    const uint8_t state = (uint8_t)(1 + (newest.alert.event == EVENT_CUT ? LOAD_STATE_LVD : LOAD_STATE_ON));
     std::vector<size_t> order(count);
     for (size_t i = 0; i < count; ++i) {
       order[i] = i;
     }
     do {
-      Record r = newRecord(), byTheNotes = newRecord();
-      std::vector<uint32_t> at(count);
+      Record r = newRecord(), byTheTimes = newRecord();
+      std::vector<uint32_t> at(count, 0);
+      std::vector<int> turn(count, -1);
+      uint32_t began = 0;
+      int turns = 0;
+      bool room = true;
       for (size_t i : order) {
-        const bool older = r.runClock.run == mark && notes[i].up < r.runClock.up;
-        at[i] = runTime(mark, notes[i].up, notes[i].reached, &r.runClock);
-        CHECK(!older || at[i] <= notes[i].reached);
+        const uint32_t sample = notes[i].time - notes[i].up;
+        began = turns == 0 || sample < began ? sample : began;
+        int lower = -1, upper = -1;  // its neighbours by `up` among those that came
+        for (size_t j = 0; j < count; ++j) {
+          if (turn[j] >= 0 && j < i) {
+            lower = (int)j;
+          } else if (turn[j] >= 0 && upper < 0) {
+            upper = (int)j;
+          }
+        }
+        uint32_t expected = notes[i].own ? notes[i].time : began + notes[i].up;
+        if (lower >= 0 && expected <= at[lower]) {
+          expected = at[lower] + 1;
+        }
+        if (upper >= 0 && expected >= at[upper]) {
+          expected = at[upper] - 1;
+          if (lower >= 0 && expected < at[lower]) {
+            expected = at[lower];
+          }
+        }
+        room = room && !(lower >= 0 && upper >= 0 && at[lower] == at[upper]);
+        at[i] = runTime(mark, notes[i].up, notes[i].time, notes[i].own, &r.runs);
+        CHECK(at[i] == expected);
+        turn[i] = turns++;
         noteAlert(notes[i].alert, at[i], &r);
-        noteAlert(notes[i].alert, notes[i].reached, &byTheNotes);
-        moved += at[i] != notes[i].reached ? 1 : 0;
+        noteAlert(notes[i].alert, notes[i].time, &byTheTimes);
+        moved += at[i] != notes[i].time ? 1 : 0;
+        ownMoved += notes[i].own && at[i] != notes[i].time ? 1 : 0;
       }
       ++orders;
-      const uint8_t state = (uint8_t)(1 + (newest.alert.event == EVENT_CUT ? LOAD_STATE_LVD : LOAD_STATE_ON));
-      CHECK(r.state == state && r.cut == cutOf(newest.alert.event));
-      wrongByTheNotes += byTheNotes.state != state || byTheNotes.cut != cutOf(newest.alert.event) ? 1 : 0;
-      CHECK(!overruled(newest.alert, at[count - 1], r));
-      CHECK(r.runClock.run == mark && r.runClock.up == newest.up && r.runClock.at == at[count - 1]);
+      noRoom += room ? 0 : 1;
+      wrongByTheTimes += byTheTimes.state != state || byTheTimes.cut != cutOf(newest.alert.event) ? 1 : 0;
+      // All of them are kept, in their order, with the earliest beginning that any of them allows.
+      const RunClock &kept = r.runs.runs[0];
+      CHECK(kept.run == mark && kept.count == count && kept.began == began && r.runs.runs[1].run == 0);
       for (size_t i = 0; i < count; ++i) {
+        CHECK(kept.ups[i] == notes[i].up && kept.ats[i] == at[i]);
         CHECK(at[i] >= notes[i].made && at[i] <= last + count);
-        if (i + 1 < count) {
-          CHECK(at[i] < at[count - 1]);
+        CHECK(!notes[order[0]].own || at[i] == notes[i].made);
+        for (size_t j = i + 1; room && j < count; ++j) {
+          CHECK(at[i] < at[j] || (at[i] == at[j] && turn[j] > turn[i]));
+        }
+      }
+      if (room) {
+        CHECK(r.state == state && r.cut == cutOf(newest.alert.event));
+        CHECK(!overruled(newest.alert, at[count - 1], r));
+        for (size_t i = 0; i + 1 < count; ++i) {
           CHECK(overruled(notes[i].alert, at[i], r) == (otherwiseAt(notes[i].alert.event, r) > at[i]));
-          if (cutOf(notes[i].alert.event) != cutOf(newest.alert.event)) {
+          if (cutOf(notes[i].alert.event) != cutOf(newest.alert.event) && at[i] < at[count - 1]) {
             CHECK(overruled(notes[i].alert, at[i], r));
           }
         }
@@ -5624,20 +5787,48 @@ static void testRunsInOrder() {
     } while (std::next_permutation(order.begin(), order.end()));
   }
   gSeed = seedBefore;
-  // (By the notes' times alone, LOAD stood otherwise at the end in thousands of these orders.)
-  CHECK(orders > 10000 && wrongByTheNotes > 2000 && moved > 10000);
-  printf("  (alarms of one run in %lu orders of arrival: by their notes' times alone LOAD stood wrongly at the end of %lu, %lu times were put in order)\n",
-         orders, wrongByTheNotes, moved);
+  // (By their own times and their notes' alone, LOAD stood otherwise at the end in thousands of these
+  // orders.)
+  CHECK(orders > 12000 && wrongByTheTimes > 2000 && moved > 12000 && ownMoved > 100 && noRoom > 0 && noRoom < orders / 50);
+  printf("  (alarms of one run in %lu orders of arrival: by their own times and their notes' alone LOAD stood wrongly at the end of %lu; "
+         "%lu times were put in order, %lu of them of alarms with a time of their own; in %lu orders one came between two of one second)\n",
+         orders, wrongByTheTimes, moved, ownMoved, noRoom);
 
-  // Notes that arrive in the order in which they were made, at times in that order, go by those times.
+  // Notes that each reach Notehub as long after their polls as the others of their run go by their
+  // notes' times, in the order in which the client found them: more of them than are kept. So do
+  // alarms with a time of their own, by that.
   for (int run = 0; run < 200; ++run) {
-    RunClock inOrder = {0, 0, 0};
-    uint32_t up = randomBelow(100), reached = T0 + randomBelow(1000);
+    RunClocks inOrder = RunClocks();
+    const bool own = run % 2 == 1;
+    const uint32_t late = own ? 0 : randomBelow(5000);
+    uint32_t up = randomBelow(100), made = T0 + randomBelow(1000) + up, polls = 0;
     for (int i = 0; i < 20; ++i) {
-      CHECK(runTime(77, up, reached, &inOrder) == reached);
-      const uint32_t step = randomBelow(4000);
+      const uint32_t step = i == 0 || randomBelow(4) != 0 ? 1 + randomBelow(4000) : 0;  // 0: another of the same poll
       up += step;
-      reached += step == 0 ? randomBelow(3) : 1 + randomBelow(4000);
+      made += step;
+      polls += step != 0 ? 1 : 0;
+      CHECK(runTime(77, up, made + late, own, &inOrder) == made + late);
+    }
+    CHECK(inOrder.runs[0].run == 77 && inOrder.runs[0].count == (polls < RUN_MARKS ? polls : RUN_MARKS) && inOrder.runs[1].run == 0);
+    CHECK(inOrder.runs[0].began + up == made + late && inOrder.runs[0].ups[inOrder.runs[0].count - 1] == up);
+  }
+  // In that order with each note as late as it likes, an alarm goes by a time no earlier than its
+  // poll's, later than the one's before it (the same for one of the same poll), and no later than a
+  // second for each alarm after the latest of the notes so far.
+  for (int run = 0; run < 200; ++run) {
+    RunClocks inOrder = RunClocks();
+    uint32_t up = randomBelow(100), made = T0 + randomBelow(1000) + up, before = 0, latest = 0;
+    bool samePoll = false;
+    for (uint32_t i = 0; i < 20; ++i) {
+      const uint32_t reached = made + (randomBelow(3) == 0 ? 0 : randomBelow(9000));
+      latest = reached > latest ? reached : latest;
+      const uint32_t at = runTime(78, up, reached, false, &inOrder);
+      CHECK(at >= made && at <= latest + i && (samePoll ? at == before : at > before));
+      before = at;
+      const uint32_t step = randomBelow(4) == 0 ? 0 : 1 + randomBelow(4000);
+      samePoll = step == 0;
+      up += step;
+      made += step;
     }
   }
 }

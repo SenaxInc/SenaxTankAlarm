@@ -16014,9 +16014,11 @@ static void handleTelemetry(JsonDocument &doc, double epoch) {
 // An alarm goes by its own time, so one whose note comes twice says the same both times. One without
 // a time of its own that the server takes, of a client whose clock is not set yet or is too far ahead,
 // goes by its note's, and would be a newer alarm the second time: it is known by its body, and taken
-// once (charger::Undated). Its note's time need not be in the order in which the client found its
-// alarms either: where the client says of which run an alarm is and how long that had gone, an older
-// one that comes after a newer one of the same run goes by an earlier time (charger::runTime()).
+// once (charger::Undated). Neither time need be in the order in which the client found its alarms: a
+// note that waited in the client's flash goes out after a newer one. So each alarm says of which run of
+// its client it is and how long that run had gone, and of one run the one that was found later is the
+// newer word here, whichever note came last and whichever of them has a time of its own
+// (charger::runTime()).
 static bool noteChargerAlarm(ClientMetadata &meta, JsonDocument &doc, double epoch) {
   charger::Alert alert;
   if (!charger::readAlert(doc.as<JsonObjectConst>(), &alert)) {
@@ -16039,15 +16041,16 @@ static bool noteChargerAlarm(ClientMetadata &meta, JsonDocument &doc, double epo
                              : F(" came a second time and is left out"));
     return true;
   }
-  if (!panelday::isTime(reported) || at != (uint32_t)reported) {
-    gChargerAlarmsUndated.keep(body, reached);
-    // Of one run of its client the alarm that the client found later is the newer one, whichever note
-    // reached Notehub last: one that waited in the client's flash goes out after a newer one.
-    if (doc["run"].is<uint32_t>() && doc["up"].is<uint32_t>()) {
-      at = charger::runTime(doc["run"].as<uint32_t>(), doc["up"].as<uint32_t>(), reached, &meta.solarCharger.runClock);
-    }
-  } else {
+  const bool ownTime = panelday::isTime(reported) && at == (uint32_t)reported;
+  if (ownTime) {
     gChargerAlarmsTaken.add(body);
+  } else {
+    gChargerAlarmsUndated.keep(body, reached);
+  }
+  // Of one run of its client the alarm that the client found later is the newer one, whichever note
+  // reached Notehub last: one that waited in the client's flash goes out after a newer one.
+  if (doc["run"].is<uint32_t>() && doc["up"].is<uint32_t>()) {
+    at = charger::runTime(doc["run"].as<uint32_t>(), doc["up"].as<uint32_t>(), at, ownTime, &meta.solarCharger.runs);
   }
   charger::noteAlert(alert, at, &meta.solarCharger);
   if (doc["se"] | false) {

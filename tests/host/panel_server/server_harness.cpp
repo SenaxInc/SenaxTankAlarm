@@ -13423,12 +13423,14 @@ static void testChargerAlarmsWithoutATimeTwice() {
   CHECK(gSerial.find(std::string(kAgainLine) + ": it went by its note's time") == std::string::npos);
 }
 
-// Alarms without a time of their own, of one run of a client: the server takes them in the order in
-// which the client found them, by how long its run had gone ("up"), whichever note reached Notehub
-// last (charger::runTime()). A note that the client could not hand to its Notecard waits in its flash,
-// and goes out after a newer one that the Notecard took at once. (The review's twenty-first round: the
-// warning that came after the all-clear was the newer word of the two, with a text and on the site
-// page.) Between two runs, and for a client that names none, the notes' times are the order, as before.
+// The alarms of one run of a client: the server takes them in the order in which the client found
+// them, by how long its run had gone ("up"), whichever note reached Notehub last and whichever of them
+// has a time of its own (charger::runTime()). A note that the client could not hand to its Notecard
+// waits in its flash, and goes out after a newer one that the Notecard took at once. (The review's
+// twenty-first round: the warning that came after the all-clear was the newer word of the two, with a
+// text and on the site page. Its twenty-second: so it was after an all-clear with a time of its own,
+// and where an alarm of another run came in between.) For a client that names no run, the alarms'
+// times are the order, as before.
 static void testChargerAlarmsOfOneRun() {
   static const char *const kClearText = "Silas: battery 11.7V, clear of the solar charger's LOAD cut-off at 11.5V again.\n";
   static const char *const kOffText = "Silas: the solar charger switched its LOAD output off (battery 11.7V, cut-off 11.5V).\n";
@@ -13441,6 +13443,12 @@ static void testChargerAlarmsOfOneRun() {
     if (up >= 0) {
       note.insert(note.find(",\"alert\""), ",\"up\":" + std::to_string(up) + (run != 0 ? ",\"run\":" + std::to_string(run) : ""));
     }
+    return note;
+  };
+  // One with a time of its own, `t` seconds after kDay0.
+  const auto ofRunAt = [](const char *alert, uint32_t t, uint32_t up, uint32_t run, const char *more = ",\"lvd\":11.5") {
+    std::string note = chargerNote(t, alert, more);
+    note.insert(note.find(",\"alert\""), ",\"up\":" + std::to_string(up) + ",\"run\":" + std::to_string(run));
     return note;
   };
   // Its note reaches Notehub `at` seconds after kDay0, and the server at `seen` (10 seconds later).
@@ -13476,10 +13484,11 @@ static void testChargerAlarmsOfOneRun() {
   CHECK_TEXT(newTexts(), "");
   CHECK(gSerial.find(kAgainLine) != std::string::npos);
   CHECK_TEXT(chargerJson(), pageAt(3760, ",\"ls\":1,\"lvd\":11.5}"));
-  // The run goes on: a warning that the client finds later is the news that it is.
+  // The run goes on: a warning that the client finds later is the news that it is. It goes by the time
+  // of its poll: the run began 95 seconds after kDay0 at the latest, by the all-clear's note.
   comes(ofRun("load_cut_near", 7300, kRun), 7400);
   CHECK_TEXT(newTexts(), kNearText);
-  CHECK_TEXT(chargerJson(), pageAt(7400, ",\"ls\":1,\"cut\":1,\"lvd\":11.5}"));
+  CHECK_TEXT(chargerJson(), pageAt(7395, ",\"ls\":1,\"cut\":1,\"lvd\":11.5}"));
 
   // The same with LOAD switched off: the warning from before it comes after it, and LOAD stays off
   // on the page. Several that waited come in the order in which they were kept.
@@ -13514,9 +13523,121 @@ static void testChargerAlarmsOfOneRun() {
   CHECK_TEXT(newTexts(), kClearText);
   CHECK_TEXT(chargerJson(), pageAt(3760, ",\"ls\":1,\"lvd\":11.5}"));
 
-  // No order is told, and the warning that comes last is the newer word as it was before: of another
-  // run than the all-clear's, of a client that names no run, with or without its running time, and of
-  // the all-clear's run where either of the two names none.
+  // The all-clear has a time of its own, 3700 seconds after kDay0, as the client's clock was set before
+  // it: the warning from before that, out of the client's flash, is the older of the two as well. It
+  // goes by the time of its poll, 3660 seconds before the all-clear's.
+  const std::string clearAt = ofRunAt("load_cut_clear", 3700, 3665, kRun);
+  CHECK(clearAt.find("\"t\":" + std::to_string(kDay0 + 3700) + ",\"up\":3665,\"run\":5300251,\"alert\":\"load_cut_clear\"") != std::string::npos);
+  freshServer();
+  comes(clearAt, 3760);
+  CHECK_TEXT(newTexts(), kClearText);
+  CHECK_TEXT(chargerJson(), pageAt(3700, ",\"ls\":1,\"lvd\":11.5}"));
+  gSerial.clear();
+  comes(warning, 3762);
+  CHECK_TEXT(newTexts(), "");
+  CHECK_TEXT(chargerJson(), pageAt(3700, ",\"ls\":1,\"lvd\":11.5}"));
+  CHECK_TEXT(chargerOwed(), "");
+  CHECK(gSerial.find(kNotToldLine) != std::string::npos);
+  silas = findClientMetadata(kSilas);
+  CHECK(silas != nullptr && silas->solarCharger.cutAt[charger::CUT_NEAR] == kDay0 + 40 &&
+        silas->solarCharger.cutAt[charger::CUT_NONE] == kDay0 + 3700);
+  // Both waited, and the warning's note comes first, at a time after the all-clear's own: the
+  // all-clear is the newer word all the same, by a second.
+  freshServer();
+  comes(warning, 5000);
+  CHECK_TEXT(newTexts(), kNearText);
+  comes(clearAt, 5001);
+  CHECK_TEXT(newTexts(), kClearText);
+  CHECK_TEXT(chargerJson(), pageAt(5001, ",\"ls\":1,\"lvd\":11.5}"));
+  // Its note a second time is known by its body, whatever time it went by.
+  gSerial.clear();
+  comes(clearAt, 5200);
+  CHECK_TEXT(newTexts(), "");
+  CHECK(gSerial.find(kAgainLine) != std::string::npos);
+  // Two with times of their own, the older one out of the flash: by those times, as before.
+  freshServer();
+  comes(clearAt, 3760);
+  CHECK_TEXT(newTexts(), kClearText);
+  comes(ofRunAt("load_cut_near", 40, 5, kRun), 3762);
+  CHECK_TEXT(newTexts(), "");
+  CHECK_TEXT(chargerJson(), pageAt(3700, ",\"ls\":1,\"lvd\":11.5}"));
+  // An alarm's own time stands also where the run's beginning, by a note that came at once, would have
+  // its poll 40 seconds earlier: the client's clock and Notehub's need not agree.
+  freshServer();
+  comes(warning, 100);
+  CHECK_TEXT(newTexts(), kNearText);
+  comes(ofRunAt("load_cut_clear", 3800, 3665, kRun), 3810);
+  CHECK_TEXT(newTexts(), kClearText);
+  CHECK_TEXT(chargerJson(), pageAt(3800, ",\"ls\":1,\"lvd\":11.5}"));
+  // A client whose clock is two hours ahead: the server does not take its time, and its alarm goes as
+  // one without a time does, by the run's beginning and its own running time, though its note waited.
+  // That note a second time is known as one that went by its note's time.
+  freshServer();
+  comes(warning, 100);
+  CHECK_TEXT(newTexts(), kNearText);
+  const std::string ahead = ofRunAt("load_cut_clear", 5000 + 7200, 3665, kRun);
+  comes(ahead, 5000);
+  CHECK_TEXT(newTexts(), kClearText);
+  CHECK_TEXT(chargerJson(), pageAt(3760, ",\"ls\":1,\"lvd\":11.5}"));
+  gSerial.clear();
+  comes(ahead, 5100);
+  CHECK_TEXT(newTexts(), "");
+  CHECK(gSerial.find(std::string(kAgainLine) + ": it went by its note's time, not by one of its own") != std::string::npos);
+
+  // An alarm of another run in between, a fault that the client found after it started again: the
+  // warning of the run before, out of the flash, is still the older word of its own run.
+  static const char *const kFaultText = "Silas: the solar charger reports: short circuit on LOAD (battery 11.7V).\n";
+  freshServer();
+  comes(clear, 3760);
+  CHECK_TEXT(newTexts(), kClearText);
+  comes(ofRun("charger_fault", 40, kRun + 2, ",\"flt\":[0,1,0]"), 7300);
+  CHECK_TEXT(newTexts(), kFaultText);
+  const std::string faultPage = chargerJson();
+  CHECK(faultPage.find("\"ls\":1,\"lvd\":11.5,\"flt\":\"short circuit on LOAD\"") != std::string::npos);
+  gSerial.clear();
+  comes(warning, 7302);
+  CHECK_TEXT(newTexts(), "");
+  CHECK_TEXT(chargerJson(), faultPage);
+  CHECK_TEXT(chargerOwed(), "");
+  CHECK(gSerial.find(kNotToldLine) != std::string::npos);
+  silas = findClientMetadata(kSilas);
+  CHECK(silas != nullptr && silas->solarCharger.cutAt[charger::CUT_NEAR] == kDay0 + 100 &&
+        silas->solarCharger.cutAt[charger::CUT_NONE] == kDay0 + 3760);
+  // The all-clear of the run before, which comes after the next run's warning, does not end that one:
+  // it goes by the time of its poll, an hour after its own run's warning. No text says that the
+  // battery is clear, and the page stays at the warning. What it does show is that the next run's
+  // warning was news, which was not told as one told two and a half hours before: that is told now.
+  freshServer();
+  comes(warning, 100);
+  CHECK_TEXT(newTexts(), kNearText);
+  comes(ofRun("load_cut_near", 30, kRun + 2), 9000);
+  CHECK_TEXT(newTexts(), "");
+  CHECK_TEXT(chargerJson(), pageAt(9000, ",\"ls\":1,\"cut\":1,\"lvd\":11.5}"));
+  comes(clear, 9002);
+  CHECK_TEXT(newTexts(), kNearText);
+  CHECK_TEXT(chargerJson(), pageAt(9000, ",\"ls\":1,\"cut\":1,\"lvd\":11.5}"));
+  silas = findClientMetadata(kSilas);
+  CHECK(silas != nullptr && silas->solarCharger.cutAt[charger::CUT_NONE] == kDay0 + 3760);
+  // The order of three runs is kept: after alarms of two later runs the warning is still the older
+  // word of its own, and after those of three it goes by its note's time, as one of a run that the
+  // server knows nothing of.
+  for (const uint32_t later : {(uint32_t)2, (uint32_t)3}) {
+    freshServer();
+    comes(clear, 3760);
+    for (uint32_t run = 1; run <= later; ++run) {
+      comes(ofRun("charger_fault", 40, kRun + 2 * run, ",\"flt\":[0,1,0]"), 7300 + run);
+    }
+    newTexts();
+    comes(warning, 7400);
+    CHECK_TEXT(newTexts(), later == 2 ? "" : kNearText);
+    silas = findClientMetadata(kSilas);
+    CHECK(silas != nullptr && silas->solarCharger.cutAt[charger::CUT_NEAR] == kDay0 + (later == 2 ? 100 : 7400));
+  }
+
+  // No order is told, and the warning that comes last is the newer word as it was before: of a client
+  // that names no run, with or without its running time, of the all-clear's run where either of the
+  // two names none, and after an all-clear with a time of its own that names none. So it is for one of
+  // another run than the all-clear's, which the server has heard nothing of before.
   struct Unordered {
     std::string first, second;
   };
@@ -13524,7 +13645,8 @@ static void testChargerAlarmsOfOneRun() {
        {Unordered{clear, ofRun("load_cut_near", 5, kRun + 2)}, Unordered{clear, ofRun("load_cut_near", 5, 0)},
         Unordered{clear, ofRun("load_cut_near", -1, 0)}, Unordered{ofRun("load_cut_clear", 3665, 0), warning},
         Unordered{ofRun("load_cut_clear", 3665, 0), ofRun("load_cut_near", 5, 0)},
-        Unordered{ofRun("load_cut_clear", -1, 0), ofRun("load_cut_near", -1, 0)}}) {
+        Unordered{ofRun("load_cut_clear", -1, 0), ofRun("load_cut_near", -1, 0)},
+        Unordered{chargerNote(3700, "load_cut_clear", ",\"lvd\":11.5"), warning}}) {
     freshServer();
     comes(notes.first, 3760);
     CHECK_TEXT(newTexts(), kClearText);
@@ -13544,19 +13666,19 @@ static void testChargerAlarmsOfOneRun() {
     CHECK_TEXT(newTexts(), kNearText);
     CHECK_TEXT(chargerJson(), pageAt(3762, ",\"ls\":1,\"cut\":1,\"lvd\":11.5}"));
   }
-  // An alarm with a time of its own goes by that, and leaves the run's order as it is.
+  // What the server keeps of the run: when it began at the latest, and its newest alarms with the times
+  // by which they went.
   freshServer();
   comes(clear, 3760);
-  newTexts();
-  std::string dated = chargerNote(3700, "load_cut_near", ",\"lvd\":11.5");
-  dated.insert(dated.find(",\"alert\""), ",\"up\":9999,\"run\":5300251");
-  comes(dated, 3761);
-  silas = findClientMetadata(kSilas);
-  CHECK(silas != nullptr && silas->solarCharger.cutAt[charger::CUT_NEAR] == kDay0 + 3700 &&
-        silas->solarCharger.runClock.up == 3665 && silas->solarCharger.runClock.at == kDay0 + 3760);
   comes(warning, 3762);
-  CHECK_TEXT(newTexts(), "");
-  CHECK_TEXT(chargerJson(), pageAt(3760, ",\"ls\":1,\"lvd\":11.5}"));
+  comes(ofRunAt("load_cut_near", 7400, 7300, kRun), 7450);
+  newTexts();
+  silas = findClientMetadata(kSilas);
+  CHECK(silas != nullptr && silas->solarCharger.runs.runs[0].run == kRun && silas->solarCharger.runs.runs[0].began == kDay0 + 95 &&
+        silas->solarCharger.runs.runs[0].count == 3 && silas->solarCharger.runs.runs[1].run == 0);
+  CHECK(silas != nullptr && silas->solarCharger.runs.runs[0].ups[0] == 5 && silas->solarCharger.runs.runs[0].ats[0] == kDay0 + 100 &&
+        silas->solarCharger.runs.runs[0].ups[1] == 3665 && silas->solarCharger.runs.runs[0].ats[1] == kDay0 + 3760 &&
+        silas->solarCharger.runs.runs[0].ups[2] == 7300 && silas->solarCharger.runs.runs[0].ats[2] == kDay0 + 7400);
 
   // One client's run is not another's: the same mark from a second client orders nothing of the first.
   freshServer();

@@ -351,6 +351,19 @@ static void fillCharger() {
 
 static uint32_t gGivenUpMs = 0;  // when the last request of the last asked() was given up, or 0
 
+// An alarm's note without how long its run had gone and the run's mark, which every one of them has
+// before its "alert" (testAlarmsWithoutAClock() holds them against the poll's time and the run's first
+// note): what the tests of other things hold a note against.
+static std::string lessRun(const std::string &json) {
+  const size_t from = json.find(",\"up\":"), to = json.find(",\"alert\":");
+  const size_t mark = json.find(",\"run\":", from == std::string::npos ? 0 : from);
+  if (from == std::string::npos || to == std::string::npos || mark == std::string::npos || mark > to || mark < from + 7 || to < mark + 8 ||
+      json.find_first_not_of("0123456789", from + 6) != mark || json.find_first_not_of("0123456789", mark + 7) != to) {
+    return "no up and run before the alert: " + json;
+  }
+  return json.substr(0, from) + json.substr(to);
+}
+
 static void startClient(uint32_t timeoutMs = 1000) {
   fillCharger();
   gGivenUpMs = 0;
@@ -1264,8 +1277,13 @@ static void testAlarmNotes() {
   CHECK_NUM(gNotes.size(), 1);
   CHECK_TEXT(gNotes[0].file, "alarm.qo");
   CHECK(gNotes[0].sync);
-  CHECK_TEXT(gNotes[0].json, "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":1798000342,\"alert\":\"load_cut_near\","
-                             "\"lvd\":11.5,\"bv\":11.68,\"se\":true}");
+  CHECK_TEXT(lessRun(gNotes[0].json), "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":1798000342,\"alert\":\"load_cut_near\","
+                                      "\"lvd\":11.5,\"bv\":11.68,\"se\":true}");
+  // With how long the client had run at the poll that showed it, and the mark of this run: the
+  // microseconds that it had run when it made this note, the first alarm of its run.
+  const std::string run = "\"run\":" + std::to_string((uint32_t)(gNotes[0].atMs * 1000UL) | 1UL) + ",";
+  CHECK(gNotes[0].json.find(",\"t\":1798000342,\"up\":300," + run + "\"alert\":") != std::string::npos);
+  CHECK(gNotes[0].atMs >= 300000UL && gNotes[0].atMs < 301000UL);
   CHECK(!gKickOwed);
   const std::string text = "Silas: battery 11.7V; at 11.5V the solar charger switches its LOAD output off, and this TankAlarm with it if LOAD feeds it.";
   CHECK_NUM(gLog.size(), 1);
@@ -1282,9 +1300,9 @@ static void testAlarmNotes() {
   gWire.registers[0x1B] = SS_LOAD_FAULT_OVERCURRENT;
   nextPolls(6);
   CHECK_NUM(gNotes.size(), 2);
-  CHECK_TEXT(gNotes[0].json, "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":1798001602,\"alert\":\"load_cut\",\"lvd\":11.5,"
+  CHECK_TEXT(lessRun(gNotes[0].json), "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":1798001602,\"alert\":\"load_cut\",\"lvd\":11.5,"
                              "\"bv\":11.68}");
-  CHECK_TEXT(gNotes[1].json, "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":1798001842,\"alert\":\"charger_fault\","
+  CHECK_TEXT(lessRun(gNotes[1].json), "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":1798001842,\"alert\":\"charger_fault\","
                              "\"flt\":[0,2,0],\"bv\":11.68,\"se\":true}");
   CHECK_TEXT(gLog.back(), "Silas: the solar charger reports: overload on LOAD (battery 11.7V).");
   gConfig.solarCharger.alertOnLowBattery = true;
@@ -1297,9 +1315,7 @@ static void testAlarmNotes() {
   nextPolls(6);
   // The one of LOAD's was told, and the others raise no alarm. The report has them all.
   CHECK_NUM(gNotes.size(), 1);
-  // Without a time, the note has how long the client had run at the poll that showed it, and the
-  // mark of this run of the client: the microseconds that it had run when it made the note (below).
-  const std::string run = "\"run\":" + std::to_string((uint32_t)(gNotes.empty() ? 0 : gNotes[0].atMs * 1000UL) | 1UL) + ",";
+  // Without a time, the note has both as well: this run's mark is the one of its first alarm.
   CHECK_TEXT(gNotes[0].json, "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":0,\"up\":2160," + run + "\"alert\":\"charger_fault\","
                              "\"flt\":[16,0,0],\"bv\":12.8}");
   CHECK(gNotes[0].atMs >= 2160000UL && gNotes[0].atMs < 2161000UL);
@@ -1328,7 +1344,9 @@ static void testAlarmNotes() {
 // warning, its all-clear and the warning again are three notes all the same: each has how long the
 // client had run at the poll that showed it, and the two warnings differ in that alone. They have the
 // same mark of the client's run, which is of the time at which the first of them was made. With a
-// clock the time tells them apart, and the note has neither figure.
+// clock the time tells them apart as well, and the note has both figures all the same: the server puts
+// a run's alarms in the order of how long the run had gone (charger::runTime()), also one with a time
+// and one without.
 static void testAlarmsWithoutAClock() {
   for (bool clock : {false, true}) {
     startClient();
@@ -1350,18 +1368,13 @@ static void testAlarmsWithoutAClock() {
       // The poll's time: it began with a whole minute, and the note went out within the second.
       const unsigned ran = (unsigned)(hostMillis / 1000);
       CHECK_NUM(ran % 60, 0);
-      char when[48];
-      if (clock) {
-        snprintf(when, sizeof(when), "\"t\":%u,", (unsigned)T0 + ran);
-        CHECK_NUM(gChargerAlarmRun, 0);
-      } else {
-        snprintf(when, sizeof(when), "\"t\":0,\"up\":%u,", ran);
-        if (time == 0) {
-          // The first note of the run: the mark is of its making, and never 0.
-          CHECK_NUM(gChargerAlarmRun, (uint32_t)(gNotes[0].atMs * 1000UL + 617) | 1UL);
-          CHECK_NUM(gChargerAlarmRun % 1000, 617);
-          run = "\"run\":" + std::to_string(gChargerAlarmRun) + ",";
-        }
+      char when[64];
+      snprintf(when, sizeof(when), "\"t\":%u,\"up\":%u,", clock ? (unsigned)T0 + ran : 0u, ran);
+      if (time == 0) {
+        // The first note of the run: the mark is of its making, and never 0.
+        CHECK_NUM(gChargerAlarmRun, (uint32_t)(gNotes[0].atMs * 1000UL + 617) | 1UL);
+        CHECK_NUM(gChargerAlarmRun % 1000, 617);
+        run = "\"run\":" + std::to_string(gChargerAlarmRun) + ",";
       }
       CHECK_TEXT(gNotes[0].json, std::string("{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",") + when + run +
                                      "\"alert\":\"load_cut_near\",\"lvd\":11.5,\"bv\":11.68,\"se\":true}");
@@ -1377,10 +1390,11 @@ static void testAlarmsWithoutAClock() {
       nextPolls(62);
       CHECK_NUM(gNotes.size(), 1);
       CHECK(gNotes.size() == 1 && gNotes[0].json.find("\"alert\":\"load_cut_clear\"") != std::string::npos);
-      CHECK(gNotes.size() == 1 && (gNotes[0].json.find("\"t\":0,\"up\":") != std::string::npos) == !clock);
-      CHECK(gNotes.size() == 1 && (gNotes[0].json.find("\"up\"") != std::string::npos) == !clock);
-      CHECK(gNotes.size() == 1 && (gNotes[0].json.find("\"run\"") != std::string::npos) == !clock);
-      CHECK(gNotes.size() == 1 && (clock || gNotes[0].json.find("," + run + "\"alert\"") != std::string::npos));
+      // With the time of its own poll, an hour or more after the warning's, and the same mark.
+      const unsigned cleared = gNotes.size() == 1 ? (unsigned)(gNotes[0].atMs / 1000) : 0;
+      snprintf(when, sizeof(when), "\"t\":%u,\"up\":%u,", clock ? (unsigned)T0 + cleared : 0u, cleared);
+      CHECK(cleared >= ran + 3600 && cleared % 60 == 0);
+      CHECK(gNotes.size() == 1 && gNotes[0].json.find(std::string(",\"y\":\"solar\",") + when + run + "\"alert\"") != std::string::npos);
     }
     CHECK(warnings[0] != warnings[1]);
     CHECK_TEXT(without[0], without[1]);
@@ -1475,7 +1489,7 @@ static void testTheStartsReading() {
     if (lost > 4) {
       CHECK_NUM(gNotes[0].requests, 5);
       CHECK(gNotes[0].atMs - startedMs < 200);
-      CHECK_TEXT(gNotes[0].json, "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":" +
+      CHECK_TEXT(lessRun(gNotes[0].json), "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":" +
                                      std::to_string((uint32_t)(T0 + gNotes[0].atMs / 1000.0)) +
                                      ",\"alert\":\"load_cut_near\",\"bv\":12.5,\"se\":true}");
     }
@@ -1737,7 +1751,7 @@ static void testWarningGoesByThePollsTimes() {
     const uint32_t thirdMs = pollWhenDue();
     CHECK_NUM(gNotes.size(), 1);
     CHECK(gNotes[0].atMs - thirdMs >= 4490);
-    CHECK_TEXT(gNotes[0].json, head + std::to_string((uint32_t)(T0 + thirdMs / 1000.0)) + near);
+    CHECK_TEXT(lessRun(gNotes[0].json), head + std::to_string((uint32_t)(T0 + thirdMs / 1000.0)) + near);
     CHECK((uint32_t)(T0 + gNotes[0].atMs / 1000.0) - (uint32_t)(T0 + thirdMs / 1000.0) >= 4);
 
     // Polls 30 seconds apart, and a slow answer after the first of the two: the warning comes with the
@@ -1758,7 +1772,7 @@ static void testWarningGoesByThePollsTimes() {
     CHECK(twoMs - oneMs >= 30000 && twoMs - oneMs < 30000 + TICK_MS);
     CHECK_NUM(gNotes.size(), 1);
     if (gNotes.size() == 1) {
-      CHECK_TEXT(gNotes[0].json, head + std::to_string((uint32_t)(T0 + twoMs / 1000.0)) + near);
+      CHECK_TEXT(lessRun(gNotes[0].json), head + std::to_string((uint32_t)(T0 + twoMs / 1000.0)) + near);
     }
   }
 
@@ -1780,7 +1794,7 @@ static void testWarningGoesByThePollsTimes() {
   CHECK(passMs - readMs == 20000);
   CHECK(!loopPass(hostMillis));
   CHECK_NUM(gNotes.size(), 1);
-  CHECK_TEXT(gNotes[0].json,
+  CHECK_TEXT(lessRun(gNotes[0].json),
              head + std::to_string((uint32_t)(T0 + passMs / 1000.0)) + ",\"alert\":\"load_cut_near\",\"lvd\":11.12,\"bv\":12.5,\"se\":true}");
 }
 
@@ -1913,7 +1927,7 @@ static void testAlarmWaitsForTheUid() {
     nextPolls(3);
     CHECK_NUM(notecard.lookUps, 6);
     CHECK_NUM(gNotes.size(), 2);
-    CHECK_TEXT(gNotes[0].json, "{\"c\":\"dev:860000000000002\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":1798000702,\"alert\":\"load_cut_near\","
+    CHECK_TEXT(lessRun(gNotes[0].json), "{\"c\":\"dev:860000000000002\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":1798000702,\"alert\":\"load_cut_near\","
                                "\"lvd\":11.12,\"bv\":12.5,\"se\":true}");
     CHECK(gNotes[1].json.find("{\"c\":\"dev:860000000000002\",") == 0 && gNotes[1].json.find("\"charger_fault\"") != std::string::npos);
     CHECK_TEXT(gDeviceUID, "dev:860000000000002");
@@ -1987,7 +2001,7 @@ static void testLateAlarmKeepsItsTime() {
     gClockAtStart = T0;
     nextPoll();
     CHECK_NUM(gNotes.size(), 1);
-    CHECK_TEXT(gNotes[0].json, head + (then == SEEN_AGAIN ? "1798000642,\"alert\":\"load_cut_near\",\"lvd\":11.4,\"bv\":12.1,\"se\":true}"
+    CHECK_TEXT(lessRun(gNotes[0].json), head + (then == SEEN_AGAIN ? "1798000642,\"alert\":\"load_cut_near\",\"lvd\":11.4,\"bv\":12.1,\"se\":true}"
                                                           : "1798000282,\"alert\":\"load_cut_near\",\"lvd\":11.5,\"bv\":11.9,\"se\":true}"));
   }
   // A fault: its register comes round again six polls later.
@@ -2004,7 +2018,7 @@ static void testLateAlarmKeepsItsTime() {
   gNotecardAvailable = true;
   nextPoll();
   CHECK_NUM(gNotes.size(), 1);
-  CHECK_TEXT(gNotes[0].json, head + "1798000402,\"alert\":\"charger_fault\",\"flt\":[16,0,0],\"bv\":12.9,\"se\":true}");
+  CHECK_TEXT(lessRun(gNotes[0].json), head + "1798000402,\"alert\":\"charger_fault\",\"flt\":[16,0,0],\"bv\":12.9,\"se\":true}");
 }
 
 // Without memory for the whole note none goes out, and it is sent after a later poll.
@@ -2028,7 +2042,7 @@ static void testNoteWithoutMemory() {
     CHECK_NUM(gChargerWatch.owed(), charger::EVENT_NEAR);
     nextPoll();
     CHECK_NUM(gNotes.size(), 1);
-    CHECK_TEXT(gNotes[0].json, "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":1798000342,\"alert\":\"load_cut_near\","
+    CHECK_TEXT(lessRun(gNotes[0].json), "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":1798000342,\"alert\":\"load_cut_near\","
                                "\"lvd\":11.12,\"bv\":12.5,\"se\":true}");
   }
   CHECK(needed > 0);

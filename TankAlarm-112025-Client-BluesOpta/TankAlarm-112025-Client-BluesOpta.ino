@@ -938,8 +938,8 @@ static charger::Watch gChargerWatch;
 // The last reading of the charger that went to them, by the time it was taken. A good one that the
 // solar reader holds and that is not this one is of the reader's start: see noteChargerStartRead().
 static uint32_t gChargerReadMillis = 0;
-// The mark of this run of the client in its alarms without a time (sendChargerAlarm()): 0 until the
-// first of them is made.
+// The mark of this run of the client in the charger's alarms (sendChargerAlarm()): 0 until the first
+// of them is made.
 static uint32_t gChargerAlarmRun = 0;
 
 // Battery voltage monitoring via Notecard (when wired directly to battery)
@@ -8415,23 +8415,25 @@ static bool sendChargerAlarm(charger::Event event) {
   const uint32_t shownMs = gChargerWatch.sightOf(event).ms;
   const uint32_t shown = panelEpochAgo((uint32_t)millis() - shownMs);
   note["t"] = shown;
-  if (shown == 0) {
-    // Without a time, two alarms that say the same of the same voltages would be one note, word for
-    // word: a warning, its all-clear and the warning again. The server takes a note that it has had,
-    // in the twelve hours before, for that one brought a second time (charger::Undated), and would
-    // leave the second warning out. So such a note has how long the client had run at that poll, in
-    // seconds: another figure for an alarm that another poll showed. That figure starts over with the
-    // client, and one that runs from LOAD starts again after each cut-off, so the note also has a mark
-    // of this run: the microseconds that the client had run when it made the first such note (never
-    // 0, which says that there is none yet). All of a run's notes have the same one, also a note that
-    // is made again. Another run has the same one only where it made its first such note in the same
-    // two microseconds of its own time, which micros() counts anew every 71.6 minutes.
-    if (gChargerAlarmRun == 0) {
-      gChargerAlarmRun = (uint32_t)micros() | 1UL;
-    }
-    note["up"] = shownMs / 1000UL;
-    note["run"] = gChargerAlarmRun;
+  // How long the client had run at that poll, in seconds, and a mark of this run. Without a time, two
+  // alarms that say the same of the same voltages would be one note, word for word: a warning, its
+  // all-clear and the warning again. The server takes a note that it has had, in the twelve hours
+  // before, for that one brought a second time (charger::Undated), and would leave the second warning
+  // out. With `up` it is another note for an alarm that another poll showed. That figure starts over
+  // with the client, and one that runs from LOAD starts again after each cut-off, so the note also has
+  // the mark: the microseconds that the client had run when it made the first of these notes (never 0,
+  // which says that there is none yet). All of a run's notes have the same one, also a note that is
+  // made again. Another run has the same one only where it made its first one in the same two
+  // microseconds of its own time, which micros() counts anew every 71.6 minutes.
+  // An alarm with a time has both as well: the server puts a run's alarms in the order of `up`
+  // (charger::runTime()). A note that the Notecard does not take waits in the note buffer and goes out
+  // after a newer one, and the one that waits can be from before the clock was set: by its note's time
+  // it would be the newer word, after an all-clear that has a time of its own.
+  if (gChargerAlarmRun == 0) {
+    gChargerAlarmRun = (uint32_t)micros() | 1UL;
   }
+  note["up"] = shownMs / 1000UL;
+  note["run"] = gChargerAlarmRun;
   charger::writeAlert(event, gChargerWatch, note);
   if (event == charger::EVENT_FAULT ? gConfig.solarCharger.alertOnFault : gConfig.solarCharger.alertOnLowBattery) {
     note["se"] = true;
