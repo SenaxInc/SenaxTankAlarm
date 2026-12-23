@@ -489,14 +489,22 @@ static void testEmptyPlaces() {
   CHECK_NUM(reader.unsent(), 7);
   CHECK(reader.whole());
   CHECK(heldBy(reader) == heldByCharger(c));
+  // All of them went out only where none is left out.
+  reader.sent(5);
+  CHECK(reader.wholeOwed());
+  CHECK_NUM(reader.unsent(), 2);
   // Passes go on in the same way, and find the next one.
   reader.sent(7);
+  CHECK(!reader.wholeOwed());
   c.write(someDay(84));
   c.asked.clear();
   now += 10800;
   pass(&reader, &c, &now);
   CHECK_NUM(c.asked.size(), 32 * 2 + 3 * 16 + 3);
   CHECK_NUM(reader.unsent(), 8);
+  CHECK(!reader.wholeOwed());
+  reader.sent(8);
+  CHECK(!reader.wholeOwed());
 
   // One that has none.
   Charger none;
@@ -508,6 +516,9 @@ static void testEmptyPlaces() {
   CHECK(empty.whole());
   CHECK_NUM(empty.held(), 0);
   CHECK_NUM(empty.unsent(), 0);
+  CHECK(empty.wholeOwed());
+  empty.sent(0);
+  CHECK(!empty.wholeOwed());
 }
 
 static void testClearedLog() {
@@ -525,6 +536,7 @@ static void testClearedLog() {
   pass(&reader, &c, &now);
   CHECK_NUM(reader.held(), 0x3FF);
   // All that is left goes out again, and says that it is all.
+  CHECK(reader.wholeOwed());
   CHECK_NUM(reader.unsent(), 0x3FF);
   JsonDocument doc;
   reader.write(doc.to<JsonObject>(), reader.unsent(), 0);
@@ -534,6 +546,33 @@ static void testClearedLog() {
   now += 10800;
   pass(&reader, &c, &now);
   CHECK_NUM(reader.unsent(), 0);
+  CHECK(!reader.wholeOwed());
+
+  // Where nothing is left there is nothing new either, and yet something to tell, or the server would keep the
+  // days until the controller writes the next one.
+  Charger wiped;
+  fillLog(&wiped, 20340);
+  Reader owes;
+  now = 0;
+  CHECK(owes.wholeOwed());
+  pass(&owes, &wiped, &now);
+  CHECK(owes.wholeOwed());
+  owes.sent(ALL);
+  CHECK(!owes.wholeOwed());
+  memset(wiped.log, 0xFF, sizeof(wiped.log));
+  now += 10800;
+  pass(&owes, &wiped, &now);
+  CHECK(owes.wholeOwed() && owes.whole());
+  CHECK_NUM(owes.held(), 0);
+  CHECK_NUM(owes.unsent(), 0);
+  owes.write(doc.to<JsonObject>(), owes.held(), now);
+  CHECK_NUM(doc["all"] | 0, 1);
+  CHECK(doc["n"].is<uint32_t>() && doc["n"] == 0 && doc["b"].size() == 0);
+  owes.sent(owes.held());
+  CHECK(!owes.wholeOwed());
+  // And so it is of another charger from the start.
+  owes.reset();
+  CHECK(owes.wholeOwed());
 
   Charger other;
   fillLog(&other, 100, 0, 2);
@@ -1782,7 +1821,7 @@ static void testDescribeGap() {
 // client reads and sends, is started again now and then, and loses contact with the controller; its
 // notes come late, or twice, or are lost; and the server is started again.
 static void testMonths() {
-  unsigned long wholes = 0, restarts = 0, late = 0, lost = 0, compared = 0, closed = 0;
+  unsigned long wholes = 0, restarts = 0, late = 0, lost = 0, compared = 0, closed = 0, gone = 0;
   for (uint32_t site = 0; site < 60; ++site) {
     gSeed = 1000 + site;
     Charger c;
@@ -1795,10 +1834,11 @@ static void testMonths() {
     std::map<uint32_t, std::vector<Record>> written;  // every record that ever was, by its hours
     uint32_t hoursAtDusk = 0;
     uint8_t openAt = 0;
+    uint32_t clearedAt = 0;
 
     Reader reader;
     Copy server;
-    bool wholeDue = true, ask = false;
+    bool ask = false;
     uint32_t clientStart = 0;
     struct Sent {
       std::string json;
@@ -1857,11 +1897,15 @@ static void testMonths() {
         c.log[openAt] = r;
         written[hoursOf(r)].push_back(r);
       }
+      // Somebody clears the log.
+      if (randomBelow(24 * 40) == 0) {
+        memset(c.log, site % 2 == 0 ? 0x00 : 0xFF, sizeof(c.log));
+        clearedAt = hour;
+      }
 
       // The client. A request is lost now and then.
       if (randomBelow(24 * 25) == 0) {
         reader.reset();
-        wholeDue = true;
         clientStart = hour;
         ++restarts;
       }
@@ -1874,17 +1918,17 @@ static void testMonths() {
       }
       c.fate.clear();
       c.asked.clear();
-      // As the sketch does it: the whole log where the server asks and once after a start, and what is
-      // new with the daily report.
+      // As the sketch does it: the whole log where the server asks, once after a start and once it was
+      // cleared, and what is new with the daily report.
       const bool report = hour % 24 == 6;
       if (ask && reader.passed()) {
         ask = false;
-        wholeDue = wholeDue && !reader.whole();
         send(reader.held(), hour);
-      } else if (wholeDue && (ended || report) && reader.whole()) {
-        wholeDue = false;
-        send(reader.held(), hour);
-      } else if (!wholeDue && report && reader.unsent() != 0) {
+      } else if (reader.wholeOwed()) {
+        if ((ended || report) && reader.whole()) {
+          send(reader.held(), hour);
+        }
+      } else if (report && reader.unsent() != 0) {
         send(reader.unsent(), hour);
       }
 
@@ -1930,18 +1974,27 @@ static void testMonths() {
         CHECK(h.end >= timeOf(h.hours) && h.end < timeOf(h.hours) + 3600 + 480);
         there[h.place] = h.words;
       }
-      // Twelve hours after its end a day has its last figures at the client.
-      if (hour % 24 == 5 && hour > 48 && hour - clientStart > 12 && reader.whole()) {
+      // Twelve hours after its end a day has its last figures at the client, and a day that was cleared none.
+      if (hour % 24 == 5 && hour > 48 && hour - clientStart > 12 && hour - clearedAt > 12 && reader.whole()) {
         for (int i = 0; i < RECORDS; ++i) {
-          if (i != openAt && isRecord(hoursOf(c.log[i]))) {
+          if (i == openAt) {
+            continue;
+          }
+          if (isRecord(hoursOf(c.log[i]))) {
             CHECK_TEXT(client[i], wordsOf(c.log[i]));
             ++closed;
+          } else {
+            CHECK(client.count(i) == 0);
           }
         }
       }
       // Where no note was lost since a whole log came, and none is under way, the server has what the client
-      // has, but for what is still to be sent.
+      // has, but for what is still to be sent, and nothing else.
       if (lastWhole > lastLost && underWay.empty()) {
+        for (const auto &r : there) {
+          CHECK(client.count(r.first) != 0 || reader.wholeOwed());
+        }
+        gone += clearedAt != 0 && !reader.wholeOwed() && client.size() < 5;
         for (const auto &r : client) {
           if (((reader.unsent() >> r.first) & 1u) == 0) {
             CHECK_TEXT(there[r.first], r.second);
@@ -1951,7 +2004,7 @@ static void testMonths() {
       }
     }
   }
-  CHECK(wholes > 100 && restarts > 100 && late > 100 && lost > 100 && closed > 10000 && compared > 100000);
+  CHECK(wholes > 100 && restarts > 100 && late > 100 && lost > 100 && closed > 10000 && compared > 100000 && gone > 100);
 }
 
 int main() {

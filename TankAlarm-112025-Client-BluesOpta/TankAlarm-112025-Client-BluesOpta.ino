@@ -965,10 +965,9 @@ static uint32_t gChargerRun = 0;
 static uint32_t gChargerRunNumber = 0;
 // The charger's own log of its days (TankAlarm_ChargerLog.h): the client's copy of it, in RAM only, as
 // the charger has it. All of it is owed to the server once after a start, which can be the end of a
-// time from which the server has heard nothing, and once the charger may be another one
-// (sendChargerLogNews()).
+// time from which the server has heard nothing, once the charger may be another one, and once records
+// of it are gone (sendChargerLogNews()).
 static chargerlog::Reader gChargerLog;
-static bool gChargerLogWholeOwed = true;
 // The server asks for all of it, since when ("Read charger log" on its page: answerChargerLogRequest()).
 static bool gChargerLogAsked = false;
 static unsigned long gChargerLogAskedMillis = 0;
@@ -5905,7 +5904,6 @@ static void applyConfigUpdate(const JsonDocument &doc) {
         gChargerWatch = charger::Watch();
         gChargerRounds = charger::Rounds();
         gChargerLog.reset();
-        gChargerLogWholeOwed = true;
       }
       // (Re)initialize transport with the new config.
       gSolarManager.end();
@@ -8678,7 +8676,6 @@ static bool sendChargerLog(bool all, bool syncNow) {
   }
   gChargerLog.sent(records);
   if (all && gChargerLog.whole()) {
-    gChargerLogWholeOwed = false;
     gChargerLogAsked = false;
   }
 
@@ -8692,7 +8689,8 @@ static bool sendChargerLog(bool all, bool syncNow) {
 
 // What the server gets of the log without asking for it: all of it once after a start, when the first
 // pass through it is over, and then with each daily report the records that are new or have changed,
-// as a rule one or two. Their note goes just before the report, and out in the report's session.
+// as a rule one or two. Their note goes just before the report, and out in the report's session. Where
+// a pass finds that the log was cleared, all that is left of it goes when that pass is over.
 // With the solar block of the daily report alone: a client that is set to leave that out leaves these
 // out too. And only while the Notecard answers: the charger keeps the records, and the note buffer in
 // flash has its room for notes that nobody else has.
@@ -8700,7 +8698,7 @@ static void sendChargerLogNews(bool beforeReport) {
   if (!solarBlockInDailyReport() || !gNotecardAvailable) {
     return;
   }
-  if (gChargerLogWholeOwed) {
+  if (gChargerLog.wholeOwed()) {
     if (gChargerLog.whole()) {
       sendChargerLog(true, false);
     }

@@ -48,7 +48,7 @@ LIFT_DEFINES   := POWER_NORMAL_SLEEP_MS POWER_ECO_SLEEP_MS POWER_LOW_SLEEP_MS PO
                   SOLAR_BAT_FAIL_DECAY_MS CHARGER_RUN_COUNT_REGISTER \
                   CHARGER_LOG_ANSWER_MS TELEMETRY_REQUEST_COOLDOWN_MS TELEMETRY_REQUESTS_PER_POLL
 LIFT_VARIABLES := gChargerReadMillis gChargerRun gChargerRunNumber gRunLookMillis gRunMs \
-                  gChargerLogWholeOwed gChargerLogAsked gChargerLogAskedMillis gLastTelemetryRequestHandledMillis \
+                  gChargerLogAsked gChargerLogAskedMillis gLastTelemetryRequestHandledMillis \
                   gPowerState gPreviousPowerState gEffectiveBatteryVoltage gPowerStateDebounce \
                   gBattery24VReads gBattery24VLastRead \
                   gPowerStateChangeMillis gLastPowerStateLogMillis gLastPowerStateTransitionLogMillis \

@@ -581,7 +581,7 @@ once(code_of(block), '      gSolarManager.end();\n      gPanelWatch.pollsStopped
 assert block.count('gSolarManager.end();') == 2 and block.count('gSolarManager.begin(') == 1, 'the config update\'s stops'
 # There too, and nowhere else, the charger's own watch starts over (testChargerWatchStartsOver()).
 for fresh in ['        gChargerWatch = charger::Watch();\n', '        gChargerRounds = charger::Rounds();\n',
-              '        gChargerLog.reset();\n        gChargerLogWholeOwed = true;\n']:
+              '        gChargerLog.reset();\n']:
     assert block.count(fresh) == 1 and code.count(fresh.strip()) == 1, fresh
 # ... and where a config update sets the polls to another interval, without a stop of the reader.
 block_code = '\n'.join(line for line in block.split('\n') if not line.lstrip().startswith('//'))

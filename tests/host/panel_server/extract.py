@@ -166,7 +166,7 @@ for name in ['isValidClientUid', 'fnv1a32', 'findClientMetadata', 'findOrCreateC
              # The chargers' own logs: their notes, which come among the daily reports, and their line in
              # the daily email. (tests/host/charger_log has the rest of them.)
              'findChargerLog', 'findOrCreateChargerLog', 'removeChargerLog', 'askForChargerLog',
-             'handleChargerLogNote', 'addChargerLogsToDailyEmail',
+             'handleChargerLogNote', 'addChargerLogsToDailyEmail', 'chargerLogLinesTold',
              'readPanelDays', 'settlePanelDays', 'loadPanelDays', 'retryPanelDaysLoad', 'storeNoteLoad', 'storeMaySave',
              'loadStoreJson', 'readContactsConfig', 'loadContactsConfig',
              'emailListHas', 'addToEmailList', 'sendEmailAlert', 'addPanelStatus', 'addPanelsToClientList',
@@ -339,6 +339,11 @@ parts.append('static size_t dailyEmailBody(JsonDocument &doc, double now, char *
              '  char messageId[80];\n'
              '  snprintf(messageId, sizeof(messageId), "%s", doc["id"] | "");\n' + lines +
              '  buffer[len] = \'\\0\';\n  if (len < outSize) memcpy(out, buffer, len + 1);\n  return len;\n}\n')
+# And its end, with the document as the above left it: what the server notes once the Notecard has the email.
+ending = between('  if (emailSent) {\n    gLastDailyEmailSentEpoch = now;\n', '}\n\nstatic void publishViewerSummary() {\n')
+assert LOOSE or function('sendDailyEmail').rstrip().endswith(ending + '}')
+parts.append('static double gLastDailyEmailSentEpoch = 0.0;\n'
+             'static void dailyEmailSent(JsonDocument &doc, double now, bool emailSent) {\n' + ending + '}\n')
 
 # The contacts' copy in memory is a std::string here (server_harness.cpp), which a String() is not.
 for i, part in enumerate(parts):

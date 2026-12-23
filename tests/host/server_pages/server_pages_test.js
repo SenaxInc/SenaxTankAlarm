@@ -412,6 +412,63 @@ test('site page: an answer that comes late is not another client\'s log', async 
   page.close();
 });
 
+test('site page: of the answers for one client the newest counts, in whatever order they come', async () => {
+  const waiting = [];  // each request's answer, to be given later
+  const page = await sitePage([solarClient(SOUTH, 'Well')], () => new Promise((resolve) => { waiting.push(resolve); }));
+  const answer = async (request, h, more) => {
+    waiting[request](h ? Object.assign({ open: false, whole: true, days: [logDay({ h, end: undefined })] }, more) : more);
+    await page.run(10);
+  };
+  const shows = () => [logSaid(page), logRows(page).map((r) => r[0])];
+  await page.click('.sc-log');
+  await page.run(MINUTE * 1000);
+  checkEq('asked with each refresh, though none was answered', waiting.length, 3);
+  await answer(0, 1);
+  checkEq('the first one is shown while newer ones are on their way', shows(), ['', ['Hour 1']]);
+  await answer(2, 3, { open: true });
+  checkHas('and then the newest', shows()[0], 'Asked. The answer comes');
+  const now = shows();
+  checkEq('with its days', now[1], ['Hour 3']);
+  await answer(1, 2);
+  checkEq('which one that was asked for before it does not undo', shows(), now);
+
+  // Nor does what went wrong with an older one, and what went wrong with the newest is told.
+  await page.run(MINUTE * 1000);
+  checkEq('two more', waiting.length, 5);
+  await answer(4, 5);
+  await answer(3, 0, { status: 500, text: 'busy' });
+  checkEq('the server had no answer to the older one', shows(), ['', ['Hour 5']]);
+  await page.run(MINUTE * 1000);
+  await answer(6, 7);
+  await answer(5, 0, { lost: true });
+  checkEq('it was lost', shows(), ['', ['Hour 7']]);
+  await page.run(MINUTE * 1000);
+  await answer(7, 8);
+  await answer(8, 0, { status: 500, text: 'busy' });
+  checkEq('the newest', shows(), ['The log could not be loaded. busy', ['Hour 8']]);
+  await page.run(MINUTE * 1000);
+  await answer(9, 0, { status: 500, text: 'busy still' });
+  checkEq('or the newest so far', shows(), ['The log could not be loaded. busy still', ['Hour 8']]);
+  await answer(10, 11);
+  checkEq('until one comes', shows(), ['', ['Hour 11']]);
+
+  // An answer from before the log was closed is not shown, also where the same one is open again.
+  await page.run(MINUTE / 2 * 1000);
+  await page.click('#logClose');
+  await answer(11, 12);
+  checkEq('closed', [logIsOpen(page), page.$('#logDays').textContent], [false, '']);
+  await page.click('.sc-log');
+  await page.click('.sc-log');
+  await page.click('.sc-log');
+  checkEq('open again', [logIsOpen(page), waiting.length], [true, 14]);
+  await answer(12, 13);
+  checkEq('waits for its own', shows(), ['Loading...', []]);
+  await answer(13, 14);
+  checkEq('and has it', shows(), ['', ['Hour 14']]);
+  checkEq('no script errors', page.errors, []);
+  page.close();
+});
+
 test('site page: a log that does not load says so', async () => {
   let answer = { status: 500, text: 'Not enough memory for the charger\'s log' };
   const page = await sitePage([solarClient(SOUTH, 'Well')], () => answer);

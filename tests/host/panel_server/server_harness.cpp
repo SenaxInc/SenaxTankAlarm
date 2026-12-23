@@ -17172,9 +17172,10 @@ static void testChargerLogInDailyEmail() {
   // A report of two days ago is no news.
   CHECK(logEmailLines(sixth + 48.0 * 3600.0) != "null");
   CHECK_TEXT(logEmailLines(sixth + 48.0 * 3600.0 + 1.0), "null");
-  // Once the reports follow each other again it is told no more.
+  // The next report does not take it out of an email that comes after it.
   dailyReport(kSilas, "", kDay0 + 7 * kDaySec, 700);
-  CHECK_TEXT(logEmailLines((double)(kDay0 + 7 * kDaySec) + 3600.0), "null");
+  CHECK_TEXT(logEmailLines((double)(kDay0 + 7 * kDaySec) + 3600.0), "{\"panels\":[" + line(kSilas, fourDays) + "]}");
+  CHECK_TEXT(logEmailLines((double)(kDay0 + 8 * kDaySec) + 3600.0), "null");
 
   // One report that did not come is a day of which nothing was told; with the site's name, by the server's
   // records of its sensors.
@@ -17238,6 +17239,112 @@ static void testChargerLogInDailyEmail() {
     ++(failed == 0 ? withLines : withoutLines);
   }
   CHECK(withLines == 3 && withoutLines > 3);
+}
+
+// The daily email `hours` after the report of day `day`, as sendDailyEmail() makes it: the days without a report
+// that it tells of, as "Silas Dec 6 and Dec 10; ", and which other lines it has under "Solar panels:". `out`:
+// whether the Notecard takes the email; `pad`: as fillEmail() has it.
+static std::string outagesTold(int day, int hours, bool out = true, size_t pad = 0) {
+  static char body[MAX_EMAIL_BUFFER];
+  const double now = (double)(kDay0 + (uint32_t)day * kDaySec) + hours * 3600.0;
+  JsonDocument doc;
+  fillEmail(doc, pad);
+  CHECK(dailyEmailBody(doc, now, body, sizeof(body)) > 0);
+  gLastDailyEmailSentEpoch = 1.0;
+  dailyEmailSent(doc, now, out);
+  CHECK(gLastDailyEmailSentEpoch == (out ? now : 1.0));
+  PlainJsonDocument sent;
+  CHECK(!deserializeJson(sent, (const char *)body));
+  std::string told;
+  for (JsonObjectConst line : sent["panels"].as<JsonArrayConst>()) {
+    const std::string text = line["text"] | "";
+    const char *const between = "no daily report told of the solar charger between ";
+    told += strcmp(line["client"] | "", kSilas) == 0 ? "Silas " : "other ";
+    told += (text.rfind(between, 0) == 0 ? text.substr(strlen(between), text.find(". By") - strlen(between)) : text) + "; ";
+  }
+  return told;
+}
+
+// Days without a report are told of once: in the first daily email that goes out with the line.
+static void testChargerLogLineComesOnce() {
+  const char *const other = "dev:860000000000002";
+  const auto backAfterThreeDays = [] {
+    freshServer();
+    for (int day = 0; day < 3; ++day) dailyReport(kSilas, "", kDay0 + (uint32_t)day * kDaySec, 700);
+    dailyReport(kSilas, "", kDay0 + 6 * kDaySec, 700);
+    logNote(logJson(0, 6, true), 6 * kDaySec);
+  };
+  // The client is back for one report, and silent again: the day after, that report is its newest still, and no
+  // two days old.
+  backAfterThreeDays();
+  CHECK_TEXT(outagesTold(6, 1), "Silas Dec 6 and Dec 10; ");
+  CHECK_TEXT(outagesTold(6, 2), "");
+  CHECK_TEXT(outagesTold(6, 25), "");
+  // A report from in between that comes late does not make it news again, ...
+  dailyReport(kSilas, "", kDay0 + 4 * kDaySec, 700);
+  CHECK_TEXT(outagesTold(6, 26), "");
+  // ... but the next days without a report are.
+  dailyReport(kSilas, "", kDay0 + 9 * kDaySec, 700);
+  logNote(logJson(7, 9, false), 9 * kDaySec);
+  CHECK_TEXT(outagesTold(9, 1), "Silas Dec 10 and Dec 13; ");
+  CHECK_TEXT(outagesTold(9, 25), "");
+
+  // An email that the Notecard did not take told nobody: the next one has the line.
+  backAfterThreeDays();
+  CHECK_TEXT(outagesTold(6, 1, false), "Silas Dec 6 and Dec 10; ");
+  CHECK_TEXT(outagesTold(6, 25), "Silas Dec 6 and Dec 10; ");
+  CHECK_TEXT(outagesTold(6, 26), "");
+  // Nor did one that had no room for the panels' lines.
+  backAfterThreeDays();
+  CHECK_TEXT(outagesTold(6, 1, true, MAX_EMAIL_BUFFER - 300), "");
+  CHECK_TEXT(outagesTold(6, 25), "Silas Dec 6 and Dec 10; ");
+  CHECK_TEXT(outagesTold(6, 26), "");
+  // ... also where the client's next report is there by then, or comes before the log.
+  backAfterThreeDays();
+  CHECK_TEXT(outagesTold(6, 1, false), "Silas Dec 6 and Dec 10; ");
+  dailyReport(kSilas, "", kDay0 + 7 * kDaySec, 700);
+  CHECK_TEXT(outagesTold(7, 1), "Silas Dec 6 and Dec 10; ");
+  CHECK_TEXT(outagesTold(7, 2), "");
+  freshServer();
+  dailyReport(kSilas, "", kDay0 + 2 * kDaySec, 700);
+  dailyReport(kSilas, "", kDay0 + 6 * kDaySec, 700);
+  CHECK_TEXT(outagesTold(6, 1), "");
+  dailyReport(kSilas, "", kDay0 + 7 * kDaySec, 700);
+  logNote(logJson(0, 7, true), 7 * kDaySec);
+  CHECK_TEXT(outagesTold(7, 1), "Silas Dec 6 and Dec 10; ");
+  dailyReport(kSilas, "", kDay0 + 8 * kDaySec, 700);
+  CHECK_TEXT(outagesTold(7, 25), "");
+  // Two such times within two days, each with a day of the log in it, are told in one email, and once too.
+  freshServer();
+  for (const uint32_t hours : {24, 61, 98}) dailyReport(kSilas, "", kDay0 + hours * 3600, 700);
+  logNote(logJson(0, 4, true), 98 * 3600);
+  CHECK_TEXT(outagesTold(4, 3), "Silas Dec 5 and Dec 6; Silas Dec 6 and Dec 8; ");
+  CHECK_TEXT(outagesTold(4, 4), "");
+  // The server has as many days of the client as it keeps.
+  freshServer();
+  for (int day = 0; day < 20; ++day) dailyReport(kSilas, "", kDay0 + (uint32_t)day * kDaySec, 700);
+  dailyReport(kSilas, "", kDay0 + 23 * kDaySec, 700);
+  logNote(logJson(0, 23, true), 23 * kDaySec);
+  CHECK(findPanelClient(kSilas)->panel.strip.size() == panelday::STRIP_DAYS);
+  CHECK_TEXT(outagesTold(23, 1), "Silas Dec 23 and Dec 27; ");
+  // What was in an email that did not go out does not count as told with the next one that does.
+  backAfterThreeDays();
+  CHECK_TEXT(outagesTold(6, 1, false), "Silas Dec 6 and Dec 10; ");
+  dailyReport(kSilas, "", kDay0 + 8 * kDaySec, 0, 1440, ",\"dark\":30");
+  logNote(logJson(0, 0, true), 8 * kDaySec);
+  CHECK_TEXT(outagesTold(8, 1), "Silas no steady sun on the solar panel for 30 h; ");
+  CHECK(findChargerLog(kSilas) != nullptr && findChargerLog(kSilas)->told == 0);
+
+  // Each client by itself, beside the lines of the panels.
+  backAfterThreeDays();
+  dailyReport(other, "", kDay0 + 5 * kDaySec, 700);
+  CHECK_TEXT(outagesTold(6, 1), "Silas Dec 6 and Dec 10; ");
+  dailyReport(other, "", kDay0 + 7 * kDaySec, 0, 1440, ",\"dark\":30");
+  logNote(logJson(1, 7, true), 7 * kDaySec, other);
+  CHECK_TEXT(outagesTold(7, 1), "other no steady sun on the solar panel for 30 h; other Dec 9 and Dec 11; ");
+  // An email without a line of a client's log leaves its mark as it is.
+  CHECK_TEXT(outagesTold(7, 2), "other no steady sun on the solar panel for 30 h; ");
+  CHECK_TEXT(outagesTold(7, 25), "other no steady sun on the solar panel for 30 h; ");
 }
 
 int main() {
@@ -17396,6 +17503,7 @@ int main() {
   testChargerLogAskedForAfterAStart();
   testChargerLogOfARemovedClient();
   testChargerLogInDailyEmail();
+  testChargerLogLineComesOnce();
   chargerLogsAtStart();
   CHECK(gOpenFiles == 0);
   remove(hostPath(kDaysFile).c_str());

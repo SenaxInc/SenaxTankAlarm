@@ -12,7 +12,7 @@
  * each poll until it has gone through all of it, then again every PASS_SEC, when it reads only what
  * can have changed. It sends the records as they are, and makes nothing of them but the hourmeter,
  * which says whether a record is one and which is the newest. It sends
- *   - all of them once after a start, when it has them,
+ *   - all of them once after a start, when it has them, and once the log was cleared,
  *   - before each daily report those that are new or have changed since they were sent,
  *   - all of them when the server asks ("Read charger log" on the server's page).
  *
@@ -239,6 +239,9 @@ class Reader {
   uint32_t unsent() const { return _s.unsent; }
   // A pass has gone through the log: what is held is all that it has.
   bool whole() const { return _s.whole; }
+  // All of it is owed to the server, also where nothing is held: it was not sent yet, or a record is gone
+  // since, and only a note with all of the log tells that.
+  bool wholeOwed() const { return !_s.wholeSent; }
   // A pass has ended, whatever came of it.
   bool passed() const { return _s.passed; }
 
@@ -254,7 +257,7 @@ class Reader {
       log["ago"] = nowSec - _s.hoursSec;
     }
     places &= _s.held;
-    if (_s.whole && places == _s.held) {
+    if (isAll(places)) {
       log["all"] = 1;
     }
     log["n"] = places;
@@ -269,7 +272,10 @@ class Reader {
   }
 
   // They are on their way to the server.
-  void sent(uint32_t places) { _s.unsent &= ~places; }
+  void sent(uint32_t places) {
+    _s.unsent &= ~places;
+    _s.wholeSent = _s.wholeSent || isAll(places);
+  }
 
  private:
   // The steps of a place in the log: its words, and the first two of them once more. The controller can
@@ -278,6 +284,9 @@ class Reader {
   static const uint8_t STEPS = WORDS + HEAD_WORDS;
   // After the places comes the hourmeter of now: its high word, its low word, and the high one again.
   static const uint8_t HOUR_STEPS = 3;
+
+  // A note with the records of these places has all that there are.
+  bool isAll(uint32_t places) const { return _s.whole && (_s.held & ~places) == 0; }
 
   uint16_t address() const {
     if (_s.place == RECORDS) {
@@ -346,6 +355,7 @@ class Reader {
         // there is, or the server would keep what is gone.
         _s.held &= ~bit;
         _s.unsent = _s.held;
+        _s.wholeSent = false;
       }
       nextPlace();
     } else if ((_s.held & ~_s.again & bit) != 0 &&
@@ -404,6 +414,7 @@ class Reader {
     uint8_t place, step;  // the next request
     uint8_t silent;     // polls in a row at which it got no answer
     bool underWay, passed, whole;
+    bool wholeSent;     // all of it went to the server, and nothing of that is gone since
     bool otherFunction, triedOther;
     NoLog no;           // what the last pass ended with
   } _s;

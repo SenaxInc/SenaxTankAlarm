@@ -507,7 +507,6 @@ static void startClient(uint32_t timeoutMs = 1000) {
   gChargerRounds = charger::Rounds();
   gChargerWatch = LookingWatch();
   gChargerLog = SwitchedLog();
-  gChargerLogWholeOwed = true;
   gChargerLogAsked = false;
   gChargerLogAskedMillis = 0;
   gLastTelemetryRequestHandledMillis = 0;
@@ -3223,6 +3222,50 @@ static void testLogAfterAStartAndWithTheReport() {
   CHECK(gChargerLog.passed() && !gChargerLog.whole() && gNotes.empty() && gLog.empty());
 }
 
+// Records that are gone, because somebody cleared the log: what is left of it goes when the pass that found it is
+// over, as all that there is, also where that is nothing.
+static void testLogThatWasCleared() {
+  for (const uint8_t left : {3, 0}) {
+    const auto clear = [left] {
+      startClientWithLog(8);
+      beginCharger();
+      pollsToTheEnd();
+      CHECK_NUM(gNotes.size(), 1);
+      CHECK_TEXT(gNotes[0].json, logNote(0xFF));
+      for (uint16_t address = 0x8000 + left * 16; address < 0x8000 + 8 * 16; ++address) {
+        gWire.registers[address] = 0;
+      }
+    };
+    const char *const text = left == 0 ? "\"all\":1,\"n\":0,\"b\":[]}" : "\"all\":1,\"n\":7,\"b\":[\"";
+    clear();
+    pollsToTheEnd();
+    CHECK_NUM(gNotes.size(), 2);
+    CHECK_TEXT(gNotes[1].file, DAILY_FILE);
+    CHECK_TEXT(gNotes[1].json, logNote((1u << left) - 1u));
+    CHECK(gNotes[1].json.find(text) != std::string::npos && !gNotes[1].sync);
+    // Once.
+    sendChargerLogNews(true);
+    pollsToTheEnd();
+    CHECK_NUM(gNotes.size(), 2);
+    // Where the client hibernates then, or the note is not safe, it goes with the next report.
+    for (const bool hibernates : {true, false}) {
+      clear();
+      gPowerState = hibernates ? POWER_STATE_CRITICAL_HIBERNATE : POWER_STATE_NORMAL;
+      notecard.answer = hibernates ? FakeNotecard::TAKES_IT : FakeNotecard::AN_ERROR;
+      gBufferTakesIt = false;
+      pollsToTheEnd();
+      CHECK_NUM(gNotes.size(), 1);
+      gPowerState = POWER_STATE_NORMAL;
+      notecard.answer = FakeNotecard::TAKES_IT;
+      sendChargerLogNews(true);
+      CHECK_NUM(gNotes.size(), 2);
+      CHECK(gNotes[1].json.find(text) != std::string::npos);
+      sendChargerLogNews(true);
+      CHECK_NUM(gNotes.size(), 2);
+    }
+  }
+}
+
 // What keeps it back: a client that leaves the solar block out of its daily report, one whose Notecard
 // is away, and one in CRITICAL_HIBERNATE, which sends its alarms alone. It is read all the same, and goes
 // with the next report.
@@ -3281,7 +3324,7 @@ static void testLogWhenTheServerAsks() {
   CHECK_TEXT(gNotes[0].file, DAILY_FILE);
   CHECK(gNotes[0].sync);
   CHECK_TEXT(gNotes[0].json, logNote(15));
-  CHECK(!gChargerLogAsked && !gChargerLogWholeOwed);
+  CHECK(!gChargerLogAsked && !gChargerLog.wholeOwed());
   nextPolls(10);
   notecard.waiting = {"charger_log"};
   pollForTelemetryRequests();
@@ -3336,7 +3379,7 @@ static void testLogWhenTheServerAsks() {
     }
     CHECK_NUM(gNotes.size(), 1);
     CHECK(hostMillis - firstMs >= 7200000 && hostMillis - firstMs < 7200000 + 2 * 60000);
-    CHECK(gNotes[0].sync && !gChargerLogAsked && gChargerLogWholeOwed);
+    CHECK(gNotes[0].sync && !gChargerLogAsked && gChargerLog.wholeOwed());
     if (some) {
       CHECK(gNotes[0].json.find("\"log\":{\"n\":3,\"b\":[\"") != std::string::npos);
     } else {
@@ -3446,7 +3489,7 @@ static void testLogUntilItIsSafe() {
         CHECK_NUM(gNotes.size(), safe ? 1 : 0);
         CHECK_NUM(notecard.lookUps, 0);  // the UID is known
         CHECK_NUM(gChargerLog.unsent(), safe ? 0 : 15);
-        CHECK(gChargerLogWholeOwed == !safe && gChargerLogAsked == (ask && !safe));
+        CHECK(gChargerLog.wholeOwed() == !safe && gChargerLogAsked == (ask && !safe));
         if (safe) {
           CHECK(gNotes[0].buffered == !taken && gNotes[0].sync == ask);
           continue;
@@ -3458,7 +3501,7 @@ static void testLogUntilItIsSafe() {
         sendChargerLogNews(true);
         CHECK_NUM(gNotes.size(), 1);
         CHECK_TEXT(gNotes[0].json, logNote(15));
-        CHECK(!gChargerLogWholeOwed && !gChargerLogAsked && gChargerLog.unsent() == 0);
+        CHECK(!gChargerLog.wholeOwed() && !gChargerLogAsked && gChargerLog.unsent() == 0);
       }
     }
   }
@@ -3477,6 +3520,20 @@ static void testLogUntilItIsSafe() {
   CHECK_TEXT(gNotes[0].json, logNote(15));
   pollForTelemetryRequests();
   CHECK_NUM(gNotes.size(), 1);
+  // Not by one that has only the news: the next look at the requests answers it then.
+  writeRecord(4, 20096);
+  setHours(20101);
+  pollsToTheEnd();
+  notecard.answer = FakeNotecard::AN_ERROR;
+  gChargerLogAsked = true;
+  answerChargerLogRequest();
+  notecard.answer = FakeNotecard::TAKES_IT;
+  sendChargerLogNews(true);
+  CHECK(gNotes.size() == 2 && gChargerLogAsked);
+  CHECK_TEXT(gNotes[1].json, logNote(16));
+  pollForTelemetryRequests();
+  CHECK(gNotes.size() == 3 && !gChargerLogAsked);
+  CHECK_TEXT(gNotes[2].json, logNote(31));
 
   // Not under the label that stands in for the Notecard's UID: the client asks for the UID first.
   for (bool ask : {false, true}) {
@@ -3487,7 +3544,7 @@ static void testLogUntilItIsSafe() {
     beginCharger();
     gChargerLogAsked = ask;
     pollsToTheEnd();
-    CHECK(gNotes.empty() && gChargerLogWholeOwed && gChargerLogAsked == ask);
+    CHECK(gNotes.empty() && gChargerLog.wholeOwed() && gChargerLogAsked == ask);
     CHECK_NUM(notecard.lookUps, 1);
     notecard.uidAnswer = FakeNotecard::GIVES_UID;
     if (ask) {
@@ -3497,7 +3554,7 @@ static void testLogUntilItIsSafe() {
     }
     CHECK_NUM(gNotes.size(), 1);
     CHECK_TEXT(gNotes[0].json, logNote(15));
-    CHECK(gNotes[0].sync == ask && !gChargerLogWholeOwed && !gChargerLogAsked);
+    CHECK(gNotes[0].sync == ask && !gChargerLog.wholeOwed() && !gChargerLogAsked);
     CHECK_NUM(notecard.lookUps, 2);
   }
 
@@ -3513,7 +3570,7 @@ static void testLogUntilItIsSafe() {
     heapLeft(lacking);
     whole = sendChargerLog(true, false);
     heapLeft(-1);
-    CHECK(whole == !gNotes.empty() && gChargerLogWholeOwed == !whole);
+    CHECK(whole == !gNotes.empty() && gChargerLog.wholeOwed() == !whole);
   }
   CHECK(whole && lacking > 5);
   CHECK_TEXT(gNotes[0].json, logNote(0xFFFFFFFFul));
@@ -3660,7 +3717,7 @@ int main() {
   // As the sketch starts, before startClient() stands in for a start: no mark of the run yet, and no
   // number; and all of the charger's log is owed.
   CHECK(gChargerRun == 0 && gChargerRunNumber == 0);
-  CHECK(gChargerLogWholeOwed && !gChargerLogAsked);
+  CHECK(gChargerLog.wholeOwed() && !gChargerLogAsked);
   testFirstStart();
   testWhatIsAsked();
   testNoCharge();
@@ -3698,6 +3755,7 @@ int main() {
   testShortPassesAreNotCounted();
   testLogIsReadLast();
   testLogAfterAStartAndWithTheReport();
+  testLogThatWasCleared();
   testWhatKeepsTheLogBack();
   testLogWhenTheServerAsks();
   testRequestsThatWait();

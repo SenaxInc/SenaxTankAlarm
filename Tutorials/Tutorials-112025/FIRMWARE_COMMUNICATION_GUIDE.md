@@ -187,7 +187,7 @@ After v2.4.0 a Client that reads a SunSaver MPPT also sends the log that the cha
 | `log.no` | In place of `n` and `b`, when the Server asked and the Client has no log to send: 1 the charger answers that it has none, 2 the charger does not answer, or the Client does not read one |
 | `p`, `m` | Always 8 and `true`. A Server with firmware up to v2.4.0 takes such a note for a late part of a daily report. It finds nothing in it, and changes nothing |
 
-All of the log goes out once after a start of the Client (about 1.6 KB), and when the Server asks for it (`telemetry_request`, below). With each daily report goes what is new or has changed since, as a rule one or two records (about 200 bytes). What the registers of a record mean is in `TankAlarm_ChargerLog.h`: the Client makes nothing of them, the Server does.
+All of the log goes out once after a start of the Client (about 1.6 KB), when the Client finds that the log was cleared (with no record in it, if none is left), and when the Server asks for it (`telemetry_request`, below). With each daily report goes what is new or has changed since, as a rule one or two records (about 200 bytes). What the registers of a record mean is in `TankAlarm_ChargerLog.h`: the Client makes nothing of them, the Server does.
 
 ### unload.qo
 
