@@ -599,6 +599,8 @@ class Watch {
     refresh(_s.dayFresh, r.dayRead, dayRead);
     _s.live = joined(without(_s.live, liveRead), live);
     _s.day = joined(without(_s.day, dayRead), day);
+    // What is on, the controller's day has from now on, and shows when it is read next (finishDay()).
+    _s.liveAfterDay = joined(without(_s.liveAfterDay, dayRead), live);
     _s.dayReported = joined(without(_s.dayReported, dayRead), shared(_s.dayReported, day));
     _s.since = joined(_s.since, joined(live, without(day, _s.dayReported)));
     // What ended can raise an alarm again when it comes back.
@@ -721,7 +723,12 @@ class Watch {
       _s.cutTold = CUT_NONE;
     }
     _s.saidOn = false;
-    _s.dayReported = joined(_s.day, _s.since);
+    // Of the controller's day, the reports have told what its words showed when they were last read,
+    // and what was on at a read after that, which they show when they are read next. Not what they had
+    // shown before and showed no more at the last read: that day of the controller's was over, and the
+    // same fault in its next day is told of, also where it comes before the words are read again.
+    _s.dayReported = joined(_s.day, _s.liveAfterDay);
+    _s.liveAfterDay = words(0, 0, 0);
     _s.since = words(0, 0, 0);
     memset(_s.liveFresh, 0, sizeof(_s.liveFresh));
     memset(_s.dayFresh, 0, sizeof(_s.dayFresh));
@@ -766,6 +773,8 @@ class Watch {
     bool loadUsed, cutoffStands;
     // Faults
     Words live, day, since, dayReported;
+    // Of `since`, what was on at a read that its word of the controller's day was not read after:
+    Words liveAfterDay;
     Words owed;                     // of those that raise an alarm, what none has told of
     // 0 also from a report to the next read, and where the word was not understood:
     uint8_t liveFresh[WORD_COUNT], dayFresh[WORD_COUNT];

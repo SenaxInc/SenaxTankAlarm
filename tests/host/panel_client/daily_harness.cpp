@@ -1066,6 +1066,56 @@ static void testLinkInTheReport() {
   CHECK_NUM(gNotecardLink.gapRestarts(), 0);
   CHECK_TEXT(gNotecardLink.gapWhy(), "");
   gRequests.clear();
+
+  // Nor is it told by a report whose first part is lost, as neither the Notecard nor the note buffer
+  // took it, or by one that goes out under the device label, which the server does not take: the next
+  // report under the UID tells of it. With a solar block in the report and without one.
+  char uidBefore[sizeof(gDeviceUID)];
+  memcpy(uidBefore, gDeviceUID, sizeof(gDeviceUID));
+  enum { PART_LOST, UNDER_THE_LABEL, UNTOLD_WAYS };
+  for (const bool block : {true, false}) {
+    for (int way = 0; way < UNTOLD_WAYS; ++way) {
+      wipeFlash();
+      start(1, true);
+      gConfig.solarCharger.includeInDailyReport = block;
+      gSignalWeak = false;
+      CHECK_NUM(gNotecardLink.look(0, false, 1000, 60), notecardlink::STEP_NONE);
+      for (unsigned long i = 1; i <= 16; ++i) {
+        if (i == 15) gNotecardLink.heardWhy("{network}{no-coverage}");
+        gNotecardLink.look(i * h, false, i < 16 ? 1100 : 1200, 60);
+      }
+      CHECK_NUM(gNotecardLink.gapMinutes(), 14 * 60);
+      if (way == PART_LOST) {
+        gLostParts = {0};
+      } else {
+        strcpy(gDeviceUID, "dev:Silas tank");
+        gConfig.deviceUid[0] = '\0';
+      }
+      gNotes.clear();
+      gRequests.clear();
+      sendDailyReport();
+      // The part said it, to nobody.
+      const std::string unheard = way == PART_LOST ? (gLostNotes.size() == 1 ? gLostNotes[0] : "") : gNotes.size() == 1 ? gNotes[0].json : "";
+      CHECK(unheard.find("\"link\":{\"gap\":840,\"why\":\"{network}{no-coverage}\"},") != std::string::npos);
+      CHECK_NUM(gNotecardLink.gapMinutes(), 14 * 60);
+      CHECK_TEXT(gNotecardLink.gapWhy(), "{network}{no-coverage}");
+      // (The report with a solar block asked the Notecard for the UID, which it did not give.)
+      const bool asked = way == UNDER_THE_LABEL && block;
+      CHECK_NUM(gRequests.size(), asked ? 1 : 0);
+      gRequestsExpected += asked ? 1 : 0;
+      gLostParts.clear();
+      memcpy(gDeviceUID, uidBefore, sizeof(gDeviceUID));
+      strcpy(gConfig.deviceUid, uidBefore);
+      gNotes.clear();
+      gRequests.clear();
+      sendDailyReport();
+      CHECK_NUM(gNotes.size(), 1);
+      CHECK(!gNotes.empty() && gNotes[0].json.find("\"link\":{\"gap\":840,\"why\":\"{network}{no-coverage}\"},") != std::string::npos);
+      CHECK_NUM(gNotecardLink.gapMinutes(), 0);
+      CHECK_TEXT(gNotecardLink.gapWhy(), "");
+      CHECK_NUM(gRequests.size(), 0);
+    }
+  }
 }
 
 // The report of a client with monitors and without a solar block goes as it always did, and no
@@ -3226,8 +3276,8 @@ static void testLargestFirstPartFits() {
 // The charger's other registers in the report (solar.chg, TankAlarm_ChargerWatch.h): what the watch
 // has when the report is made. The day's part of it, the faults, the amp hours, the best sweep and
 // the temperatures, begins anew once the report's first part, which has it, is safe with the Notecard
-// or in the note buffer, and with no other report; of a link that is down, or a library that did not
-// come up again, that part alone is told.
+// or in the note buffer, and with no other report but one that has no solar block; of a link that is
+// down, or a library that did not come up again, that part alone is told.
 static std::string chargerIn(const std::string &json) {
   const size_t at = json.find("\"chg\":{");
   return at == std::string::npos ? "" : json.substr(at, json.find('}', at) + 1 - at);
@@ -3480,6 +3530,104 @@ static void testChargerInTheReport() {
   CHECK_NUM(gRequests.size(), 0);
 }
 
+// A report without a solar block carries nothing of the charger, so nothing in it waits for the
+// Notecard's UID: a client that goes by its label sends it as it did before these readings, and does
+// not ask the Notecard for the UID first, though the Notecard would give it (sendDailyReport()). So
+// it is with a client that watches no charger, and with one that watches one and leaves it out of the
+// report. And the charger's day ends with such a report whatever became of its one part, as it does
+// where no report is made: nothing of that day was in the part, and the first report after the block
+// is switched on is not to tell of the days before it.
+static void testNoSolarBlockAsksNoUid() {
+  printf("== a report without a solar block: the UID is not asked for, and the charger's day ends with it\n");
+  char uidBefore[sizeof(gDeviceUID)];
+  memcpy(uidBefore, gDeviceUID, sizeof(gDeviceUID));
+  static const char kLabel[] = "dev:Silas tank";
+  // The client has its UID; it has none, and the Notecard would give it; or the Notecard has none to give.
+  enum { KNOWN, TO_BE_HAD, NOT_TO_BE_HAD, UIDS };
+  // The report's one part is taken by the Notecard, goes into the note buffer, or is lost.
+  enum { TAKEN, BUFFERED, LOST, WAYS };
+  unsigned days = 0;
+  for (const bool watched : {false, true}) {
+    for (int uid = 0; uid < UIDS; ++uid) {
+      for (int way = 0; way < WAYS; ++way) {
+        wipeFlash();
+        start(1, true);
+        gConfig.solarCharger.enabled = watched;
+        gConfig.solarCharger.includeInDailyReport = !watched;
+        gSolarManager._config = gConfig.solarCharger;
+        gSolarManager._initialized = watched;
+        CHECK(!solarBlockInDailyReport());
+        const char *const name = uid == KNOWN ? uidBefore : kLabel;
+        strcpy(gDeviceUID, name);
+        if (uid != KNOWN) {
+          gConfig.deviceUid[0] = '\0';
+        }
+        gNotecardUid = uid == TO_BE_HAD ? uidBefore : "";
+        charger::Reads r;
+        memset(&r, 0, sizeof(r));
+        r.hasState = r.hasCutoff = r.hasHeatsink = r.hasAmbient = r.hasRemote = r.hasCharge = r.hasLoad = true;
+        r.liveRead = r.dayRead = charger::ALL_WORDS;
+        r.state = LOAD_STATE_ON;
+        r.cutoff = 3768;
+        r.chargeTenths = 41230;
+        r.loadTenths = 9120;
+        r.heatsink = 31;
+        r.ambient = 19;
+        r.remote = SS_REMOTE_TEMP_NONE;
+        if (watched) {
+          poll(kMin, kSunB, kSunP, kSunA);
+          chargerPoll(kSunB, 0.07f, r, 2 * kMin);
+          r.chargeTenths += 17;
+          chargerPoll(kSunB, 0.07f, r, 62 * kMin);
+        }
+        if (way == BUFFERED) {
+          gBufferedParts = {0};
+        } else if (way == LOST) {
+          gLostParts = {0};
+        }
+        gNotes.clear();
+        gRequests.clear();
+        gConfigDirty = false;
+        sendDailyReport();
+        CHECK_NUM(gNotes.size(), way == LOST ? 0 : 1);
+        CHECK_NUM(gLostNotes.size(), way == LOST ? 1 : 0);
+        const std::string part = way == LOST ? (gLostNotes.size() == 1 ? gLostNotes[0] : "") : gNotes.size() == 1 ? gNotes[0].json : "";
+        // Under the name that the client had, with its monitor and nothing of the sun or the charger.
+        CHECK(part.rfind(std::string("{\"c\":\"") + name + "\",", 0) == 0);
+        CHECK(part.find("\"sensors\":[{") != std::string::npos);
+        CHECK(part.find("\"solar\"") == std::string::npos && part.find("\"chg\"") == std::string::npos);
+        // The Notecard was not asked for its UID, nor for a sync, and the client is who it was.
+        CHECK_NUM(gRequests.size(), 0);
+        CHECK(!gConfigDirty);
+        CHECK_TEXT(gConfig.deviceUid, uid == KNOWN ? uidBefore : "");
+        CHECK_TEXT(gDeviceUID, name);
+        if (!watched) {
+          continue;
+        }
+        // The charger's day ended with that report. The block is switched on, and the client has its
+        // UID: the next report has the hour since, and not the 1.7 Ah of the hour before.
+        gBufferedParts.clear();
+        gLostParts.clear();
+        gConfig.solarCharger.includeInDailyReport = true;
+        memcpy(gDeviceUID, uidBefore, sizeof(gDeviceUID));
+        strcpy(gConfig.deviceUid, uidBefore);
+        r.chargeTenths += 5;
+        chargerPoll(kSunB, 0.07f, r, 122 * kMin);
+        gNotes.clear();
+        gRequests.clear();
+        sendDailyReport();
+        CHECK_NUM(gNotes.size(), 1);
+        CHECK_TEXT(gNotes.size() == 1 ? chargerIn(gNotes[0].json) : "",
+                   "\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[0,0,0],\"ai\":5,\"aih\":1,\"ao\":0,\"aoh\":1,\"ta\":[19,19],\"th\":31}");
+        CHECK_NUM(gRequests.size(), 0);
+        ++days;
+      }
+    }
+  }
+  CHECK_NUM(days, UIDS * WAYS);
+  memcpy(gDeviceUID, uidBefore, sizeof(gDeviceUID));
+}
+
 // The charger's day in the report says of which run of the client it is, and how long that run had
 // gone at the report's time: "run" and "up", after "at", as the charger's alarms have them
 // (appendChargerDayToDaily()). The server puts a run's reports and alarms in the order of "up"
@@ -3658,7 +3806,8 @@ static void testChargerDayWholeOrNotAtAll() {
   gSolarManager._data.communicationOk = true;
   gSolarManager._initialized = true;
   // Nothing is written, and nothing is held over, where there is no solar block, or where the report
-  // goes out under the device label: there the day goes on for another reason (sendDailyReport()).
+  // goes out under the device label: sendDailyReport() ends the day of the one, and lets that of the
+  // other go on.
   {
     TestJsonDocument doc;
     doc["c"] = gDeviceUID;
@@ -4732,6 +4881,7 @@ int main() {
   testLargestEntryFits();
   testLargestFirstPartFits();
   testChargerInTheReport();
+  testNoSolarBlockAsksNoUid();
   testReportSaysItsRun();
   testChargerDayWholeOrNotAtAll();
   testChargerDayNotCarriedSaysNothingOfLoad();

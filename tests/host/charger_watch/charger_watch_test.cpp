@@ -2762,6 +2762,51 @@ static void testFaultsOfADay() {
   over.add(12.6f, dayFaults(0, SS_LOAD_FAULT_OVERCURRENT, 0));
   CHECK_TEXT(report(&over), "{\"chg\":{\"flt\":[0,2,0]}}");
 
+  // A fault that the controller's day showed, and showed no more when it was last read before the
+  // report: that day of the controller's was over. The same in its next day is told of, also where it
+  // comes before the day's words are read again, which takes six polls. Once a fault that only the
+  // day's words ever showed (the charger was hot for a moment, which raises no alarm of its own), once
+  // one that was on at a read too and off at the next, and once one that was on when the live words
+  // were last read before the report: they come round once in six polls as well, and the day's words
+  // had it over after that. While that next day goes on it is not told of a second time.
+  enum { IN_THE_DAY_ONLY, ON_AND_OFF, ON_WHEN_LAST_READ, ENDED_WAYS };
+  for (int way = 0; way < ENDED_WAYS; ++way) {
+    Bench ended;
+    ended.add(12.6f, liveFaults(0, 0, way == IN_THE_DAY_ONLY ? 0 : SS_ALARM_HOT));
+    ended.add(12.6f, dayFaults(0, 0, SS_ALARM_HOT));
+    if (way != ON_WHEN_LAST_READ) {
+      ended.add(12.6f, liveFaults(0, 0, 0));
+    }
+    ended.add(12.6f, dayFaults(0, 0, 0));
+    CHECK_TEXT(report(&ended), "{\"chg\":{\"flt\":[0,0,32]}}");
+    ended.add(12.6f, liveFaults(0, 0, 0));
+    ended.add(12.6f, dayFaults(0, 0, SS_ALARM_HOT));
+    CHECK_TEXT(report(&ended), "{\"chg\":{\"flt\":[0,0,32]}}");
+    ended.add(12.6f, liveFaults(0, 0, 0));
+    ended.add(12.6f, dayFaults(0, 0, SS_ALARM_HOT));
+    CHECK_TEXT(report(&ended), "{\"chg\":{\"flt\":[0,0,0]}}");
+  }
+  // The day's words were not read between the fault and the report, and show it after: told once. Nor
+  // does what was on before a report count for more than that one report: here the day's words are not
+  // read for a whole day more, and what they show then is of a day of the controller's that began since.
+  Bench unread;
+  unread.add(12.6f, dayFaults(0, 0, 0));
+  unread.add(12.6f, liveFaults(0, 0, SS_ALARM_HOT));
+  unread.add(12.6f, liveFaults(0, 0, 0));
+  CHECK_TEXT(report(&unread), "{\"chg\":{\"flt\":[0,0,32]}}");
+  unread.add(12.6f, liveFaults(0, 0, 0));
+  unread.add(12.6f, dayFaults(0, 0, SS_ALARM_HOT));
+  CHECK_TEXT(report(&unread), "{\"chg\":{\"flt\":[0,0,0]}}");
+  unread.add(12.6f, dayFaults(0, 0, 0));
+  unread.add(12.6f, liveFaults(0, 0, SS_ALARM_HOT));
+  unread.add(12.6f, liveFaults(0, 0, 0));
+  CHECK_TEXT(report(&unread), "{\"chg\":{\"flt\":[0,0,32]}}");
+  unread.add(12.6f, liveFaults(0, 0, 0));
+  CHECK_TEXT(report(&unread), NOTHING);
+  unread.add(12.6f, liveFaults(0, 0, 0));
+  unread.add(12.6f, dayFaults(0, 0, SS_ALARM_HOT));
+  CHECK_TEXT(report(&unread), "{\"chg\":{\"flt\":[0,0,32]}}");
+
   // Words that were read an hour before the report do not say that there was no fault since.
   CHECK_NUM(FAULTS_FRESH_POLLS, 60);
   for (uint16_t seen : {(uint16_t)0, (uint16_t)SS_LOAD_FAULT_OVERCURRENT}) {
@@ -2851,6 +2896,43 @@ static void testFaultsWordByWord() {
   told.add(12.6f, liveFaults(0, 0, 0));
   CHECK_TEXT(report(&told), "{\"chg\":{\"flt\":[0,2,0]}}");
 
+  // One that was on at a read, and that the report told, is the same one when its word of the
+  // controller's day comes to show it. The other words of that day say nothing of it, and nor does its
+  // own where it cannot be one.
+  Bench late;
+  late.add(12.6f, dayFaults(0, 0, 0));
+  late.add(12.6f, liveFaults(0, OVERLOAD, 0));
+  late.add(12.6f, someFaults(true, WORD_ARRAY | WORD_ALARMS, 0, 0, 0));
+  late.add(12.6f, dayFaults(0, 0x8000, 0));
+  late.take();
+  CHECK_TEXT(report(&late), "{\"chg\":{\"flt\":[0,2,0],\"fltp\":1}}");
+  late.add(12.6f, liveFaults(0, 0, 0));
+  late.add(12.6f, dayFaults(0, OVERLOAD, 0));
+  CHECK_TEXT(report(&late), "{\"chg\":{\"flt\":[0,0,0]}}");
+  // And one that was on at a read after its word of the day showed it no more is told with the next
+  // report, as it is on, and counts as told from there: only that word's own read ends that.
+  late.add(12.6f, dayFaults(0, 0, 0));
+  late.add(12.6f, liveFaults(SS_ARRAY_FAULT_ARRAY_HVD, 0, 0));
+  late.add(12.6f, someFaults(true, WORD_LOAD | WORD_ALARMS, 0, 0, 0));
+  late.take();
+  CHECK_TEXT(report(&late), "{\"chg\":{\"flt\":[16,0,0]}}");
+  late.add(12.6f, liveFaults(0, 0, 0));
+  late.add(12.6f, dayFaults(SS_ARRAY_FAULT_ARRAY_HVD, 0, 0));
+  CHECK_TEXT(report(&late), "{\"chg\":{\"flt\":[0,0,0]}}");
+
+  // The rounds read the words of now and those of the day at two polls. Where one read has both, what
+  // is on counts as told from that read on all the same: the day's words of the same read can be from
+  // the moment before, and show it at their next.
+  Bench both;
+  Reads atOnce = liveFaults(0, OVERLOAD, 0);
+  atOnce.dayRead = ALL_WORDS;
+  both.add(12.6f, atOnce);
+  both.take();
+  CHECK_TEXT(report(&both), "{\"chg\":{\"flt\":[0,2,0]}}");
+  both.add(12.6f, liveFaults(0, 0, 0));
+  both.add(12.6f, dayFaults(0, OVERLOAD, 0));
+  CHECK_TEXT(report(&both), "{\"chg\":{\"flt\":[0,0,0]}}");
+
   // "None" needs each of the six, read within the last FAULTS_FRESH_POLLS polls: here one of them
   // first, then the other five, again and again.
   for (int first = 0; first < 6; ++first) {
@@ -2876,6 +2958,7 @@ static void testFaultsWordByWord() {
   static const uint32_t KNOWN[3] = {SS_ARRAY_FAULT_KNOWN, SS_LOAD_FAULT_KNOWN, SS_ALARM_KNOWN};
   struct One {
     uint32_t live = 0, day = 0, since = 0, reported = 0;
+    uint32_t on = 0;  // at a read since the last report, with no read of the controller's day after it
     int liveAge = 1000, dayAge = 1000;  // polls since it was read, if it was understood then
   };
   unsigned long whole = 0, inPart = 0, unread = 0;
@@ -2905,10 +2988,12 @@ static void testFaultsWordByWord() {
             one[i].day = value[i];
             one[i].reported &= value[i];
             one[i].since |= value[i] & ~one[i].reported;
+            one[i].on = 0;
             one[i].dayAge = 0;
           } else {
             one[i].live = value[i];
             one[i].since |= value[i];
+            one[i].on |= value[i];
             one[i].liveAge = 0;
           }
         }
@@ -2929,8 +3014,8 @@ static void testFaultsWordByWord() {
       if (randomBelow(40) == 0) {
         CHECK_TEXT(report(&b), want);
         for (One &w : one) {
-          w.reported = w.day | w.since;
-          w.since = 0;
+          w.reported = w.day | w.on;
+          w.since = w.on = 0;
           w.liveAge = w.dayAge = 1000;
         }
       }

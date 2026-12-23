@@ -298,8 +298,8 @@ sensors_at = report.index('    JsonArray sensors = doc["sensors"].to<JsonArray>(
 assert solar_at < alarms_at < check_at < panel_at < charger_at < sensors_at, 'the order of the first part'
 # The charger's day ("chg", with its time "at", and with the run's "up" and "run") is written in that
 # one place and nowhere before the check: the solar block's own function has none of it, and the day
-# ends only where it was carried. The time and the run's time are of one moment, taken together
-# before the block is made.
+# of a report with a solar block ends only where it was carried. The time and the run's time are of
+# one moment, taken together before the block is made.
 assert code.count('appendChargerDayToDaily(') == 2, code.count('appendChargerDayToDaily(')  # the definition and the call
 assert code.count('gChargerWatch.writeDay(') == 1 and 'gChargerWatch.writeDay(' in function('appendChargerDayToDaily')
 assert code.count('["at"]') == 1 and code.count('solar["up"]') == 1 and code.count('solar["run"]') == 1
@@ -307,8 +307,6 @@ once(function('appendChargerDayToDaily'), '    solar.remove("run");\n    solar.r
                                           '    solar.remove("chg");\n', 'appendChargerDayToDaily()')
 once(code_of(report), '      const uint32_t second = panelEpochAgo(0);\n      const uint32_t up = (uint32_t)(runMillis() / 1000ULL);\n'
                       '      appendSolarDataToDaily(doc);\n', 'sendDailyReport()')
-once(report, '  if (firstPartSafe && haveDeviceUid()) {\n    if (!chargerDayHeldOver) {\n      gChargerWatch.finishDay();\n    }\n',
-     'sendDailyReport()')
 assert code.count('gChargerWatch.finishDay()') == 2, code.count('gChargerWatch.finishDay()')  # and of a report with nothing in it
 # What a report said of LOAD counts only where the report carried it: the day is held over where the
 # first part had no memory for it, whether it was written and taken out again or not tried, and where
@@ -316,9 +314,13 @@ assert code.count('gChargerWatch.finishDay()') == 2, code.count('gChargerWatch.f
 assert code.count('gChargerWatch.holdDayOver()') == 2, code.count('gChargerWatch.holdDayOver()')
 once(function('appendChargerDayToDaily'),
      '    solar.remove("at");\n    solar.remove("chg");\n  }\n  gChargerWatch.holdDayOver();\n', 'appendChargerDayToDaily()')
-once(code_of(report), '      gChargerWatch.finishDay();\n    }\n    gNotecardLink.gapTold();\n  } else {\n'
-                      '    gChargerWatch.holdDayOver();\n  }\n}', 'sendDailyReport()')
-assert code_of(report).rstrip().endswith('    gChargerWatch.holdDayOver();\n  }\n}'), 'the end of sendDailyReport()'
+# The day ends where the first part carried it under the UID, and where the report has no solar block
+# that could carry it; "link" goes by the first of the two alone.
+ending = ('  const bool taken = firstPartSafe && haveDeviceUid();\n  if (taken) {\n    gNotecardLink.gapTold();\n  }\n'
+          '  if (!solarBlockInDailyReport() || (taken && !chargerDayHeldOver)) {\n    gChargerWatch.finishDay();\n'
+          '  } else if (!taken) {\n    gChargerWatch.holdDayOver();\n  }\n}')
+once(code_of(report), ending, 'sendDailyReport()')
+assert code_of(report).rstrip().endswith(ending), 'the end of sendDailyReport()'
 for earlier in ['      appendBatteryDataToDaily(doc);\n', '        JsonObject powerObj = doc["power"].to<JsonObject>();\n',
                 '        JsonObject sigObj = doc["sig"].to<JsonObject>();\n',
                 '        JsonObject linkObj = doc["link"].to<JsonObject>();\n', '    doc["p"] = part;',
@@ -446,11 +448,17 @@ assert code.count('sendDailyReport();') == 2, code.count('sendDailyReport();')  
 assert code.count('scheduleNextDailyReport();') == 5, code.count('scheduleNextDailyReport();')
 assert loop.count('saveSolarStateToFlash();') == loop_code.count('saveSolarStateToFlash();')
 # The block's function asks the same question first of all (its comment lines aside), and the
-# question is asked nowhere else: the prototype, the definition and these two calls.
+# question is asked nowhere else but in sendDailyReport(), three times: for a report with nothing in
+# it, before the Notecard is asked for its UID (which a report without the block does not ask for),
+# and where the charger's day ends. So the prototype, the definition and these four calls.
 append_code = '\n'.join(line for line in function('appendSolarDataToDaily').split('\n') if not line.lstrip().startswith('//'))
 assert append_code.startswith('static bool appendSolarDataToDaily(JsonDocument &doc) {\n  if (!solarBlockInDailyReport()) {\n    return false;\n  }\n'), \
     'appendSolarDataToDaily() does not begin with the question'
-assert code.count('solarBlockInDailyReport()') == 4, code.count('solarBlockInDailyReport()')
+assert code.count('solarBlockInDailyReport()') == 6, code.count('solarBlockInDailyReport()')
+assert code_of(report).count('solarBlockInDailyReport()') == 3, code_of(report).count('solarBlockInDailyReport()')
+once(code_of(report), '  if (solarBlockInDailyReport() && !haveDeviceUid() && gNotecardAvailable) {\n    lookUpDeviceUid();\n  }\n'
+                      '  const uint32_t reportEpoch = noteEpochMinute(currentEpoch());\n', 'sendDailyReport()')
+assert code_of(report).count('lookUpDeviceUid()') == 1, code_of(report).count('lookUpDeviceUid()')
 reads = re.findall(r'gConfig\.solarCharger\.includeInDailyReport(?! *=[^=])', code)
 assert len(reads) == 1, ('the report flag is read in', len(reads), 'places')
 once(function('solarBlockInDailyReport'), '  return gConfig.solarCharger.enabled && gConfig.solarCharger.includeInDailyReport;\n',

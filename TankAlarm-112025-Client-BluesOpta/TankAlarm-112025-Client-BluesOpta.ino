@@ -8222,7 +8222,8 @@ static uint32_t chargerRun() {
 // Not into a report that goes out under the device label: the server takes none of those, or files it
 // as another client's where the label looks like a UID (haveDeviceUid()), and that client's charger
 // would then be told of this one's faults and LOAD. The charger's alarms wait for the UID as well
-// (sendChargerAlarm()), and the day goes on until a report has gone out under it (sendDailyReport()).
+// (sendChargerAlarm()), and the day goes on until a report has gone out under it, or one that has no
+// solar block for the day (sendDailyReport()).
 //
 // And how long the client had run at that time, in seconds, "up", with the mark of this run, "run",
 // as the charger's alarms have them: the server puts what one run says of its charger in the order
@@ -10290,9 +10291,11 @@ static void sendDailyReport() {
     return;
   }
 
-  // The server takes no report of a client that goes by its label (haveDeviceUid()): the Notecard is
-  // asked for its UID first.
-  if (!haveDeviceUid() && gNotecardAvailable) {
+  // The charger's day goes only into a report that goes out under the Notecard's UID, and not under the
+  // label that stands in for it (appendChargerDayToDaily()): a report with a solar block asks the
+  // Notecard for the UID first. One without that block has nothing that waits for it, and is sent as it
+  // was before these readings, without that question.
+  if (solarBlockInDailyReport() && !haveDeviceUid() && gNotecardAvailable) {
     lookUpDeviceUid();
   }
 
@@ -10556,12 +10559,15 @@ static void sendDailyReport() {
   // does not take and which has no "chg" (appendChargerDayToDaily()): the faults, the amp hours, the
   // panel's best sweep, the temperatures and "link" then go with the next report. So does the
   // charger's day of a part that had no memory for it.
-  if (firstPartSafe && haveDeviceUid()) {
-    if (!chargerDayHeldOver) {
-      gChargerWatch.finishDay();
-    }
+  const bool taken = firstPartSafe && haveDeviceUid();
+  if (taken) {
     gNotecardLink.gapTold();
-  } else {
+  }
+  // A report without a solar block had nothing of the charger's day that could be lost: that day ends
+  // with it whatever became of the part, as it does where no report is made (above).
+  if (!solarBlockInDailyReport() || (taken && !chargerDayHeldOver)) {
+    gChargerWatch.finishDay();
+  } else if (!taken) {
     // What the lost part said of LOAD was said to nobody (charger::Watch::holdDayOver()).
     gChargerWatch.holdDayOver();
   }
