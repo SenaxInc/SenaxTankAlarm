@@ -19,7 +19,7 @@ class RS485Class {
   }
   int available() {
     for (const SunSaverWire::Reply &reply : gWire.underWay) {
-      if (reply.arrivesMs <= hostMillis) {
+      if (reply.arrivedBy(hostMillis)) {
         return 1;
       }
     }

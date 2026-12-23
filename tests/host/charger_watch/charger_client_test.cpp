@@ -349,7 +349,12 @@ static void fillCharger() {
   };
 }
 
-static uint32_t gGivenUpMs = 0;  // when the last request of the last asked() was given up, or 0
+// Whether the last request of the last asked() was given up, and when.
+static bool gGivenUp = false;
+static uint32_t gGivenUpMs = 0;
+// When the client started, by millis(): startClient()'s five seconds, or where a test sets the time on
+// before the reader begins.
+static uint32_t gStartedMs = 0;
 
 // An alarm's note without how long its run had gone and the run's mark, which every one of them has
 // before its "alert" (testAlarmsWithoutAClock() holds them against the poll's time and the run's first
@@ -366,8 +371,9 @@ static std::string lessRun(const std::string &json) {
 
 static void startClient(uint32_t timeoutMs = 1000) {
   fillCharger();
+  gGivenUp = false;
   gGivenUpMs = 0;
-  hostMillis = 5000;
+  hostMillis = gStartedMs = 5000;
   hostMicrosIn = 0;
   gChargerRun = 0;  // a start of the client, five seconds ago
   gRunLookMillis = 0;
@@ -420,12 +426,16 @@ static bool loopPass(unsigned long now) {
   }
   return false;
 }
-// The next poll, at the next whole minute: the passes until it is over.
+// The next poll, at the next whole minute: the passes until it is over. (By the count of millis(),
+// which starts over every 49.7 days: the minute after that is one all the same.) A reader that is on
+// has polled within forty seconds of it; where it is off, those forty seconds pass.
 static void nextPoll() {
-  hostMillis = std::max(hostMillis, (hostMillis / POLL_MS + 1) * POLL_MS);
-  for (int pass = 0; pass < 400 && !loopPass(millis()); ++pass) {
+  hostMillis += POLL_MS - hostMillis % POLL_MS;
+  int pass = 0;
+  for (; pass < 400 && !loopPass(millis()); ++pass) {
     hostMillis += TICK_MS;
   }
+  CHECK(pass < 400 || !gSolarManager.isEnabled());
 }
 static void nextPolls(int count) {
   for (int i = 0; i < count; ++i) {
@@ -444,7 +454,8 @@ static std::string asked() {
     CHECK(r.function == 3 || r.function == 4);  // reads, of one register at a time
     CHECK_NUM(r.count, 1);
     CHECK_NUM(r.slave, 1);
-    CHECK(gGivenUpMs == 0 || r.atMs - gGivenUpMs >= SOLAR_LATE_REPLY_MS);
+    CHECK(!gGivenUp || r.atMs - gGivenUpMs >= SOLAR_LATE_REPLY_MS);
+    gGivenUp = r.givenUp;
     gGivenUpMs = r.givenUpMs;
   }
   gWire.requests.clear();
@@ -652,7 +663,7 @@ static void testTries() {
           }
           if (tries > 0) {
             // As soon as it can.
-            CHECK(gWire.requests[0].atMs < givenUpMs + SOLAR_LATE_REPLY_MS + TICK_MS);
+            CHECK(gWire.requests[0].atMs - givenUpMs < SOLAR_LATE_REPLY_MS + TICK_MS);
           }
           CHECK(over == (lost[tries] < 0 || tries == 2));
           if (!over) {
@@ -928,6 +939,148 @@ static void testWhatALateReplyDoes() {
   CHECK_TEXT(asked(), POLL + " 1A 1C " + ofRound(3));
 }
 
+// The simulated line itself where millis() starts over, which it does every 49.7 days: it keeps its
+// times across that point as the reader counts its waits, by the time since a request. A request whose
+// time-out ends after that point, with its reply before the point, after it, in the time-out's last
+// millisecond and after that; a late reply and the request after it on both sides; and what lay on
+// the line from before.
+static void testTheWireAcrossTheWrap() {
+  const auto before = [](uint32_t ms) { return (uint32_t)(0u - ms); };  // so long before millis() starts over
+  startClient();
+  ModbusRTUClient.setTimeout(1000);
+
+  // The reply comes before that point, and the time-out would end after it: taken, when it comes.
+  hostMillis = before(300);
+  CHECK_NUM(ModbusRTUClient.requestFrom(1, HOLDING_REGISTERS, 0x1C, 1), 1);
+  CHECK_NUM(ModbusRTUClient.read(), 3768);
+  CHECK_NUM(hostMillis, before(240));
+  CHECK(!gWire.requests.back().givenUp);
+  // After it, in time: taken, and the time has gone on to it. Also in the first millisecond of all.
+  for (uint32_t ahead : {30u, 60u}) {
+    hostMillis = before(ahead);
+    CHECK_NUM(ModbusRTUClient.requestFrom(1, HOLDING_REGISTERS, 0x1A, 1), 1);
+    CHECK_NUM(ModbusRTUClient.read(), 1);
+    CHECK_NUM(hostMillis, 60 - ahead);
+    CHECK(!gWire.requests.back().givenUp);
+  }
+  // In the time-out's last millisecond, and in the one after that: that request is given up when the
+  // time-out ends, and its reply lies on the line from its own millisecond on, not before.
+  for (uint32_t takes : {1000u, 1001u}) {
+    hostMillis = before(400);
+    gWire.replyMsOf[gWire.requests.size()] = takes;
+    CHECK_NUM(ModbusRTUClient.requestFrom(1, HOLDING_REGISTERS, 0x1C, 1), takes == 1000 ? 1 : 0);
+    CHECK_NUM(hostMillis, 600);
+    CHECK(gWire.requests.back().givenUp == (takes != 1000));
+    if (takes != 1000) {
+      CHECK_NUM(gWire.requests.back().givenUpMs, 600);
+      CHECK_TEXT(ModbusRTUClient.lastError(), "Connection timed out");
+      CHECK_NUM(sSolarRS485.available(), 0);
+      CHECK_NUM(sSolarRS485.read(), -1);
+      hostMillis = 601;
+      CHECK_NUM(sSolarRS485.available(), 1);
+      CHECK_NUM(sSolarRS485.read(), 3768 & 0xFF);
+      CHECK_NUM(sSolarRS485.available(), 0);
+    }
+  }
+  CHECK(gWire.underWay.empty());
+
+  // A reply that was given up before that point and comes after it is not on the line until it
+  // comes, and a request in between has its own reply, which comes first.
+  hostMillis = before(1300);
+  gWire.replyMsOf[gWire.requests.size()] = 1500;
+  CHECK_NUM(ModbusRTUClient.requestFrom(1, HOLDING_REGISTERS, 0x1C, 1), 0);
+  CHECK_NUM(hostMillis, before(300));
+  CHECK_NUM(sSolarRS485.available(), 0);
+  CHECK_NUM(ModbusRTUClient.requestFrom(1, HOLDING_REGISTERS, 0x1A, 1), 1);
+  CHECK_NUM(ModbusRTUClient.read(), 1);
+  CHECK_NUM(hostMillis, before(240));
+  hostMillis = 199;
+  CHECK_NUM(sSolarRS485.available(), 0);
+  hostMillis = 200;
+  CHECK_NUM(sSolarRS485.available(), 1);
+  drainRS485Rx();
+  CHECK(gWire.underWay.empty());
+
+  // The hazard itself across that point (testWhatALateReplyDoes() has it away from it): the late
+  // reply is the answer to the next request of its function, whose own reply is still to come.
+  hostMillis = before(1300);
+  gWire.replyMsOf[gWire.requests.size()] = 1500;
+  gWire.replyMsOf[gWire.requests.size() + 1] = 1500;
+  CHECK_NUM(ModbusRTUClient.requestFrom(1, HOLDING_REGISTERS, 0x1C, 1), 0);
+  hostMillis = before(100);
+  CHECK_NUM(ModbusRTUClient.requestFrom(1, HOLDING_REGISTERS, 0x1A, 1), 1);
+  CHECK_NUM(ModbusRTUClient.read(), 3768);  // the cut-off, for LOAD's state
+  CHECK_NUM(hostMillis, 200);
+  hostMillis = 1399;
+  CHECK_NUM(sSolarRS485.available(), 0);
+  hostMillis = 1400;
+  CHECK_NUM(sSolarRS485.available(), 1);
+  CHECK_NUM(sSolarRS485.read(), 1);  // LOAD's state, which nobody asks for any more
+  CHECK(gWire.underWay.empty());
+
+  // What came before that point and was not taken lies on the line after it, and the reader clears it
+  // away before its next request. Of two that lie there, the one that came first is read first.
+  hostMillis = before(5000);
+  gWire.replyMsOf[gWire.requests.size()] = 2500;
+  gWire.replyMsOf[gWire.requests.size() + 1] = 6500;
+  CHECK_NUM(ModbusRTUClient.requestFrom(1, HOLDING_REGISTERS, 0x1C, 1), 0);  // its reply comes 2.5 s before that point
+  CHECK_NUM(ModbusRTUClient.requestFrom(1, HOLDING_REGISTERS, 0x1A, 1), 0);  // and this one's 2.5 s after it
+  CHECK_NUM(hostMillis, before(3000));
+  CHECK_NUM(sSolarRS485.available(), 0);
+  hostMillis = before(2500);
+  CHECK_NUM(sSolarRS485.available(), 1);
+  for (uint32_t after : {0u, 2000u, 2499u}) {
+    hostMillis = after;
+    CHECK_NUM(sSolarRS485.available(), 1);
+    CHECK_NUM(gWire.underWay.size(), 2);
+  }
+  hostMillis = 3000;
+  CHECK_NUM(sSolarRS485.read(), 3768 & 0xFF);
+  CHECK_NUM(sSolarRS485.read(), 1);
+  CHECK_NUM(sSolarRS485.available(), 0);
+  // One that lies there from before that point is the answer to a request after it at once: the time
+  // stays, and does not go back to when the reply came. The request's own reply is under way then.
+  hostMillis = before(5000);
+  gWire.replyMsOf[gWire.requests.size()] = 2500;
+  CHECK_NUM(ModbusRTUClient.requestFrom(1, HOLDING_REGISTERS, 0x1C, 1), 0);
+  hostMillis = 2000;
+  CHECK_NUM(ModbusRTUClient.requestFrom(1, HOLDING_REGISTERS, 0x1A, 1), 1);
+  CHECK_NUM(ModbusRTUClient.read(), 3768);
+  CHECK_NUM(hostMillis, 2000);
+  CHECK(!gWire.requests.back().givenUp);
+  CHECK_NUM(sSolarRS485.available(), 0);
+  hostMillis = 2060;
+  CHECK_NUM(sSolarRS485.read(), 1);
+  // The reader's own clearing, of one from before that point.
+  hostMillis = before(5000);
+  gWire.replyMsOf[gWire.requests.size()] = 2500;
+  CHECK_NUM(ModbusRTUClient.requestFrom(1, HOLDING_REGISTERS, 0x1C, 1), 0);
+  hostMillis = 2000;
+  CHECK_NUM(gWire.underWay.size(), 1);
+  drainRS485Rx();
+  CHECK(gWire.underWay.empty());
+
+  // A reply says which function it answers, and no more: one of function 3 that comes late is no
+  // answer to a request by function 4, which is given up when it comes, across that point too.
+  gWire.input = true;
+  hostMillis = before(1300);
+  gWire.replyMsOf[gWire.requests.size()] = 1500;
+  gWire.replyMsOf[gWire.requests.size() + 1] = 1500;
+  CHECK_NUM(ModbusRTUClient.requestFrom(1, HOLDING_REGISTERS, 0x1C, 1), 0);
+  hostMillis = before(100);
+  CHECK_NUM(ModbusRTUClient.requestFrom(1, INPUT_REGISTERS, 0x1A, 1), 0);
+  CHECK_TEXT(ModbusRTUClient.lastError(), "Invalid data");
+  CHECK_NUM(hostMillis, 200);
+  CHECK(gWire.requests.back().givenUp);
+  CHECK_NUM(gWire.requests.back().givenUpMs, 200);
+  CHECK_NUM(gWire.underWay.size(), 1);  // its own reply, which nobody asks for any more
+  hostMillis = 1400;
+  drainRS485Rx();
+  CHECK(gWire.underWay.empty());
+  gWire.requests.clear();
+  gWire.replyMsOf.clear();
+}
+
 // What the block says is what the charger holds, whatever parts of it there are. Its totals stand still.
 // It names LOAD's cut-off only after a poll that succeeded: one that failed has no current of LOAD's
 // by which the cut-off would stand. Returns whether it names one.
@@ -942,7 +1095,7 @@ static bool checkBlockIsTrue() {
       CHECK_NUM(part.value().as<uint32_t>(), 1);
     } else if (strcmp(part.key().c_str(), "aih") == 0 || strcmp(part.key().c_str(), "aoh") == 0) {
       const uint32_t hours = part.value().as<uint32_t>();
-      CHECK(hours >= 1 && hours * 3600000ull <= hostMillis + 1800000ull);
+      CHECK(hours >= 1 && hours * 3600000ull <= (uint32_t)(hostMillis - gStartedMs) + 1800000ull);
     } else if (strcmp(part.key().c_str(), "flt") == 0) {
       // Seen so far: of the two words that hold something, none, one or both.
       CHECK_NUM(part.value()[0].as<uint32_t>(), 0);
@@ -970,7 +1123,7 @@ static void testLateReplies() {
         checkPollIsTrue();
         checkBlockIsTrue();
       }
-      CHECK(gWire.requests.size() > late && gWire.requests[late].givenUpMs != 0);
+      CHECK(gWire.requests.size() > late && gWire.requests[late].givenUp);
       CHECK(gNotes.empty());
       CHECK(gChargerWatch.stateKnown());
       asked();
@@ -984,8 +1137,17 @@ static void testLateReplies() {
     return (seed >> 8) % n;
   };
   unsigned long clean = 0, polls = 0, failed = 0, totals = 0, unnamed = 0;
+  unsigned long overTheWrap = 0;
   for (int run = 0; run < 1500; ++run) {
     startClient();
+    // Every fifth of them starts one to thirty-nine minutes before millis() starts over, each at a
+    // place of its own: its forty polls go across that point. (Not in the last minute before it: the
+    // reader's first poll after its start comes once millis() is a minute, which is at once but for a
+    // start that no client has, with millis() right before that point.)
+    const bool nearTheWrap = run % 5 == 4;
+    if (nearTheWrap) {
+      hostMillis = gStartedMs = 0u - (POLL_MS + 1u + ((uint32_t)run * 7919u) % (38u * POLL_MS));
+    }
     beginCharger();
     gWire.input = run % 2 != 0;  // every second charger answers both functions
     for (size_t i = 0; i < 1000; ++i) {
@@ -1012,11 +1174,71 @@ static void testLateReplies() {
     CHECK(gNotes.empty());
     totals += gChargerWatch.totals;
     asked();
+    overTheWrap += nearTheWrap && hostMillis < 0x80000000ul ? 1 : 0;
   }
+  CHECK_NUM(overTheWrap, 300);
   CHECK(clean * 4 > polls && clean * 10 < polls * 9);  // the line was neither good nor dead
   CHECK(failed * 1000 > polls && totals > 10000 && unnamed * 2 > failed);
   if (clean * 4 <= polls || clean * 10 >= polls * 9 || failed * 1000 <= polls || totals <= 10000 || unnamed * 2 <= failed) {
     printf("poor line: %lu polls, %lu clean, %lu failed, %lu totals, %lu without the cut-off\n", polls, clean, failed, totals, unnamed);
+  }
+}
+
+// The reader's polls where millis() starts over: a poll's requests on both sides of that point, with
+// each of its ten in turn the one whose reply crosses it, or only its time-out, or the wait after it.
+// Once with every reply in time, and with each request in turn slow, late by a little, late until the
+// last moment that is waited for, or lost. Each poll has what the charger holds, nothing is asked
+// while a late reply can still come (asked()), and what came late is cleared off the line. With every
+// reply in time no request is given up and a poll asks what a poll asks, once; with one late or lost,
+// that one is given up and no other.
+static void testPollsAcrossTheWrap() {
+  const auto before = [](uint32_t ms) { return (uint32_t)(0u - ms); };  // so long before millis() starts over
+  unsigned long cases = 0, straddled = 0;
+  for (uint32_t ahead : {1u, 30u, 60u, 90u, 150u, 210u, 270u, 330u, 390u, 450u, 510u, 570u, 640u, 1000u, 1700u, 4100u, 5900u}) {
+    for (uint32_t takes : {60u, 990u, 1001u, 1500u, 5990u, SunSaverWire::NEVER}) {
+      for (size_t late = 0; late < (takes == 60 ? 1 : 10); ++late) {
+        startClient();
+        // The client starts more than a poll's interval before that point, and its first poll begins
+        // `ahead` before it.
+        hostMillis = before(ahead + POLL_MS + 5000);
+        gStartedMs = hostMillis;
+        beginCharger();
+        hostMillis = before(ahead);
+        gWire.replyMsOf[late] = takes;
+        size_t givenUp = 0;
+        for (int poll = 1; poll <= 3; ++poll) {
+          int passes = 0;
+          for (; !loopPass(hostMillis) && passes < 1500; ++passes) {
+            hostMillis += TICK_MS;
+          }
+          CHECK(passes < 1500);
+          CHECK(gSolarManager.getData().lastPollOk);
+          checkPollIsTrue();
+          checkBlockIsTrue();
+          if (poll == 1 && !gWire.requests.empty() && gWire.requests.front().atMs > 0x80000000ul && hostMillis < 0x80000000ul) {
+            ++straddled;
+          }
+          for (const SunSaverWire::Request &r : gWire.requests) {
+            givenUp += r.givenUp ? 1 : 0;
+          }
+          const std::string registers = asked();
+          if (takes <= 1000) {
+            CHECK_TEXT(registers, POLL + " " + after(poll));
+          }
+          hostMillis += TICK_MS;
+        }
+        CHECK_NUM(givenUp, takes <= 1000 ? 0 : 1);
+        CHECK(gWire.underWay.empty());
+        CHECK(gNotes.empty());
+        ++cases;
+      }
+    }
+  }
+  // The first poll's own requests were on both sides of that point in most of the cases; in the others
+  // it was the wait after a slow or late reply.
+  CHECK(cases > 800 && straddled * 5 > cases * 4);
+  if (cases <= 800 || straddled * 5 <= cases * 4) {
+    printf("polls where millis() starts over: %lu cases, the first poll on both sides of that point in %lu\n", cases, straddled);
   }
 }
 
@@ -2397,7 +2619,9 @@ int main() {
   testRefusals();
   testWhatIsARefusal();
   testWhatALateReplyDoes();
+  testTheWireAcrossTheWrap();
   testLateReplies();
+  testPollsAcrossTheWrap();
   testNextPollAfterAMiss();
   testStartAfterAMiss();
   testSlowAnswers();
