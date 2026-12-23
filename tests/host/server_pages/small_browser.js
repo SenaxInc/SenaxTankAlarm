@@ -20,7 +20,8 @@
 //
 // What it gives: $(selector), $$(selector), click(target), choose(target, value) for a select,
 // type(target, text), tick(target, on), run(ms), requests, dialogs, wentTo (addresses the page
-// moved to), files (what was offered for saving), errors, window.
+// moved to), scrolledTo (elements it brought into view), files (what was offered for saving), errors,
+// window.
 
 'use strict';
 
@@ -277,7 +278,7 @@ class Element {
   focus() { this.page.document.activeElement = this; }
   blur() {}
   select() {}
-  scrollIntoView() {}
+  scrollIntoView() { this.page.scrolledTo.push(this); }
   getBoundingClientRect() { return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
   // A drawing that takes every call and shows nothing.
   getContext() {
@@ -424,7 +425,7 @@ async function open(sketch, name, options = {}) {
   if (!PAGES.has(sketch)) PAGES.set(sketch, fs.readFileSync(sketch, 'utf8'));
   const origin = 'http://server';
   const start = new URL(options.url || '/', origin);
-  const page = { requests: [], dialogs: [], wentTo: [], files: [], errors: [], now: (options.now || 1766300000) * 1000 };
+  const page = { requests: [], dialogs: [], wentTo: [], scrolledTo: [], files: [], errors: [], now: (options.now || 1766300000) * 1000 };
 
   // --- time: stands still until run() ---
   let timers = [];

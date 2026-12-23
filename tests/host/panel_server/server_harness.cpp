@@ -32,6 +32,7 @@ typedef ArduinoJson::JsonDocument PlainJsonDocument;
 #define JsonDocument TestJsonDocument
 #include <TankAlarm_PanelDay.h>
 #include <TankAlarm_ChargerWatch.h>
+#include <TankAlarm_ChargerLog.h>
 
 static unsigned long gChecks = 0;
 static unsigned long gFailures = 0;
@@ -717,6 +718,16 @@ static int harnessRename(const char *from, const char *to) {
 #define POSIX_FILE_IO_AVAILABLE
 // handleDaily() asks the sketch's own header which part of a daily report is its first (#328).
 #include "../../../TankAlarm-112025-Server-BluesOpta/TankAlarm_DailyParts.h"
+// What the server asked its clients for: "<client>: <request>" for each. (The sketch's own function runs
+// in tests/host/charger_log.)
+static std::vector<std::string> gRequests;
+static bool gRequestRefused = false;
+static bool sendTelemetryRequestCommand(const char *clientUid, const char *request) {
+  if (gRequestRefused) return false;
+  gRequests.push_back(std::string(clientUid) + ": " + request);
+  return true;
+}
+using std::max;
 // The Opta's long is 32 bits: the lifted code's clock arithmetic is the Opta's only when its
 // longs are 32 bits here as well. (The lifted code includes nothing.)
 #define long int
@@ -801,8 +812,19 @@ static void removeEstimatesFiles() {
   }
 }
 
+// What came of the solar chargers' logs is in RAM only.
+static void chargerLogsAtStart() {
+  for (ChargerLog *&log : gChargerLogs) {
+    delete log;
+    log = nullptr;
+  }
+}
+
 // The server as it is after a start with empty flash.
 static void freshServer() {
+  chargerLogsAtStart();
+  gRequests.clear();
+  gRequestRefused = false;
   removeEstimatesFiles();
   estimatesAtStart();
   remove(hostPath(kDaysFile).c_str());
@@ -892,6 +914,7 @@ static void freshServer() {
 // harness, is stood in for by the ids it would hold. The table of panels takes nothing from it.
 static void loseRam(const std::vector<std::string> &cachedClients) {
   estimatesAtStart();
+  chargerLogsAtStart();
   memset(gClientMetadata, 0, sizeof(gClientMetadata));
   gClientMetadataCount = 0;
   memset(gPanelClients, 0, sizeof(gPanelClients));
@@ -16912,6 +16935,311 @@ static void testChargerReportTwice() {
   }
 }
 
+// ---------------------------------------------------------------------------------------------
+// The log that a solar charger keeps of its own days (TankAlarm_ChargerLog.h)
+// ---------------------------------------------------------------------------------------------
+// Its notes come in the daily reports' file, and the daily email has a line of it after days without a
+// daily report. (The records, the table of the logs, the requests and what the site page is answered are
+// tested in tests/host/charger_log.)
+
+// The charger's hourmeter as the report of day 0 is made.
+static const uint32_t kLogHours0 = 20000;
+// The record of the day before the report of day `day`: it ends an hour before the report. Its battery was
+// between 12.0 V less a tenth for each day and 13.0 V and a tenth more for each, `day` + 10 Ah went into it
+// and 20 Ah out of LOAD.
+static std::string logRecord(int day) {
+  chargerlog::Record r;
+  memset(&r, 0, sizeof(r));
+  const uint32_t hours = kLogHours0 + (uint32_t)day * 24 - 1;
+  const auto raw = [](double v) { return (uint16_t)lround(v * 32768.0 / 96.667); };
+  r.w[0] = (uint16_t)(hours >> 8);
+  r.w[1] = (uint16_t)(hours << 8);
+  r.w[3] = raw(12.0 - 0.1 * day);
+  r.w[4] = raw(13.0 + 0.1 * day);
+  r.w[5] = (uint16_t)(100 + 10 * day);
+  r.w[6] = 200;
+  char text[chargerlog::TEXT_LENGTH + 1];
+  chargerlog::textOf(r, text);
+  return text;
+}
+// A note's "log" with the records of the days `first` to `last`, each day at the place of its number, as
+// the client sends it with the report of day `last`; `all`: as all that the log has.
+static std::string logJson(int first, int last, bool all) {
+  uint32_t places = 0;
+  std::string records;
+  for (int day = first; day <= last; ++day) {
+    places |= 1u << day;
+    records += (records.empty() ? "\"" : ",\"") + logRecord(day) + "\"";
+  }
+  return "{\"h\":" + std::to_string(kLogHours0 + (uint32_t)last * 24) + ",\"ago\":0" + (all ? ",\"all\":1" : "") +
+         ",\"n\":" + std::to_string(places) + ",\"b\":[" + records + "]}";
+}
+// The note, with `more` in it, written at `at` (seconds after the report of day 0).
+static void logNote(const std::string &log, uint32_t at, const char *uid = kSilas, const char *more = "",
+                    const char *type = "chglog") {
+  const std::string json = std::string("{\"c\":\"") + uid + "\",\"s\":\"Silas\",\"y\":\"" + type +
+                           "\",\"t\":" + std::to_string(kDay0 + at) + ",\"p\":8,\"m\":true,\"log\":" + log + more +
+                           ",\"_sv\":1,\"fv\":\"2.5.0\"}";
+  if (gNow > 0.0) gNow = (double)kDay0 + at + 40.0;
+  dailyNote(json.c_str(), (double)kDay0 + at + 30.0);
+}
+// Which days' records the server has of a client's log: "3 4 5", with "all" before them once all of it came,
+// and "none" of a client without an entry.
+static std::string logDays(const char *uid = kSilas) {
+  const ChargerLog *log = findChargerLog(uid);
+  if (log == nullptr) return "none";
+  PlainJsonDocument page;
+  log->copy.writePage(page.to<JsonObject>());
+  std::string text = page["whole"].as<bool>() ? "all" : "";
+  JsonArrayConst days = page["days"];
+  for (size_t i = days.size(); i-- > 0;) {
+    text += (text.empty() ? "" : " ") + std::to_string((days[i]["h"].as<uint32_t>() + 1 - kLogHours0) / 24);
+  }
+  return text;
+}
+
+// A note of the log is no daily report: nothing of it is taken but the log and the firmware's version.
+static void testChargerLogIsNoReport() {
+  const char *const asReport =
+      ",\"v\":12.9,\"vs\":\"mppt\",\"sig\":{\"bars\":2},\"link\":{\"gap\":90000},"
+      "\"solar\":{\"bv\":12.9,\"av\":0.3,\"panel\":{\"seen\":1440,\"sun\":400,\"vMax\":19.2,\"wMax\":54.9},"
+      "\"chg\":{\"ls\":3,\"cut\":2,\"lvd\":11.5,\"flt\":[0,2,0]}},\"sensors\":[]";
+  for (const char *more : {"", asReport}) {
+    freshServer();
+    gNow = kDay0;
+    logNote(logJson(1, 5, true), 5 * kDaySec, kSilas, more);
+    CHECK_TEXT(logDays(), "all 1 2 3 4 5");
+    CHECK(gFirmwareNotes == 1);
+    CHECK(gClientMetadataCount == 0 && !gClientMetadataDirty && gPanelClientCount == 0 && gPanelWaiting.size() == 0);
+    CHECK(gWrites == 0 && gEstimateWrites == 0 && gSmsTries == 0 && gEmailTries.empty() && gCardRequests == 0);
+    CHECK_TEXT(pageJson(kSilas), "{}");
+    CHECK(gRequests.empty());
+    CHECK_TEXT(gSerial, std::string("Solar charger's log from ") + kSilas + ": taken\n");
+    // The daily report that comes with it is taken as ever, whichever of the two is first.
+    chargerDay(5, "{\"ls\":1,\"flt\":[0,0,0]}", "\"bv\":12.9,\"av\":0.3,\"panel\":{\"seen\":1440,\"sun\":400,\"vMax\":19.2,\"wMax\":54.9}");
+    CHECK_TEXT(chargerJson(), "{\"at\":1796803200,\"ls\":1,\"flt\":\"\"}");
+    CHECK(gPanelClientCount == 1 && panelOf(kSilas).strip.size() == 1 && gFirmwareNotes == 2);
+    const std::string page = pageJson(kSilas);
+    logNote(logJson(5, 5, false), 5 * kDaySec + 60, kSilas, more);
+    CHECK_TEXT(logDays(), "all 1 2 3 4 5");
+    CHECK_TEXT(pageJson(kSilas), page);
+    CHECK_TEXT(chargerJson(), "{\"at\":1796803200,\"ls\":1,\"flt\":\"\"}");
+    CHECK(gPanelClientCount == 1 && panelOf(kSilas).strip.size() == 1 && gSmsTries == 0 && gEmailTries.empty());
+  }
+  // Of an id that is no client's nothing is taken, nor of a note whose log is none.
+  freshServer();
+  gNow = kDay0;
+  for (const char *uid : {"", "Silas", "dev:<b>"}) {
+    logNote(logJson(1, 5, true), 5 * kDaySec, uid);
+    CHECK_TEXT(logDays(uid), "none");
+  }
+  CHECK(gFirmwareNotes == 0 && gSerial.find("Solar charger's log") == std::string::npos);
+  for (const char *log : {"null", "7", "[]", "{}", "{\"n\":1,\"b\":[]}", "{\"n\":1,\"b\":[\"AAAA\"]}"}) {
+    gSerial.clear();
+    logNote(log, 5 * kDaySec);
+    CHECK_TEXT(logDays(), "");
+    CHECK_TEXT(gSerial, std::string("Solar charger's log from ") + kSilas + ": not one that this server reads\n");
+  }
+  CHECK(gRequests.empty());
+
+  // A server without this code, up to v2.4.0, takes such a note for the ninth part of a daily report: it
+  // finds nothing in it. (The same code, for a note with another name.)
+  freshServer();
+  gNow = kDay0;
+  logNote(logJson(1, 5, true), 5 * kDaySec, kSilas, "", "another");
+  CHECK_TEXT(logDays(), "none");
+  CHECK(gClientMetadataCount == 0 && gPanelClientCount == 0 && gPanelWaiting.size() == 0);
+  CHECK(gWrites == 0 && gSmsTries == 0 && gEmailTries.empty() && gRequests.empty());
+  CHECK_TEXT(pageJson(kSilas), "{}");
+}
+
+// A part of a log of which the server does not have the rest: it was started since the client sent it all.
+// It asks the client for all of it, once in 24 hours until it has it.
+static void testChargerLogAskedForAfterAStart() {
+  const std::string asked = std::string(kSilas) + ": charger_log";
+  freshServer();
+  gNow = kDay0;
+  logNote(logJson(1, 4, true), 4 * kDaySec);
+  logNote(logJson(5, 5, false), 5 * kDaySec);
+  CHECK_TEXT(logDays(), "all 1 2 3 4 5");
+  CHECK(gRequests.empty());
+
+  restartServer({kSilas});
+  CHECK_TEXT(logDays(), "none");
+  logNote(logJson(6, 6, false), 6 * kDaySec);
+  CHECK_TEXT(logDays(), "6");
+  CHECK(gRequests == std::vector<std::string>({asked}));
+  CHECK(findChargerLog(kSilas)->open && findChargerLog(kSilas)->askedAt == kDay0 + 6 * kDaySec + 40);
+  // Not again within 24 hours, whatever comes. (The report of the next day is made 24 hours later: the
+  // moment is one of its own here.)
+  logNote(logJson(6, 6, false), 6 * kDaySec + 3600);
+  logNote(logJson(7, 7, false), 7 * kDaySec - 1);
+  CHECK(gRequests.size() == 1);
+  logNote(logJson(7, 7, false), 7 * kDaySec);
+  CHECK(gRequests.size() == 2);
+  // What it asked for: it asks no more.
+  logNote(logJson(1, 7, true), 7 * kDaySec + 7200);
+  CHECK_TEXT(logDays(), "all 1 2 3 4 5 6 7");
+  CHECK(!findChargerLog(kSilas)->open);
+  logNote(logJson(8, 8, false), 8 * kDaySec + 7200);
+  logNote(logJson(9, 9, false), 9 * kDaySec + 7200);
+  CHECK(gRequests.size() == 2);
+  CHECK_TEXT(logDays(), "all 1 2 3 4 5 6 7 8 9");
+
+  // A request that did not go out is tried again at the next note.
+  restartServer({kSilas});
+  gRequests.clear();
+  gRequestRefused = true;
+  logNote(logJson(10, 10, false), 10 * kDaySec);
+  CHECK(gRequests.empty() && !findChargerLog(kSilas)->open && findChargerLog(kSilas)->askedAt == 0);
+  gRequestRefused = false;
+  logNote(logJson(11, 11, false), 10 * kDaySec + 60);
+  CHECK(gRequests.size() == 1 && findChargerLog(kSilas)->open);
+  // The client has no log to send: that is an answer too, and the next part is asked about a day later.
+  logNote("{\"no\":2}", 10 * kDaySec + 7200);
+  CHECK(!findChargerLog(kSilas)->open && findChargerLog(kSilas)->copy.no() == chargerlog::NO_LOG_SILENT);
+  CHECK_TEXT(logDays(), "10 11");
+
+  // Without a clock the server does not ask: it could not tell when it did.
+  restartServer({kSilas});
+  gRequests.clear();
+  gNow = 0.0;
+  logNote(logJson(12, 12, false), 12 * kDaySec);
+  CHECK_TEXT(logDays(), "12");
+  CHECK(gRequests.empty());
+  // Each client by itself.
+  gNow = kDay0;
+  logNote(logJson(12, 12, false), 12 * kDaySec + 60);
+  logNote(logJson(12, 12, false), 12 * kDaySec + 70, "dev:860000000000002");
+  CHECK(gRequests == std::vector<std::string>({asked, "dev:860000000000002: charger_log"}));
+}
+
+// A client that is removed takes its log along, also one of which the server has nothing else.
+static void testChargerLogOfARemovedClient() {
+  const char *const other = "dev:860000000000002";
+  freshServer();
+  gNow = kDay0;
+  logNote(logJson(1, 5, true), 5 * kDaySec);
+  logNote(logJson(2, 5, true), 5 * kDaySec, other);
+  CHECK(!removeClientMetadata("dev:860000000000003"));
+  CHECK(removeClientMetadata(kSilas));
+  CHECK_TEXT(logDays(), "none");
+  CHECK_TEXT(logDays(other), "all 2 3 4 5");
+  CHECK(!removeClientMetadata(kSilas));
+  chargerDay(5, "{\"ls\":1}");
+  logNote(logJson(1, 5, true), 5 * kDaySec);
+  CHECK(removeClientMetadata(kSilas));
+  CHECK_TEXT(logDays(), "none");
+  CHECK_TEXT(chargerJson(), "");
+}
+
+// What the daily email has from the chargers' logs at `now`.
+static std::string logEmailLines(double now) {
+  JsonDocument doc;
+  addChargerLogsToDailyEmail(doc, now);
+  std::string text;
+  serializeJson(doc, text);
+  return text;
+}
+
+static void testChargerLogInDailyEmail() {
+  const char *const other = "dev:860000000000002";
+  const auto line = [](const char *uid, const std::string &text) {
+    return std::string("{\"client\":\"") + uid + "\",\"text\":\"" + text + "\"}";
+  };
+  // kDay0 is the 4th of December, 08:00 UTC.
+  const std::string fourDays =
+      "no daily report told of the solar charger between Dec 6 and Dec 10. By the charger's own log (4 days) the battery "
+      "was between 11.40 and 13.60 V in that time, 58.0 Ah went into it and 80.0 Ah out of LOAD";
+  const double sixth = (double)(kDay0 + 6 * kDaySec);
+
+  // Reports of three days, then none for three, and the next one with the log.
+  freshServer();
+  for (int day = 0; day < 3; ++day) dailyReport(kSilas, "", kDay0 + (uint32_t)day * kDaySec, 700);
+  logNote(logJson(0, 2, true), 2 * kDaySec);
+  CHECK_TEXT(logEmailLines((double)(kDay0 + 2 * kDaySec) + 3600.0), "null");
+  // While the client is away there is nothing to tell, whatever the log would say.
+  CHECK_TEXT(logEmailLines((double)(kDay0 + 3 * kDaySec) + 3600.0), "null");
+  dailyReport(kSilas, "", kDay0 + 6 * kDaySec, 700);
+  CHECK_TEXT(logEmailLines(sixth + 3600.0), "null");  // the log has not come yet
+  logNote(logJson(3, 6, false), 6 * kDaySec);
+  CHECK_TEXT(logEmailLines(sixth + 3600.0), "{\"panels\":[" + line(kSilas, fourDays) + "]}");
+  // On the clock of the server's settings, and without a clock.
+  gConfig.dailyTzOffsetMinutes = -9 * 60;
+  CHECK(logEmailLines(sixth + 3600.0).find("between Dec 5 and Dec 9.") != std::string::npos);
+  gConfig.dailyTzOffsetMinutes = 0;
+  CHECK_TEXT(logEmailLines(0.0), "{\"panels\":[" + line(kSilas, fourDays) + "]}");
+  // A report of two days ago is no news.
+  CHECK(logEmailLines(sixth + 48.0 * 3600.0) != "null");
+  CHECK_TEXT(logEmailLines(sixth + 48.0 * 3600.0 + 1.0), "null");
+  // Once the reports follow each other again it is told no more.
+  dailyReport(kSilas, "", kDay0 + 7 * kDaySec, 700);
+  CHECK_TEXT(logEmailLines((double)(kDay0 + 7 * kDaySec) + 3600.0), "null");
+
+  // One report that did not come is a day of which nothing was told; with the site's name, by the server's
+  // records of its sensors.
+  freshServer();
+  gSensorRecordCount = 1;
+  strcpy(gSensorRecords[0].clientUid, kSilas);
+  strcpy(gSensorRecords[0].site, "Silas");
+  dailyReport(kSilas, "Silas", kDay0, 700);
+  dailyReport(kSilas, "Silas", kDay0 + 2 * kDaySec, 700);
+  logNote(logJson(1, 2, true), 2 * kDaySec);
+  CHECK_TEXT(logEmailLines((double)(kDay0 + 2 * kDaySec) + 60.0),
+             std::string("{\"panels\":[{\"client\":\"") + kSilas + "\",\"site\":\"Silas\",\"text\":\"no daily report told of "
+             "the solar charger between Dec 4 and Dec 6. By the charger's own log (2 days) the battery was between 11.80 and "
+             "13.20 V in that time, 23.0 Ah went into it and 40.0 Ah out of LOAD\"}]}");
+  // The first report of a client has none before it, and a log alone, without a report, tells no line.
+  freshServer();
+  dailyReport(kSilas, "", kDay0 + 6 * kDaySec, 700);
+  logNote(logJson(1, 6, true), 6 * kDaySec);
+  logNote(logJson(1, 6, true), 6 * kDaySec, other);
+  CHECK_TEXT(logEmailLines(sixth + 3600.0), "null");
+
+  // In the email: after the lines of the panels, and it goes with them where the email has no room.
+  freshServer();
+  for (int day = 0; day < 3; ++day) {
+    dailyReport(kSilas, "", kDay0 + (uint32_t)day * kDaySec, 700);
+    dailyReport(other, "", kDay0 + (uint32_t)(day + 4) * kDaySec, day == 2 ? 0 : 700, 1440, day == 2 ? ",\"dark\":30" : "");
+  }
+  dailyReport(kSilas, "", kDay0 + 6 * kDaySec, 700);
+  logNote(logJson(1, 6, true), 6 * kDaySec);
+  const std::string lines = "\"panels\":[" + line(other, "no steady sun on the solar panel for 30 h") + "," + line(kSilas, fourDays) + "]";
+  char body[MAX_EMAIL_BUFFER];
+  size_t full = 0;
+  {
+    JsonDocument doc;
+    fillEmail(doc, 0);
+    full = dailyEmailBody(doc, sixth + 3600.0, body, sizeof(body));
+    CHECK(full > 0 && strstr(body, lines.c_str()) != nullptr);
+  }
+  for (const size_t pad : {(size_t)MAX_EMAIL_BUFFER - 1 - full, (size_t)MAX_EMAIL_BUFFER - full + 60}) {
+    JsonDocument doc;
+    fillEmail(doc, pad);
+    CHECK(dailyEmailBody(doc, sixth + 3600.0, body, sizeof(body)) > 0);
+    const bool fits = pad == (size_t)MAX_EMAIL_BUFFER - 1 - full;
+    CHECK((strstr(body, lines.c_str()) != nullptr) == fits);
+    CHECK((strstr(body, "\"panels\"") != nullptr) == fits);
+    CHECK(strstr(body, "\"levelInches\":43.8") != nullptr);
+  }
+  // Nor does it cost the levels where the memory gives out on it: the email has all of the lines, or none.
+  int withLines = 0;
+  int withoutLines = 0;
+  for (long left = 0; left < 200 && withLines < 3; ++left) {
+    JsonDocument doc;
+    fillEmail(doc, 0);
+    heapLeft(left);
+    const size_t len = dailyEmailBody(doc, sixth + 3600.0, body, sizeof(body));
+    const long failed = gAlloc.failed;
+    heapLeft(-1);
+    CHECK(len > 0 && strstr(body, "\"levelInches\":43.8") != nullptr);
+    CHECK((strstr(body, lines.c_str()) != nullptr) == (failed == 0));
+    CHECK((strstr(body, "\"panels\"") != nullptr) == (failed == 0));
+    ++(failed == 0 ? withLines : withoutLines);
+  }
+  CHECK(withLines == 3 && withoutLines > 3);
+}
+
 int main() {
   const char *const tmp = getenv("TMPDIR");
   snprintf(gDir, sizeof(gDir), "%s/panelharnessXXXXXX", (tmp != nullptr && tmp[0] != '\0') ? tmp : "/tmp");
@@ -17064,6 +17392,11 @@ int main() {
   testChargerLateNotes();
   testChargerReportToTheSecond();
   testChargerReportTwice();
+  testChargerLogIsNoReport();
+  testChargerLogAskedForAfterAStart();
+  testChargerLogOfARemovedClient();
+  testChargerLogInDailyEmail();
+  chargerLogsAtStart();
   CHECK(gOpenFiles == 0);
   remove(hostPath(kDaysFile).c_str());
   remove((hostPath(kDaysFile) + ".tmp").c_str());

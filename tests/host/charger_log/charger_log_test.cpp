@@ -1,0 +1,1984 @@
+// Host tests of TankAlarm-112025-Common/src/TankAlarm_ChargerLog.h: the SunSaver MPPT's own log of its
+// days, as the client reads it from a simulated controller and writes it into notes, and as the server
+// keeps what they bring and shows it.
+//
+//   make -C tests/host/charger_log test ARDUINOJSON_DIR=/path/to/ArduinoJson/src    # v7.4.3
+//
+// The client's own code around it, on a simulated charger, is in ../charger_watch, and the server's in
+// ../panel_server.
+
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include <algorithm>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+#include <ArduinoJson.h>
+
+#include "TankAlarm_ChargerLog.h"
+
+using namespace chargerlog;
+
+static unsigned long gChecks = 0;
+static unsigned long gFailures = 0;
+
+#define CHECK(cond)                                                    \
+  do {                                                                 \
+    ++gChecks;                                                         \
+    if (!(cond)) {                                                     \
+      ++gFailures;                                                     \
+      printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);           \
+    }                                                                  \
+  } while (0)
+#define CHECK_TEXT(got, want)                                                                               \
+  do {                                                                                                      \
+    ++gChecks;                                                                                              \
+    const std::string got_ = (got);                                                                         \
+    const std::string want_ = (want);                                                                       \
+    if (got_ != want_) {                                                                                    \
+      ++gFailures;                                                                                          \
+      printf("FAIL %s:%d:\n  got  \"%s\"\n  want \"%s\"\n", __FILE__, __LINE__, got_.c_str(), want_.c_str()); \
+    }                                                                                                       \
+  } while (0)
+#define CHECK_NUM(got, want)                                                                \
+  do {                                                                                      \
+    ++gChecks;                                                                              \
+    const long long got_ = (long long)(got);                                                \
+    const long long want_ = (long long)(want);                                              \
+    if (got_ != want_) {                                                                    \
+      ++gFailures;                                                                          \
+      printf("FAIL %s:%d: %s is %lld, want %lld\n", __FILE__, __LINE__, #got, got_, want_); \
+    }                                                                                       \
+  } while (0)
+
+static std::string jsonOf(JsonVariantConst v) {
+  std::string text;
+  serializeJson(v, text);
+  return text;
+}
+// A fixed sequence of pseudo-random numbers.
+static uint32_t gSeed = 1;
+static uint32_t randomBelow(uint32_t n) {
+  gSeed = gSeed * 1664525UL + 1013904223UL;
+  return (gSeed >> 8) % n;
+}
+
+static const uint32_t ALL = 0xFFFFFFFFul;
+static const uint32_t T0 = 1798000042ul;  // December 2026
+
+// ---------------------------------------------------------------------------------------------
+// Records
+// ---------------------------------------------------------------------------------------------
+
+// A record as the specification has it, from its bytes.
+static Record fromBytes(const std::vector<uint8_t> &bytes) {
+  Record r;
+  memset(&r, 0, sizeof(r));
+  for (size_t i = 0; i < bytes.size(); ++i) {
+    r.w[i / 2] = (uint16_t)(r.w[i / 2] | bytes[i] << (i % 2 == 0 ? 8 : 0));
+  }
+  return r;
+}
+
+// A day's record at some hours, with figures that tell it from every other.
+static Record someDay(uint32_t hours, uint32_t salt = 0) {
+  Record r;
+  memset(&r, 0, sizeof(r));
+  r.w[0] = (uint16_t)(hours >> 8);
+  r.w[1] = (uint16_t)(hours << 8);
+  r.w[3] = (uint16_t)(4100 + (hours * 7 + salt * 13) % 200);  // about 12.1 to 12.7 V
+  r.w[4] = (uint16_t)(4700 + (hours * 11 + salt) % 200);
+  r.w[5] = (uint16_t)((hours * 3 + salt * 5) % 300);
+  r.w[6] = (uint16_t)((hours * 5 + salt * 3) % 100);
+  r.w[9] = (uint16_t)(6800 + (hours + salt) % 500);
+  r.w[10] = (uint16_t)((hours + salt * 17) % 300);
+  r.w[12] = (uint16_t)((hours * 2 + salt) % 400);
+  return r;
+}
+
+// Base64 the plain way: the record's bits as a row of 0 and 1, six at a time.
+static std::string plainBase64(const Record &r) {
+  std::string bits;
+  for (uint8_t i = 0; i < WORDS; ++i) {
+    for (int bit = 15; bit >= 0; --bit) {
+      bits += ((r.w[i] >> bit) & 1) != 0 ? '1' : '0';
+    }
+  }
+  bits += "00";
+  std::string text;
+  for (size_t i = 0; i < bits.size(); i += 6) {
+    text += "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[strtol(bits.substr(i, 6).c_str(), nullptr, 2)];
+  }
+  return text;
+}
+static std::string textOf(const Record &r) {
+  char text[TEXT_LENGTH + 1];
+  memset(text, 'x', sizeof(text));
+  chargerlog::textOf(r, text);
+  CHECK_NUM(text[TEXT_LENGTH], 0);
+  return text;
+}
+
+static void testText() {
+  Record r;
+  memset(&r, 0, sizeof(r));
+  CHECK_TEXT(textOf(r), std::string(43, 'A'));
+  memset(&r, 0xFF, sizeof(r));
+  CHECK_TEXT(textOf(r), std::string(42, '/') + "8");
+  // By hand: 0x00 0x4F 0x79 is AE95, and the last four bits are the last figure's upper ones.
+  CHECK_TEXT(textOf(fromBytes({0x00, 0x4F, 0x79})).substr(0, 5), "AE95A");
+  memset(&r, 0, sizeof(r));
+  r.w[WORDS - 1] = 0x0005;
+  CHECK_TEXT(textOf(r), std::string(42, 'A') + "U");
+
+  for (int i = 0; i < 3000; ++i) {
+    for (uint8_t w = 0; w < WORDS; ++w) {
+      r.w[w] = (uint16_t)randomBelow(0x10000);
+    }
+    const std::string text = textOf(r);
+    CHECK_TEXT(text, plainBase64(r));
+    Record back;
+    memset(&back, 0x5A, sizeof(back));
+    CHECK(recordOf(text.c_str(), &back));
+    CHECK(same(r, back));
+    // One character of it changed: another record, or none.
+    std::string other = text;
+    const size_t at = randomBelow(TEXT_LENGTH);
+    other[at] = other[at] == 'A' ? 'B' : 'A';
+    if (recordOf(other.c_str(), &back)) {
+      CHECK(!same(r, back));
+    }
+  }
+
+  // What is none.
+  const std::string text = textOf(someDay(20345));
+  Record back;
+  CHECK(recordOf(text.c_str(), &back));
+  CHECK(!recordOf(nullptr, &back));
+  CHECK(!recordOf("", &back));
+  CHECK(!recordOf(text.substr(0, 42).c_str(), &back));
+  CHECK(!recordOf((text + "A").c_str(), &back));
+  CHECK(!recordOf((text + "=").c_str(), &back));
+  for (const char bad : {'=', ' ', '-', '_', '.', '\n', '"', '\x7F', '\x80', '\xFF'}) {
+    for (const size_t at : {(size_t)0, (size_t)21, (size_t)42}) {
+      std::string wrong = text;
+      wrong[at] = bad;
+      CHECK(!recordOf(wrong.c_str(), &back));
+    }
+  }
+  // The two bits after the record's 256 are empty: only every fourth character can be the last.
+  size_t taken = 0;
+  for (size_t i = 0; i < 64; ++i) {
+    std::string end = text;
+    end[42] = BASE64[i];
+    const bool ok = recordOf(end.c_str(), &back);
+    CHECK_NUM(ok, i % 4 == 0);
+    taken += ok;
+  }
+  CHECK_NUM(taken, 16);
+}
+
+static void testHoursAndPlaces() {
+  CHECK_NUM(hoursOf(fromBytes({0x00, 0x4F, 0x79, 0xFF, 0xFF})), 20345);
+  CHECK_NUM(hoursOf(fromBytes({0x12, 0x34, 0x56})), 0x123456);
+  CHECK_NUM(hoursOf(fromBytes({0xFF, 0xFF, 0xFF})), 0xFFFFFF);
+  CHECK(!isRecord(0));
+  CHECK(isRecord(1));
+  CHECK(isRecord(0xFFFFFE));
+  CHECK(!isRecord(0xFFFFFF));
+  CHECK_NUM(countOf(0), 0);
+  CHECK_NUM(countOf(1), 1);
+  CHECK_NUM(countOf(0x80000001ul), 2);
+  CHECK_NUM(countOf(ALL), 32);
+  CHECK_NUM(countOf(0x00F0F000ul), 8);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The client's reads
+// ---------------------------------------------------------------------------------------------
+
+// The controller at the other end of SolarManager::readExtra(), with its log.
+struct Charger {
+  Record log[RECORDS];
+  uint32_t hours = 0;
+  uint8_t next = 0;  // the place of the next record
+  // What becomes of a request, by its number: an answer, if nothing else is said.
+  std::map<size_t, SolarManager::ExtraRead> fate;
+  // The registers that the function of the polls gives, and the other one: every one of them, if
+  // nothing else is said.
+  std::set<uint16_t> refusedByFirst, refusedByOther;
+  std::set<uint16_t> silent;                  // no answer for these
+  std::map<size_t, Record> writtenBefore;     // the controller writes a record right before a request
+
+  struct Asked {
+    uint16_t address;
+    bool other;
+  };
+  std::vector<Asked> asked;
+
+  Charger() { memset(log, 0, sizeof(log)); }
+
+  void write(const Record &r) {
+    log[next] = r;
+    next = (uint8_t)((next + 1) % RECORDS);
+  }
+
+  SolarManager::ExtraRead readExtra(uint16_t address, uint16_t *word, bool otherFunction) {
+    const size_t number = asked.size();
+    if (fate.count(number) != 0 && fate[number] == SolarManager::EXTRA_READ_NOT_ASKED) {
+      fate.erase(number);
+      return SolarManager::EXTRA_READ_NOT_ASKED;
+    }
+    asked.push_back({address, otherFunction});
+    if (writtenBefore.count(number) != 0) {
+      write(writtenBefore[number]);
+    }
+    const bool ofLog = address >= 0x8000 && address <= 0x81FF;
+    CHECK(ofLog || address == 0x0021 || address == 0x0022);  // it asks for nothing else
+    if (silent.count(address) != 0) {
+      return SolarManager::EXTRA_READ_MISSED;
+    }
+    if (fate.count(number) != 0 && fate[number] != SolarManager::EXTRA_READ_OK) {
+      return fate[number];
+    }
+    if ((otherFunction ? refusedByOther : refusedByFirst).count(address) != 0) {
+      return SolarManager::EXTRA_READ_REFUSED;
+    }
+    *word = ofLog ? log[(address - 0x8000) / 16].w[address % 16]
+                  : (uint16_t)(address == 0x0021 ? hours >> 16 : hours);
+    return SolarManager::EXTRA_READ_OK;
+  }
+};
+
+// The whole log: a record a day, the last at `newest` hours, the oldest at place `first`.
+static void fillLog(Charger *c, uint32_t newest, uint8_t first = 0, uint8_t count = RECORDS) {
+  c->next = first;
+  for (uint8_t i = 0; i < count; ++i) {
+    c->write(someDay(newest - 24u * (count - 1u - i)));
+  }
+  c->hours = newest + 5;
+}
+
+struct Poll {
+  uint32_t nowSec;
+  size_t requests;
+};
+// Polls a minute apart until the pass is over, or `most` of them. Returns how many there were.
+template <class Bus>
+static unsigned pass(Reader *reader, Bus *c, uint32_t *nowSec, unsigned most = 10000) {
+  unsigned polls = 0;
+  bool begun = false, over = false;
+  while (polls < most) {
+    const size_t before = c->asked.size();
+    const bool ended = reader->read(*c, *nowSec);
+    CHECK(c->asked.size() - before <= Reader::READS_PER_POLL);
+    *nowSec += 60;
+    ++polls;
+    // A pass that has ended asks for nothing, and says that it has ended at its last poll alone.
+    const size_t after = c->asked.size();
+    begun = begun || after > before;
+    if (begun && after == before) {
+      CHECK(over && !ended);
+      return polls - 1;
+    }
+    CHECK(!over);
+    CHECK(!ended || reader->passed());
+    over = ended;
+  }
+  return polls;
+}
+
+// What the reader holds, by its own note.
+static std::map<int, std::string> heldBy(const Reader &reader) {
+  JsonDocument doc;
+  reader.write(doc.to<JsonObject>(), reader.held(), 0);
+  std::map<int, std::string> records;
+  const uint32_t places = doc["n"] | 0u;
+  size_t n = 0;
+  for (int i = 0; i < RECORDS; ++i) {
+    if (((places >> i) & 1u) != 0) {
+      records[i] = doc["b"][n++] | "";
+    }
+  }
+  CHECK_NUM(n, doc["b"].size());
+  CHECK_NUM(places, reader.held());
+  return records;
+}
+static std::map<int, std::string> heldByCharger(const Charger &c) {
+  std::map<int, std::string> records;
+  for (int i = 0; i < RECORDS; ++i) {
+    if (isRecord(hoursOf(c.log[i]))) {
+      records[i] = plainBase64(c.log[i]);
+    }
+  }
+  return records;
+}
+
+static void testFirstPass() {
+  for (const uint8_t first : {0, 7, 31}) {
+    Charger c;
+    fillLog(&c, 20340, first);
+    Reader reader;
+    CHECK_NUM(reader.held(), 0);
+    CHECK_NUM(reader.unsent(), 0);
+    CHECK(!reader.whole() && !reader.passed());
+    CHECK(reader.at(0) == nullptr);
+
+    uint32_t now = 12;
+    reader.read(c, now);
+    CHECK_NUM(c.asked.size(), 16);
+    CHECK(!reader.whole() && !reader.passed());
+    const unsigned polls = pass(&reader, &c, &now);
+    CHECK_NUM(polls + 1, 37);
+    CHECK(reader.whole() && reader.passed());
+    CHECK_NUM(reader.held(), ALL);
+    CHECK_NUM(reader.unsent(), ALL);
+    CHECK(heldBy(reader) == heldByCharger(c));
+    for (uint8_t place = 0; place < RECORDS; ++place) {
+      CHECK(reader.at(place) != nullptr && same(*reader.at(place), c.log[place]));
+    }
+    CHECK(reader.at(RECORDS) == nullptr);
+
+    // Each record in turn, its first two words once more after it, then the hourmeter.
+    CHECK_NUM(c.asked.size(), 32 * 18 + 3);
+    size_t n = 0;
+    for (int record = 0; record < 32; ++record) {
+      for (int word = 0; word < 18; ++word, ++n) {
+        CHECK_NUM(c.asked[n].address, 0x8000 + record * 16 + word % 16);
+        CHECK(!c.asked[n].other);
+      }
+    }
+    CHECK_NUM(c.asked[n].address, 0x0021);
+    CHECK_NUM(c.asked[n + 1].address, 0x0022);
+    CHECK_NUM(c.asked[n + 2].address, 0x0021);
+
+    reader.sent(0x0000FFFFul);
+    CHECK_NUM(reader.unsent(), 0xFFFF0000ul);
+    CHECK_NUM(reader.held(), ALL);
+    reader.sent(ALL);
+    CHECK_NUM(reader.unsent(), 0);
+
+    reader.reset();
+    CHECK_NUM(reader.held(), 0);
+    CHECK_NUM(reader.unsent(), 0);
+    CHECK(!reader.whole() && !reader.passed());
+    c.asked.clear();
+    reader.read(c, now);
+    CHECK_NUM(c.asked.size(), 16);  // at once
+  }
+}
+
+static void testLaterPasses() {
+  Charger c;
+  fillLog(&c, 20340, 5);  // the newest is at place 4
+  CHECK_NUM(hoursOf(c.log[4]), 20340);
+  Reader reader;
+  uint32_t now = 100;
+  pass(&reader, &c, &now);
+  reader.sent(ALL);
+
+  // Nothing for three hours after the end of a pass, by the client's time.
+  const uint32_t ended = 100 + 36 * 60;
+  c.asked.clear();
+  for (uint32_t at = ended; at < ended + 10800; at += 59) {
+    reader.read(c, at);
+  }
+  reader.read(c, ended + 10799);
+  CHECK_NUM(c.asked.size(), 0);
+
+  // Then the first two words of each record, and the newest two whole.
+  now = ended + 10800;
+  CHECK_NUM(pass(&reader, &c, &now), 7);
+  CHECK_NUM(c.asked.size(), 32 * 2 + 2 * 16 + 3);
+  CHECK_NUM(reader.unsent(), 0);
+  CHECK(reader.whole());
+  std::map<uint16_t, int> times;
+  for (const Charger::Asked &a : c.asked) {
+    ++times[a.address];
+  }
+  for (int record = 0; record < 32; ++record) {
+    const bool newest = record == 4 || record == 3;
+    CHECK_NUM(times[(uint16_t)(0x8000 + record * 16)], newest ? 2 : 1);
+    CHECK_NUM(times[(uint16_t)(0x8001 + record * 16)], newest ? 2 : 1);
+    CHECK_NUM(times[(uint16_t)(0x8002 + record * 16)], newest ? 1 : 0);
+    CHECK_NUM(times[(uint16_t)(0x800F + record * 16)], newest ? 1 : 0);
+  }
+
+  // A new record takes the place of the oldest.
+  c.hours += 24;
+  c.write(someDay(20364));
+  c.asked.clear();
+  now += 10800;
+  pass(&reader, &c, &now);
+  CHECK_NUM(c.asked.size(), 32 * 2 + 3 * 16 + 3);
+  CHECK_NUM(reader.unsent(), 1ul << 5);
+  CHECK(heldBy(reader) == heldByCharger(c));
+  // It stays unsent until it is sent, however many passes there are.
+  now += 10800;
+  pass(&reader, &c, &now);
+  CHECK_NUM(reader.unsent(), 1ul << 5);
+  reader.sent(1ul << 5);
+
+  // The newest gets other figures at the same hours, and so does the one before it, whose last ones can
+  // have come after a pass. Of the older ones such a change is not looked for.
+  c.log[5].w[5] ^= 1;
+  now += 10800;
+  pass(&reader, &c, &now);
+  CHECK_NUM(reader.unsent(), 1ul << 5);
+  c.log[4].w[15] ^= 1;
+  now += 10800;
+  pass(&reader, &c, &now);
+  CHECK_NUM(reader.unsent(), 3ul << 4);
+  CHECK(heldBy(reader) == heldByCharger(c));
+  reader.sent(ALL);
+  // By their hours, not by their place: the newest two around the ring's end.
+  fillLog(&c, 21000, 1);  // the newest at place 0, the one before it at 31
+  now += 10800;
+  pass(&reader, &c, &now);
+  CHECK_NUM(reader.unsent(), ALL);
+  CHECK(heldBy(reader) == heldByCharger(c));
+  reader.sent(ALL);
+  c.log[0].w[2] ^= 0x0100;
+  c.log[31].w[14] ^= 0x8000;
+  now += 10800;
+  pass(&reader, &c, &now);
+  CHECK_NUM(reader.unsent(), 0x80000001ul);
+  CHECK(heldBy(reader) == heldByCharger(c));
+
+  // A new head alone is enough: its second word has eight bits of the alarms.
+  reader.sent(ALL);
+  c.log[12].w[1] ^= 0x0001;
+  now += 10800;
+  pass(&reader, &c, &now);
+  CHECK_NUM(reader.unsent(), 1ul << 12);
+  CHECK(heldBy(reader) == heldByCharger(c));
+
+  // The client's time in seconds starts over after 136 years.
+  Charger d;
+  fillLog(&d, 500);
+  Reader late;
+  uint32_t at = 0xFFFFFFFFul - 37 * 60;
+  pass(&late, &d, &at);
+  CHECK(late.whole());
+  d.asked.clear();
+  const uint32_t before = at;
+  late.read(d, before + 9000);
+  CHECK_NUM(d.asked.size(), 0);
+  late.read(d, before + 10800);
+  CHECK_NUM(d.asked.size(), 16);
+}
+
+static void testEmptyPlaces() {
+  // A controller that is some days old. Both words that say "no record" do.
+  Charger c;
+  for (int i = 0; i < RECORDS; ++i) {
+    memset(&c.log[i], i % 2 == 0 ? 0x00 : 0xFF, sizeof(Record));
+  }
+  c.log[9].w[7] = 0x1234;  // the hourmeter alone says it
+  fillLog(&c, 60, 0, 3);
+  Reader reader;
+  uint32_t now = 0;
+  pass(&reader, &c, &now);
+  CHECK_NUM(c.asked.size(), 3 * 18 + 29 * 2 + 3);
+  CHECK_NUM(reader.held(), 7);
+  CHECK_NUM(reader.unsent(), 7);
+  CHECK(reader.whole());
+  CHECK(heldBy(reader) == heldByCharger(c));
+  // Passes go on in the same way, and find the next one.
+  reader.sent(7);
+  c.write(someDay(84));
+  c.asked.clear();
+  now += 10800;
+  pass(&reader, &c, &now);
+  CHECK_NUM(c.asked.size(), 32 * 2 + 3 * 16 + 3);
+  CHECK_NUM(reader.unsent(), 8);
+
+  // One that has none.
+  Charger none;
+  Reader empty;
+  now = 0;
+  none.hours = 3;
+  CHECK_NUM(pass(&empty, &none, &now), 5);
+  CHECK_NUM(none.asked.size(), 67);
+  CHECK(empty.whole());
+  CHECK_NUM(empty.held(), 0);
+  CHECK_NUM(empty.unsent(), 0);
+}
+
+static void testClearedLog() {
+  // The records are gone, or the controller is another one while the client went on.
+  Charger c;
+  fillLog(&c, 20340);
+  Reader reader;
+  uint32_t now = 0;
+  pass(&reader, &c, &now);
+  reader.sent(ALL);
+  for (int i = 10; i < RECORDS; ++i) {
+    memset(&c.log[i], 0, sizeof(Record));
+  }
+  now += 10800;
+  pass(&reader, &c, &now);
+  CHECK_NUM(reader.held(), 0x3FF);
+  // All that is left goes out again, and says that it is all.
+  CHECK_NUM(reader.unsent(), 0x3FF);
+  JsonDocument doc;
+  reader.write(doc.to<JsonObject>(), reader.unsent(), 0);
+  CHECK_NUM(doc["all"] | 0, 1);
+  // Once: the places that stay empty change nothing.
+  reader.sent(ALL);
+  now += 10800;
+  pass(&reader, &c, &now);
+  CHECK_NUM(reader.unsent(), 0);
+
+  Charger other;
+  fillLog(&other, 100, 0, 2);
+  now += 10800;
+  pass(&reader, &other, &now);
+  CHECK_NUM(reader.held(), 3);
+  CHECK_NUM(reader.unsent(), 3);
+  CHECK(heldBy(reader) == heldByCharger(other));
+  // Its newest two are read whole at each pass, though those of before had higher hours.
+  reader.sent(ALL);
+  ++other.log[0].w[6];
+  ++other.log[1].w[5];
+  now += 10800;
+  pass(&reader, &other, &now);
+  CHECK_NUM(reader.unsent(), 3);
+  CHECK(heldBy(reader) == heldByCharger(other));
+
+  // A record that is gone at one pass, as after a wrong reading, and there again at the next.
+  Charger back;
+  fillLog(&back, 20340);
+  Reader r;
+  now = 0;
+  pass(&r, &back, &now);
+  const Record kept = back.log[5];
+  memset(&back.log[5], 0, sizeof(Record));
+  now += 10800;
+  pass(&r, &back, &now);
+  CHECK_NUM(r.held(), ALL & ~(1ul << 5));
+  r.sent(ALL);
+  back.log[5] = kept;
+  now += 10800;
+  pass(&r, &back, &now);
+  CHECK_NUM(r.held(), ALL);
+  CHECK_NUM(r.unsent(), 1ul << 5);
+  CHECK(heldBy(r) == heldByCharger(back));
+}
+
+// The controller writes a record while the client reads the log: before each request of a pass in turn.
+static void testWrittenMeanwhile() {
+  size_t caught = 0;
+  for (size_t at = 0; at < 32 * 18 + 3; ++at) {
+    for (const int first : {0, 13}) {
+      Charger c;
+      fillLog(&c, 20340, (uint8_t)first);  // the oldest is at `first`, and gives way
+      const std::map<int, std::string> before = heldByCharger(c);
+      c.writtenBefore[at] = someDay(20365, 1);  // another first word than the old one's, and another second
+      Reader reader;
+      uint32_t now = 0;
+      pass(&reader, &c, &now);
+      const std::map<int, std::string> after = heldByCharger(c);
+      CHECK(reader.whole());
+      // Each record that it has is the old one or the new one, never some of both.
+      const std::map<int, std::string> held = heldBy(reader);
+      for (const auto &record : held) {
+        CHECK(record.second == before.at(record.first) || record.second == after.at(record.first));
+      }
+      // The one that was written meanwhile can be left for the next pass, no other.
+      CHECK(held.size() == 32 || (held.size() == 31 && held.count(first) == 0));
+      caught += held.size() == 31;
+      now += 10800;
+      pass(&reader, &c, &now);
+      CHECK(heldBy(reader) == after);
+      CHECK_NUM(reader.unsent(), ALL);
+    }
+  }
+  CHECK_NUM(caught, 2 * 17);  // between the first word's two reads, or the second's
+
+  // The same in a later pass: the old record stays until the new one was read whole.
+  for (size_t at = 0; at < 32 * 2 + 2 * 16 + 3; ++at) {
+    Charger c;
+    fillLog(&c, 20340, 13);
+    Reader reader;
+    uint32_t now = 0;
+    pass(&reader, &c, &now);
+    reader.sent(ALL);
+    const std::map<int, std::string> before = heldByCharger(c);
+    c.asked.clear();
+    c.writtenBefore[at] = someDay(20365, 1);
+    now += 10800;
+    pass(&reader, &c, &now);
+    const std::map<int, std::string> after = heldByCharger(c);
+    CHECK(heldBy(reader) == before || heldBy(reader) == after);
+    CHECK_NUM(reader.unsent(), heldBy(reader) == after ? 1ul << 13 : 0);
+    now += 10800;
+    pass(&reader, &c, &now);
+    CHECK(heldBy(reader) == after);
+    CHECK_NUM(reader.unsent(), 1ul << 13);
+  }
+}
+
+static void testMisses() {
+  // Any request without an answer ends its poll, and is made again at the next.
+  for (size_t at = 0; at < 32 * 18 + 3; at += 7) {
+    Charger c;
+    fillLog(&c, 20340);
+    c.fate[at] = SolarManager::EXTRA_READ_MISSED;
+    Reader reader;
+    uint32_t now = 0;
+    const unsigned polls = pass(&reader, &c, &now);
+    CHECK_NUM(c.asked.size(), 32 * 18 + 4);
+    CHECK_NUM(c.asked[at].address, c.asked[at + 1].address);
+    CHECK(polls == 37 || polls == 38);
+    CHECK(reader.whole());
+    CHECK(heldBy(reader) == heldByCharger(c));
+  }
+  {
+    Charger c;
+    fillLog(&c, 20340);
+    c.fate[3] = SolarManager::EXTRA_READ_MISSED;
+    Reader reader;
+    reader.read(c, 0);
+    CHECK_NUM(c.asked.size(), 4);
+    reader.read(c, 60);
+    CHECK_NUM(c.asked.size(), 20);
+  }
+
+  // One that is never answered: the pass is given up after eight polls, and begins again from the first
+  // record three hours later. What was read before it is there.
+  Charger c;
+  fillLog(&c, 20340);
+  c.silent.insert(0x8000 + 3 * 16 + 5);
+  Reader reader;
+  uint32_t now = 0;
+  unsigned polls = pass(&reader, &c, &now);
+  CHECK_NUM(polls, 3 + 8);  // 59 requests before it: three polls and a part of the first of the eight
+  CHECK_NUM(c.asked.size(), 3 * 18 + 5 + 8);
+  CHECK_NUM(reader.held(), 7);
+  CHECK_NUM(reader.unsent(), 7);
+  CHECK(reader.at(2) != nullptr && reader.at(3) == nullptr);
+  CHECK(!reader.whole() && reader.passed());
+  const uint32_t ended = (polls - 1) * 60;
+  c.asked.clear();
+  reader.read(c, ended + 10799);
+  CHECK_NUM(c.asked.size(), 0);
+  reader.read(c, ended + 10800);
+  CHECK_NUM(c.asked.size(), 16);
+  CHECK_NUM(c.asked[0].address, 0x8000);
+  CHECK(!reader.whole());
+
+  // Seven are not eight, and an answer in between starts the count over.
+  for (const int misses : {7, 8}) {
+    Charger d;
+    fillLog(&d, 20340);
+    for (int i = 0; i < misses; ++i) {
+      d.fate[20 + i] = SolarManager::EXTRA_READ_MISSED;
+      d.fate[20 + misses + 1 + i] = SolarManager::EXTRA_READ_MISSED;
+    }
+    Reader r;
+    now = 0;
+    pass(&r, &d, &now);
+    CHECK_NUM(r.whole(), misses == 7);
+  }
+  // A refusal is an answer too.
+  {
+    Charger d;
+    fillLog(&d, 20340);
+    for (int i = 0; i < 7; ++i) {
+      d.fate[20 + i] = SolarManager::EXTRA_READ_MISSED;
+      d.fate[28 + i] = SolarManager::EXTRA_READ_MISSED;
+    }
+    d.fate[27] = SolarManager::EXTRA_READ_REFUSED;
+    Reader r;
+    now = 0;
+    pass(&r, &d, &now);
+    CHECK(r.whole());
+    CHECK(heldBy(r) == heldByCharger(d));
+  }
+
+  // The last record was read, and the hourmeter gives no answer: the log is whole, without it.
+  Charger e;
+  fillLog(&e, 20340);
+  e.silent.insert(0x0022);
+  Reader dateless;
+  now = 0;
+  pass(&dateless, &e, &now);
+  CHECK(dateless.whole());
+  CHECK_NUM(dateless.held(), ALL);
+  JsonDocument doc;
+  dateless.write(doc.to<JsonObject>(), 1, now);
+  CHECK(doc["h"].isNull() && doc["ago"].isNull());
+  // A pass later it does.
+  e.silent.clear();
+  now += 10800;
+  pass(&dateless, &e, &now);
+  doc.clear();
+  dateless.write(doc.to<JsonObject>(), 1, now);
+  CHECK_NUM(doc["h"] | 0, 20345);
+
+  // A controller that says nothing at all.
+  Charger dead;
+  for (uint16_t i = 0; i < 512; ++i) {
+    dead.silent.insert((uint16_t)(0x8000 + i));
+  }
+  Reader silent;
+  now = 0;
+  CHECK_NUM(pass(&silent, &dead, &now), 8);
+  CHECK_NUM(dead.asked.size(), 8);
+  CHECK(!silent.whole() && silent.passed());
+  // The next pass has its own eight polls.
+  now += 10800;
+  CHECK_NUM(pass(&silent, &dead, &now), 8);
+  CHECK_NUM(dead.asked.size(), 16);
+}
+
+static void testRefusals() {
+  // The log by one function, the hourmeter by the other, in all four ways.
+  for (int way = 0; way < 4; ++way) {
+    Charger c;
+    fillLog(&c, 20340);
+    std::set<uint16_t> &logRefused = (way & 1) != 0 ? c.refusedByFirst : c.refusedByOther;
+    for (uint16_t i = 0; i < 512; ++i) {
+      logRefused.insert((uint16_t)(0x8000 + i));
+    }
+    std::set<uint16_t> &hoursRefused = (way & 2) != 0 ? c.refusedByFirst : c.refusedByOther;
+    hoursRefused.insert(0x0021);
+    hoursRefused.insert(0x0022);
+    Reader reader;
+    uint32_t now = 0;
+    pass(&reader, &c, &now);
+    CHECK(reader.whole());
+    CHECK(heldBy(reader) == heldByCharger(c));
+    JsonDocument doc;
+    reader.write(doc.to<JsonObject>(), 1, 0);
+    CHECK_NUM(doc["h"] | 0, 20345);
+    // It keeps to the one that was answered: one request more at the first record, and at the
+    // hourmeter where that one is of the other.
+    CHECK_NUM(c.asked.size(), 32 * 18 + 3 + (way == 1 ? 2 : way == 0 ? 0 : 1));
+  }
+
+  // No log at all: it is asked for once by each function, and again three hours later.
+  Charger none;
+  fillLog(&none, 20340);
+  for (uint16_t i = 0; i < 512; ++i) {
+    none.refusedByFirst.insert((uint16_t)(0x8000 + i));
+    none.refusedByOther.insert((uint16_t)(0x8000 + i));
+  }
+  Reader reader;
+  uint32_t now = 0;
+  CHECK_NUM(pass(&reader, &none, &now), 1);
+  CHECK_NUM(none.asked.size(), 2);
+  CHECK(none.asked[0].other != none.asked[1].other);
+  CHECK(!reader.whole() && reader.passed());
+  CHECK_NUM(reader.held(), 0);
+  JsonDocument doc;
+  reader.write(doc.to<JsonObject>(), reader.held(), now);
+  CHECK_TEXT(jsonOf(doc), "{\"no\":1}");
+  none.asked.clear();
+  now += 10800;
+  pass(&reader, &none, &now);
+  CHECK_NUM(none.asked.size(), 2);
+
+  // Refused by one function, no answer by the other, so that the pass is given up: the next one tries both
+  // again, and here it is the first one that gives the log then.
+  Charger late;
+  fillLog(&late, 20340);
+  late.fate[0] = SolarManager::EXTRA_READ_REFUSED;
+  for (int i = 1; i <= 8; ++i) {
+    late.fate[i] = SolarManager::EXTRA_READ_MISSED;
+  }
+  late.fate[9] = SolarManager::EXTRA_READ_REFUSED;
+  Reader patient;
+  now = 0;
+  CHECK_NUM(pass(&patient, &late, &now), 8);
+  CHECK_NUM(late.asked.size(), 9);
+  CHECK(!patient.whole());
+  now += 10800;
+  pass(&patient, &late, &now);
+  CHECK(!late.asked[0].other && late.asked[1].other && late.asked[9].other && !late.asked[10].other);
+  CHECK(patient.whole());
+  CHECK(heldBy(patient) == heldByCharger(late));
+
+  // A log that is shorter, also by a part of a record: what is there, and the hourmeter.
+  for (const uint16_t more : {0, 1, 5, 15}) {
+    Charger shorter;
+    fillLog(&shorter, 20340);
+    for (uint16_t i = (uint16_t)(20 * 16 + more); i < 512; ++i) {
+      shorter.refusedByFirst.insert((uint16_t)(0x8000 + i));
+      shorter.refusedByOther.insert((uint16_t)(0x8000 + i));
+    }
+    Reader some;
+    now = 0;
+    pass(&some, &shorter, &now);
+    CHECK_NUM(shorter.asked.size(), 20 * 18 + more + 2 + 3);
+    CHECK(some.whole());
+    CHECK_NUM(some.held(), 0xFFFFF);
+    doc.clear();
+    some.write(doc.to<JsonObject>(), 1, now);
+    CHECK_NUM(doc["h"] | 0, 20345);
+  }
+
+  // The hourmeter refused: the log is whole, without dates.
+  Charger dateless;
+  fillLog(&dateless, 20340);
+  dateless.refusedByFirst.insert(0x0021);
+  dateless.refusedByOther.insert(0x0021);
+  Reader r;
+  now = 0;
+  pass(&r, &dateless, &now);
+  CHECK(r.whole());
+  CHECK_NUM(r.held(), ALL);
+  doc.clear();
+  r.write(doc.to<JsonObject>(), 1, now);
+  CHECK(doc["h"].isNull() && doc["ago"].isNull());
+}
+
+// Polls at which no request is made, or only some of the sixteen.
+static void testRequestsNotMade() {
+  Charger c;
+  fillLog(&c, 20340);
+  Reader reader;
+  for (int i = 0; i < 50; ++i) {
+    c.fate[0] = SolarManager::EXTRA_READ_NOT_ASKED;
+    CHECK(!reader.read(c, (uint32_t)i * 60));
+    CHECK_NUM(c.asked.size(), 0);
+  }
+  CHECK(!reader.passed());
+  // Each poll is cut short after one request more than the one before it.
+  uint32_t now = 50 * 60;
+  size_t made = 0;
+  for (size_t part = 1; !reader.passed(); part = part % 16 + 1) {
+    c.fate[made + part] = SolarManager::EXTRA_READ_NOT_ASKED;
+    CHECK_NUM(reader.read(c, now), reader.passed());
+    now += 60;
+    made = std::min(made + part, (size_t)(32 * 18 + 3));
+    CHECK_NUM(c.asked.size(), made);
+    if (made < 32 * 18 + 3 && part == 16) {
+      c.fate.erase(made);  // sixteen are made in any case
+    }
+  }
+  CHECK(reader.whole());
+  CHECK(heldBy(reader) == heldByCharger(c));
+}
+
+// The hourmeter's high word goes on between its two reads: neither half of the old count and half of the
+// new one, nor a time that is not its own.
+static void testHourmeterTurns() {
+  struct Turning : Charger {
+    SolarManager::ExtraRead readExtra(uint16_t address, uint16_t *word, bool other) {
+      const SolarManager::ExtraRead got = Charger::readExtra(address, word, other);
+      if (address == 0x0022) {
+        ++hours;
+      }
+      return got;
+    }
+  } c;
+  fillLog(&c, 65530);
+  c.hours = 65534;
+  Reader reader;
+  const auto hoursAndAgo = [&reader](uint32_t nowSec) {
+    JsonDocument doc;
+    reader.write(doc.to<JsonObject>(), 1, nowSec);
+    return std::to_string(doc["h"] | 0) + " " + std::to_string(doc["ago"] | 0);
+  };
+  uint32_t now = 0;
+  pass(&reader, &c, &now);
+  CHECK_NUM(c.hours, 65535);
+  CHECK_TEXT(hoursAndAgo(36 * 60), "65534 0");  // the pass has 37 polls, a minute apart
+  now = 20000;
+  pass(&reader, &c, &now);                      // 65535, and then 65536
+  CHECK_NUM(c.hours, 65536);
+  CHECK_TEXT(hoursAndAgo(20000 + 6 * 60), "65534 " + std::to_string(20000 + 6 * 60 - 36 * 60));
+  now = 40000;
+  pass(&reader, &c, &now);
+  CHECK_TEXT(hoursAndAgo(40000 + 6 * 60 + 5), "65536 5");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The note
+// ---------------------------------------------------------------------------------------------
+
+static void testWrite() {
+  Charger c;
+  fillLog(&c, 20340, 0, 3);
+  Reader reader;
+  uint32_t now = 1000;
+  pass(&reader, &c, &now);
+  const std::string first = plainBase64(c.log[0]), second = plainBase64(c.log[1]), third = plainBase64(c.log[2]);
+  // The hourmeter was read at the end of the pass, seven minutes after its beginning.
+  const uint32_t readAt = 1000 + 7 * 60;
+  JsonDocument doc;
+  reader.write(doc.to<JsonObject>(), reader.unsent(), readAt);
+  CHECK_TEXT(jsonOf(doc), "{\"h\":20345,\"ago\":0,\"all\":1,\"n\":7,\"b\":[\"" + first + "\",\"" + second + "\",\"" + third + "\"]}");
+  doc.clear();
+  reader.write(doc.to<JsonObject>(), 5, readAt + 7201);
+  CHECK_TEXT(jsonOf(doc), "{\"h\":20345,\"ago\":7201,\"n\":5,\"b\":[\"" + first + "\",\"" + third + "\"]}");
+  // Only what it holds.
+  doc.clear();
+  reader.write(doc.to<JsonObject>(), 0xFFF2, 0);
+  CHECK_NUM(doc["n"] | 0, 2);
+  CHECK_NUM(doc["b"].size(), 1);
+  doc.clear();
+  reader.write(doc.to<JsonObject>(), ALL, 0);
+  CHECK_NUM(doc["n"] | 0, 7);
+  CHECK_NUM(doc["all"] | 0, 1);
+
+  // All that it has read is not all that there is before the first pass is over.
+  Charger full;
+  fillLog(&full, 20340);
+  Reader early;
+  early.read(full, 0);
+  early.read(full, 60);
+  early.read(full, 120);
+  CHECK_NUM(early.held(), 3);
+  doc.clear();
+  early.write(doc.to<JsonObject>(), early.held(), 120);
+  CHECK_TEXT(jsonOf(doc), "{\"n\":3,\"b\":[\"" + plainBase64(full.log[0]) + "\",\"" + plainBase64(full.log[1]) + "\"]}");
+
+  // The whole of a full log, with the highest place's bit. In 1,500 characters or so.
+  now = 180;
+  pass(&early, &full, &now);
+  const uint32_t read = now;
+  doc.clear();
+  early.write(doc.to<JsonObject>(), ALL, read);
+  CHECK_NUM(doc["n"] | 0u, 4294967295ul);
+  CHECK_NUM(doc["b"].size(), 32);
+  const std::string text = jsonOf(doc);
+  CHECK(text.find("\"n\":4294967295,") != std::string::npos);
+  CHECK(text.size() > 1400 && text.size() < 1560);
+
+  // An empty log is one, and nothing read is not.
+  Charger none;
+  none.hours = 3;
+  Reader empty;
+  now = 0;
+  pass(&empty, &none, &now);
+  doc.clear();
+  empty.write(doc.to<JsonObject>(), empty.held(), 4 * 60);
+  CHECK_TEXT(jsonOf(doc), "{\"h\":3,\"ago\":0,\"all\":1,\"n\":0,\"b\":[]}");
+  Reader never;
+  doc.clear();
+  never.write(doc.to<JsonObject>(), 0, 60);
+  CHECK_TEXT(jsonOf(doc), "{\"no\":2}");
+
+  // Without memory the document says so, and the reader is as it was.
+  struct NoMemory : Allocator {
+    size_t left;
+    explicit NoMemory(size_t bytes) : left(bytes) {}
+    void *allocate(size_t n) override {
+      if (n > left) return nullptr;
+      left -= n;
+      return malloc(n);
+    }
+    void deallocate(void *p) override { free(p); }
+    void *reallocate(void *p, size_t n) override {
+      if (n > left) return nullptr;
+      left -= n;
+      return realloc(p, n);
+    }
+  };
+  bool some = false, whole = false;
+  for (size_t bytes = 0; bytes < 60000; bytes += 500) {
+    NoMemory memory(bytes);
+    JsonDocument tight(&memory);
+    early.write(tight["log"].to<JsonObject>(), ALL, read);
+    const bool ok = !tight.overflowed();
+    CHECK(!ok || jsonOf(tight["log"]) == text);
+    some = some || !ok;
+    whole = whole || ok;
+    CHECK(!whole || ok);
+  }
+  CHECK(some && whole);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The figures of a record
+// ---------------------------------------------------------------------------------------------
+
+static uint16_t rawVolts(float v) { return (uint16_t)lroundf(v * SS_SCALE_DIVISOR / SS_SCALE_VOLTAGE_12V); }
+static bool near(float a, float b) { return fabsf(a - b) < 0.002f; }
+
+static void testDay() {
+  // Each figure at its bytes, by the specification's structure.
+  std::vector<uint8_t> bytes(32, 0);
+  const auto put = [&bytes](size_t at, uint32_t value, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+      bytes[at + i] = (uint8_t)(value >> (8 * (count - 1 - i)));
+    }
+  };
+  put(0, 20345, 3);
+  put(3, SS_ALARM_FET_OPEN | SS_ALARM_P12, 3);
+  put(6, rawVolts(12.10f), 2);
+  put(8, rawVolts(14.40f), 2);
+  put(10, 123, 2);
+  put(12, 45, 2);
+  put(14, SS_ARRAY_FAULT_OVERCURRENT, 2);
+  put(16, SS_LOAD_FAULT_SHORT_CIRCUIT, 2);
+  put(18, rawVolts(21.50f), 2);
+  put(20, 121, 2);
+  put(22, 7, 2);
+  put(24, 305, 2);
+  put(26, 0xFFFF, 2);  // not used
+  Day d = dayOf(fromBytes(bytes));
+  CHECK_NUM(d.hours, 20345);
+  CHECK(near(d.batteryMin, 12.10f));
+  CHECK(near(d.batteryMax, 14.40f));
+  CHECK(near(d.ampHoursIn, 12.3f));
+  CHECK(near(d.ampHoursOut, 4.5f));
+  CHECK(near(d.panelMax, 21.50f));
+  CHECK_NUM(d.absorption, 121);
+  CHECK_NUM(d.equalize, 7);
+  CHECK_NUM(d.floating, 305);
+  char names[charger::CONDITION_NAMES_MAX];
+  charger::nameConditions(d.conditions, names, sizeof(names));
+  CHECK_TEXT(names, "short circuit on LOAD, charge current too high, charger transistor open");
+
+  // The alarms' third byte is bits 16 to 23.
+  put(3, 0x030000, 3);
+  put(14, 0, 2);
+  put(16, 0, 2);
+  CHECK_NUM(dayOf(fromBytes(bytes)).conditions, 0);  // the 12 V supply and a limit: not told, but known
+  put(3, 0x048000, 3);                               // bit 18 has no meaning: nothing of the word is taken
+  CHECK_NUM(dayOf(fromBytes(bytes)).conditions, 0);
+  put(3, 0x028000, 3);
+  CHECK(dayOf(fromBytes(bytes)).conditions != 0);
+  // Of the other two words each stands by itself.
+  put(3, 0, 3);
+  put(14, 0x8000, 2);
+  put(16, SS_LOAD_FAULT_OVERCURRENT, 2);
+  charger::nameConditions(dayOf(fromBytes(bytes)).conditions, names, sizeof(names));
+  CHECK_TEXT(names, "overload on LOAD");
+  // Those that raise no alarm belong to the day as well.
+  put(3, SS_ALARM_HOT, 3);
+  put(14, SS_ARRAY_FAULT_EEPROM_EDIT, 2);
+  put(16, 0, 2);
+  charger::nameConditions(dayOf(fromBytes(bytes)).conditions, names, sizeof(names));
+  CHECK_TEXT(names, "charger hot, restart due for new settings");
+
+  // What cannot be is none.
+  const auto battery = [&](float low, float high) {
+    put(6, rawVolts(low), 2);
+    put(8, rawVolts(high), 2);
+    const Day day = dayOf(fromBytes(bytes));
+    CHECK_NUM(isnan(day.batteryMin), isnan(day.batteryMax));
+    return !isnan(day.batteryMin);
+  };
+  CHECK(battery(12.0f, 14.0f));
+  CHECK(battery(12.5f, 12.5f));
+  CHECK(battery(5.01f, 39.99f));
+  CHECK(!battery(4.99f, 14.0f));
+  CHECK(!battery(12.0f, 40.01f));
+  CHECK(!battery(12.6f, 12.5f));
+  CHECK(!battery(0.0f, 0.0f));
+  put(10, 4000, 2);
+  put(12, 4001, 2);
+  d = dayOf(fromBytes(bytes));
+  CHECK(near(d.ampHoursIn, 400.0f));
+  CHECK(isnan(d.ampHoursOut));
+  put(10, 0xFFFF, 2);
+  put(12, 0, 2);
+  d = dayOf(fromBytes(bytes));
+  CHECK(isnan(d.ampHoursIn));
+  CHECK(near(d.ampHoursOut, 0.0f));
+  put(18, rawVolts(79.99f), 2);
+  CHECK(!isnan(dayOf(fromBytes(bytes)).panelMax));
+  put(18, rawVolts(80.01f), 2);
+  CHECK(isnan(dayOf(fromBytes(bytes)).panelMax));
+  for (const size_t at : {20, 22, 24}) {
+    for (const uint16_t minutes : {(uint16_t)0, (uint16_t)1500, (uint16_t)1501, (uint16_t)0xFFFF}) {
+      put(20, 11, 2);
+      put(22, 12, 2);
+      put(24, 13, 2);
+      put(at, minutes, 2);
+      d = dayOf(fromBytes(bytes));
+      const int want = minutes <= 1500 ? minutes : -1;
+      CHECK_NUM(d.absorption, at == 20 ? want : 11);
+      CHECK_NUM(d.equalize, at == 22 ? want : 12);
+      CHECK_NUM(d.floating, at == 24 ? want : 13);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The server's copy
+// ---------------------------------------------------------------------------------------------
+
+// A note's "log", as Reader::write() makes it.
+struct Note {
+  uint32_t hours = 0, ago = 0;
+  bool all = false;
+  std::map<int, Record> records;
+
+  std::string json() const {
+    JsonDocument doc;
+    if (hours != 0) {
+      doc["h"] = hours;
+      doc["ago"] = ago;
+    }
+    if (all) {
+      doc["all"] = 1;
+    }
+    uint32_t places = 0;
+    JsonArray texts = doc["b"].to<JsonArray>();
+    for (const auto &r : records) {
+      places |= 1ul << r.first;
+      texts.add(plainBase64(r.second));
+    }
+    doc["n"] = places;
+    return jsonOf(doc);
+  }
+};
+static bool take(Copy *copy, const std::string &json, uint32_t when) {
+  JsonDocument doc;
+  CHECK(deserializeJson(doc, json) == DeserializationError::Ok);
+  return copy->take(doc.as<JsonObjectConst>(), when);
+}
+static bool take(Copy *copy, const Note &note, uint32_t when) { return take(copy, note.json(), when); }
+
+static std::string pageOf(const Copy &copy) {
+  JsonDocument doc;
+  copy.writePage(doc.to<JsonObject>());
+  return jsonOf(doc);
+}
+// What it holds: the place, the hours and the date of each record, the newest first, and its words.
+struct Held {
+  int place;
+  uint32_t hours, end;
+  std::string words;
+  bool operator==(const Held &o) const {
+    return place == o.place && hours == o.hours && end == o.end && words == o.words;
+  }
+};
+static std::string wordsOf(const Record &r) {
+  std::string text;
+  for (uint8_t i = 0; i < WORDS; ++i) {
+    char word[8];
+    snprintf(word, sizeof(word), "%s%04X", i > 0 ? " " : "", (unsigned)r.w[i]);
+    text += word;
+  }
+  return text;
+}
+static std::vector<Held> heldBy(const Copy &copy) {
+  JsonDocument doc;
+  copy.writePage(doc.to<JsonObject>());
+  std::vector<Held> held;
+  for (JsonObjectConst day : doc["days"].as<JsonArrayConst>()) {
+    held.push_back({day["place"] | -1, day["h"] | 0u, day["end"] | 0u, day["raw"] | ""});
+  }
+  CHECK_NUM(copy.empty(), held.empty());
+  for (size_t i = 1; i < held.size(); ++i) {
+    CHECK(held[i - 1].hours >= held[i].hours);
+  }
+  return held;
+}
+static std::string placesOf(const Copy &copy) {
+  std::string text;
+  for (const Held &h : heldBy(copy)) {
+    text += (text.empty() ? "" : " ") + std::to_string(h.place) + ":" + std::to_string(h.hours);
+  }
+  return text;
+}
+// The date of the record at some hours; 0: none, or no such record.
+static uint32_t dateAt(const Copy &copy, uint32_t hours) {
+  for (const Held &h : heldBy(copy)) {
+    if (h.hours == hours) {
+      return h.end;
+    }
+  }
+  return 0;
+}
+
+static void testPage() {
+  Copy copy;
+  CHECK(copy.empty() && !copy.whole());
+  CHECK_NUM(copy.no(), NO_LOG_NONE);
+  CHECK_TEXT(pageOf(copy), "{\"whole\":false,\"days\":[]}");
+
+  std::vector<uint8_t> bytes = {0x00, 0x4F, 0x64, 0x00, 0x00, 0x00, 0x10, 0x05, 0x13, 0x13, 0x00, 0x7B, 0x00, 0x2D,
+                                0x00, 0x00, 0x00, 0x02, 0x1C, 0x78, 0x00, 0x79, 0x00, 0x00, 0x01, 0x31};
+  Note note;
+  note.hours = 20345;
+  note.all = true;
+  note.records[3] = fromBytes(bytes);
+  bytes[1] = 0x4F;
+  bytes[2] = 0x4C;                                  // the day before
+  bytes[6] = 0xFF;                                  // and nothing in it that can be
+  bytes[10] = bytes[12] = bytes[18] = bytes[20] = bytes[22] = bytes[24] = 0xFF;
+  bytes[17] = 0;
+  note.records[2] = fromBytes(bytes);
+  CHECK(take(&copy, note, T0));
+  CHECK(copy.whole() && !copy.empty());
+  CHECK_TEXT(pageOf(copy),
+             "{\"read\":1798000042,\"hours\":20345,\"whole\":true,\"days\":["
+             "{\"h\":20324,\"end\":1797924442,\"bMin\":12.1,\"bMax\":14.41,\"in\":12.3,\"out\":4.5,\"pMax\":21.5,"
+             "\"ab\":121,\"eq\":0,\"fl\":305,\"faults\":\"overload on LOAD\",\"place\":3,"
+             "\"raw\":\"004F 6400 0000 1005 1313 007B 002D 0000 0002 1C78 0079 0000 0131 0000 0000 0000\"},"
+             "{\"h\":20300,\"end\":1797838042,\"place\":2,"
+             "\"raw\":\"004F 4C00 0000 FF05 1313 FF7B FF2D 0000 0000 FF78 FF79 FF00 FF31 0000 0000 0000\"}]}");
+}
+
+static void testTake() {
+  // A whole log, then the days.
+  Copy copy;
+  Note whole;
+  whole.hours = 20345;
+  whole.all = true;
+  for (int i = 0; i < RECORDS; ++i) {
+    whole.records[i] = someDay(20340 - 24u * (31u - (uint32_t)i));
+  }
+  CHECK(take(&copy, whole, T0));
+  CHECK(copy.whole());
+  std::vector<Held> held = heldBy(copy);
+  CHECK_NUM(held.size(), 32);
+  for (int i = 0; i < 32 && i < (int)held.size(); ++i) {
+    const uint32_t hours = 20340 - 24u * (uint32_t)i;
+    CHECK(held[i] == (Held{31 - i, hours, T0 - (20345 - hours) * 3600, wordsOf(someDay(hours))}));
+  }
+  // The same again changes nothing.
+  const std::string page = pageOf(copy);
+  CHECK(take(&copy, whole, T0));
+  CHECK_TEXT(pageOf(copy), page);
+
+  Note day;
+  day.hours = 20369;
+  day.records[0] = someDay(20364);
+  CHECK(take(&copy, day, T0 + 86400));
+  held = heldBy(copy);
+  CHECK_NUM(held.size(), 32);
+  CHECK(held[0] == (Held{0, 20364, T0 + 86400 - 5 * 3600, wordsOf(someDay(20364))}));
+  CHECK_NUM(held[31].place, 1);
+  CHECK_NUM(dateAt(copy, 20340), T0 - 5 * 3600);
+
+  // A part, to a server that had nothing.
+  Copy fresh;
+  CHECK(take(&fresh, day, T0 + 86400));
+  CHECK(!fresh.whole());
+  CHECK_TEXT(placesOf(fresh), "0:20364");
+
+  // A whole log takes away what it does not have, a part does not.
+  Note few;
+  few.hours = 110;
+  few.all = true;
+  few.records[0] = someDay(81);
+  few.records[1] = someDay(105);
+  CHECK(take(&copy, few, T0 + 90000));
+  CHECK_TEXT(placesOf(copy), "1:105 0:81");
+  CHECK_NUM(dateAt(copy, 105), T0 + 90000 - 5 * 3600);
+  // ... down to nothing at all.
+  Note nothing;
+  nothing.hours = 3;
+  nothing.all = true;
+  CHECK(take(&copy, nothing, T0 + 95000));
+  CHECK(copy.empty() && copy.whole());
+  CHECK_TEXT(pageOf(copy), "{\"read\":1798095042,\"whole\":true,\"days\":[]}");
+}
+
+static void testLateNotes() {
+  Note monday, tuesday, wednesday;
+  monday.hours = 1005;
+  monday.records[7] = someDay(1000);
+  tuesday.hours = 1029;
+  tuesday.records[8] = someDay(1024);
+  tuesday.records[7] = someDay(1000, 1);  // the same day with its last figures
+  wednesday.hours = 1053;
+  wednesday.records[9] = someDay(1048);
+  const uint32_t at = T0, later = T0 + 86400, last = T0 + 2 * 86400;
+
+  // In any order, and each of them twice, they come to the same, and so do the dates.
+  std::vector<int> order = {0, 1, 2};
+  std::string want;
+  do {
+    for (int twice = 0; twice < 4; ++twice) {
+      Copy copy;
+      const Note *notes[] = {&monday, &tuesday, &wednesday};
+      const uint32_t times[] = {at, later, last};
+      for (const int n : order) {
+        CHECK(take(&copy, *notes[n], times[n]));
+        if (twice == n) {
+          CHECK(take(&copy, *notes[n], times[n]));
+        }
+      }
+      if (twice == 3) {
+        for (int n = 0; n < 3; ++n) {
+          CHECK(take(&copy, *notes[n], times[n]));
+        }
+      }
+      if (want.empty()) {
+        want = pageOf(copy);
+        CHECK_TEXT(placesOf(copy), "9:1048 8:1024 7:1000");
+        CHECK_TEXT(heldBy(copy)[2].words, wordsOf(someDay(1000, 1)));
+        CHECK_NUM(dateAt(copy, 1000), at - 5 * 3600);
+        CHECK_NUM(dateAt(copy, 1048), last - 5 * 3600);
+      }
+      CHECK_TEXT(pageOf(copy), want);
+    }
+  } while (std::next_permutation(order.begin(), order.end()));
+
+  // A whole log that comes late brings what no newer note told of, and takes away only what is older.
+  Note whole;
+  whole.hours = 1010;
+  whole.all = true;
+  whole.records[7] = someDay(1000, 2);
+  whole.records[6] = someDay(976);
+  whole.records[8] = someDay(400);  // of 32 days before
+  Note old;
+  old.hours = 981;
+  old.records[20] = someDay(970);
+  Copy copy;
+  CHECK(take(&copy, old, at));
+  CHECK(take(&copy, tuesday, later));
+  CHECK(!copy.whole());
+  CHECK_TEXT(placesOf(copy), "8:1024 7:1000 20:970");
+  CHECK(take(&copy, whole, at + 18000));
+  CHECK(copy.whole());
+  CHECK_TEXT(placesOf(copy), "8:1024 7:1000 6:976");
+  CHECK_TEXT(heldBy(copy)[1].words, wordsOf(someDay(1000, 1)));
+  // Its time does not take the newest note's place.
+  CHECK(pageOf(copy).find("\"read\":" + std::to_string(later) + ",\"hours\":1029,") != std::string::npos);
+
+  // What is older than a whole log brings nothing: it had all that there was.
+  CHECK(take(&copy, old, at + 18000 - 1));
+  CHECK_TEXT(placesOf(copy), "8:1024 7:1000 6:976");
+  // Between the whole log and the newest note it does.
+  CHECK(take(&copy, old, at + 18000 + 1));
+  CHECK_TEXT(placesOf(copy), "8:1024 7:1000 6:976 20:970");
+  // Until another whole log comes that is newer than it.
+  CHECK(take(&copy, whole, at + 18000 + 1));
+  CHECK_TEXT(placesOf(copy), "8:1024 7:1000 6:976");
+
+  // Two notes of the same time are in order: the second one's figures stand.
+  Copy same;
+  CHECK(take(&same, monday, at));
+  Note second = monday;
+  second.hours = 1006;
+  second.records[7] = someDay(1000, 9);
+  CHECK(take(&same, second, at));
+  CHECK_TEXT(heldBy(same)[0].words, wordsOf(someDay(1000, 9)));
+  CHECK(pageOf(same).find("\"hours\":1006,") != std::string::npos);
+}
+
+static void testDates() {
+  // A record keeps the date that it came with. A later note would date it by hours that the controller
+  // did not count while it had no power.
+  Copy copy;
+  Note first;
+  first.hours = 1005;
+  first.records[4] = someDay(1000);
+  CHECK(take(&copy, first, T0));
+  CHECK_NUM(dateAt(copy, 1000), T0 - 5 * 3600);
+  Note after;
+  after.hours = 1010;
+  after.all = true;
+  after.records[3] = someDay(976);
+  after.records[4] = someDay(1000);
+  const uint32_t later = T0 + 4 * 86400;  // three days and more without power
+  CHECK(take(&copy, after, later));
+  CHECK_NUM(dateAt(copy, 1000), T0 - 5 * 3600);
+  CHECK_NUM(dateAt(copy, 976), later - 34 * 3600);
+  // Also when its figures change, but not when another record takes its place.
+  after.records[4] = someDay(1000, 5);
+  after.hours = 1012;
+  CHECK(take(&copy, after, later + 100));
+  CHECK_NUM(dateAt(copy, 1000), T0 - 5 * 3600);
+  after.records[4] = someDay(1008);
+  CHECK(take(&copy, after, later + 200));
+  CHECK_NUM(dateAt(copy, 1008), later + 200 - 4 * 3600);
+  // Nor when the place was empty meanwhile.
+  after.records.erase(4);
+  CHECK(take(&copy, after, later + 300));
+  after.hours = 1020;
+  after.records[4] = someDay(1008);
+  CHECK(take(&copy, after, later + 400));
+  CHECK_NUM(dateAt(copy, 1008), later + 400 - 12 * 3600);
+  after.records.erase(4);
+  CHECK(take(&copy, after, later + 500));
+  Note young;  // another controller, in its first hours
+  young.hours = 3;
+  young.all = true;
+  young.records[4] = someDay(1);
+  CHECK(take(&copy, young, later + 600));
+  CHECK_NUM(dateAt(copy, 1), later + 600 - 2 * 3600);
+
+  // The hourmeter was read some time before the note.
+  Copy aged;
+  Note old = first;
+  old.ago = 7200;
+  CHECK(take(&aged, old, T0));
+  CHECK_NUM(dateAt(aged, 1000), T0 - 7200 - 5 * 3600);
+  CHECK(pageOf(aged).find("\"read\":" + std::to_string(T0 - 7200) + ",\"hours\":1005,") != std::string::npos);
+  // A note that does not say how long before counts from its own time.
+  Copy at;
+  CHECK(take(&at, "{\"h\":1005,\"n\":16,\"b\":[\"" + plainBase64(someDay(1000)) + "\"]}", T0));
+  CHECK_NUM(dateAt(at, 1000), T0 - 5 * 3600);
+  // The order of the notes goes by their own times all the same.
+  Note fresher = first;
+  fresher.records[4] = someDay(1000, 3);
+  CHECK(take(&aged, fresher, T0 - 1));
+  CHECK_TEXT(heldBy(aged)[0].words, wordsOf(someDay(1000)));
+  CHECK(take(&aged, fresher, T0 + 1));
+  CHECK_TEXT(heldBy(aged)[0].words, wordsOf(someDay(1000, 3)));
+  Copy before;  // before 1970
+  old.ago = T0;
+  CHECK(take(&before, old, T0));
+  CHECK_NUM(dateAt(before, 1000), 0);
+  CHECK(pageOf(before).find("\"read\"") == std::string::npos);
+
+  // Without the hourmeter, or a time, there is no date, until a note has both.
+  Copy dateless;
+  Note none = first;
+  none.hours = 0;
+  CHECK(take(&dateless, none, T0));
+  CHECK_NUM(dateAt(dateless, 1000), 0);
+  CHECK(pageOf(dateless).find("\"end\"") == std::string::npos);
+  CHECK(pageOf(dateless).find("\"hours\"") == std::string::npos);
+  Copy timeless;
+  CHECK(take(&timeless, first, 0));
+  CHECK_NUM(dateAt(timeless, 1000), 0);
+  CHECK(pageOf(timeless).find("\"read\"") == std::string::npos);
+  CHECK(take(&timeless, first, T0));
+  CHECK_NUM(dateAt(timeless, 1000), T0 - 5 * 3600);
+  Note second;
+  second.hours = 1006;
+  second.records[5] = someDay(1003);
+  CHECK(take(&dateless, second, T0 + 3600));
+  CHECK_NUM(dateAt(dateless, 1000), T0 + 3600 - 6 * 3600);
+
+  // The client read the record after its last look at the hourmeter.
+  Note new_;
+  new_.hours = 998;
+  new_.records[4] = someDay(1000);
+  const auto dateAhead = [&new_](uint32_t when) {
+    Copy ahead;
+    CHECK(take(&ahead, new_, when));
+    return dateAt(ahead, 1000);
+  };
+  CHECK_NUM(dateAhead(T0), T0 + 2 * 3600);
+  CHECK_NUM(dateAhead(0), 0);  // of no known time
+
+  // Dates that a word of 32 bits does not hold are none.
+  CHECK_NUM(dateAhead(4294967294ul - 7200), 4294967294ul);
+  CHECK_NUM(dateAhead(4294967295ul - 7200), 0);
+  CHECK_NUM(dateAhead(4294967295ul), 0);
+  for (const uint32_t early : {1u, 5u * 3600, 5u * 3600 + 1}) {
+    Copy copyOf1970;
+    CHECK(take(&copyOf1970, first, early));  // the record is five hours older than the note
+    CHECK_NUM(dateAt(copyOf1970, 1000), early <= 5 * 3600 ? 0 : 1);
+  }
+
+  // The hourmeter's words the other way round, as the specification's example has them; and one that fits
+  // neither way, which dates nothing.
+  for (const uint32_t hours : {1005u, 60000u, 65540u, 131072u + 7u}) {
+    Copy turned;
+    Note note;
+    note.hours = (hours << 16) | (hours >> 16);
+    note.records[4] = someDay(hours - 5);
+    CHECK(take(&turned, note, T0));
+    CHECK_NUM(dateAt(turned, hours - 5), T0 - 5 * 3600);
+    CHECK(pageOf(turned).find("\"hours\":" + std::to_string(hours) + ",") != std::string::npos);
+  }
+  const auto dated = [](uint32_t newest, uint32_t hours) {
+    Copy c;
+    Note note;
+    note.hours = hours;
+    note.records[1] = someDay(newest);
+    CHECK(take(&c, note, T0));
+    CHECK_NUM(pageOf(c).find("\"hours\"") != std::string::npos, dateAt(c, newest) != 0);
+    return dateAt(c, newest) != 0;
+  };
+  CHECK(dated(5000, 5000));
+  CHECK(dated(5000, 6000));
+  CHECK(!dated(5000, 6001));
+  CHECK(dated(5000, 4000));
+  CHECK(!dated(5000, 3999));
+  CHECK(!dated(5000, 0xFFFFFFFFul));
+  CHECK(dated(10, 1));
+}
+
+static void testNoLog() {
+  Copy copy;
+  CHECK(take(&copy, "{\"no\":1}", T0));
+  CHECK_NUM(copy.no(), NO_LOG_REFUSED);
+  CHECK_TEXT(pageOf(copy), "{\"whole\":false,\"no\":1,\"days\":[]}");
+  CHECK(take(&copy, "{\"no\":2}", T0));
+  CHECK_NUM(copy.no(), NO_LOG_SILENT);
+  CHECK(take(&copy, "{\"no\":7}", T0));  // one that this server does not know
+  CHECK_NUM(copy.no(), NO_LOG_SILENT);
+  // What came before stays, and a log that comes after it ends it.
+  Note note;
+  note.hours = 1005;
+  note.all = true;
+  note.records[4] = someDay(1000);
+  CHECK(take(&copy, note, T0 + 10));
+  CHECK_NUM(copy.no(), NO_LOG_NONE);
+  CHECK(take(&copy, "{\"no\":2}", T0 + 20));
+  CHECK_NUM(copy.no(), NO_LOG_SILENT);
+  CHECK(copy.whole());
+  CHECK_TEXT(placesOf(copy), "4:1000");
+  CHECK(pageOf(copy).find("\"read\":" + std::to_string(T0 + 10)) != std::string::npos);
+  CHECK(take(&copy, note, T0 + 30));
+  CHECK_NUM(copy.no(), NO_LOG_NONE);
+  // One that comes late says nothing.
+  CHECK(take(&copy, "{\"no\":1}", T0 + 29));
+  CHECK_NUM(copy.no(), NO_LOG_NONE);
+}
+
+static void testNotesThatAreNone() {
+  Copy copy;
+  Note note;
+  note.hours = 1005;
+  note.all = true;
+  note.records[4] = someDay(1000);
+  CHECK(take(&copy, note, T0));
+  const std::string page = pageOf(copy);
+  const std::string text = plainBase64(someDay(1024)), other = plainBase64(someDay(1048));
+  const auto refused = [&](const std::string &json) {
+    CHECK(!take(&copy, json, T0 + 100));
+    CHECK_TEXT(pageOf(copy), page);
+  };
+  refused("{}");
+  refused("{\"h\":1029}");
+  refused("{\"n\":1}");
+  refused("{\"b\":[\"" + text + "\"]}");
+  refused("{\"n\":\"1\",\"b\":[\"" + text + "\"]}");
+  refused("{\"n\":-1,\"b\":[\"" + text + "\"]}");
+  refused("{\"n\":4294967296,\"b\":[\"" + text + "\"]}");
+  refused("{\"n\":1,\"b\":[]}");
+  refused("{\"n\":0,\"b\":[\"" + text + "\"]}");
+  refused("{\"n\":3,\"b\":[\"" + text + "\"]}");
+  refused("{\"n\":1,\"b\":[\"" + text + "\",\"" + other + "\"]}");
+  refused("{\"n\":1,\"b\":\"" + text + "\"}");
+  refused("{\"n\":1,\"b\":[17]}");
+  refused("{\"n\":3,\"b\":[\"" + text + "\",\"" + other.substr(1) + "\"]}");  // the first of the two neither
+  refused("{\"n\":3,\"b\":[\"" + text + "\",\"" + plainBase64(someDay(0)) + "\"]}");
+  refused("{\"n\":1,\"b\":[\"" + plainBase64(someDay(0xFFFFFF)) + "\"]}");
+  refused("{\"no\":\"x\"}");
+  CHECK(take(&copy, "{\"n\":1,\"b\":[\"" + text + "\"]}", T0 + 100));
+  CHECK_TEXT(placesOf(copy), "0:1024 4:1000");
+}
+
+// Whether a note is what a server waits for that asked for the log, and when the newest note was.
+static void testAnswers() {
+  const auto isAnswer = [](const char *json) {
+    JsonDocument doc;
+    CHECK(deserializeJson(doc, json) == DeserializationError::Ok);
+    return answers(doc["log"].as<JsonObjectConst>());
+  };
+  CHECK(isAnswer("{\"log\":{\"no\":1}}"));
+  CHECK(isAnswer("{\"log\":{\"no\":2}}"));
+  CHECK(isAnswer("{\"log\":{\"h\":5,\"ago\":0,\"all\":1,\"n\":0,\"b\":[]}}"));
+  CHECK(!isAnswer("{\"log\":{\"h\":5,\"ago\":0,\"n\":0,\"b\":[]}}"));
+  CHECK(!isAnswer("{\"log\":{\"all\":0}}"));
+  CHECK(!isAnswer("{\"log\":{\"no\":\"x\"}}"));
+  CHECK(!isAnswer("{\"log\":{}}"));
+  CHECK(!isAnswer("{\"log\":7}"));
+  CHECK(!isAnswer("{}"));
+
+  Copy copy;
+  CHECK_NUM(copy.when(), 0);
+  Note day;
+  day.hours = 1005;
+  day.records[4] = someDay(1000);
+  CHECK(!take(&copy, "{}", T0 + 50));
+  CHECK_NUM(copy.when(), 0);
+  CHECK(take(&copy, day, T0));
+  CHECK_NUM(copy.when(), T0);
+  CHECK(take(&copy, day, T0 - 100));
+  CHECK_NUM(copy.when(), T0);
+  CHECK(take(&copy, "{\"no\":2}", T0 + 7));
+  CHECK_NUM(copy.when(), T0 + 7);
+}
+
+// ---------------------------------------------------------------------------------------------
+// What the log says of a time without daily reports
+// ---------------------------------------------------------------------------------------------
+
+// A day with these figures: V, and Ah.
+static Record dayWith(uint32_t hours, double low, double high, double in, double out) {
+  Record r;
+  memset(&r, 0, sizeof(r));
+  r.w[0] = (uint16_t)(hours >> 8);
+  r.w[1] = (uint16_t)(hours << 8);
+  r.w[3] = (uint16_t)lround(low * 32768.0 / 96.667);
+  r.w[4] = (uint16_t)lround(high * 32768.0 / 96.667);
+  r.w[5] = (uint16_t)lround(in * 10.0);
+  r.w[6] = (uint16_t)lround(out * 10.0);
+  return r;
+}
+
+static void testTotal() {
+  // Ten days that end 24 hours apart, the last of them at T0, day 0 at place 20 of the log.
+  const uint32_t day = 86400;
+  const double low[] = {12.4, 12.2, 11.9, 11.6, 11.3, 11.5, 12.0, 12.2, 12.3, 12.5};
+  const double high[] = {13.9, 14.1, 12.8, 12.6, 12.4, 13.2, 14.3, 14.2, 14.1, 14.0};
+  Note note;
+  note.hours = 5000;
+  note.all = true;
+  for (int i = 0; i < 10; ++i) {
+    note.records[20 + i] = dayWith(5000 - 24u * (uint32_t)(9 - i), low[i], high[i], 10 + i, 5.5);
+  }
+  Copy copy;
+  Total t = copy.total(0, 0xFFFFFFFFul);
+  CHECK_NUM(t.days, 0);
+  CHECK(isnan(t.batteryMin) && isnan(t.batteryMax) && t.ampHoursIn == 0.0f && t.ampHoursOut == 0.0f);
+  CHECK(take(&copy, note, T0));
+  // Every span of them: those that end after its beginning, up to its end.
+  for (int first = 0; first < 10; ++first) {
+    for (int last = first; last < 10; ++last) {
+      const uint32_t from = T0 - (uint32_t)(9 - first) * day, until = T0 - (uint32_t)(9 - last) * day;
+      for (const uint32_t after : {from - 1, from - day}) {
+        for (const uint32_t upTo : {until, until + day - 1}) {
+          t = copy.total(after, upTo);
+          CHECK_NUM(t.days, last - first + 1);
+          CHECK(near(t.batteryMin, (float)*std::min_element(low + first, low + last + 1)));
+          CHECK(near(t.batteryMax, (float)*std::max_element(high + first, high + last + 1)));
+          double in = 0.0;
+          for (int i = first; i <= last; ++i) {
+            in += 10 + i;
+          }
+          CHECK(near(t.ampHoursIn, (float)in) && near(t.ampHoursOut, 5.5f * (float)t.days));
+        }
+      }
+    }
+  }
+  CHECK_NUM(copy.total(T0, 0xFFFFFFFFul).days, 0);
+  CHECK_NUM(copy.total(0, T0 - 9 * day - 1).days, 0);
+
+  // A day with a figure that cannot be is left out of all of it, whichever of them it is.
+  const auto without = [&](const Record &r) {
+    Copy other;
+    Note changed = note;
+    changed.records[24] = r;
+    CHECK(take(&other, changed, T0));
+    const Total all = other.total(0, 0xFFFFFFFFul);
+    CHECK_NUM(all.days, 9);
+    CHECK(near(all.batteryMin, 11.5f) && near(all.batteryMax, 14.3f));
+    CHECK(near(all.ampHoursIn, 145.0f - 14.0f) && near(all.ampHoursOut, 49.5f));
+  };
+  const uint32_t hours = 5000 - 24u * 5;
+  without(dayWith(hours, 0.0, 12.4, 14, 5.5));
+  without(dayWith(hours, 11.3, 41.0, 14, 5.5));
+  without(dayWith(hours, 11.3, 12.4, 401, 5.5));
+  without(dayWith(hours, 11.3, 12.4, 14, 401));
+  // And one without a date: the hourmeter of its note is none of this log's.
+  Copy undated;
+  Note other = note;
+  other.hours = 9999999;
+  CHECK(take(&undated, other, T0));
+  CHECK_NUM(undated.total(0, 0xFFFFFFFFul).days, 0);
+  Note next;
+  next.hours = 5024;
+  next.records[30] = dayWith(5024, 12.0, 14.0, 20, 6);
+  CHECK(take(&undated, next, T0 + day));  // it dates them all
+  CHECK_NUM(undated.total(0, 0xFFFFFFFFul).days, 11);
+  // Nor one that was there with its date, and that the log no longer has.
+  note.records.erase(24);
+  CHECK(take(&copy, note, T0 + 1));
+  t = copy.total(0, 0xFFFFFFFFul);
+  CHECK_NUM(t.days, 9);
+  CHECK(near(t.batteryMin, 11.5f) && near(t.ampHoursIn, 145.0f - 14.0f));
+}
+
+static std::string dateOf(uint32_t at, int offsetMin) {
+  char text[16];
+  dateText(at, offsetMin, text, sizeof(text));
+  return text;
+}
+static void testDateText() {
+  CHECK_TEXT(dateOf(T0, 0), "Dec 23");  // 04:27:22 UTC
+  CHECK_TEXT(dateOf(T0, -267), "Dec 23");
+  CHECK_TEXT(dateOf(T0, -268), "Dec 22");
+  CHECK_TEXT(dateOf(T0, 1172), "Dec 23");
+  CHECK_TEXT(dateOf(T0, 1173), "Dec 24");
+  CHECK_TEXT(dateOf(1798761599ul, 0), "Dec 31");  // the last second of 2026
+  CHECK_TEXT(dateOf(1798761600ul, 0), "Jan 1");
+  CHECK_TEXT(dateOf(1798761600ul, -360), "Dec 31");
+  CHECK_TEXT(dateOf(1835395200ul, 0), "Feb 29");  // 2028
+  CHECK_TEXT(dateOf(0, 0), "Jan 1");
+  CHECK_TEXT(dateOf(0, -360), "Dec 31");
+  CHECK_TEXT(dateOf(4294967295ul, 720), "Feb 7");  // 2106, past the range of 32 bits
+  const char *const months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+  uint32_t at = 1798761600ul;
+  const int lengths[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  for (int month = 0; month < 12; ++month) {
+    for (int day = 1; day <= lengths[month]; ++day, at += 86400) {
+      CHECK_TEXT(dateOf(at, 0), std::string(months[month]) + " " + std::to_string(day));
+    }
+  }
+}
+
+static std::string gapText(const Copy &copy, uint32_t from, uint32_t until, int offsetMin = 0) {
+  char text[GAP_TEXT_MAX];
+  snprintf(text, sizeof(text), "untouched");
+  const bool told = describeGap(copy, from, until, offsetMin, text, sizeof(text));
+  CHECK(told == (strcmp(text, "untouched") != 0));
+  return told ? text : "";
+}
+static void testDescribeGap() {
+  // The charger's days end at 21:00, the reports are at 04:27.
+  const uint32_t day = 86400;
+  Note note;
+  note.hours = 5007;  // as the client reads it for the report at T0
+  note.all = true;
+  for (int i = 0; i < 6; ++i) {  // day 5 ended seven hours before T0
+    note.records[i] = dayWith(5000 - 24u * (uint32_t)(5 - i), 12.0 - 0.2 * i, 14.0 - 0.3 * i, 1.5 * i, 9.5);
+  }
+  Copy copy;
+  CHECK(take(&copy, note, T0));
+  // Reports that follow each other leave nothing to tell, nor do those whose hour was moved.
+  CHECK_TEXT(gapText(copy, T0 - day, T0), "");
+  CHECK_TEXT(gapText(copy, T0 - 36 * 3600, T0), "");
+  const std::string two = gapText(copy, T0 - 2 * day, T0);
+  CHECK_TEXT(two, "no daily report told of the solar charger between Dec 21 and Dec 23. By the charger's own log (2 days) the "
+                  "battery was between 11.00 and 12.80 V in that time, 13.5 Ah went into it and 19.0 Ah out of LOAD");
+  CHECK_TEXT(gapText(copy, T0 - 36 * 3600 - 1, T0),
+             "no daily report told of the solar charger between Dec 21 and Dec 23. By the charger's own log (2 days) the "
+             "battery was between 11.00 and 12.80 V in that time, 13.5 Ah went into it and 19.0 Ah out of LOAD");
+  CHECK_TEXT(gapText(copy, T0 - 2 * day, T0, -360),
+             "no daily report told of the solar charger between Dec 20 and Dec 22. By the charger's own log (2 days) the "
+             "battery was between 11.00 and 12.80 V in that time, 13.5 Ah went into it and 19.0 Ah out of LOAD");
+  CHECK_TEXT(gapText(copy, T0 - 20 * day, T0 - 5 * day),
+             "no daily report told of the solar charger between Dec 3 and Dec 18. By the charger's own log (1 day) the "
+             "battery was between 12.00 and 14.00 V in that time, 0.0 Ah went into it and 9.5 Ah out of LOAD");
+  // Nor is there where a report is not one, or the log has no day of the time.
+  CHECK_TEXT(gapText(copy, 0, T0), "");
+  CHECK_TEXT(gapText(copy, T0, T0 - 3 * day), "");
+  CHECK_TEXT(gapText(copy, T0, T0), "");
+  CHECK_TEXT(gapText(copy, T0 - 20 * day, T0 - 6 * day), "");
+  CHECK_TEXT(gapText(copy, T0, T0 + 3 * day), "");
+  CHECK_TEXT(gapText(Copy(), T0 - 3 * day, T0), "");
+
+  // The longest text has its room, and one that has not is cut short.
+  Note most;
+  most.hours = 9000;
+  most.all = true;
+  for (int i = 0; i < RECORDS; ++i) {
+    most.records[i] = dayWith(9000 - 24u * (uint32_t)i, 10.0, 39.99, 400.0, 400.0);
+  }
+  Copy full;
+  const uint32_t end = 1798700000ul;  // the 31st of December
+  CHECK(take(&full, most, end));
+  const std::string longest = gapText(full, end - 40 * day + 5 * day, end);
+  CHECK_TEXT(longest, "no daily report told of the solar charger between Nov 26 and Dec 31. By the charger's own log (32 days) the "
+                      "battery was between 10.00 and 39.99 V in that time, 12800.0 Ah went into it and 12800.0 Ah out of LOAD");
+  CHECK(longest.size() < GAP_TEXT_MAX - 20);
+  char small[40];
+  memset(small, 'x', sizeof(small));
+  CHECK(describeGap(full, end - 35 * day, end, 0, small, 20));
+  CHECK_TEXT(small, longest.substr(0, 19));
+  CHECK_NUM(small[20], 'x');
+}
+
+// ---------------------------------------------------------------------------------------------
+// From the controller to the page
+// ---------------------------------------------------------------------------------------------
+
+// Months of a site: the controller counts and writes its days, each at its end or all through it; the
+// client reads and sends, is started again now and then, and loses contact with the controller; its
+// notes come late, or twice, or are lost; and the server is started again.
+static void testMonths() {
+  unsigned long wholes = 0, restarts = 0, late = 0, lost = 0, compared = 0, closed = 0;
+  for (uint32_t site = 0; site < 60; ++site) {
+    gSeed = 1000 + site;
+    Charger c;
+    const bool openRecord = site % 3 == 1;  // the day's record is there from its first hour on, ...
+    const bool headMoves = site % 3 == 2;   // ... and in some its hourmeter goes on with it
+    const uint32_t hoursAtStart = 100 + randomBelow(60000);
+    c.hours = hoursAtStart;
+    // When the hourmeter came to some hours.
+    const auto timeOf = [hoursAtStart](uint32_t hours) { return T0 + (hours - hoursAtStart - 1) * 3600; };
+    std::map<uint32_t, std::vector<Record>> written;  // every record that ever was, by its hours
+    uint32_t hoursAtDusk = 0;
+    uint8_t openAt = 0;
+
+    Reader reader;
+    Copy server;
+    bool wholeDue = true, ask = false;
+    uint32_t clientStart = 0;
+    struct Sent {
+      std::string json;
+      uint32_t when, number;
+      uint32_t due;  // the hour in which it reaches the server
+    };
+    std::vector<Sent> underWay;
+    uint32_t notes = 0, lastLost = 0, lastWhole = 0;  // by their numbers
+
+    const auto send = [&](uint32_t places, uint32_t hour) {
+      const uint32_t second = hour * 3600 + 3599;
+      JsonDocument doc;
+      reader.write(doc.to<JsonObject>(), places, second - clientStart * 3600);
+      reader.sent(places);
+      ++notes;
+      const uint32_t roll = randomBelow(100);
+      if (roll < 8) {
+        ++lost;
+        lastLost = notes;
+        return;
+      }
+      const uint32_t delay = roll < 25 ? 1 + randomBelow(60) : 0;
+      late += delay > 0;
+      underWay.push_back({jsonOf(doc), T0 + second, notes, hour + delay});
+      if (roll >= 90) {
+        underWay.push_back({jsonOf(doc), T0 + second, notes, hour + delay + randomBelow(30)});
+      }
+    };
+    // Whether a record is one that the controller had. Where it writes a day's record all through the day,
+    // the client can have read some of its words before such a write and some after it: each of them is
+    // one that the day had.
+    const auto wasThere = [&](const Record &r) {
+      const std::vector<Record> &versions = written[hoursOf(r)];
+      for (uint8_t w = 0; w < WORDS; ++w) {
+        if (std::none_of(versions.begin(), versions.end(), [&](const Record &v) { return v.w[w] == r.w[w]; })) {
+          return false;
+        }
+      }
+      return versions.size() <= 1 || openRecord;
+    };
+
+    for (uint32_t hour = 0; hour < 24 * 80; ++hour) {
+      ++c.hours;
+      if (hour % 24 == 17) {
+        hoursAtDusk = c.hours;
+        openAt = c.next;
+        if (!openRecord && !headMoves) {
+          c.write(someDay(c.hours, site));
+          written[c.hours].push_back(someDay(c.hours, site));
+        } else {
+          c.next = (uint8_t)((c.next + 1) % RECORDS);
+        }
+      }
+      if ((openRecord || headMoves) && hour >= 17) {
+        const Record r = someDay(openRecord ? hoursAtDusk : c.hours, site + hour * 7);
+        c.log[openAt] = r;
+        written[hoursOf(r)].push_back(r);
+      }
+
+      // The client. A request is lost now and then.
+      if (randomBelow(24 * 25) == 0) {
+        reader.reset();
+        wholeDue = true;
+        clientStart = hour;
+        ++restarts;
+      }
+      bool ended = false;
+      for (uint32_t poll = 0; poll < 60; ++poll) {
+        if (randomBelow(8) == 0) {
+          c.fate[c.asked.size() + randomBelow(16)] = SolarManager::EXTRA_READ_MISSED;
+        }
+        ended = reader.read(c, (hour - clientStart) * 3600 + poll * 60) || ended;
+      }
+      c.fate.clear();
+      c.asked.clear();
+      // As the sketch does it: the whole log where the server asks and once after a start, and what is
+      // new with the daily report.
+      const bool report = hour % 24 == 6;
+      if (ask && reader.passed()) {
+        ask = false;
+        wholeDue = wholeDue && !reader.whole();
+        send(reader.held(), hour);
+      } else if (wholeDue && (ended || report) && reader.whole()) {
+        wholeDue = false;
+        send(reader.held(), hour);
+      } else if (!wholeDue && report && reader.unsent() != 0) {
+        send(reader.unsent(), hour);
+      }
+
+      // The server.
+      if (randomBelow(24 * 30) == 0) {
+        server = Copy();
+        lastWhole = 0;
+      }
+      for (size_t i = 0; i < underWay.size();) {
+        if (underWay[i].due > hour) {
+          ++i;
+          continue;
+        }
+        const Sent note = underWay[i];
+        underWay.erase(underWay.begin() + (long)i);
+        CHECK(take(&server, note.json, note.when));
+        ask = ask || !server.whole();
+        if (note.json.find("\"all\":1") != std::string::npos) {
+          lastWhole = std::max(lastWhole, note.number);
+          ++wholes;
+        }
+      }
+
+      // Each record at the client and at the server is one that the controller had, and the server has
+      // the date right to an hour, as the hourmeter counts whole ones, and to the few polls that the
+      // three reads of it can take where a request is lost between them.
+      if (hour % 6 != 5) {
+        continue;
+      }
+      std::map<int, std::string> client, there;
+      std::map<int, Record> atClient;
+      for (const auto &r : heldBy(reader)) {
+        CHECK(recordOf(r.second.c_str(), &atClient[r.first]));
+        CHECK(wasThere(atClient[r.first]));
+        client[r.first] = wordsOf(atClient[r.first]);
+      }
+      for (const Held &h : heldBy(server)) {
+        Record r;
+        for (uint8_t w = 0; w < WORDS; ++w) {
+          r.w[w] = (uint16_t)strtoul(h.words.substr(w * 5u, 4).c_str(), nullptr, 16);
+        }
+        CHECK(wasThere(r));
+        CHECK(h.end >= timeOf(h.hours) && h.end < timeOf(h.hours) + 3600 + 480);
+        there[h.place] = h.words;
+      }
+      // Twelve hours after its end a day has its last figures at the client.
+      if (hour % 24 == 5 && hour > 48 && hour - clientStart > 12 && reader.whole()) {
+        for (int i = 0; i < RECORDS; ++i) {
+          if (i != openAt && isRecord(hoursOf(c.log[i]))) {
+            CHECK_TEXT(client[i], wordsOf(c.log[i]));
+            ++closed;
+          }
+        }
+      }
+      // Where no note was lost since a whole log came, and none is under way, the server has what the client
+      // has, but for what is still to be sent.
+      if (lastWhole > lastLost && underWay.empty()) {
+        for (const auto &r : client) {
+          if (((reader.unsent() >> r.first) & 1u) == 0) {
+            CHECK_TEXT(there[r.first], r.second);
+            ++compared;
+          }
+        }
+      }
+    }
+  }
+  CHECK(wholes > 100 && restarts > 100 && late > 100 && lost > 100 && closed > 10000 && compared > 100000);
+}
+
+int main() {
+  testText();
+  testHoursAndPlaces();
+  testFirstPass();
+  testLaterPasses();
+  testEmptyPlaces();
+  testClearedLog();
+  testWrittenMeanwhile();
+  testMisses();
+  testRefusals();
+  testRequestsNotMade();
+  testHourmeterTurns();
+  testWrite();
+  testDay();
+  testPage();
+  testTake();
+  testLateNotes();
+  testDates();
+  testNoLog();
+  testNotesThatAreNone();
+  testAnswers();
+  testTotal();
+  testDateText();
+  testDescribeGap();
+  testMonths();
+  printf("charger_log: %lu checks, %lu failures\n", gChecks, gFailures);
+  return gFailures == 0 ? 0 : 1;
+}
