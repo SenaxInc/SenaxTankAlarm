@@ -5953,6 +5953,162 @@ static void testRunsInOrder() {
   }
 }
 
+// The mark of a client's run (runMark()): of the microseconds that the client had run when it made the
+// run's first note of its charger, of its clock's second then, and of the run's number in the client's
+// count of its runs. (The review's twenty-sixth round: with the microseconds alone, a client that
+// starts again and comes to that note at the same microsecond of its own time had the mark of the run
+// before, and the server took its warning for an older word of that run.)
+static void testRunMark() {
+  // The stirring, written a second time: the last step of MurmurHash3.
+  const auto again = [](uint32_t number) {
+    uint64_t h = number;
+    h ^= h >> 16;
+    h = (h * 0x85EBCA6Bull) & 0xFFFFFFFFull;
+    h ^= h >> 13;
+    h = (h * 0xC2B2AE35ull) & 0xFFFFFFFFull;
+    h ^= h >> 16;
+    return (uint32_t)h;
+  };
+  // How many pairs of a set of marks are the same.
+  const auto pairsOf = [](std::vector<uint32_t> marks) {
+    std::sort(marks.begin(), marks.end());
+    uint64_t pairs = 0, alike = 0;
+    for (size_t i = 1; i < marks.size(); ++i) {
+      alike = marks[i] == marks[i - 1] ? alike + 1 : 0;
+      pairs += alike;
+    }
+    return pairs;
+  };
+  CHECK(pairsOf({7, 3, 7, 9, 7, 3}) == 4 && pairsOf({1, 2, 3}) == 0 && pairsOf({}) == 0);
+
+  // Figures that were worked out apart from this code and from the header's: of the microseconds and
+  // the second, and with a count.
+  CHECK_NUM(runMark(500654330UL, 1796486430UL, 0), 2696520167UL);
+  CHECK_NUM(runMark(5000250UL, 1798000047UL, 0), 3344775093UL);
+  CHECK_NUM(runMark(0, 1, 0), 1364076727UL);
+  CHECK_NUM(runMark(0xFFFFFFFFUL, 0xFFFFFFFFUL, 0), 2114883783UL);
+  CHECK_NUM(runMark(0, 0x80000000UL, 0), 1832674721UL);
+  CHECK_NUM(runMark(5000250UL, 0, 1), 799215797UL);
+  CHECK_NUM(runMark(5000250UL, 0, 2), 3046644187UL);
+  CHECK_NUM(runMark(5000250UL, 1798000047UL, 1), 4099856111UL);
+  CHECK_NUM(runMark(5000250UL, 1798000047UL, 2), 2164890423UL);
+  CHECK_NUM(runMark(0, 0, 0xFFFFFFFFUL), 3807975093UL);
+  CHECK_NUM(runMark(123456789UL, 1798000042UL, 57), 2235569867UL);
+  CHECK_NUM(runMark(0xFFFFFFFFUL, 0xFFFFFFFFUL, 0xFFFFFFFFUL), 835893607UL);
+  CHECK_NUM(stirBits(1796486430UL), 3178152221UL);
+  CHECK_NUM(stirBits(1), 1364076727UL);
+  CHECK_NUM(stirBits(0), 0);
+  // Without a clock (0) and without a count (0) the mark is the microseconds, as it was: two runs have
+  // the same one where they came to that note within the same two microseconds of their own time.
+  CHECK_NUM(runMark(5000250UL, 0, 0), 5000251UL);
+  CHECK_NUM(runMark(5000251UL, 0, 0), 5000251UL);
+  CHECK_NUM(runMark(5000252UL, 0, 0), 5000253UL);
+  CHECK_NUM(runMark(0xFFFFFFFEUL, 0, 0), 0xFFFFFFFFUL);
+  // Never 0, which says that there is no mark: not of nothing, and not where its parts undo each other.
+  CHECK_NUM(runMark(0, 0, 0), 1);
+  CHECK_NUM(runMark(again(T0), T0, 0), 1);
+  CHECK_NUM(runMark(again(T0) ^ 1UL, T0, 0), 1);
+  CHECK_NUM(runMark(again(again(7)), 0, 7), 1);
+  CHECK_NUM(runMark(again(T0 ^ again(7)), T0, 7), 1);
+  // Any microseconds with any second and any count: as the second writing has it, and odd. Other
+  // microseconds give another mark, but for the last bit, and so do the next second and the next count.
+  uint32_t wrong = 0;
+  for (int i = 0; i < 200000; ++i) {
+    const uint32_t ran = randomBelow(65536) << 16 | randomBelow(65536);
+    const uint32_t second = i % 4 == 0 ? randomBelow(65536) << 16 | randomBelow(65536) : i % 4 == 1 ? 0 : T0 + randomBelow(0x1000000UL);
+    const uint32_t count = i % 3 == 0 ? 0 : i % 3 == 1 ? 1 + randomBelow(1000) : randomBelow(65536) << 16 | randomBelow(65536);
+    const uint32_t mark = runMark(ran, second, count);
+    wrong += mark == ((ran ^ again(second ^ again(count))) | 1UL) && (mark & 1UL) == 1 ? 0 : 1;
+    wrong += runMark(ran ^ 1UL, second, count) == mark && runMark(ran ^ 2UL, second, count) != mark && runMark(ran + 1000, second, count) != mark ? 0 : 1;
+    wrong += runMark(ran, second + 1, count) != mark && runMark(ran, second, count + 1) != mark ? 0 : 1;
+    wrong += stirBits(ran) == again(ran) ? 0 : 1;
+  }
+  CHECK_NUM(wrong, 0);
+
+  // Runs that came to that note at the same microsecond of their own time, as many as eight days have
+  // seconds: each at another second without a count, each with another count without a clock, and with
+  // both. None of the later ones has the first one's mark.
+  const uint32_t ran = 5000250UL, RUNS = 8UL * 86400UL;
+  std::vector<uint32_t> bySecond, byCount, byBoth, stirs, inAWindow, alone, plain;
+  uint32_t asTheFirst = 0;
+  for (uint32_t later = 0; later < RUNS; ++later) {
+    bySecond.push_back(runMark(ran, T0 + later, 0));
+    byCount.push_back(runMark(ran, 0, 1 + later));
+    byBoth.push_back(runMark(ran, T0 + later, 1 + later));
+    stirs.push_back(again(T0 + later));
+    asTheFirst += later > 0 && (bySecond.back() == bySecond.front() || byCount.back() == byCount.front() || byBoth.back() == byBoth.front()) ? 1 : 0;
+    // And runs that came to it within the same 64 microseconds: by the mark, by the microseconds
+    // alone as the mark was, and with the second put in as it is.
+    const uint32_t within = ran + (later * 7919UL) % 64;
+    inAWindow.push_back(runMark(within, T0 + later, 1 + later));
+    alone.push_back(within | 1UL);
+    plain.push_back((within ^ (T0 + later)) | 1UL);
+  }
+  CHECK_NUM(asTheFirst, 0);
+  // No two numbers are stirred to the same one, so two runs at one microsecond that differ in the second
+  // alone, or in the count alone, have the same mark only where the stirred numbers differ in the last
+  // bit, which the mark does not keep: of all pairs of those runs, fewer than one in four thousand
+  // million.
+  std::sort(stirs.begin(), stirs.end());
+  CHECK(std::adjacent_find(stirs.begin(), stirs.end()) == stirs.end());
+  const uint64_t all = (uint64_t)RUNS * (RUNS - 1) / 2;
+  CHECK(pairsOf(bySecond) > 0 && pairsOf(bySecond) * 4000000000ull < all);
+  CHECK(pairsOf(byCount) > 0 && pairsOf(byCount) * 4000000000ull < all);
+  // Whatever their timing, and where both differ, it is about one pair in two thousand million: fewer
+  // than one in a thousand million here. Of the microseconds alone it was one pair in 32, and with the
+  // second as it is it would be one in some 160,000: two seconds that are close differ in a few low
+  // bits, as two such counts of microseconds do, and the one can undo the other.
+  CHECK(pairsOf(byBoth) > 0 && pairsOf(byBoth) * 1000000000ull < all);
+  CHECK(pairsOf(inAWindow) > 0 && pairsOf(inAWindow) * 1000000000ull < all);
+  CHECK(pairsOf(alone) * 33 > all && pairsOf(alone) * 31 < all);
+  CHECK(pairsOf(plain) * 200000ull > all && pairsOf(plain) * 100000ull < all);
+  // The same in the small: a second run that came to it a few microseconds otherwise than the first,
+  // some seconds, hours or days later.
+  static const uint32_t kLater[] = {1, 2, 3, 7, 30, 37, 59, 60, 61, 300, 3600, 86400, 121393, 196418, 317811, 514229, 604800};
+  uint32_t undone = 0, same = 0;
+  for (const uint32_t later : kLater) {
+    for (uint32_t apart = 0; apart < 4096; ++apart) {
+      undone += ((ran ^ T0) | 1UL) == (((ran ^ apart) ^ (T0 + later)) | 1UL) ? 1 : 0;
+      same += runMark(ran, T0, 0) == runMark(ran ^ apart, T0 + later, 0) ? 1 : 0;
+      same += runMark(ran, 0, 1) == runMark(ran ^ apart, 0, 1 + later) ? 1 : 0;
+      same += runMark(ran, T0, 1) == runMark(ran ^ apart, T0 + later, 2) ? 1 : 0;
+    }
+  }
+  CHECK(undone > 0);
+  CHECK_NUM(same, 0);
+
+  // What the same mark cost at the server, and what a mark of its own gives the next run. The first
+  // run warned as it started and gave the all-clear an hour later. Then the client started again,
+  // 4000 seconds after its first start, and found the warning in the reading of its start, as the first
+  // run had: at the same five seconds of its own time. With a clock, both of them, or without: an alarm
+  // without a time goes by the time at which its note reached Notehub, here a minute after it was made.
+  const Alert nearCut = alertOf(EVENT_NEAR, 11.3f, 11.5f), clear = alertOf(EVENT_CLEAR, 12.1f, 11.5f);
+  for (const bool clock : {true, false}) {
+    const uint32_t first = runMark(ran, clock ? T0 + 5 : 0, 1), next = runMark(ran, clock ? T0 + 4005 : 0, 2);
+    CHECK(first != next && first != (ran | 1UL) && next != (ran | 1UL));
+    const uint32_t late = clock ? 0 : 60;
+    for (const bool shared : {true, false}) {
+      Record r = newRecord();
+      uint32_t at = runTime(first, 5, T0 + 5 + late, clock, &r.runs);
+      noteAlert(nearCut, at, &r);
+      CHECK(at == T0 + 5 + late && tells(nearCut, at, at + 1, &r));
+      at = runTime(first, 3665, T0 + 3665 + late, clock, &r.runs);
+      noteAlert(clear, at, &r);
+      CHECK(at == T0 + 3665 + late && tells(clear, at, at + 1, &r));
+      // Under the first run's mark it goes by the second before that run's all-clear (with a time of
+      // its own), or by the time of that run's own warning (without), as the older word of the two,
+      // and gets no text. Under its own it goes by its own time, or its note's, and is told.
+      at = runTime(shared ? first : next, 5, T0 + 4005 + late, clock, &r.runs);
+      CHECK_NUM(at, !shared ? T0 + 4005 + late : clock ? T0 + 3664 : T0 + 65);
+      noteAlert(nearCut, at, &r);
+      CHECK(tells(nearCut, at, T0 + 4006 + late, &r) == !shared);
+      // The site page: clear of the cut-off as of the all-clear, or near it as of the new warning.
+      CHECK_TEXT(pageOf(r), shared ? "{\"chg\":{\"at\":" + std::to_string(T0 + 3665 + late) + ",\"ls\":1,\"lvd\":11.5}}"
+                                   : "{\"chg\":{\"at\":" + std::to_string(T0 + 4005 + late) + ",\"ls\":1,\"cut\":1,\"lvd\":11.5}}");
+    }
+  }
+}
+
 // The amp hours that a daily report has, with their hours: the newest report's, and none where it has
 // none.
 static void testAmpHoursOfADay() {
@@ -6292,6 +6448,7 @@ int main() {
   testNotesTwice();
   testAnyOrder();
   testRunsInOrder();
+  testRunMark();
   testAmpHoursOfADay();
   testDayWithoutAWord();
   testPage();

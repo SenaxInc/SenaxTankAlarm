@@ -1210,6 +1210,33 @@ inline uint32_t upSeconds(uint64_t runMs, uint32_t ms) {
   return ago > runMs ? 0u : (uint32_t)((runMs - ago) / 1000u);
 }
 
+// The mark of a run of the client, which all that it says of its charger has beside `up` (runTime()):
+// `up` starts at nothing with the client, and the mark tells one run's figures from another's. The
+// client makes it once, with the run's first such note: of the microseconds that it had run by then
+// (`ranMicros`), of its clock's second where the clock is set (`clockSecond`, 0: it is not), and of
+// the run's number in its count of its runs where it keeps one (`count`, 0: it keeps none). Never 0,
+// which says that there is none.
+// The microseconds alone are the same in two runs more easily than their number has it: a client that
+// starts again goes the same way to a note that it makes as it starts. Its count is another then, and
+// so is its clock's second. Both are stirred first, so that each tells in every bit of the mark
+// (stirBits()): put in as they are, two starts a few seconds apart would differ in a few low bits, as
+// two times a few microseconds apart do, and the one could undo the other. Of two runs that differ in
+// the count or in the second, whatever their timing, about one pair in two thousand million has the
+// same mark. Two runs with the same count and the same second, or with neither, have the same mark
+// where they made that note in the same two microseconds of their own time.
+// The last step of MurmurHash3: no two numbers are stirred to the same one, and 0 stays 0.
+inline uint32_t stirBits(uint32_t number) {
+  number ^= number >> 16;
+  number *= 0x85EBCA6BUL;
+  number ^= number >> 13;
+  number *= 0xC2B2AE35UL;
+  number ^= number >> 16;
+  return number;
+}
+inline uint32_t runMark(uint32_t ranMicros, uint32_t clockSecond, uint32_t count) {
+  return (ranMicros ^ stirBits(clockSecond ^ stirBits(count))) | 1UL;
+}
+
 // Where the runs of a client stand, by what it said of its charger: its alarms, and its daily reports'
 // part on the charger. Each goes by its own time, or, where the client's clock was not set, by the time
 // at which its note reached Notehub, and neither need be the order in which the client found things: a

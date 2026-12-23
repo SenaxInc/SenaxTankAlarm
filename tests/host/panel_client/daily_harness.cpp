@@ -104,8 +104,11 @@ static SerialStub Serial;
 
 static unsigned long gMillis = 0;
 static unsigned long millis() { return gMillis; }
-// The microseconds go with them, 250 into the millisecond: the mark of the client's run is of the
-// time at which the first report with the charger's part is made (chargerRun()).
+// The microseconds go with them, 250 into the millisecond: the mark of the client's run is of them
+// and of the clock's second, as both are when the first report with the charger's part is made
+// (chargerRun(), charger::runMark()). The run's number in the client's count of its runs is in the
+// mark too, on the Opta: the count is in one of its processor's registers, which this harness is
+// built without, so the number is 0 here. (The charger_watch suite has the count.)
 static unsigned long micros() { return (uint32_t)(gMillis * 1000UL + 250); }
 static double gNow = 0.0;
 // The clock stands still between the harness's own moves, or runs on by gClockStep at each
@@ -661,6 +664,11 @@ static void testNoMonitors() {
     CHECK_NUM(gModbusResets, d);
   }
   printNotes("all notes of the three days");
+  // The first day's report, whole. The run's mark in it is of the microseconds that the client had run
+  // when the report was made, a day and 250 of them, as micros() counts them (500654330: it starts over
+  // every 71.6 minutes), and of the clock's second then, 1796486430 (charger::runMark()). The figure in
+  // the text was worked out apart from that code.
+  CHECK_NUM(gChargerRun, charger::runMark(500654330UL, 1796486430UL, 0));
   if (gNotes.size() == 3) {
     CHECK_TEXT(gNotes[0].file, DAILY_FILE);
     CHECK(gNotes[0].sync);
@@ -668,7 +676,7 @@ static void testNoMonitors() {
                "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"t\":1796486400,\"p\":0,\"m\":false,\"v\":12.6,\"vs\":\"mppt\","
                "\"solar\":{\"commOk\":1,\"scInit\":1,\"bv\":12.6,\"av\":0.3,\"ic\":0,\"bvMin\":12.6,\"bvMax\":13.2,"
                "\"panel\":{\"seen\":1439,\"sun\":599,\"vMax\":18.4,\"wMax\":39.6,\"wh\":395.7,\"pk\":39.6,"
-               "\"prof\":\"9999............................9999999999999999\"},\"chg\":{},\"at\":1796486430,\"up\":86400,\"run\":500654331},"
+               "\"prof\":\"9999............................9999999999999999\"},\"chg\":{},\"at\":1796486430,\"up\":86400,\"run\":2696520167},"
                "\"sig\":{\"bars\":1,\"rssi\":-89,\"rsrp\":-112,\"rsrq\":-14,\"rat\":\"lte\"},\"alarms\":[],\"sensors\":[],"
                "\"_sv\":1,\"fv\":\"" FIRMWARE_VERSION "\"}");
   }
@@ -801,7 +809,7 @@ static void testUseInTheReport() {
     const size_t size = measureJson(part);
     printf("  the first part with the longest panel day and one monitor: %u of %u bytes\n", (unsigned)size,
            (unsigned)DAILY_NOTE_PAYLOAD_LIMIT);
-    CHECK_NUM(size, 572);
+    CHECK_NUM(size, 574);
     CHECK(size <= DAILY_NOTE_PAYLOAD_LIMIT);
   }
   CHECK(gMonitorState[0].lastDailySentValue == 40.0f);
@@ -3654,10 +3662,14 @@ static void testReportSaysItsRun() {
     return;
   }
   CHECK(gMillis >= 120 * kMin + 3700 + 4000);
-  // The mark is of the time at which the first of them was made, and never 0.
+  // The mark is of the moment at which the first of them was made, by the client's microseconds and by
+  // its clock's second (charger::runMark()), and never 0. The charger's part joins the report last,
+  // after the Notecard was asked for the signal: the mark is of that moment, four seconds on.
   const uint32_t mark = gChargerRun;
+  const unsigned long madeMs = gMillis;
   CHECK(mark != 0 && (mark & 1) == 1);
-  CHECK(mark >= (uint32_t)((120 * kMin + 3700) * 1000UL) && mark <= (uint32_t)(gMillis * 1000UL + 251));
+  CHECK_NUM(mark, charger::runMark((uint32_t)(madeMs * 1000UL + 250), 1796400030UL, 0));
+  CHECK(mark != ((uint32_t)(madeMs * 1000UL + 250) | 1UL));
   CHECK(gNotes[0].json.find("\"chg\":{},\"at\":1796400030,\"up\":7203,\"run\":" + std::to_string(mark) + "},\"sig\":{") != std::string::npos);
   // The next day's has the same mark, and a day more.
   gMillis = 1560 * kMin + 999;
@@ -3695,6 +3707,43 @@ static void testReportSaysItsRun() {
   CHECK(gChargerRun != 0 && gChargerRun != mark);
   CHECK(gNotes.size() == 1 && numberIn(gNotes[0].json, "run") == gChargerRun);
   CHECK(gNotes.size() == 1 && numberIn(gNotes[0].json, "up") == 7203);
+  // So has a run that comes to its first report at the very microsecond of its own time at which the
+  // first run came to its own, as a client that starts again can: its clock says a later second, here
+  // by the 40 seconds of a restart and by a day, and that is in the mark too.
+  for (const double later : {40.0, 86400.0}) {
+    start(1, true);
+    poll(kMin, kSunB, kSunP, kSunA);
+    gMillis = 120 * kMin + 3700;
+    gNow += later;
+    gSignalTakesMs = 4000;
+    sendDailyReport();
+    gSignalTakesMs = 0;
+    CHECK_NUM(gNotes.size(), 1);
+    CHECK_NUM(gMillis, madeMs);
+    CHECK(gChargerRun != 0 && gChargerRun != mark);
+    CHECK_NUM(gChargerRun, charger::runMark((uint32_t)(madeMs * 1000UL + 250), 1796400030UL + (uint32_t)later, 0));
+    CHECK(gNotes.size() == 1 && numberIn(gNotes[0].json, "run") == gChargerRun);
+    CHECK(gNotes.size() == 1 && numberIn(gNotes[0].json, "up") == 7203);
+  }
+  // Without a clock, and without a count as here, the microseconds are all that the mark is made of,
+  // and two such runs have the same.
+  uint32_t bare = 0;
+  for (int again = 0; again < 2; ++again) {
+    start(1, true);
+    poll(kMin, kSunB, kSunP, kSunA);
+    gMillis = 120 * kMin + 3700;
+    gNow = 0.0;
+    gSignalTakesMs = 4000;
+    sendDailyReport();
+    gSignalTakesMs = 0;
+    CHECK_NUM(gNotes.size(), 1);
+    CHECK_NUM(gMillis, madeMs);
+    CHECK_NUM(gChargerRun, (uint32_t)(madeMs * 1000UL + 250) | 1UL);
+    CHECK(gNotes.size() == 1 && numberIn(gNotes[0].json, "run") == gChargerRun);
+    CHECK(again == 0 || gChargerRun == bare);
+    bare = gChargerRun;
+  }
+  CHECK(bare != mark);
   // A client without a charger says neither: its report has no solar block.
   start(1, true);
   gConfig.solarCharger.enabled = false;

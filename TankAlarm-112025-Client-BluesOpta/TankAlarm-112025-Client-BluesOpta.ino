@@ -941,6 +941,15 @@ static uint32_t gChargerReadMillis = 0;
 // The mark of this run of the client in the charger's alarms and in its part of the daily report
 // (chargerRun()): 0 until the first of them is made.
 static uint32_t gChargerRun = 0;
+// Where the client counts its runs for that mark (chargerRunCount()): one of the STM32's RTC backup
+// registers, as the server's restart mark is in its DR20. They keep their value through a restart,
+// and without power for as long as the Opta's backup supply keeps its clock (about ten days, by its
+// datasheet), and writing one wears no flash. DR0 to DR8 are taken, by the bootloader, the OTA code,
+// MCUboot and the reset reason (STM32H747_System.h in the core). Nothing else in the core or in
+// these sketches uses DR21.
+#ifndef CHARGER_RUN_COUNT_REGISTER
+#define CHARGER_RUN_COUNT_REGISTER RTC_BKP_DR21
+#endif
 
 // Battery voltage monitoring via Notecard (when wired directly to battery)
 static BatteryData gBatteryData;
@@ -8199,15 +8208,40 @@ static void sendSolarAlarm(SolarAlertType alertType) {
   Serial.println(F("Solar alarm sent to server"));
 }
 
-// The mark of this run of the client, which all that it says of its charger has beside "up": the
-// microseconds that the client had run when the first of those notes was made (never 0, which says
-// that there is none yet). "up" starts at nothing with the client, and a client that runs from LOAD
-// starts again after each cut-off: the mark tells one run's figures from another's. Another run has
-// the same one only where it made its first note in the same two microseconds of its own time, which
-// micros() counts anew every 71.6 minutes.
+// This run's number among the runs of this client that made a mark (chargerRun()), as far as the
+// count's register remembers (CHARGER_RUN_COUNT_REGISTER): one more than the run before had, and 1
+// after the register lost its value. Asked once in a run. A board without such a register keeps no
+// count: 0.
+static uint32_t chargerRunCount() {
+#if defined(ARDUINO_OPTA)
+  RTC_HandleTypeDef rtc = {};
+  rtc.Instance = RTC;
+  const uint32_t count = HAL_RTCEx_BKUPRead(&rtc, CHARGER_RUN_COUNT_REGISTER) + 1;
+  HAL_PWR_EnableBkUpAccess();  // the backup registers take no write while their protection is on
+  HAL_RTCEx_BKUPWrite(&rtc, CHARGER_RUN_COUNT_REGISTER, count);
+  return count;
+#else
+  return 0;
+#endif
+}
+
+// The mark of this run of the client, which all that it says of its charger has beside "up"
+// (charger::runMark()): made with the first of those notes, of the microseconds that the client had
+// run by then, of the clock's second where the clock is set, and of this run's number in the client's
+// count of its runs (never 0, which says that there is none yet). "up" starts at nothing with the
+// client, and a client that runs from LOAD starts again after each cut-off: the mark tells one run's
+// figures from another's.
+// A client that starts again can come to a note of its start at the same microsecond as the run
+// before did. Its number is another then, and where its clock is set, as it is from setup() on while
+// the Notecard has the time, so is the clock's second. A client that was without power for longer
+// than the count's register keeps its value counts anew. Where its clock is not set either, as after
+// such a start until the Notecard has the time, a run of the same number has the same mark where it
+// made its first note in the same two microseconds of its own time, which micros() counts anew every
+// 71.6 minutes.
 static uint32_t chargerRun() {
   if (gChargerRun == 0) {
-    gChargerRun = (uint32_t)micros() | 1UL;
+    const double epoch = currentEpoch();
+    gChargerRun = charger::runMark((uint32_t)micros(), epoch > 0.0 ? (uint32_t)epoch : 0UL, chargerRunCount());
   }
   return gChargerRun;
 }

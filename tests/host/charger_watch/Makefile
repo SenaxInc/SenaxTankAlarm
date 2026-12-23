@@ -45,7 +45,7 @@ LIFT_DEFINES   := POWER_NORMAL_SLEEP_MS POWER_ECO_SLEEP_MS POWER_LOW_SLEEP_MS PO
                   POWER_ECO_ENTER_VOLTAGE POWER_LOW_ENTER_VOLTAGE POWER_CRITICAL_ENTER_VOLTAGE \
                   POWER_ECO_EXIT_VOLTAGE POWER_LOW_EXIT_VOLTAGE POWER_CRITICAL_EXIT_VOLTAGE \
                   POWER_STATE_DEBOUNCE_COUNT POWER_STATE_TRANSITION_LOG_MIN_MS POWER_STATE_PERIODIC_LOG_MS \
-                  SOLAR_BAT_FAIL_DECAY_MS
+                  SOLAR_BAT_FAIL_DECAY_MS CHARGER_RUN_COUNT_REGISTER
 LIFT_VARIABLES := gChargerReadMillis gChargerRun gRunLookMillis gRunMs \
                   gPowerState gPreviousPowerState gEffectiveBatteryVoltage gPowerStateDebounce \
                   gBattery24VReads gBattery24VLastRead \
@@ -53,7 +53,7 @@ LIFT_VARIABLES := gChargerReadMillis gChargerRun gRunLookMillis gRunMs \
                   gSolarOnlyBatteryFailed gSolarOnlyBatFailCount gSolarOnlyBatFailLastIncrMillis \
                   gSolarOnlyStartupComplete gSolarOnlySensorsReady
 LIFT_FUNCTIONS := chargerBattery noteChargerPoll noteChargerStartRead sendOwedChargerAlarms sendChargerAlarm \
-                  chargerRun runMillis haveDeviceUid lookUpDeviceUid panelEpochAgo publishNote fillNoteRequest \
+                  chargerRunCount chargerRun runMillis haveDeviceUid lookUpDeviceUid panelEpochAgo publishNote fillNoteRequest \
                   loopSleepMs getPowerStateSleepMs getPowerStateDescription batteryIs24V \
                   powerStateLimit updatePowerState
 

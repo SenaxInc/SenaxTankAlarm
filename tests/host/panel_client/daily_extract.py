@@ -126,7 +126,7 @@ for name in ['lookUpDeviceUid', 'haveDeviceUid', 'noteEpochMinute', 'getPowerSta
              'appendPanelDayToDaily', 'finishPanelDay', 'loadPanelDay', 'panelDayReady', 'savePanelDay',
              'measureVinDividerVoltage', 'readVinDividerVoltage', 'startBatteryDay', 'batteryReadSinceDayStart',
              'getEffectiveBatteryVoltage', 'pollBatteryVoltage', 'appendBatteryDataToDaily', 'solarBlockInDailyReport',
-             'runMillis', 'chargerRun', 'appendChargerDayToDaily', 'appendSolarDataToDaily', 'getPowerStateDescription', 'buildSensorObject', 'appendDailyMonitor',
+             'runMillis', 'chargerRunCount', 'chargerRun', 'appendChargerDayToDaily', 'appendSolarDataToDaily', 'getPowerStateDescription', 'buildSensorObject', 'appendDailyMonitor',
              'sendDailyReport']:
     code.append(function(name))
 
