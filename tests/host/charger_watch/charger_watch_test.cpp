@@ -3832,10 +3832,11 @@ static std::string pageOf(const Record &r, uint32_t now = 0) {
   return jsonOf(doc);
 }
 // An alarm that comes to the server, which sends its text and its email where it is to get them, of
-// the faults with those that stand and were not told lately, or else holds it back.
-static bool tells(const Alert &a, uint32_t at, uint32_t now, Record *r) {
+// the faults with those that stand and were not told lately, or else holds it back, with the site that
+// its note gives.
+static bool tells(const Alert &a, uint32_t at, uint32_t now, Record *r, const char *site = "") {
   const bool news = wantsText(a, at, now, *r);
-  hold(a, at, now, r);
+  hold(a, at, now, site, r);
   if (news) {
     Alert told = a;
     told.faults = standing(notTold(a.faults, now, *r), at, *r);
@@ -3844,12 +3845,13 @@ static bool tells(const Alert &a, uint32_t at, uint32_t now, Record *r) {
   return news;
 }
 // What the server held back and tells after a note: each event with its time, its voltage and its faults,
-// "" for nothing.
+// and after an @ the site that its note gave, where it gave one. "" for nothing.
 static std::string tellsLate(uint32_t now, Record *r) {
   std::string all;
   Alert a;
   uint32_t at;
-  while (tellsHeld(now, &a, &at, r)) {
+  const char *heldSite = "";
+  while (tellsHeld(now, &a, &at, &heldSite, r)) {
     a.faults = standing(notTold(a.faults, now, *r), at, *r);
     CHECK(a.event == EVENT_FAULT ? alertsOf(a.faults) != 0 : a.faults == 0);
     noteTold(a, at, now, r);
@@ -3858,6 +3860,7 @@ static std::string tellsLate(uint32_t now, Record *r) {
     nameConditions(a.faults, named, sizeof(named));
     all += (all.empty() ? "" : "; ") + (EVENT_NAMES[a.event] + (" " + std::to_string(at))) + volts;
     all += named[0] != '\0' ? std::string(" ") + named : "";
+    all += heldSite[0] != '\0' ? std::string(" @") + heldSite : "";
   }
   return all;
 }
@@ -4303,8 +4306,9 @@ static void testHeldBack() {
   noteAlert(clear, T0 + HOUR, &given);
   Alert a;
   uint32_t at;
-  CHECK(tellsHeld(NOW, &a, &at, &given) && a.event == EVENT_NEAR && at == T0 + 2 * HOUR);
-  CHECK(!tellsHeld(NOW, &a, &at, &given));
+  const char *heldSite = "";
+  CHECK(tellsHeld(NOW, &a, &at, &heldSite, &given) && a.event == EVENT_NEAR && at == T0 + 2 * HOUR);
+  CHECK(!tellsHeld(NOW, &a, &at, &heldSite, &given));
   // One of before the other word is over by it, though LOAD is that way again by now. The next one is news.
   Record before = told({2});
   CHECK(dayOf(&before, T0 + 7 * HOUR, "{\"chg\":{\"ls\":1,\"cut\":1}}"));
@@ -4523,7 +4527,8 @@ static void testTextsInAnyOrder() {
       }
       Alert a;
       uint32_t at;
-      while (tellsHeld(note.comes, &a, &at, &r)) {
+      const char *heldSite = "";
+      while (tellsHeld(note.comes, &a, &at, &heldSite, &r)) {
         noteTold(a, at, note.comes, &r);
         told.push_back({a.event, at, note.comes});
         ++late;
@@ -4646,7 +4651,8 @@ static void testFaultTextsInAnyOrder() {
       }
       Alert a;
       uint32_t at;
-      while (tellsHeld(now, &a, &at, &r)) {
+      const char *heldSite = "";
+      while (tellsHeld(now, &a, &at, &heldSite, &r)) {
         const uint32_t named = standing(notTold(a.faults, now, r), at, r);
         noteTold(a, at, now, &r);
         tell(named, at, now);
@@ -4695,7 +4701,7 @@ static void testOwedAlarms() {
   const auto owedAfter = [](const Owed &before, const Alert &a, uint32_t at) {
     Record o = newRecord();
     o.owed[kindOf(a.event)][BY_TEXT] = before;
-    owe(a, at, BY_TEXT, &o);
+    owe(a, at, BY_TEXT, "", &o);
     return o.owed[kindOf(a.event)][BY_TEXT];
   };
   const auto owedOf = [&owedAfter](const Alert &a, uint32_t at) { return owedAfter(Owed(), a, at); };
@@ -4808,13 +4814,13 @@ static void testOwedAlarms() {
           rest->texted.add(number);
         }
       }
-      owe(fault, T0 + 60, BY_TEXT, &part);
+      owe(fault, T0 + 60, BY_TEXT, "", &part);
       CHECK_NUM(rest->alert.event, n.waits ? EVENT_FAULT : EVENT_NONE);
       owed->triedMs = 77;
       for (uint32_t number : n.second) {
         owed->texted.add(number);
       }
-      owe(other, T0 + 120, BY_TEXT, &part);
+      owe(other, T0 + 120, BY_TEXT, "", &part);
       CHECK_NUM(owed->alert.faults, other.faults);
       CHECK(owed->at == T0 + 120 && owed->texted.count == 0);
       const bool newest = !n.waits || since <= T0 + 60;  // of the two, the one that comes to the other
@@ -4830,15 +4836,15 @@ static void testOwedAlarms() {
       }
       const Owed before = *rest;
       // The one after that joins what nobody has.
-      owe(shorted, T0 + 180, BY_TEXT, &part);
+      owe(shorted, T0 + 180, BY_TEXT, "", &part);
       CHECK(owed->alert.faults == (shorted.faults | other.faults) && owed->at == T0 + 180);
       // The emails, and LOAD's.
-      owe(fault, T0 + 60, BY_EMAIL, &part);
-      owe(other, T0 + 120, BY_EMAIL, &part);
+      owe(fault, T0 + 60, BY_EMAIL, "", &part);
+      owe(other, T0 + 120, BY_EMAIL, "", &part);
       CHECK_NUM(part.owed[OF_FAULTS][BY_EMAIL].alert.faults, fault.faults | other.faults);
-      owe(nearCut, T0 + 60, BY_TEXT, &part);
+      owe(nearCut, T0 + 60, BY_TEXT, "", &part);
       part.owed[OF_LOAD][BY_TEXT].texted.add(5);
-      owe(cut, T0 + 120, BY_TEXT, &part);
+      owe(cut, T0 + 120, BY_TEXT, "", &part);
       CHECK(part.owed[OF_LOAD][BY_TEXT].alert.event == EVENT_CUT && part.owed[OF_LOAD][BY_TEXT].texted.count == 0);
       CHECK_NUM(part.owed[REST_OF_FAULTS][BY_EMAIL].alert.event, EVENT_NONE);
       CHECK(memcmp(rest, &before, sizeof(before)) == 0);
@@ -4846,12 +4852,12 @@ static void testOwedAlarms() {
       for (uint32_t at : {before.at - 1, before.at, T0 + 240}) {
         Record again = part;
         rest = &again.owed[REST_OF_FAULTS][BY_TEXT];
-        owe(fault, at, BY_TEXT, &again);
+        owe(fault, at, BY_TEXT, "", &again);
         CHECK_NUM(again.owed[OF_FAULTS][BY_TEXT].alert.faults, fault.faults | shorted.faults | other.faults);
         CHECK_NUM(rest->alert.event, n.waits ? EVENT_FAULT : EVENT_NONE);
         CHECK_NUM(rest->alert.faults, n.waits ? software.faults : 0);
         CHECK(rest->at == before.at && rest->texted.count == before.texted.count);
-        owe(software, T0 + 300, BY_TEXT, &again);
+        owe(software, T0 + 300, BY_TEXT, "", &again);
         CHECK_NUM(rest->alert.event, EVENT_NONE);
       }
     }
@@ -4865,60 +4871,60 @@ static void testOwedAlarms() {
       for (uint32_t at : {0u, T0}) {  // without a time too, as while the server's clock is not set
         Record twice = newRecord();
         CHECK(!owesAny(twice));
-        CHECK(owe(*a, at, way, &twice));
+        CHECK(owe(*a, at, way, "", &twice));
         CHECK(owesAny(twice));
         Owed *owed = &twice.owed[kindOf(a->event)][way];
         owed->triedMs = 77;
         owed->mailAt = T0 + 5;
         owed->texted.add(5);
         const Record before = twice;
-        CHECK(!owe(*a, at, way, &twice));
+        CHECK(!owe(*a, at, way, "", &twice));
         CHECK(memcmp(&twice, &before, sizeof(before)) == 0);
         // The same one of another time takes its place, and who has the text has it no more.
-        CHECK(owe(*a, at + 1, way, &twice));
+        CHECK(owe(*a, at + 1, way, "", &twice));
         CHECK(owed->at == at + 1 && owed->texted.count == 0);
         // An email is with nobody until it went out. One that waits says the same after that, and keeps
         // the time that its id has, however often the alarm comes with another time.
         twice = before;
         owed->texted.count = 0;
-        CHECK(owe(*a, at + 1, way, &twice));
+        CHECK(owe(*a, at + 1, way, "", &twice));
         CHECK(owed->at == at + 1 && owed->mailAt == T0 + 5);
-        CHECK(owe(*a, at + 7, way, &twice));
+        CHECK(owe(*a, at + 7, way, "", &twice));
         CHECK(owed->at == at + 7 && owed->mailAt == T0 + 5);
         if (a == &fault) {
           // A condition that raises no alarm is none of those that an email names, nor of its id.
           Alert hot = fault;
           hot.faults |= conditionsOf(words(0, 0, SS_ALARM_HOT), false);
           CHECK(hot.faults != fault.faults && alertsOf(hot.faults) == alertsOf(fault.faults));
-          CHECK(owe(hot, at + 8, way, &twice));
+          CHECK(owe(hot, at + 8, way, "", &twice));
           CHECK(owed->at == at + 8 && owed->mailAt == T0 + 5 && owed->alert.faults == hot.faults);
         }
         twice = before;
-        CHECK(owe(next, at, way, &twice));
+        CHECK(owe(next, at, way, "", &twice));
         CHECK(owed->alert.event == next.event && owed->texted.count == 0);
         // One that says something else has a time of its own for the id: another event, or another fault
         // beside the first. The first again, later, leaves that one: of the faults it names none but
         // those two, and of LOAD's it is another event than the one that waits.
         twice = before;
         owed->texted.count = 0;
-        CHECK(owe(next, at + 3, way, &twice));
+        CHECK(owe(next, at + 3, way, "", &twice));
         CHECK(owed->at == at + 3 && owed->mailAt == at + 3);
-        CHECK(owe(*a, at + 9, way, &twice));
+        CHECK(owe(*a, at + 9, way, "", &twice));
         CHECK(owed->at == at + 9 && owed->mailAt == (a == &fault ? at + 3 : at + 9));
         CHECK(a == &fault ? owed->alert.faults == (fault.faults | other.faults) : owed->alert.event == a->event);
         // Of two that were joined, the later one again, or both. The first one again joins them once more.
         twice = before;
         owed->texted.count = 0;
-        CHECK(owe(next, at + 60, way, &twice));
+        CHECK(owe(next, at + 60, way, "", &twice));
         owed->triedMs = 77;
         const Record joined = twice;
-        CHECK(!owe(next, at + 60, way, &twice));
+        CHECK(!owe(next, at + 60, way, "", &twice));
         if (a == &fault) {
           Alert all = next;
           all.faults |= fault.faults;
-          CHECK(!owe(all, at + 60, way, &twice));
+          CHECK(!owe(all, at + 60, way, "", &twice));
           CHECK(memcmp(&twice, &joined, sizeof(joined)) == 0);
-          CHECK(owe(fault, at, way, &twice));
+          CHECK(owe(fault, at, way, "", &twice));
           CHECK(memcmp(&twice, &joined, sizeof(joined)) == 0);
         }
       }
@@ -5046,7 +5052,7 @@ static void testOwedAlarms() {
         const Alert &a = note == 0 ? fault : other;
         const uint32_t at = note == 0 ? T0 : T0 + 120;
         noteAlert(a, at, &two);
-        owe(a, at, BY_EMAIL, &two);
+        owe(a, at, BY_EMAIL, "", &two);
       }
       CHECK_NUM(owed.at, T0 + 120);
       CHECK_NUM(standing(owed.alert.faults, owed.at, two), (c.overload ? fault.faults : 0) | (c.panel ? other.faults : 0));
@@ -5104,39 +5110,189 @@ static void testOwedAlarms() {
 // at a text or an email that have no note. Whole up to the 31 characters that a client's settings
 // hold, and cut there. A note that gives none leaves the one from before.
 static void testSiteKept() {
-  Record r;
-  memset(&r, 0, sizeof(r));
-  CHECK_TEXT(r.site, "");
-  keepSite(nullptr, &r);
-  keepSite("", &r);
-  CHECK_TEXT(r.site, "");
-  keepSite("North pasture", &r);
-  CHECK_TEXT(r.site, "North pasture");
-  keepSite("", &r);
-  keepSite(nullptr, &r);
-  CHECK_TEXT(r.site, "North pasture");
-  keepSite("Yard", &r);  // nothing of the longer one from before is left behind it
-  CHECK_TEXT(r.site, "Yard");
+  // keepSite() by itself: whole up to 31 characters, cut after them, and nothing written beside it.
+  struct Guarded {
+    char before[8], site[SITE_MAX], after[8];
+  } g;
+  memset(&g, 1, sizeof(g));
+  keepSite("North pasture", g.site);
+  CHECK_TEXT(g.site, "North pasture");
+  keepSite("Yard", g.site);  // nothing of the longer one from before is left behind it
+  CHECK_TEXT(g.site, "Yard");
+  CHECK(g.site[5] == ' ' && g.site[6] == 'p');  // nor is more written than the name and its end mark
+  keepSite("", g.site);      // a note that gives none: none, and not the one from before
+  CHECK_TEXT(g.site, "");
+  keepSite("Yard", g.site);
+  keepSite(nullptr, g.site);
+  CHECK_TEXT(g.site, "");
   CHECK_NUM(SITE_MAX, 32);
-  CHECK_NUM(sizeof(r.site), SITE_MAX);
+  CHECK(sizeof(Owed::site) == SITE_MAX && sizeof(Record::heldSite) == SITE_MAX && sizeof(Record::faultHeldSite) == SITE_MAX);
   const std::string longest = "The longest name of a site, 31c", longer = longest + " and more than that";
   CHECK_NUM(longest.size(), SITE_MAX - 1);
-  keepSite(longest.c_str(), &r);
-  CHECK_TEXT(r.site, longest);
-  keepSite("Yard", &r);
-  keepSite(longer.c_str(), &r);
-  CHECK_TEXT(r.site, longest);
-  // Nothing beside it in the record is written, by the longest either.
-  Record was, is;
-  memset(&was, 1, sizeof(was));
-  memcpy(&is, &was, sizeof(is));
-  keepSite(longer.c_str(), &is);
-  CHECK(strlen(is.site) == SITE_MAX - 1 && memcmp(is.site, longest.c_str(), SITE_MAX) == 0);
-  memcpy(was.site, is.site, sizeof(was.site));
-  CHECK(memcmp(&was, &is, sizeof(was)) == 0);
-  memcpy(&is, &was, sizeof(is));
-  keepSite("", &is);
-  CHECK(memcmp(&was, &is, sizeof(was)) == 0);
+  keepSite(longest.c_str(), g.site);
+  CHECK_TEXT(g.site, longest);
+  keepSite("Yard", g.site);
+  keepSite(longer.c_str(), g.site);
+  CHECK_TEXT(g.site, longest);
+  for (size_t i = 0; i < sizeof(g.before); ++i) {
+    CHECK(g.before[i] == 1 && g.after[i] == 1);
+  }
+
+  // What is owed: each text and each email by itself.
+  const Alert nearCut = alertOf(EVENT_NEAR, 11.6f, 11.5f), cut = alertOf(EVENT_CUT, 11.4f, 11.5f);
+  const Alert fault = alertOf(EVENT_FAULT, 12.6f, 0.0f, words(0, SS_LOAD_FAULT_OVERCURRENT, 0));
+  const Alert other = alertOf(EVENT_FAULT, 12.7f, 0.0f, words(SS_ARRAY_FAULT_ARRAY_HVD, 0, 0));
+  const Alert shorted = alertOf(EVENT_FAULT, 12.8f, 0.0f, words(0, SS_LOAD_FAULT_SHORT_CIRCUIT, 0));
+  const auto sites = [](const Record &r) {
+    std::string all;
+    for (uint8_t kind = 0; kind < KINDS; ++kind) {
+      for (uint8_t way = 0; way < WAYS; ++way) {
+        const Owed &owed = r.owed[kind][way];
+        all += std::string(all.empty() ? "" : "|") + (owed.alert.event != EVENT_NONE ? owed.site : "-");
+      }
+    }
+    return all;  // LOAD's text and email, the faults', and the rest of the faults'
+  };
+  Record r = newRecord();
+  CHECK_TEXT(sites(r), "-|-|-|-|-|-");
+  for (uint8_t way = 0; way < WAYS; ++way) {
+    CHECK(owe(nearCut, T0, way, "Silas", &r));
+  }
+  CHECK_TEXT(sites(r), "Silas|Silas|-|-|-|-");
+  // A fault's note, after the client got another name: LOAD's text and email are of the note before.
+  CHECK(owe(fault, T0 + 60, BY_TEXT, "Silas west", &r));
+  CHECK_TEXT(sites(r), "Silas|Silas|Silas west|-|-|-");
+  CHECK(owe(fault, T0 + 60, BY_EMAIL, "Silas west", &r));
+  CHECK_TEXT(sites(r), "Silas|Silas|Silas west|Silas west|-|-");
+  // The same note once more is owed as it is, whatever it is said to be of.
+  CHECK(!owe(fault, T0 + 60, BY_TEXT, "Elsewhere", &r) && !owe(nearCut, T0, BY_EMAIL, "Elsewhere", &r));
+  CHECK_TEXT(sites(r), "Silas|Silas|Silas west|Silas west|-|-");
+  // The next one of LOAD's takes the place of the one before it, with its site: a shorter one, none.
+  CHECK(owe(cut, T0 + 120, BY_TEXT, "Pit", &r));
+  CHECK_TEXT(sites(r), "Pit|Silas|Silas west|Silas west|-|-");
+  CHECK(owe(cut, T0 + 120, BY_EMAIL, "", &r));
+  CHECK_TEXT(sites(r), "Pit||Silas west|Silas west|-|-");
+  CHECK(owe(nearCut, T0 + 180, BY_EMAIL, nullptr, &r));
+  CHECK_TEXT(sites(r), "Pit||Silas west|Silas west|-|-");
+  // An older one of LOAD's that comes late leaves the newer one, and its site.
+  CHECK(owe(nearCut, T0 + 90, BY_TEXT, "Old name", &r));
+  CHECK(r.owed[OF_LOAD][BY_TEXT].alert.event == EVENT_CUT && r.owed[OF_LOAD][BY_TEXT].at == T0 + 120);
+  CHECK_TEXT(sites(r), "Pit||Silas west|Silas west|-|-");
+  // Faults join: the email of both has the newer note's site, as it has its time and its voltage, in
+  // whichever order the two notes come.
+  CHECK(owe(other, T0 + 240, BY_EMAIL, "Silas north", &r));
+  CHECK(r.owed[OF_FAULTS][BY_EMAIL].alert.faults == (fault.faults | other.faults) && r.owed[OF_FAULTS][BY_EMAIL].at == T0 + 240);
+  CHECK_TEXT(sites(r), "Pit||Silas west|Silas north|-|-");
+  CHECK(owe(shorted, T0 + 200, BY_EMAIL, "Old name", &r));
+  CHECK(r.owed[OF_FAULTS][BY_EMAIL].alert.faults == (fault.faults | other.faults | shorted.faults));
+  CHECK(r.owed[OF_FAULTS][BY_EMAIL].at == T0 + 240 && r.owed[OF_FAULTS][BY_EMAIL].alert.batteryVolts == 12.7f);
+  CHECK_TEXT(sites(r), "Pit||Silas west|Silas north|-|-");
+  // A text of the faults that some numbers have stays for the others as it is, with its site, while
+  // the next alarm, of another site, is for all of them.
+  r.owed[OF_FAULTS][BY_TEXT].texted.add(5);
+  CHECK(owe(other, T0 + 300, BY_TEXT, "Silas north", &r));
+  CHECK_TEXT(sites(r), "Pit||Silas north|Silas north|Silas west|-");
+  CHECK(r.owed[REST_OF_FAULTS][BY_TEXT].alert.faults == fault.faults && r.owed[REST_OF_FAULTS][BY_TEXT].at == T0 + 60);
+  // With one such text waiting already the two are joined, under the site of the newer of the two.
+  r.owed[OF_FAULTS][BY_TEXT].texted.add(5);
+  CHECK(owe(shorted, T0 + 360, BY_TEXT, "Silas south", &r));
+  CHECK_TEXT(sites(r), "Pit||Silas south|Silas north|Silas north|-");
+  CHECK(r.owed[REST_OF_FAULTS][BY_TEXT].alert.faults == (fault.faults | other.faults) && r.owed[REST_OF_FAULTS][BY_TEXT].at == T0 + 300);
+  // And where the one that waits is the newer of the two, it keeps its own.
+  Record late = newRecord();
+  CHECK(owe(fault, T0 + 500, BY_TEXT, "Newer", &late));
+  late.owed[OF_FAULTS][BY_TEXT].texted.add(5);
+  CHECK(owe(other, T0 + 400, BY_TEXT, "Older", &late));
+  CHECK_TEXT(sites(late), "-|-|Older|-|Newer|-");
+  late.owed[OF_FAULTS][BY_TEXT].texted.add(5);
+  CHECK(owe(shorted, T0 + 450, BY_TEXT, "Between", &late));
+  CHECK_TEXT(sites(late), "-|-|Between|-|Newer|-");
+  CHECK(late.owed[REST_OF_FAULTS][BY_TEXT].at == T0 + 500 && late.owed[REST_OF_FAULTS][BY_TEXT].alert.faults == (fault.faults | other.faults));
+  // The longest name is kept whole, and a longer one up to there, with nothing written beside it.
+  Record full = newRecord();
+  CHECK(owe(nearCut, T0, BY_TEXT, longer.c_str(), &full));
+  CHECK_TEXT(full.owed[OF_LOAD][BY_TEXT].site, longest);
+  CHECK_NUM(full.owed[OF_LOAD][BY_TEXT].mailAt, T0);
+  CHECK(full.owed[OF_LOAD][BY_TEXT].triedMs == 0 && full.owed[OF_LOAD][BY_TEXT].texted.count == 0);
+
+  // What is held back: LOAD's last alarm with its note's site, the newest one's in whichever order they
+  // come, and the faults with that of the last of them. The note that shows one to be news is no part of it.
+  const uint32_t HOUR = 3600UL, NOW = T0 + 40 * HOUR;
+  const Alert clear = alertOf(EVENT_CLEAR, 12.6f, 11.5f);
+  const auto heldOf = [&nearCut, HOUR](std::initializer_list<std::pair<uint32_t, const char *>> again) {
+    Record held = newRecord();
+    noteAlert(nearCut, T0, &held);
+    CHECK(tells(nearCut, T0, T0 + 90, &held, "First"));
+    for (const auto &one : again) {
+      noteAlert(nearCut, T0 + one.first * HOUR, &held);
+      CHECK(!tells(nearCut, T0 + one.first * HOUR, T0 + 8 * HOUR, &held, one.second));
+    }
+    return held;
+  };
+  struct Held {
+    Record r;
+    const char *site;
+  };
+  for (Held h : {Held{heldOf({{2, "Second"}}), "Second"}, Held{heldOf({{2, "Second"}, {5, "Fifth"}}), "Fifth"},
+                 Held{heldOf({{5, "Fifth"}, {2, "Second"}}), "Fifth"}, Held{heldOf({{2, "Second"}, {5, ""}}), ""},
+                 Held{heldOf({{5, nullptr}, {2, "Second"}}), ""}}) {
+    CHECK_TEXT(h.r.heldSite, h.site);
+    CHECK_TEXT(h.r.faultHeldSite, "");
+    CHECK_TEXT(tellsLate(NOW, &h.r), "");
+    noteAlert(clear, T0 + HOUR, &h.r);
+    const std::string at = std::to_string(h.r.heldAt);
+    CHECK_TEXT(tellsLate(NOW, &h.r), "load_cut_near " + at + " 11.6" + (h.site[0] != '\0' ? std::string(" @") + h.site : ""));
+    CHECK_TEXT(tellsLate(NOW, &h.r), "");
+  }
+  // An alarm that is news is not held, and leaves the site of what is.
+  Record news = heldOf({{2, "Second"}});
+  noteAlert(cut, T0 + 3 * HOUR, &news);
+  CHECK(tells(cut, T0 + 3 * HOUR, T0 + 8 * HOUR, &news, "Third"));
+  CHECK_TEXT(news.heldSite, "Second");
+
+  const Words load = words(0, SS_LOAD_FAULT_OVERCURRENT, 0), panel = words(SS_ARRAY_FAULT_ARRAY_HVD, 0, 0);
+  const char *const NONE = "{\"chg\":{\"flt\":[0,0,0]}}";
+  const auto comes = [NOW](const Words &faults, float battery, uint32_t at, const char *site, Record *to) {
+    const Alert a = alertOf(EVENT_FAULT, battery, 0.0f, faults);
+    noteAlert(a, at, to);
+    return tells(a, at, NOW, to, site);
+  };
+  for (bool lastFirst : {false, true}) {
+    Record faults = newRecord();
+    CHECK(comes(joined(load, panel), 12.6f, T0, "First", &faults));
+    CHECK_TEXT(faults.faultHeldSite, "");
+    // Two that are held back, of two sites: the last of them counts, as its voltage does.
+    if (lastFirst) {
+      CHECK(!comes(panel, 12.9f, T0 + 30 * HOUR, "Thirtieth", &faults));
+    }
+    CHECK(!comes(load, 12.7f, T0 + 27 * HOUR, "Twenty-seventh", &faults));
+    if (!lastFirst) {
+      CHECK(!comes(panel, 12.9f, T0 + 30 * HOUR, "Thirtieth", &faults));
+    }
+    CHECK_TEXT(faults.faultHeldSite, "Thirtieth");
+    CHECK_TEXT(faults.heldSite, "");
+    dayOf(&faults, T0 + 25 * HOUR, NONE);
+    CHECK_TEXT(tellsLate(NOW, &faults),
+               "charger_fault " + std::to_string(T0 + 30 * HOUR) + " 12.9 overload on LOAD, panel voltage too high @Thirtieth");
+    CHECK_TEXT(tellsLate(NOW, &faults), "");
+  }
+  // An alarm of which all is news has no part in what is held back, nor has its site.
+  Record apart = newRecord();
+  CHECK(comes(load, 12.6f, T0, "First", &apart));
+  CHECK(!comes(load, 12.9f, T0 + 30 * HOUR, "Thirtieth", &apart));
+  CHECK(comes(panel, 13.1f, T0 + 31 * HOUR, "Thirty-first", &apart));
+  CHECK_TEXT(apart.faultHeldSite, "Thirtieth");
+  dayOf(&apart, T0 + 25 * HOUR, NONE);
+  CHECK_TEXT(tellsLate(NOW, &apart), "charger_fault " + std::to_string(T0 + 30 * HOUR) + " 12.9 overload on LOAD @Thirtieth");
+
+  // Both kinds held back, each of another site, and told after one note: each under its own.
+  Record both = heldOf({{2, "Of LOAD"}});
+  CHECK(comes(load, 12.6f, T0, "First", &both));
+  CHECK(!comes(load, 12.9f, T0 + 3 * HOUR, "Of the fault", &both));
+  noteAlert(clear, T0 + HOUR, &both);
+  dayOf(&both, T0 + HOUR, NONE);
+  CHECK_TEXT(tellsLate(NOW, &both), "load_cut_near " + std::to_string(T0 + 2 * HOUR) + " 11.6 @Of LOAD; charger_fault " +
+                                        std::to_string(T0 + 3 * HOUR) + " 12.9 overload on LOAD @Of the fault");
 }
 
 // A fault that was over by a daily report and came back, with the five notes of it in any order. What
@@ -5246,14 +5402,14 @@ static void testEmailIdsTime() {
       Alert both = fault;
       both.faults |= other.faults;
       noteAlert(both, T0, &two);
-      CHECK(owe(both, T0, BY_EMAIL, &two));
+      CHECK(owe(both, T0, BY_EMAIL, "", &two));
       CHECK_NUM(mailTime(waits, two), T0);
       if (reportFirst) {
         CHECK(dayOf(&two, T0 + 60, c.day));
       }
       noteAlert(fault, T0 + 120, &two);
       CHECK_NUM(newsOf(fault.faults, T0 + 120, T0 + 130, two), fault.faults);
-      CHECK(owe(fault, T0 + 120, BY_EMAIL, &two));
+      CHECK(owe(fault, T0 + 120, BY_EMAIL, "", &two));
       if (!reportFirst) {
         CHECK_NUM(mailTime(waits, two), T0);
         CHECK(dayOf(&two, T0 + 60, c.day));
@@ -5264,7 +5420,7 @@ static void testEmailIdsTime() {
       CHECK_NUM(mailTime(waits, two), c.back ? T0 + 60 : T0);
       // The same at every try after that, and at an alarm that says the same once more.
       noteAlert(both, T0 + 180, &two);
-      CHECK(owe(both, T0 + 180, BY_EMAIL, &two));
+      CHECK(owe(both, T0 + 180, BY_EMAIL, "", &two));
       CHECK_NUM(mailTime(waits, two), c.back ? T0 + 60 : T0);
     }
   }
@@ -5275,7 +5431,7 @@ static void testEmailIdsTime() {
       Record again = newRecord();
       const Owed &waits = again.owed[OF_LOAD][BY_EMAIL];
       noteAlert(nearCut, T0, &again);
-      CHECK(owe(nearCut, T0, BY_EMAIL, &again));
+      CHECK(owe(nearCut, T0, BY_EMAIL, "", &again));
       const char *day = otherwise ? "{\"chg\":{\"ls\":1,\"lvd\":11.5}}" : "{\"chg\":{\"ls\":1,\"cut\":1,\"lvd\":11.5}}";
       if (reportFirst) {
         CHECK(dayOf(&again, T0 + 60, day));
@@ -5283,7 +5439,7 @@ static void testEmailIdsTime() {
       }
       noteAlert(nearCut, T0 + 120, &again);
       CHECK(wantsText(nearCut, T0 + 120, T0 + 130, again));
-      CHECK(owe(nearCut, T0 + 120, BY_EMAIL, &again));
+      CHECK(owe(nearCut, T0 + 120, BY_EMAIL, "", &again));
       if (!reportFirst) {
         CHECK(dayOf(&again, T0 + 60, day));
       }
@@ -5331,7 +5487,7 @@ static void testFaultAgain() {
         texts += tells(a, note.at, now, &told) ? (n == FIRST ? "first; " : "again; ") : "";
         noteAlert(a, note.at, &refused);
         if (wantsText(a, note.at, now, refused)) {
-          owe(a, note.at, BY_TEXT, &refused);
+          owe(a, note.at, BY_TEXT, "", &refused);
         }
       }
       texts += tellsLate(now, &told);
@@ -6298,8 +6454,8 @@ static void testDayWithoutAWord() {
         noteAlert(heard == 1 ? nearCut : fault, T0, &r);
       }
       if (heard == 3) {
-        hold(fault, T0, T0 + 5, &r);
-        CHECK(owe(fault, T0, BY_TEXT, &r) && owe(fault, T0, BY_EMAIL, &r) && owesAny(r));
+        hold(fault, T0, T0 + 5, "", &r);
+        CHECK(owe(fault, T0, BY_TEXT, "", &r) && owe(fault, T0, BY_EMAIL, "", &r) && owesAny(r));
       }
       memcpy(&kept, &r, sizeof(kept));
       const std::string soon = pageOf(r, T0 + 3600), later = pageOf(r, T0 + 3 * DAY);

@@ -3737,7 +3737,7 @@ static uint8_t sendOwedPanelAlerts(PanelClient &client, uint8_t fromKind, uint8_
 static void retryOwedPanelAlerts();
 static bool noteChargerAlarm(ClientMetadata &meta, JsonDocument &doc, double epoch);
 static void tellNewChargerAlarm(ClientMetadata &meta, const char *site, charger::Alert alert, uint32_t at);
-static void tellHeldChargerAlarms(ClientMetadata &meta, const char *site);
+static void tellHeldChargerAlarms(ClientMetadata &meta);
 static void tellChargerAlarm(ClientMetadata &meta, uint8_t kind, uint8_t way);
 static void retryOwedChargerAlarms();
 static void unlinkPanelClient(uint8_t at);
@@ -16057,35 +16057,38 @@ static bool noteChargerAlarm(ClientMetadata &meta, JsonDocument &doc, double epo
   if (doc["se"] | false) {
     // Of an alarm that tells of two faults one can be news, and the other not.
     const bool news = charger::wantsText(alert, at, (uint32_t)now, meta.solarCharger);
-    charger::hold(alert, at, (uint32_t)now, &meta.solarCharger);
+    charger::hold(alert, at, (uint32_t)now, doc["s"] | "", &meta.solarCharger);
     if (news) {
       tellNewChargerAlarm(meta, doc["s"] | "", alert, at);
     } else {
       Serial.println(F("Solar charger alarm text and email not sent: told lately, or a newer note came before it"));
     }
   }
-  tellHeldChargerAlarms(meta, doc["s"] | "");
+  tellHeldChargerAlarms(meta);
   return true;
 }
 
 // An alarm that is news gets its text and its email, of the faults with those that are. They name
-// the site that the client's note gives, which is kept for the tries that follow the first.
+// the site that the alarm's note gives, which is kept with each of the two for the tries that follow
+// the first (charger::owe()).
 static void tellNewChargerAlarm(ClientMetadata &meta, const char *site, charger::Alert alert, uint32_t at) {
-  charger::keepSite(site, &meta.solarCharger);
   alert.faults = charger::newsOf(alert.faults, at, (uint32_t)currentEpoch(), meta.solarCharger);
   for (uint8_t way = 0; way < charger::WAYS; ++way) {
-    if (charger::owe(alert, at, way, &meta.solarCharger)) {
+    if (charger::owe(alert, at, way, site, &meta.solarCharger)) {
       tellChargerAlarm(meta, charger::kindOf(alert.event), way);
     }
   }
 }
 
 // After a note of the client's was taken, an alarm or a daily report: it can have come late, and show
-// that what was not told, as told lately, is news after all: the last alarm of LOAD's, or a fault.
-static void tellHeldChargerAlarms(ClientMetadata &meta, const char *site) {
+// that what was not told, as told lately, is news after all: the last alarm of LOAD's, or a fault. It
+// is told under the site that its own note gave, which was kept with it (charger::hold()): the note
+// that shows it to be news can be of the client under another name.
+static void tellHeldChargerAlarms(ClientMetadata &meta) {
   charger::Alert alert;
   uint32_t at;
-  while (charger::tellsHeld((uint32_t)currentEpoch(), &alert, &at, &meta.solarCharger)) {
+  const char *site = "";
+  while (charger::tellsHeld((uint32_t)currentEpoch(), &alert, &at, &site, &meta.solarCharger)) {
     tellNewChargerAlarm(meta, site, alert, at);
   }
 }
@@ -16095,12 +16098,14 @@ static void tellHeldChargerAlarms(ClientMetadata &meta, const char *site) {
 // loop() tries it again: a text for those of its numbers that it did not go out to. So does an alarm
 // that comes while the server's clock is not set, and an email while the server's own device UID,
 // which its message id begins with, is not known. Every try names the same site: the one that the
-// client's note gave (charger::keepSite()), as the texts of its other system alarms do. The server
-// knows a site by itself only of a client whose settings it holds or that has a sensor
-// (panelSiteName()): that one where no note gave any, and else the client's device UID.
+// note of what is owed gave (charger::Owed::site), as the texts of the client's other system alarms
+// name their note's. A newer note of another kind does not change it, also where the client has
+// another name by then. The server knows a site by itself only of a client whose settings it holds
+// or that has a sensor (panelSiteName()): that one where the note gave none, and else the client's
+// device UID.
 static void tellChargerAlarm(ClientMetadata &meta, uint8_t kind, uint8_t way) {
   charger::Owed &owed = meta.solarCharger.owed[kind][way];
-  const char *site = meta.solarCharger.site[0] != '\0' ? meta.solarCharger.site : panelSiteName(meta.clientUid);
+  const char *site = owed.site[0] != '\0' ? owed.site : panelSiteName(meta.clientUid);
   bool failed = true;
   const double now = currentEpoch();
   const bool uidKnown = way == charger::BY_TEXT || gServerUid[0] != '\0' || (now > 0.0 && learnServerUid(true));
@@ -16132,7 +16137,10 @@ static void tellChargerAlarm(ClientMetadata &meta, uint8_t kind, uint8_t way) {
                (unsigned)charger::alertsOf(owed.alert.faults));
       queued = sendEmailAlert("TankAlarm Alert", message, nullptr, &failed, messageId);
     }
-    // The wait for the Notecard's answer can take most of the watchdog's time.
+    // The wait for the Notecard's answer can take most of the watchdog's time. A Notecard that takes
+    // a request and then says nothing holds it for longer, by the library's own tries, at this request
+    // as at any other of this server's: the watchdog restarts the server then, and what is owed here,
+    // which is in RAM, is lost with that restart.
     dfuKickWatchdog();
     if (queued > 0) {
       charger::noteTold(owed.alert, owed.at, (uint32_t)now, &meta.solarCharger);
@@ -16709,7 +16717,7 @@ static void handleDaily(JsonDocument &doc, double epoch) {
                               panelday::isTime(reported) && at == (uint32_t)reported, &meta->solarCharger.runs);
       }
       charger::noteDay(chg, at, &meta->solarCharger);
-      tellHeldChargerAlarms(*meta, doc["s"] | "");
+      tellHeldChargerAlarms(*meta);
     }
   }
 

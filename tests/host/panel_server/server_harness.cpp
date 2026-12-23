@@ -15011,12 +15011,13 @@ static void testChargerAlarmPasses() {
   CHECK(gSmsTries == 0 && gEmailTries.empty());
 }
 
-// A text and an email of a client's charger name the site that the client's own note gave, as the
-// texts of its other system alarms do, and at every try. The first try has the note, and the later
-// ones what the server kept of it. By itself the server knows a site only of a client whose settings
-// it holds or that has a sensor: a client with neither, as one without monitors that was set up
-// elsewhere, would be named by its device UID at a later try, and one that the server knows by another
-// name by that name.
+// A text and an email of a client's charger name the site that their own note gave, as the texts of
+// the client's other system alarms do, and at every try. The first try has the note, and the later
+// ones what the server kept of it with each text and each email that is still to go out, and with an
+// alarm that it holds back: a newer note of another kind, of the client under another name, changes
+// none of them. By itself the server knows a site only of a client whose settings it holds or that
+// has a sensor: a client with neither, as one without monitors that was set up elsewhere, would be
+// named by its device UID at a later try, and one that the server knows by another name by that name.
 static void testChargerAlarmNamesItsNotesSite() {
   const char *const kLvd = ",\"lvd\":11.5";
   const char *const kNearTail = kNearText + strlen("Silas");
@@ -15088,59 +15089,86 @@ static void testChargerAlarmNamesItsNotesSite() {
     }
   }
 
-  // The site is that of the client's newest note with something to tell: what is still owed from
-  // before the client had a new name goes out under the new one. A note that gives none leaves the
-  // one from before, also where the server knows another one by itself.
+  // What is still to go out keeps the site of its own note. Here LOAD's email is owed when a fault's
+  // note comes, after the client got another name: the email of LOAD names the site that its note
+  // gave, and the fault's text and email the new one.
   freshServer();
   siteKnown(kSilas, "Yard");
   gCardRefusing = "battery";  // every email
   chargerAlarm(0, "load_cut_near", kLvd);
   comes(100, noteOf(100, "charger_fault", ",\"flt\":[0,1,0]", "Silas west"));
   CHECK_TEXT(chargerOwed(), "load_cut_near:e charger_fault:e");
-  comes(200, noteOf(200, "load_cut", kLvd, nullptr));
-  CHECK_TEXT(chargerOwed(), "load_cut:e charger_fault:e");
-  CHECK(gSms.size() == 3 && gEmails.empty());
-  if (gSms.size() == 3) {
+  CHECK(gSms.size() == 2 && gEmails.empty());
+  if (gSms.size() == 2) {
     CHECK_TEXT(gSms[0] + "\n", kNearText);
     CHECK_TEXT(gSms[1] + "\n", std::string("Silas west") + kFaultTail);
-    CHECK_TEXT(gSms[2], std::string("Silas west") + kCutTail);
   }
   gCardRefusing.clear();
   passesAfter(300000);
   CHECK(gEmails.size() == 2);
   if (gEmails.size() == 2) {
-    CHECK_TEXT(gEmails[0].message, std::string("Silas west") + kCutTail);
+    CHECK_TEXT(gEmails[0].message + "\n", kNearText);
     CHECK_TEXT(gEmails[1].message + "\n", std::string("Silas west") + kFaultTail);
+  }
+  CHECK_TEXT(chargerOwed(), "");
+
+  // A newer note of the same kind takes the place of what is owed, with its own site: a shorter one
+  // as any other, and where it gives none, the site that the server knows by itself, not the one of
+  // the note before. The other kind's email keeps its own through all of it.
+  freshServer();
+  siteKnown(kSilas, "Yard");
+  gCardRefusing = "battery";
+  comes(0, noteOf(0, "load_cut_near", kLvd, "Silas west"));
+  comes(100, noteOf(100, "charger_fault", ",\"flt\":[0,1,0]", "Silas north"));
+  comes(200, noteOf(200, "load_cut", kLvd, "Pit"));
+  CHECK_TEXT(chargerOwed(), "load_cut:e charger_fault:e");
+  CHECK(gSms.size() == 3 && gEmails.empty());
+  if (gSms.size() == 3) {
+    CHECK_TEXT(gSms[0] + "\n", std::string("Silas west") + kNearTail);
+    CHECK_TEXT(gSms[1] + "\n", std::string("Silas north") + kFaultTail);
+    CHECK_TEXT(gSms[2], std::string("Pit") + kCutTail);
+  }
+  // The emails that were tried and refused, each once however many addresses it has.
+  const auto triedEmails = []() {
+    std::string all;
+    for (size_t i = 0; i < gEmailTries.size(); ++i) {
+      if (i == 0 || gEmailTries[i] != gEmailTries[i - 1]) {
+        all += gEmailTries[i] + "\n";
+      }
+    }
+    gEmailTries.clear();
+    return all;
+  };
+  triedEmails();
+  passesAfter(300000);
+  CHECK_TEXT(triedEmails(), std::string("Pit") + kCutTail + "\n" + "Silas north" + kFaultTail);
+  comes(4000, noteOf(4000, "load_on", "", nullptr));
+  CHECK_TEXT(chargerOwed(), "load_on:e charger_fault:e");
+  CHECK(gSms.size() == 4 && gSms[3] == "Yard: the solar charger's LOAD output is on again (battery 11.7V).");
+  gCardRefusing.clear();
+  passesAfter(300000);
+  CHECK(gEmails.size() == 2);
+  if (gEmails.size() == 2) {
+    CHECK_TEXT(gEmails[0].message + "\n", std::string("Silas north") + kFaultTail);
+    CHECK_TEXT(gEmails[1].message, "Yard: the solar charger's LOAD output is on again (battery 11.7V).");
   }
   CHECK_TEXT(chargerOwed(), "");
   // Another client's alarms name that client's own site.
   gSms.clear();
   gEmails.clear();
   gSmsRefused = true;
-  std::string other = noteOf(300, "load_cut", kLvd, "Farm");
+  std::string other = noteOf(5000, "load_cut", kLvd, "Farm");
   other.replace(other.find(kSilas), strlen(kSilas), kSecondClient);
-  comes(300, other);
+  comes(5000, other);
   gMillis += 10000;  // the one that has waited longer is tried first
-  comes(4000, noteOf(4000, "load_on", "", nullptr));
+  comes(9000, noteOf(9000, "load_cut_near", kLvd, "Silas south"));
   gSmsRefused = false;
   passesAfter(300000);
   CHECK(gSms.size() == 2 && gEmails.size() == 2);
   if (gSms.size() == 2) {
     CHECK_TEXT(gSms[0], std::string("Farm") + kCutTail);
-    CHECK_TEXT(gSms[1], "Silas west: the solar charger's LOAD output is on again (battery 11.7V).");
+    CHECK_TEXT(gSms[1] + "\n", std::string("Silas south") + kNearTail);
   }
-
-  // A shorter name takes the place of a longer one as any other does.
-  freshServer();
-  comes(0, noteOf(0, "load_cut_near", kLvd, "Silas west"));
-  CHECK_TEXT(newTexts(), std::string("Silas west") + kNearTail);
-  gSmsRefused = true;
-  gCardRefusing = "battery";
-  comes(100, noteOf(100, "charger_fault", ",\"flt\":[0,1,0]", "Pit"));
-  gSmsRefused = false;
-  gCardRefusing.clear();
-  passesAfter(300000);
-  CHECK_TEXT(newTexts(), std::string("Pit") + kFaultTail);
 
   // The site that the server knows by itself is that of the client that the alarm is of, whichever
   // place that client has in the server's table.
@@ -15163,25 +15191,32 @@ static void testChargerAlarmNamesItsNotesSite() {
   CHECK_TEXT(newTexts(), std::string("North farm") + kCutTail + "\n");
 
   // A warning that was held back, as told lately, and that a late daily report shows to be news: the
-  // site is the one that this report gives.
-  freshServer();
-  chargerAlarm(0, "load_cut_near", kLvd);
-  CHECK_TEXT(newTexts(), kNearText);
-  chargerAlarm(6 * 3600, "load_cut_near", ",\"lvd\":11.6");
-  CHECK_TEXT(newTexts(), "");
-  gSmsRefused = true;
-  gNow = (double)kDay0 + 7.0 * 3600.0 + 10.0;
-  dailyHandled((std::string("{\"c\":\"") + kSilas + "\",\"s\":\"Silas east\",\"t\":" + std::to_string(kDay0 + 3 * 3600) +
-                ",\"p\":0,\"v\":12.9,\"vs\":\"mppt\",\"solar\":{\"bv\":12.9,\"av\":0.3,\"chg\":{\"ls\":1,\"lvd\":11.5}},\"sensors\":[],\"m\":false}")
-                   .c_str(),
-               gNow - 10.0);
-  CHECK_TEXT(chargerOwed(), "load_cut_near:t");
-  gSmsRefused = false;
-  gSms.clear();
-  gEmails.clear();
-  passesAfter(300000);
-  CHECK(gSms.size() == 1 && gSms[0] == "Silas east: battery 11.7V; at 11.6V the solar charger switches its LOAD output off, and this "
-                                       "TankAlarm with it if LOAD feeds it.");
+  // site is the one that the warning's own note gave, which is neither that of the first warning nor
+  // the one that this report gives. Where its note gave none, it is the one that the server knows.
+  for (const char *held : {"Silas north", (const char *)nullptr}) {
+    freshServer();
+    siteKnown(kSilas, "Yard");
+    chargerAlarm(0, "load_cut_near", kLvd);
+    CHECK_TEXT(newTexts(), kNearText);
+    comes(6 * 3600, noteOf(6 * 3600, "load_cut_near", ",\"lvd\":11.6", held));
+    CHECK_TEXT(newTexts(), "");
+    const std::string text = std::string(held != nullptr ? held : "Yard") +
+                             ": battery 11.7V; at 11.6V the solar charger switches its LOAD output off, and this "
+                             "TankAlarm with it if LOAD feeds it.";
+    gSmsRefused = true;
+    gNow = (double)kDay0 + 7.0 * 3600.0 + 10.0;
+    dailyHandled((std::string("{\"c\":\"") + kSilas + "\",\"s\":\"Silas east\",\"t\":" + std::to_string(kDay0 + 3 * 3600) +
+                  ",\"p\":0,\"v\":12.9,\"vs\":\"mppt\",\"solar\":{\"bv\":12.9,\"av\":0.3,\"chg\":{\"ls\":1,\"lvd\":11.5}},\"sensors\":[],\"m\":false}")
+                     .c_str(),
+                 gNow - 10.0);
+    // The email goes out with the report, and the text, which was refused, five minutes later.
+    CHECK_TEXT(chargerOwed(), "load_cut_near:t");
+    CHECK(gSms.empty() && gEmails.size() == 1 && gEmails[0].message == text);
+    gSmsRefused = false;
+    passesAfter(300000);
+    CHECK(gSms.size() == 1 && gSms[0] == text);
+    CHECK(gEmails.size() == 1);
+  }
 
   // A site of 31 characters, the most that a client's settings hold, is named whole at every try. A
   // longer one, which no client of ours gives, is named by its first 31 at every try, the first too.
@@ -15196,18 +15231,26 @@ static void testChargerAlarmNamesItsNotesSite() {
     comes(0, noteOf(0, "load_cut", kLvd, site.c_str()));
     CHECK(gSms.size() == 1 && gSms[0] == text);
     CHECK(gEmailTries.size() == 2 && gEmailTries[0] == text);
-    CHECK(strlen(findClientMetadata(kSilas)->solarCharger.site) == 31);
+    CHECK(strlen(findClientMetadata(kSilas)->solarCharger.owed[charger::OF_LOAD][charger::BY_EMAIL].site) == 31);
     gCardRefusing.clear();
     passesAfter(300000);
     CHECK(gEmails.size() == 1 && gEmails[0].message == text);
   }
-  // A client's record that takes the place of another's has nothing of that one's site.
+  // A client's record that takes the place of another's has nothing of that one's sites.
   freshServer();
   chargerAlarm(0, "load_cut_near", kLvd);
-  CHECK_TEXT(findClientMetadata(kSilas)->solarCharger.site, "Silas");
+  chargerAlarm(3600, "load_cut_near", kLvd);
+  CHECK_TEXT(findClientMetadata(kSilas)->solarCharger.owed[charger::OF_LOAD][charger::BY_TEXT].site, "Silas");
+  CHECK_TEXT(findClientMetadata(kSilas)->solarCharger.owed[charger::OF_LOAD][charger::BY_EMAIL].site, "Silas");
+  CHECK_TEXT(findClientMetadata(kSilas)->solarCharger.heldSite, "Silas");
   gClientMetadataCount = 0;
   ClientMetadata *next = findOrCreateClientMetadata(kSecondClient);
-  CHECK(next == &gClientMetadata[0] && next->solarCharger.site[0] == '\0');
+  CHECK(next == &gClientMetadata[0] && next->solarCharger.heldSite[0] == '\0' && next->solarCharger.faultHeldSite[0] == '\0');
+  for (const auto &kind : next->solarCharger.owed) {
+    for (const charger::Owed &owed : kind) {
+      CHECK(owed.site[0] == '\0');
+    }
+  }
   CHECK(gLiveJ == 0 && gOpenFiles == 0);
 }
 

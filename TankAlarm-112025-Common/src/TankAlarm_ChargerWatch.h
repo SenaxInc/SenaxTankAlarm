@@ -41,8 +41,8 @@
  * The server keeps what it was told of each client's charger (Record), in RAM, for the site page
  * (writePage()) and to decide which alarms get a text and an email (wantsText()), and words them
  * (describeAlert()). A text or an email that its Notecard did not take is kept, each by itself, to
- * be tried again (Owed), and with them the site that the client's note gave (Record::site): a later
- * try has no note.
+ * be tried again (Owed), and each with the site that its note gave (Owed::site): a later try has
+ * no note, and a newer note of another site is not what it is of.
  *
  * The registers are the specification's, and none of those read here has been checked on our bench
  * yet. So a value is taken only where it makes sense: a word of faults with a bit that has no
@@ -1195,9 +1195,30 @@ struct Texted {
   }
 };
 
+// A site's name with its end mark: as long as a client's settings hold one.
+static const size_t SITE_MAX = 32;
+
+// The site that a note gives, kept with what is still to be told of that note: a text or an email at a
+// later try, and an alarm that is held back, have no note any more, and a newer note can be of the
+// client under another name. "" where the note gives none. Copied character by character and not by
+// snprintf(), whose source must not overlap what it writes: owe() copies one entry's site into another
+// entry of the same record, and GCC cannot see that the two are apart (-Wrestrict).
+inline void keepSite(const char *site, char into[SITE_MAX]) {
+  size_t length = 0;
+  if (site != nullptr) {
+    for (; length < SITE_MAX - 1 && site[length] != '\0'; ++length) {
+      into[length] = site[length];
+    }
+  }
+  into[length] = '\0';
+}
+
 struct Owed {
   Alert alert;        // EVENT_NONE: nothing is owed
   uint32_t at;        // its time (0: none came with it, and the server's clock was not set)
+  // The site that its note gave ("": none), which the text and the email name at every try. As the
+  // time and the voltage, it is the newer one's where two were joined (owe()).
+  char site[SITE_MAX];
   // The time that its email's id has: `at` when it came to say what it says (owe()), or without one
   // that of the first try
   uint32_t mailAt;
@@ -1364,9 +1385,6 @@ inline uint32_t runTime(uint32_t run, uint32_t up, uint32_t time, bool own, RunC
   return at;
 }
 
-// A site's name with its end mark: as long as a client's settings hold one.
-static const size_t SITE_MAX = 32;
-
 // In RAM. All zero: nothing was heard of a client's solar block. The times are UTC seconds, of the
 // notes, which need not arrive in their order: each part is of the newest note that has it.
 struct Record {
@@ -1397,14 +1415,13 @@ struct Record {
   uint32_t faultToldAt[CONDITION_COUNT], faultToldOf[CONDITION_COUNT];
   // What alarms said that was not told, as the same had been a short time ago (hold()): of LOAD the newest
   // one and its time (EVENT_NONE: there is none), of the faults for each the time of the newest one that
-  // names it (0: none), and the battery's voltage of the last of them
+  // names it (0: none), and the battery's voltage of the last of them. With LOAD's one the site that
+  // its note gave, and with the faults that of the last of them (keepSite()).
   Alert held;
   uint32_t heldAt, faultHeldAt[CONDITION_COUNT];
   float faultHeldVolts;
+  char heldSite[SITE_MAX], faultHeldSite[SITE_MAX];
   Owed owed[KINDS][WAYS];
-  // The site that the client's last note with something to tell gave ("": none did), which a text and
-  // an email name at every try (keepSite())
-  char site[SITE_MAX];
   RunClocks runs;      // the order of the alarms within the client's last runs (runTime())
 };
 
@@ -1612,8 +1629,8 @@ inline bool join(const Alert &a, uint32_t at, Alert *into, uint32_t *intoAt) {
 
 // What an alarm that asks for a text and an email says that was told a short time ago is kept: a note that
 // comes late can still show that it was otherwise in between. After noteAlert(), and before what is news of
-// it is told.
-inline void hold(const Alert &a, uint32_t at, uint32_t now, Record *r) {
+// it is told. With it the site that its note gives: the note that shows it to be news can be of another.
+inline void hold(const Alert &a, uint32_t at, uint32_t now, const char *site, Record *r) {
   if (a.event == EVENT_FAULT) {
     const uint32_t known = a.faults & ~notTold(a.faults, now, *r);
     bool newest = known != 0;
@@ -1622,19 +1639,22 @@ inline void hold(const Alert &a, uint32_t at, uint32_t now, Record *r) {
     }
     if (newest) {
       r->faultHeldVolts = a.batteryVolts;
+      keepSite(site, r->faultHeldSite);
     }
     noteNewest(known, at, r->faultHeldAt);
-  } else if (toldLately(a.event, now, *r)) {
-    join(a, at, &r->held, &r->heldAt);
+  } else if (toldLately(a.event, now, *r) && join(a, at, &r->held, &r->heldAt)) {
+    keepSite(site, r->heldSite);
   }
 }
 // After a note was taken: whether it shows that, and what was kept gets its text and its email now, at
 // `now`: LOAD's event, where nothing newer of LOAD was told since, or those faults that an alarm of after
 // that names. It is then kept no more. To be asked until it says no, as both can have come of the one note.
-inline bool tellsHeld(uint32_t now, Alert *a, uint32_t *at, Record *r) {
+// `*site` is the site that the note of what is told gave (in the record: to be used before the next note).
+inline bool tellsHeld(uint32_t now, Alert *a, uint32_t *at, const char **site, Record *r) {
   if (r->held.event != EVENT_NONE && changedSince(*r)) {
     *a = r->held;
     *at = r->heldAt;
+    *site = r->heldSite;
     r->held.event = EVENT_NONE;
     if (*at > r->cutToldOf && wantsText(*a, *at, now, *r)) {
       return true;
@@ -1643,6 +1663,7 @@ inline bool tellsHeld(uint32_t now, Alert *a, uint32_t *at, Record *r) {
   memset(a, 0, sizeof(*a));
   a->event = EVENT_FAULT;
   a->batteryVolts = r->faultHeldVolts;
+  *site = r->faultHeldSite;
   *at = 0;
   for (uint8_t i = 0; i < CONDITION_COUNT; ++i) {
     uint32_t *heldAt = &r->faultHeldAt[i];
@@ -1659,8 +1680,10 @@ inline bool tellsHeld(uint32_t now, Alert *a, uint32_t *at, Record *r) {
 // ways (join()). It is news to everybody. So a text of the faults that some numbers have already goes to
 // the others by itself, without what the new one names. Where there is one of those already, the two are
 // joined, and go to each number that lacks one of them. Returns false where the alarm is owed as it is, as
-// its note came twice: that is tried again in its own time.
-inline bool owe(const Alert &a, uint32_t at, uint8_t way, Record *r) {
+// its note came twice: that is tried again in its own time. `site` is the one that the alarm's note gives:
+// what is owed names it at every try, and where two are joined the newer one's, as their time and voltage
+// are. Another kind's text or email keeps its own.
+inline bool owe(const Alert &a, uint32_t at, uint8_t way, const char *site, Record *r) {
   Owed *owed = &r->owed[kindOf(a.event)][way], *rest = &r->owed[REST_OF_FAULTS][way];
   if (owed->alert.event == a.event && owed->at == at && (a.faults & ~owed->alert.faults) == 0) {
     return false;
@@ -1669,7 +1692,9 @@ inline bool owe(const Alert &a, uint32_t at, uint8_t way, Record *r) {
     if (rest->alert.event == EVENT_NONE) {
       *rest = *owed;
     } else {
-      join(owed->alert, owed->at, &rest->alert, &rest->at);
+      if (join(owed->alert, owed->at, &rest->alert, &rest->at)) {
+        keepSite(owed->site, rest->site);
+      }
       rest->texted.keepShared(owed->texted);
     }
     owed->alert.event = EVENT_NONE;
@@ -1683,8 +1708,11 @@ inline bool owe(const Alert &a, uint32_t at, uint8_t way, Record *r) {
   // answer was lost, and the bridge would send one with another id a second time.
   const Event waits = owed->alert.event;
   const uint32_t named = alertsOf(owed->alert.faults);
-  if (join(a, at, &owed->alert, &owed->at) && (waits != a.event || named != alertsOf(owed->alert.faults))) {
-    owed->mailAt = at;
+  if (join(a, at, &owed->alert, &owed->at)) {
+    keepSite(site, owed->site);
+    if (waits != a.event || named != alertsOf(owed->alert.faults)) {
+      owed->mailAt = at;
+    }
   }
   owed->texted.count = 0;
   return true;
@@ -1708,15 +1736,6 @@ inline uint32_t mailTime(const Owed &owed, const Record &r) {
     }
   }
   return at;
-}
-
-// The site that a note gives, kept for the text and the email of what it brings: the tries after the
-// first have no note, and the server knows a site by itself only of a client whose settings it holds
-// or that has a sensor. A note that gives none leaves the one from before.
-inline void keepSite(const char *site, Record *r) {
-  if (site != nullptr && site[0] != '\0') {
-    snprintf(r->site, sizeof(r->site), "%s", site);
-  }
 }
 
 // Whether a text or an email is still to go out.
