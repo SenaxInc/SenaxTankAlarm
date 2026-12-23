@@ -5632,14 +5632,49 @@ static void testRunsInOrder() {
     CHECK(runTime(7, 4 * 86400, T0 + late, false, &clocks) == (late == 86400 ? T0 - 6 * 86400 : T0 + 86401));
     CHECK_TEXT(runsText(clocks), late == 86400 ? "7 began -864000: 345600 at -518400, 864000 at +0" : "7 began -259199: 345600 at +86401");
   }
-  // So it is after the client's millis() started over, 49.7 days into its run: the alarm with the
-  // small running time is the newer one.
+  // So it is for a second run that came to the same mark, 49.7 days after the first: its alarm with
+  // the small running time is the newer one.
   clocks = RunClocks();
   CHECK(runTime(7, 4294900, T0, false, &clocks) == T0);
   CHECK(runTime(7, 33, T0 + 100, false, &clocks) == T0 + 100);
   CHECK_TEXT(runsText(clocks), "7 began +67: 33 at +100");
   CHECK(runTime(7, 93, T0 + 150, false, &clocks) == T0 + 150);
   CHECK_TEXT(runsText(clocks), "7 began +57: 33 at +100, 93 at +150");
+  // One run that goes on for longer than 49.7 days, after which the client's millis() starts over: how
+  // long it had run counts on (upSeconds()), and the alarm from after that is the newer one, with a time
+  // of its own or without, whichever of the two notes comes first. (A figure that started over had the
+  // one with a time at the second before the other's: the week is not passed by a time of its own.)
+  for (const bool own : {false, true}) {
+    clocks = RunClocks();
+    CHECK(runTime(7, 4294900, T0, own, &clocks) == T0);
+    CHECK(runTime(7, 4295000, T0 + 100, own, &clocks) == T0 + 100);
+    CHECK_TEXT(runsText(clocks), "7 began -4294900: 4294900 at +0, 4295000 at +100");
+    clocks = RunClocks();
+    CHECK(runTime(7, 4295000, T0 + 100, own, &clocks) == T0 + 100);
+    CHECK(runTime(7, 4294900, T0 + (own ? 0 : 105), own, &clocks) == T0);
+    CHECK_TEXT(runsText(clocks), "7 began -4294900: 4294900 at +0, 4295000 at +100");
+  }
+  clocks = RunClocks();
+  CHECK(runTime(7, 4294900, T0, true, &clocks) == T0);
+  CHECK(runTime(7, 33, T0 + 100, true, &clocks) == T0 - 1);
+  // What the client makes of its millis() and of how long it has run by now, for that figure.
+  static const uint64_t WRAP_MS = 4294967296ull;
+  CHECK_NUM(upSeconds(5000, 5000), 5);
+  CHECK_NUM(upSeconds(5999, 0), 0);
+  CHECK_NUM(upSeconds(65000, 5999), 5);
+  CHECK_NUM(upSeconds(65000, 6000), 6);
+  CHECK_NUM(upSeconds(WRAP_MS - 1, 0xFFFFFFFFul), 4294967);
+  CHECK_NUM(upSeconds(WRAP_MS, 0), 4294967);            // at the wrap itself, where millis() says 0
+  CHECK_NUM(upSeconds(WRAP_MS, 0xFFFFFFFFul), 4294967);  // the millisecond before it
+  CHECK_NUM(upSeconds(WRAP_MS + 32704, 32704), 4295000);
+  CHECK_NUM(upSeconds(WRAP_MS + 32704, 0xFFFFFFFFul - 999), 4294966);  // a poll from before the wrap, told after it
+  CHECK_NUM(upSeconds(3 * WRAP_MS + 1000, 500), 12884902);            // 149 days into the run
+  CHECK_NUM(upSeconds(3 * WRAP_MS + 1000, 1500), 8589936);            // 49.7 days back at the most
+  CHECK_NUM(upSeconds(1000, 1500), 0);                                // from before the run began
+  CHECK_NUM(upSeconds(0, 0), 0);
+  static const uint64_t END_MS = 0xFFFFFFFFull * 1000ull + 999;  // 136 years: the figure's end
+  CHECK_NUM(upSeconds(END_MS, (uint32_t)END_MS), 0xFFFFFFFFul);
+  CHECK_NUM(upSeconds(END_MS + 1, (uint32_t)(END_MS + 1)), 0);
   // And for an alarm with a time of its own that the order would put a week later, after one whose
   // note came eight days late.
   for (const uint32_t late : {(uint32_t)(7 * 86400 + 99), (uint32_t)(7 * 86400 + 100)}) {

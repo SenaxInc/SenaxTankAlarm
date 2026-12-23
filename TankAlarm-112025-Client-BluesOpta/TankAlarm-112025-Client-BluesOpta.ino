@@ -938,9 +938,9 @@ static charger::Watch gChargerWatch;
 // The last reading of the charger that went to them, by the time it was taken. A good one that the
 // solar reader holds and that is not this one is of the reader's start: see noteChargerStartRead().
 static uint32_t gChargerReadMillis = 0;
-// The mark of this run of the client in the charger's alarms (sendChargerAlarm()): 0 until the first
-// of them is made.
-static uint32_t gChargerAlarmRun = 0;
+// The mark of this run of the client in the charger's alarms and in its part of the daily report
+// (chargerRun()): 0 until the first of them is made.
+static uint32_t gChargerRun = 0;
 
 // Battery voltage monitoring via Notecard (when wired directly to battery)
 static BatteryData gBatteryData;
@@ -1160,6 +1160,9 @@ static unsigned long gLastConfigCheckMillis = 0;
 // before the panel_dark that it ends.)
 static unsigned long gClockLookMillis = 0;
 static uint64_t gSinceSyncMs = 0;
+// How long the client has run (runMillis()): millis() counted on in 64 bits by the same looks.
+static uint32_t gRunLookMillis = 0;
+static uint64_t gRunMs = 0;
 static double gLastSyncedEpoch = 0.0;
 static double gNextDailyReportEpoch = 0.0;
 
@@ -5015,12 +5018,27 @@ static void syncTimeFromNotecard() {
   notecard.deleteResponse(rsp);
 }
 
+// How long the client has run, in milliseconds: millis(), which starts over every 49.7 days, counted
+// on. Two looks less than 49.7 days apart count the time between them right, and the clock's looks
+// are looks at this as well (keepClock()). The solar charger's alarms and its part of the daily
+// report say it in seconds, as "up" (sendChargerAlarm(), appendChargerDayToDaily()): the server
+// puts what one run of the client says of its charger in the order of that figure
+// (charger::runTime()), and a figure that started over with millis() would make what the client
+// found after that the older word.
+static uint64_t runMillis() {
+  const uint32_t now = (uint32_t)millis();
+  gRunMs += (uint32_t)(now - gRunLookMillis);
+  gRunLookMillis = now;
+  return gRunMs;
+}
+
 // Adds the time since the last look to the time since the sync (gSinceSyncMs). Two looks less
 // than 49.7 days apart count the time between them right, across a wrap of millis() too.
 static void keepClock() {
   const unsigned long now = millis();
   gSinceSyncMs += (unsigned long)(now - gClockLookMillis);
   gClockLookMillis = now;
+  runMillis();
 }
 
 static double currentEpoch() {
@@ -8181,6 +8199,19 @@ static void sendSolarAlarm(SolarAlertType alertType) {
   Serial.println(F("Solar alarm sent to server"));
 }
 
+// The mark of this run of the client, which all that it says of its charger has beside "up": the
+// microseconds that the client had run when the first of those notes was made (never 0, which says
+// that there is none yet). "up" starts at nothing with the client, and a client that runs from LOAD
+// starts again after each cut-off: the mark tells one run's figures from another's. Another run has
+// the same one only where it made its first note in the same two microseconds of its own time, which
+// micros() counts anew every 71.6 minutes.
+static uint32_t chargerRun() {
+  if (gChargerRun == 0) {
+    gChargerRun = (uint32_t)micros() | 1UL;
+  }
+  return gChargerRun;
+}
+
 // The charger's day so far, into the daily report's solar block as "chg" (charger::Watch::writeDay()):
 // LOAD's state and cut-off, the day's faults and alarms, the amp hours, the panel's best sweep and the
 // temperatures. Of now only while the charger answers: after a link that went down, or a library that
@@ -8193,13 +8224,19 @@ static void sendSolarAlarm(SolarAlertType alertType) {
 // would then be told of this one's faults and LOAD. The charger's alarms wait for the UID as well
 // (sendChargerAlarm()), and the day goes on until a report has gone out under it (sendDailyReport()).
 //
-// The two go into the report whole or not at all, as the panel's day does and after it
+// And how long the client had run at that time, in seconds, "up", with the mark of this run, "run",
+// as the charger's alarms have them: the server puts what one run says of its charger in the order
+// of "up", a report among the alarms (charger::runTime()). An alarm's note that waited in the note
+// buffer can be from before the clock was set, and comes after a report that is newer: by its note's
+// time it would be the newer word.
+//
+// All of them go into the report whole or not at all, as the panel's day does and after it
 // (appendPanelDayToDaily()): a document that has no memory for them goes out without them, and so
 // does one that had run out before. The report is not held back for them, and the server takes a solar
 // block without "chg" as no word of the charger, where an empty one says that nothing of it could be
 // read. False then: the charger's day does not end with this report, the next one has it, and what
 // this one would have said of LOAD was said to nobody (charger::Watch::holdDayOver()).
-static bool appendChargerDayToDaily(JsonDocument &doc, uint32_t second) {
+static bool appendChargerDayToDaily(JsonDocument &doc, uint32_t second, uint32_t up) {
   JsonObject solar = doc["solar"].as<JsonObject>();
   if (solar.isNull() || !haveDeviceUid()) {
     return true;
@@ -8209,9 +8246,13 @@ static bool appendChargerDayToDaily(JsonDocument &doc, uint32_t second) {
     if (second > 0) {
       solar["at"] = second;
     }
+    solar["up"] = up;
+    solar["run"] = chargerRun();
     if (!doc.overflowed()) {
       return true;
     }
+    solar.remove("run");
+    solar.remove("up");
     solar.remove("at");
     solar.remove("chg");
   }
@@ -8415,25 +8456,21 @@ static bool sendChargerAlarm(charger::Event event) {
   const uint32_t shownMs = gChargerWatch.sightOf(event).ms;
   const uint32_t shown = panelEpochAgo((uint32_t)millis() - shownMs);
   note["t"] = shown;
-  // How long the client had run at that poll, in seconds, and a mark of this run. Without a time, two
-  // alarms that say the same of the same voltages would be one note, word for word: a warning, its
-  // all-clear and the warning again. The server takes a note that it has had, in the twelve hours
-  // before, for that one brought a second time (charger::Undated), and would leave the second warning
-  // out. With `up` it is another note for an alarm that another poll showed. That figure starts over
-  // with the client, and one that runs from LOAD starts again after each cut-off, so the note also has
-  // the mark: the microseconds that the client had run when it made the first of these notes (never 0,
-  // which says that there is none yet). All of a run's notes have the same one, also a note that is
-  // made again. Another run has the same one only where it made its first one in the same two
-  // microseconds of its own time, which micros() counts anew every 71.6 minutes.
+  // How long the client had run at that poll, in seconds, and the mark of this run (chargerRun()).
+  // Without a time, two alarms that say the same of the same voltages would be one note, word for
+  // word: a warning, its all-clear and the warning again. The server takes a note that it has had, in
+  // the twelve hours before, for that one brought a second time (charger::Undated), and would leave
+  // the second warning out. With `up` it is another note for an alarm that another poll showed. That
+  // figure starts at nothing with the client, so the note also has the mark, which all of a run's
+  // notes share, also a note that is made again.
   // An alarm with a time has both as well: the server puts a run's alarms in the order of `up`
   // (charger::runTime()). A note that the Notecard does not take waits in the note buffer and goes out
   // after a newer one, and the one that waits can be from before the clock was set: by its note's time
-  // it would be the newer word, after an all-clear that has a time of its own.
-  if (gChargerAlarmRun == 0) {
-    gChargerAlarmRun = (uint32_t)micros() | 1UL;
-  }
-  note["up"] = shownMs / 1000UL;
-  note["run"] = gChargerAlarmRun;
+  // it would be the newer word, after an all-clear that has a time of its own. So `up` counts on where
+  // millis() starts over, 49.7 days into the run (runMillis(), charger::upSeconds()): the alarm after
+  // that would else be the older one of the two.
+  note["up"] = charger::upSeconds(runMillis(), shownMs);
+  note["run"] = chargerRun();
   charger::writeAlert(event, gChargerWatch, note);
   if (event == charger::EVENT_FAULT ? gConfig.solarCharger.alertOnFault : gConfig.solarCharger.alertOnLowBattery) {
     note["se"] = true;
@@ -10299,8 +10336,10 @@ static void sendDailyReport() {
     
     // Include solar charger data in the first part of the daily report
     if (part == 0) {
-      // The time to the second, for the charger's part of the solar block (appendChargerDayToDaily()).
+      // The time to the second, for the charger's part of the solar block (appendChargerDayToDaily()),
+      // and how long the client had run by then.
       const uint32_t second = panelEpochAgo(0);
+      const uint32_t up = (uint32_t)(runMillis() / 1000ULL);
       appendSolarDataToDaily(doc);
       // Fix 11: appendBatteryDataToDaily now sources from MPPT/Vin via
       // getEffectiveBatteryVoltage() and never touches the Notecard, so it is safe to run
@@ -10384,7 +10423,7 @@ static void sendDailyReport() {
       // panel's day comes first: held over, it would be told as one longer day with the next, and
       // the charger's day loses nothing by that but a day's delay.
       appendPanelDayToDaily(doc, reportEpoch);
-      chargerDayHeldOver = !appendChargerDayToDaily(doc, second);
+      chargerDayHeldOver = !appendChargerDayToDaily(doc, second, up);
     }
 
     JsonArray sensors = doc["sensors"].to<JsonArray>();

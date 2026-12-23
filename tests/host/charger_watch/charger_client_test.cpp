@@ -369,7 +369,9 @@ static void startClient(uint32_t timeoutMs = 1000) {
   gGivenUpMs = 0;
   hostMillis = 5000;
   hostMicrosIn = 0;
-  gChargerAlarmRun = 0;  // a start of the client
+  gChargerRun = 0;  // a start of the client, five seconds ago
+  gRunLookMillis = 0;
+  gRunMs = 0;
   Serial.printed.clear();
   gLog.clear();
   gNotes.clear();
@@ -1355,7 +1357,7 @@ static void testAlarmsWithoutAClock() {
     gWire.registers[0x1C] = rawVolts(11.5f);
     beginCharger();
     nextPolls(3);
-    CHECK_NUM(gChargerAlarmRun, 0);
+    CHECK_NUM(gChargerRun, 0);
     std::string warnings[2], without[2], run;
     for (int time = 0; time < 2; ++time) {
       gNotes.clear();
@@ -1372,9 +1374,9 @@ static void testAlarmsWithoutAClock() {
       snprintf(when, sizeof(when), "\"t\":%u,\"up\":%u,", clock ? (unsigned)T0 + ran : 0u, ran);
       if (time == 0) {
         // The first note of the run: the mark is of its making, and never 0.
-        CHECK_NUM(gChargerAlarmRun, (uint32_t)(gNotes[0].atMs * 1000UL + 617) | 1UL);
-        CHECK_NUM(gChargerAlarmRun % 1000, 617);
-        run = "\"run\":" + std::to_string(gChargerAlarmRun) + ",";
+        CHECK_NUM(gChargerRun, (uint32_t)(gNotes[0].atMs * 1000UL + 617) | 1UL);
+        CHECK_NUM(gChargerRun % 1000, 617);
+        run = "\"run\":" + std::to_string(gChargerRun) + ",";
       }
       CHECK_TEXT(gNotes[0].json, std::string("{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",") + when + run +
                                      "\"alert\":\"load_cut_near\",\"lvd\":11.5,\"bv\":11.68,\"se\":true}");
@@ -1454,7 +1456,7 @@ static void testAlarmsWithoutAClockAfterARestart() {
   }
   CHECK_NUM(notecard.requests, 1);
   const std::string first = notecard.lastBody;
-  const uint32_t mark = gChargerAlarmRun;
+  const uint32_t mark = gChargerRun;
   CHECK_NUM(mark, (uint32_t)(hostMillis * 1000UL + 333) | 1UL);
   CHECK(first.find("\"t\":0,\"up\":" + std::to_string(hostMillis / 1000) + ",\"run\":" + std::to_string(mark) + ",\"alert\":\"charger_fault\"") !=
         std::string::npos);
@@ -1468,7 +1470,94 @@ static void testAlarmsWithoutAClockAfterARestart() {
   nextPoll();
   CHECK_NUM(gNotes.size(), 1);
   CHECK(gNotes.size() == 1 && gNotes[0].json == first);
-  CHECK_NUM(gChargerAlarmRun, mark);
+  CHECK_NUM(gChargerRun, mark);
+}
+
+// A client that has run for 49.7 days: millis() starts over, and how long the client had run counts on
+// in what it says of its charger (runMillis(), which loop() looks at with its clock in every pass, and
+// charger::upSeconds()). The server puts a run's alarms in the order of that figure
+// (charger::runTime()): LOAD that goes off right after millis() started over would else be the older
+// word beside the warning from right before, by 49.7 days, also with a time of its own, and the server
+// would leave its text out.
+static void testAlarmsPastTheWrap() {
+  const uint64_t WRAP_MS = 4294967296ull;
+  for (bool clock : {false, true}) {
+    startClient();
+    // Ten minutes before millis() starts over.
+    hostMillis = (uint32_t)(WRAP_MS - 600000ull);
+    CHECK(runMillis() == WRAP_MS - 600000ull);
+    hostMicrosIn = 411;
+    gClockAtStart = clock ? T0 : 0.0;
+    gWire.registers[0x1C] = rawVolts(11.5f);
+    beginCharger();
+    nextPolls(3);
+    CHECK(gNotes.empty());
+    gWire.registers[0x08] = rawVolts(11.68f);
+    nextPolls(2);
+    CHECK_NUM(gNotes.size(), 1);
+    if (gNotes.size() != 1) {
+      return;
+    }
+    // The warning, of a poll from before: its `up` is millis() in seconds, as in any other run.
+    const uint32_t warnedMs = gChargerWatch.sightOf(charger::EVENT_NEAR).ms;
+    CHECK(warnedMs > 0xFFFFFFFFul - 600000ul && hostMillis >= warnedMs && hostMillis - warnedMs < 1000);
+    const uint32_t mark = gChargerRun;
+    char warning[200];
+    snprintf(warning, sizeof(warning), "\"t\":%u,\"up\":%u,\"run\":%u,\"alert\":\"load_cut_near\"",
+             clock ? (unsigned)(T0 + hostMillis / 1000.0 - (hostMillis - warnedMs) / 1000.0) : 0u, (unsigned)(warnedMs / 1000),
+             (unsigned)mark);
+    CHECK(gNotes[0].json.find(warning) != std::string::npos);
+    CHECK(warnedMs / 1000 > 4294367 && warnedMs / 1000 < 4294967);
+    const std::string warned = gNotes[0].json;
+
+    // millis() starts over, and loop() looks on. (This test's clock goes by millis() alone, so it is set
+    // on by hand; the client's own counts on, see panel_client's testClockPastTheWrap().)
+    gNotes.clear();
+    while (hostMillis > 0xFFFFFFFFul - 600000ul) {
+      nextPoll();
+      runMillis();
+    }
+    gClockAtStart = clock ? T0 + WRAP_MS / 1000.0 : 0.0;
+    CHECK(gNotes.empty());
+    CHECK(hostMillis < 120000);
+    CHECK(runMillis() == WRAP_MS + hostMillis);
+    // LOAD goes off.
+    gWire.registers[0x1A] = LOAD_STATE_LVD;
+    nextPoll();
+    CHECK_NUM(gNotes.size(), 1);
+    if (gNotes.size() != 1) {
+      return;
+    }
+    const uint32_t cutMs = gChargerWatch.sightOf(charger::EVENT_CUT).ms;
+    CHECK(cutMs < 180000 && hostMillis >= cutMs && hostMillis - cutMs < 1000);
+    // Its `up` counts on: 49.7 days and the seconds since.
+    const uint32_t cutUp = (uint32_t)((WRAP_MS + cutMs) / 1000);
+    CHECK(cutUp > 4294967 && cutUp - warnedMs / 1000 < 600);
+    char cut[200];
+    snprintf(cut, sizeof(cut), "\"t\":%u,\"up\":%u,\"run\":%u,\"alert\":\"load_cut\"",
+             clock ? (unsigned)(T0 + (WRAP_MS + cutMs) / 1000.0) : 0u, (unsigned)cutUp, (unsigned)mark);
+    CHECK(gNotes[0].json.find(cut) != std::string::npos);
+    CHECK_NUM(gChargerRun, mark);
+
+    // At the server the cut is the newer word of the two, in either order of arrival. (With millis()
+    // in seconds for `up`, as it was, the cut with a time went by the second before the warning's.)
+    for (bool cutFirst : {false, true}) {
+      charger::RunClocks runs = charger::RunClocks();
+      const uint32_t reached = (uint32_t)T0 + 5000000;  // where an alarm has no time: its note's
+      const uint32_t warnedAt = clock ? (uint32_t)(T0 + warnedMs / 1000.0) : reached;
+      const uint32_t cutAt = clock ? (uint32_t)(T0 + (WRAP_MS + cutMs) / 1000.0) : reached + 2;
+      uint32_t at[2];
+      for (int n = 0; n < 2; ++n) {
+        const bool isCut = (n == 0) == cutFirst;
+        at[isCut ? 1 : 0] = charger::runTime(mark, isCut ? cutUp : warnedMs / 1000, isCut ? cutAt : warnedAt, clock, &runs);
+      }
+      CHECK(at[1] > at[0]);
+      CHECK(!clock || (at[0] == warnedAt && at[1] == cutAt));
+      charger::RunClocks before = charger::RunClocks();
+      charger::runTime(mark, warnedMs / 1000, warnedAt, clock, &before);
+      CHECK(!clock || charger::runTime(mark, cutMs / 1000, cutAt, clock, &before) == warnedAt - 1);
+    }
+  }
 }
 
 // The reading that the reader takes as it starts goes to the watch as a poll's does, once, in setup().
@@ -2297,7 +2386,7 @@ static void testWhereTheUidIsAskedFor() {
 
 int main() {
   // As the sketch starts, before startClient() stands in for a start: no mark of the run yet.
-  CHECK_NUM(gChargerAlarmRun, 0);
+  CHECK_NUM(gChargerRun, 0);
   testFirstStart();
   testWhatIsAsked();
   testNoCharge();
@@ -2316,6 +2405,7 @@ int main() {
   testAlarmNotes();
   testAlarmsWithoutAClock();
   testAlarmsWithoutAClockAfterARestart();
+  testAlarmsPastTheWrap();
   testTheStartsReading();
   testLoadsAlarmGoesFirst();
   testAlarmByTheBattery();

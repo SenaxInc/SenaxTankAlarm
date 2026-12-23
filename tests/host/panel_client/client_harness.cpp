@@ -7783,12 +7783,19 @@ static void testClockPastTheWrap() {
   syncNow(kT0);
   CHECK_NUM(clockcase::gAsks, 1);
   CHECK_NUM(clockcase::currentEpoch(), kT0);
+  // How long the client has run counts on by the same looks (runMillis()): the solar charger's alarms
+  // and daily reports say it, and the server puts a run's in the order of that figure.
+  const uint64_t ranAtSync = clockcase::runMillis();
+  CHECK(ranAtSync == 0x100000000ULL - 3600000ULL);
   // The panel goes dark on day 48 and comes back on day 51, after the wrap (49.7 days): the alarm
   // notes' times are the clock's, as the sketch writes them.
   hibernate(48 * kDay);
   const double dark = clockcase::currentEpoch();
+  CHECK(clockcase::gRunMs == ranAtSync + 48 * kDay);  // loop()'s look alone kept it
   hibernate(51 * kDay);
   const double back = clockcase::currentEpoch();
+  CHECK(clockcase::runMillis() == ranAtSync + 51 * kDay);
+  CHECK(clockcase::gRunMs > 0x100000000ULL && (uint32_t)clockcase::gRunMs == clockcase::gMs);
   CHECK_NUM(clockcase::gAsks, 1);  // no sync in all that time
   CHECK_NUM(dark, kT0 + 48 * 86400.0);
   CHECK_NUM(back, kT0 + 51 * 86400.0);
@@ -7818,12 +7825,15 @@ static void testClockPastTheWrap() {
   CHECK_NUM(clockcase::currentEpoch(), kT0 + kWrapAndAnHour / 1000.0);
   // The Notecard takes 2 s to answer: its time is that of its answer, and the clock counts on from
   // there, not from the ask.
+  const uint64_t ranBeforeTheAsk = clockcase::runMillis();
   clockcase::gAnswer = {kT0 + 5000000.0, nullptr};
   clockcase::gAnswerTakesMs = 2000;
   clockcase::ensureTimeSync();
   clockcase::gAnswerTakesMs = 0;
   CHECK_NUM(clockcase::gAsks, 2);
   CHECK_NUM(clockcase::currentEpoch(), kT0 + 5000000.0);
+  // A sync starts the time since the sync over, and not how long the client has run.
+  CHECK(clockcase::runMillis() == ranBeforeTheAsk + 2000);
   // The next pass, a second later, does not ask again: the sync started the 6 hours over.
   clockcase::gMs += 1000;
   clockcase::loopLook();

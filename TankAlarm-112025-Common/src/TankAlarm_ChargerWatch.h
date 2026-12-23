@@ -1192,50 +1192,63 @@ struct Counted {
   uint16_t hours;
 };
 
-// Where the runs of a client stand, by its charger alarms. An alarm goes by its own time, or, where the
-// client's clock was not set, by the time at which its note reached Notehub, and neither need be the
-// order in which the client found its alarms: a note that it could not hand to its Notecard waits in its
-// flash, and goes out after a newer one that the Notecard took at once. An older warning would then count
-// as the newer word, with its text and on the site page. So the client says in each of them which of its
-// runs it is of (`run`, a mark that is never 0) and for how many seconds that run had gone at the poll
-// that showed it (`up`): of one run, the one with the greater `up` is the newer. All zero: none came.
+// For how many seconds the client had run at a moment that its millis() gave as `ms`, where it has run
+// for `runMs` milliseconds by now: the `up` of what it says of its charger (runTime()). millis() starts
+// over every 49.7 days and this figure does not: the alarm after that would else be the older word, by
+// 49.7 days. The moment is less than 49.7 days ago; one from before the run began is its beginning.
+inline uint32_t upSeconds(uint64_t runMs, uint32_t ms) {
+  const uint32_t ago = (uint32_t)runMs - ms;
+  return ago > runMs ? 0u : (uint32_t)((runMs - ago) / 1000u);
+}
+
+// Where the runs of a client stand, by what it said of its charger: its alarms, and its daily reports'
+// part on the charger. Each goes by its own time, or, where the client's clock was not set, by the time
+// at which its note reached Notehub, and neither need be the order in which the client found things: a
+// note that it could not hand to its Notecard waits in its flash, and goes out after a newer one that the
+// Notecard took at once. An older warning would then count as the newer word, with its text and on the
+// site page, after an all-clear or after a daily report that says how LOAD is by now. So the client says
+// in each of them which of its runs it is of (`run`, a mark that is never 0) and for how many seconds
+// that run had gone (`up`: at the poll that showed an alarm, and at the time of a report): of one run,
+// the one with the greater `up` is the newer. All zero: none came.
 static const uint8_t RUN_CLOCKS = 3;  // the runs of a client whose order is kept: those heard of last
-static const uint8_t RUN_MARKS = 4;   // the alarms kept of each: its newest by `up`
+static const uint8_t RUN_MARKS = 4;   // the alarms and reports kept of each: its newest by `up`
 struct RunClock {
   uint32_t run;             // the run's mark (0: none)
-  uint32_t began;           // the latest time at which the run can have begun, by its alarms so far
-  uint32_t ups[RUN_MARKS];  // its newest alarms, by `up` in rising order, ...
+  uint32_t began;           // the latest time at which the run can have begun, by what it said so far
+  uint32_t ups[RUN_MARKS];  // its newest alarms and reports, by `up` in rising order, ...
   uint32_t ats[RUN_MARKS];  // ... and the time by which each went
   uint8_t count;            // how many of them are kept
 };
 struct RunClocks {
   RunClock runs[RUN_CLOCKS];  // the run that was heard of last is the first
 };
-// An alarm is put no further than this from where its own time, or its note's, has it. A client's
-// millis() starts over after 49.7 days, and `up` with it: the next alarm of that run would else be taken
-// for one from 49.7 days before, and a note that waited for longer than this is not expected.
+// An alarm or a report is put no further than this from where its own time, or its note's, has it. A
+// note that waited for longer is not expected. What could put one further is a run's beginning that is
+// wrong: by a clock that was far off when an alarm took its time from it, or by another run that came
+// to the same mark, of which the later one would else be put where the earlier one began.
 static const uint32_t RUN_BACK_SEC = 7UL * 86400UL;
 
-// The time by which an alarm goes, in the order of its run. `time` is its own, where it has one that
-// the server takes (`own`), and else the time at which its note reached Notehub.
-// No alarm is found before its run begins, so each one says when the run began at the latest: `up`
-// before its time. One with a time of its own says when it began. An alarm without one goes by the
-// earliest beginning that the run's alarms so far allow, and its `up` after that: no later than its note
-// came, and at its poll's own time once an alarm of the run had a time. One with a time of its own goes
-// by that.
-// Both give way to the run's order: an alarm goes by a later time than the next older one that is kept
-// (the same time where both are of one poll), and by an earlier one than the next newer one. So a
-// warning that waited in the client's flash, and comes after the all-clear, is the older word, which
-// is over (overruled()); and an all-clear with a time of its own is the newer word also where the
-// warning before it came so late that its note's time is the later of the two. Where the neighbours'
-// times leave no second between them, the alarm goes by the older one's, and counts as the newer of
-// those two because it comes later.
-// The order of a run starts anew, with the alarm at its own time or its note's, where it would be put
-// further than RUN_BACK_SEC from that. An alarm that says nothing of its run (`run` 0, or an `up` that
-// no run has at that time) goes by its time and leaves the order as it is. Two runs with the same mark
-// are one run here. The order of RUN_CLOCKS runs is kept, as an alarm of the run before can come after
-// one of the next, and RUN_MARKS alarms of each: one that is older than all of those goes by an earlier
-// time than the oldest of them.
+// The time by which an alarm goes, or a daily report's part on the charger, in the order of its run.
+// `time` is its own, where it has one that the server takes (`own`), and else the time at which its note
+// reached Notehub.
+// Nothing is found before its run begins, so each one says when the run began at the latest: `up`
+// before its time. One with a time of its own says when it began. One without goes by the earliest
+// beginning that the run's alarms and reports so far allow, and its `up` after that: no later than its
+// note came, and at its own time once one of the run had a time. One with a time of its own goes by
+// that.
+// Both give way to the run's order: each goes by a later time than the next older one that is kept
+// (the same time where both are of one second of the run), and by an earlier one than the next newer
+// one. So a warning that waited in the client's flash, and comes after the all-clear, or after a report
+// that the client made later, is the older word, which is over (overruled()); and an all-clear or a
+// report with a time of its own is the newer word also where the warning before it came so late that
+// its note's time is the later of the two. Where the neighbours' times leave no second between them,
+// it goes by the older one's, and counts as the newer of those two because it comes later.
+// The order of a run starts anew, with the alarm or report at its own time or its note's, where it
+// would be put further than RUN_BACK_SEC from that. One that says nothing of its run (`run` 0, or an
+// `up` that no run has at that time) goes by its time and leaves the order as it is. Two runs with the
+// same mark are one run here. The order of RUN_CLOCKS runs is kept, as an alarm of the run before can
+// come after one of the next, and RUN_MARKS alarms and reports of each: one that is older than all of
+// those goes by an earlier time than the oldest of them.
 inline uint32_t runTime(uint32_t run, uint32_t up, uint32_t time, bool own, RunClocks *clocks) {
   if (run == 0 || time <= up) {
     return time;  // of no run; at no time that the server knows; or with an `up` from before all time

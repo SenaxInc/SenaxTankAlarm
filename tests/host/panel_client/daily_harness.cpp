@@ -104,6 +104,9 @@ static SerialStub Serial;
 
 static unsigned long gMillis = 0;
 static unsigned long millis() { return gMillis; }
+// The microseconds go with them, 250 into the millisecond: the mark of the client's run is of the
+// time at which the first report with the charger's part is made (chargerRun()).
+static unsigned long micros() { return (uint32_t)(gMillis * 1000UL + 250); }
 static double gNow = 0.0;
 // The clock stands still between the harness's own moves, or runs on by gClockStep at each
 // reading (testProfileAtTheReportsTime()): each reading is then later than the one before it.
@@ -243,13 +246,16 @@ static bool gSolarOnly = false;
 static bool isSolarOnlyActive() { return gSolarOnly; }
 static int gSolarStateSaves = 0;
 static void saveSolarStateToFlash() { ++gSolarStateSaves; }
-// The cellular signal as the Notecard has it, whether that is weak, and how often it was asked for
-// (tests/host/notecard_link runs the sketch's own readWeakSignal()).
+// The cellular signal as the Notecard has it, whether that is weak, how often it was asked for, and
+// how long the Notecard takes to answer (tests/host/notecard_link runs the sketch's own
+// readWeakSignal()).
 static SignalReading gSignal;
 static bool gSignalWeak = false;
 static unsigned gSignalReads = 0;
+static unsigned long gSignalTakesMs = 0;
 static bool readWeakSignal(SignalReading &signal) {
   ++gSignalReads;
+  gMillis += gSignalTakesMs;
   signal = gSignal;
   return gSignalWeak;
 }
@@ -416,11 +422,22 @@ static const float kDarkB = 12.6f, kDarkP = 0.3f, kDarkA = 0.0f;  // nothing on 
 // that do not read it (the reader then says so: SolarData::loadCurrentRead). start() sets none.
 static float gLoadAmps = NAN;
 
+// How a solar block with the charger's day ends, after the report's time: how long the client had run
+// when the report was made, in seconds, and the mark of its run (appendChargerDayToDaily()). Of the
+// report that was made last, where no figure is given: nothing has looked at the run's time since.
+static std::string ran(unsigned long long up) {
+  return ",\"up\":" + std::to_string(up) + ",\"run\":" + std::to_string(gChargerRun);
+}
+static std::string ran() { return ran(gRunMs / 1000); }
+
 // A client that has just started, with a SunSaver that answers and `monitors` monitors, each of
 // which is in the daily report or not.
 static void start(uint8_t monitors, bool dailyOn) {
   gLoadAmps = NAN;
   gChargerWatch = charger::Watch();
+  gChargerRun = 0;
+  gRunLookMillis = 0;
+  gRunMs = 0;
   gPanelWatch = panelday::Watch();
   gPanelDaySavedMillis = 0;
   gPanelDayReady = false;
@@ -472,6 +489,7 @@ static void start(uint8_t monitors, bool dailyOn) {
   gSignal = {1, -89, -112, -14, "lte"};
   gSignalWeak = true;
   gSignalReads = 0;
+  gSignalTakesMs = 0;
   gNotecardLink = notecardlink::Watch();
   gCurrentLoopI2cErrors = 0;
   gI2cBusRecoveryCount = 0;
@@ -650,7 +668,7 @@ static void testNoMonitors() {
                "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"t\":1796486400,\"p\":0,\"m\":false,\"v\":12.6,\"vs\":\"mppt\","
                "\"solar\":{\"commOk\":1,\"scInit\":1,\"bv\":12.6,\"av\":0.3,\"ic\":0,\"bvMin\":12.6,\"bvMax\":13.2,"
                "\"panel\":{\"seen\":1439,\"sun\":599,\"vMax\":18.4,\"wMax\":39.6,\"wh\":395.7,\"pk\":39.6,"
-               "\"prof\":\"9999............................9999999999999999\"},\"chg\":{},\"at\":1796486430},"
+               "\"prof\":\"9999............................9999999999999999\"},\"chg\":{},\"at\":1796486430,\"up\":86400,\"run\":500654331},"
                "\"sig\":{\"bars\":1,\"rssi\":-89,\"rsrp\":-112,\"rsrq\":-14,\"rat\":\"lte\"},\"alarms\":[],\"sensors\":[],"
                "\"_sv\":1,\"fv\":\"" FIRMWARE_VERSION "\"}");
   }
@@ -704,7 +722,7 @@ static void testOneMonitor() {
                "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"t\":1796486400,\"p\":0,\"m\":false,\"v\":12.6,\"vs\":\"mppt\","
                "\"solar\":{\"commOk\":1,\"scInit\":1,\"bv\":12.6,\"av\":0.3,\"ic\":0,\"bvMin\":12.6,\"bvMax\":13.2,"
                "\"panel\":{\"seen\":1439,\"sun\":599,\"vMax\":18.4,\"wMax\":39.6,\"wh\":395.7,\"pk\":39.6,"
-               "\"prof\":\"9999............................9999999999999999\"},\"chg\":{},\"at\":1796486430},"
+               "\"prof\":\"9999............................9999999999999999\"},\"chg\":{},\"at\":1796486430" + ran() + "},"
                "\"sig\":{\"bars\":1,\"rssi\":-89,\"rsrp\":-112,\"rsrq\":-14,\"rat\":\"lte\"},\"alarms\":[],"
                "\"sensors\":[{\"n\":\"Tank 1\",\"k\":1,\"ot\":\"tank\",\"st\":\"analog\",\"vt\":2.5,\"lvl\":40,\"cap\":96,\"t\":1796399880}],"
                "\"_sv\":1,\"fv\":\"" FIRMWARE_VERSION "\"}");
@@ -736,7 +754,7 @@ static void testUseInTheReport() {
                "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"t\":1796486400,\"p\":0,\"m\":false,\"v\":12.6,\"vs\":\"mppt\","
                "\"solar\":{\"commOk\":1,\"scInit\":1,\"bv\":12.6,\"av\":0.3,\"ic\":0,\"bvMin\":12.6,\"bvMax\":13.2,"
                "\"panel\":{\"seen\":1439,\"sun\":599,\"vMax\":18.4,\"wMax\":39.6,\"use\":30.8,\"wh\":395.7,\"pk\":39.6,"
-               "\"prof\":\"9999............................9999999999999999\"},\"chg\":{},\"at\":1796486430},"
+               "\"prof\":\"9999............................9999999999999999\"},\"chg\":{},\"at\":1796486430" + ran() + "},"
                "\"sig\":{\"bars\":1,\"rssi\":-89,\"rsrp\":-112,\"rsrq\":-14,\"rat\":\"lte\"},\"alarms\":[],"
                "\"sensors\":[{\"n\":\"Tank 1\",\"k\":1,\"ot\":\"tank\",\"st\":\"analog\",\"vt\":2.5,\"lvl\":40,\"cap\":96,\"t\":1796399880}],"
                "\"_sv\":1,\"fv\":\"" FIRMWARE_VERSION "\"}");
@@ -771,7 +789,7 @@ static void testUseInTheReport() {
   if (gNotes.size() == 1) {
     const std::string &json = gNotes[0].json;
     CHECK(json.find(",\"wMax\":19999.9,\"use\":479999.9,\"dark\":65535,\"wh\":123456.7,\"pk\":12345.6,\"prof\":\"9" +
-                    std::string(47, '4') + "\"},\"chg\":{},\"at\":1796400030},") != std::string::npos);
+                    std::string(47, '4') + "\"},\"chg\":{},\"at\":1796400030" + ran() + "},") != std::string::npos);
     CHECK(json.find("\"sensors\":[{\"n\":\"Tank 1\",\"k\":1,") != std::string::npos);
     // The part as appendDailyMonitor() measured it, before publishNote() and the report's end
     // added "m", "_sv" and "fv".
@@ -783,7 +801,7 @@ static void testUseInTheReport() {
     const size_t size = measureJson(part);
     printf("  the first part with the longest panel day and one monitor: %u of %u bytes\n", (unsigned)size,
            (unsigned)DAILY_NOTE_PAYLOAD_LIMIT);
-    CHECK_NUM(size, 549);
+    CHECK_NUM(size, 572);
     CHECK(size <= DAILY_NOTE_PAYLOAD_LIMIT);
   }
   CHECK(gMonitorState[0].lastDailySentValue == 40.0f);
@@ -1106,7 +1124,7 @@ static void testMonitorsWithoutSolarBlock() {
     CHECK_NUM(gNotes.size(), 1);
     if (gNotes.size() == 1) {
       // The block says so, where no block would look like a charger that is switched off.
-      CHECK(gNotes[0].json.find("\"solar\":{\"commOk\":0,\"scInit\":0,\"chg\":{},\"at\":1796486430}") != std::string::npos);
+      CHECK(gNotes[0].json.find("\"solar\":{\"commOk\":0,\"scInit\":0,\"chg\":{},\"at\":1796486430" + ran() + "}") != std::string::npos);
       CHECK(gNotes[0].json.find("\"panel\"") == std::string::npos);
       CHECK((gNotes[0].json.find("\"sensors\":[]") != std::string::npos) == (monitors == 0));
     }
@@ -1142,7 +1160,7 @@ static void testLibraryDownAndTheFlashCopy() {
   CHECK_NUM(gNotes.size(), 1);
   if (gNotes.size() == 1) {
     CHECK(gNotes[0].json.find("\"solar\":{\"commOk\":0,\"scInit\":0,"
-                              "\"panel\":{\"seen\":1333,\"sun\":500,\"vMax\":18.4,\"wMax\":39.6},\"chg\":{},\"at\":1796486430}") != std::string::npos);
+                              "\"panel\":{\"seen\":1333,\"sun\":500,\"vMax\":18.4,\"wMax\":39.6},\"chg\":{},\"at\":1796486430" + ran() + "}") != std::string::npos);
   }
   CHECK_NUM(gPanelWatch.today().seenSec, 0);
   CHECK_NUM(gWrites, 1);
@@ -1155,7 +1173,7 @@ static void testLibraryDownAndTheFlashCopy() {
     reportPass(true);
     CHECK_NUM(gNotes.size(), 1);
     if (gNotes.size() == 1) {
-      CHECK(gNotes[0].json.find(std::string("\"solar\":{\"commOk\":0,\"scInit\":0,\"chg\":{},\"at\":") + at + "}") != std::string::npos);
+      CHECK(gNotes[0].json.find(std::string("\"solar\":{\"commOk\":0,\"scInit\":0,\"chg\":{},\"at\":") + at + ran() + "}") != std::string::npos);
     }
   }
   CHECK_NUM(gWrites, 1);
@@ -1178,7 +1196,7 @@ static void testLibraryDownAndTheFlashCopy() {
   printNotes("library down, the copy read by the report");
   CHECK_NUM(gNotes.size(), 1);
   if (gNotes.size() == 1) {
-    CHECK(gNotes[0].json.find("\"solar\":{\"commOk\":0,\"scInit\":0,\"chg\":{},\"at\":1796486430}") != std::string::npos);
+    CHECK(gNotes[0].json.find("\"solar\":{\"commOk\":0,\"scInit\":0,\"chg\":{},\"at\":1796486430" + ran() + "}") != std::string::npos);
     CHECK(gNotes[0].json.find("\"panel\"") == std::string::npos);
   }
   CHECK(gPanelDayReady);
@@ -1218,7 +1236,7 @@ static void testLibraryDownAndTheFlashCopy() {
     reportPass(true);
     CHECK_NUM(gNotes.size(), 1);
     if (gNotes.size() == 1) {
-      CHECK(gNotes[0].json.find(std::string("\"solar\":{\"commOk\":0,\"scInit\":0,\"chg\":{},\"at\":") + at + "}") != std::string::npos);
+      CHECK(gNotes[0].json.find(std::string("\"solar\":{\"commOk\":0,\"scInit\":0,\"chg\":{},\"at\":") + at + ran() + "}") != std::string::npos);
     }
   }
   CHECK(!gPanelDayReady);
@@ -1722,12 +1740,33 @@ static std::string chargerDayNow() {
   return text;
 }
 
+// A note without how long its client had run and the mark of its run, which the charger's day has
+// after its time: both are of the moment at which the report was made, and another try has others.
+static std::string lessRun(const std::string &json) {
+  const size_t from = json.find(",\"up\":");
+  if (from == std::string::npos) {
+    return json;
+  }
+  size_t to = from + 6;
+  while (to < json.size() && isdigit((unsigned char)json[to])) {
+    ++to;
+  }
+  if (to == from + 6 || json.compare(to, 7, ",\"run\":") != 0) {
+    return "no up and run in " + json;
+  }
+  const size_t digits = to + 7;
+  for (to = digits; to < json.size() && isdigit((unsigned char)json[to]);) {
+    ++to;
+  }
+  return to == digits ? "no run in " + json : json.substr(0, from) + json.substr(to);
+}
+// The same notes, but for those two figures.
 static bool sameNotes(const std::vector<Note> &a, const std::vector<Note> &b) {
   if (a.size() != b.size()) {
     return false;
   }
   for (size_t i = 0; i < a.size(); ++i) {
-    if (a[i].file != b[i].file || a[i].json != b[i].json || a[i].sync != b[i].sync) {
+    if (a[i].file != b[i].file || lessRun(a[i].json) != lessRun(b[i].json) || a[i].sync != b[i].sync) {
       return false;
     }
   }
@@ -1738,6 +1777,9 @@ static bool sameNotes(const std::vector<Note> &a, const std::vector<Note> &b) {
 // sensors and what comes after them. The panel's day goes to `panel` ("" when the note has none),
 // the list of latched alarms to `alarms` ("(none)" when the note has no list), and the charger's
 // day with its time to `charger`, as "<chg> at <at>" ("" when the note has neither of the two).
+// With them go how long the client had run and the mark of its run, which another try has anew: they
+// are taken out as well, to gActedUp and gActedRun, and a day that lacks one of them says so.
+static uint32_t gActedUp = 0, gActedRun = 0;
 static std::string actedOn(const std::string &json, std::string &panel, std::string &alarms, std::string &charger) {
   panel.clear();
   charger.clear();
@@ -1751,13 +1793,22 @@ static std::string actedOn(const std::string &json, std::string &panel, std::str
     serializeJson(solar["panel"], panel);
     solar.remove("panel");
   }
-  if (!solar.isNull() && (!solar["chg"].isNull() || !solar["at"].isNull())) {
+  gActedUp = gActedRun = 0;
+  if (!solar.isNull() && (!solar["chg"].isNull() || !solar["at"].isNull() || !solar["up"].isNull() || !solar["run"].isNull())) {
     std::string at;
     serializeJson(solar["chg"], charger);
     serializeJson(solar["at"], at);
     charger += " at " + at;
+    if (solar["up"].is<uint32_t>() && solar["run"].is<uint32_t>() && solar["run"].as<uint32_t>() != 0) {
+      gActedUp = solar["up"].as<uint32_t>();
+      gActedRun = solar["run"].as<uint32_t>();
+    } else {
+      charger += " without its run";
+    }
     solar.remove("chg");
     solar.remove("at");
+    solar.remove("up");
+    solar.remove("run");
   }
   if (doc["alarms"].is<JsonArray>()) {
     alarms.clear();
@@ -2035,7 +2086,10 @@ static void sweepFirstPart(const char *title, void (*make)(), const char *alarms
   CHECK_TEXT(wholeAlarms, alarmsWant);
   // The charger's day as the watch had it, at the report's second; the solar block ends with the two.
   CHECK_TEXT(wholeCharger, chargerDayBefore + " at 1796400030");
-  CHECK(whole[0].json.find("},\"chg\":" + chargerDayBefore + ",\"at\":1796400030},") != std::string::npos);
+  CHECK(whole[0].json.find("},\"chg\":" + chargerDayBefore + ",\"at\":1796400030" + ran() + "},") != std::string::npos);
+  // With how long the client had run by then, which is its millis() here, and the mark of its run.
+  CHECK_NUM(gActedUp, (uint32_t)(gMillis / 1000));
+  CHECK(gActedRun != 0 && gActedRun == gChargerRun);
   // The report ended that day: what the watch has now is of now alone.
   const std::string chargerDayAfter = chargerDayNow();
   CHECK_TEXT(chargerDayAfter, make == clientWithChargerDay ? "{\"ls\":1,\"lvd\":11.12}" : "{}");
@@ -2173,6 +2227,8 @@ static void sweepFirstPart(const char *title, void (*make)(), const char *alarms
       // before it, found no memory. Carried, it ended; else it goes on, and the client says so once.
       CHECK(charger.empty() || charger == wholeCharger);
       CHECK(charger.empty() || !panel.empty());
+      // And the run's two figures with them, or neither: of this try's own moment.
+      CHECK(charger.empty() ? gActedUp == 0 && gActedRun == 0 : gActedUp == (uint32_t)(gRunMs / 1000) && gActedRun == gChargerRun);
       CHECK_TEXT(chargerDayNow(), charger.empty() ? chargerDayBefore : chargerDayAfter);
       CHECK_NUM(logsSaying(kChargerHeldLog), charger.empty() ? 1 : 0);
       CHECK_NUM(countText(gSerial, kChargerHeldPrint), charger.empty() ? 1 : 0);
@@ -2572,7 +2628,7 @@ static void clientSixMonitors() {
   wipeFlash();
   start(6, true);
   for (uint8_t i = 0; i < 6; ++i) {
-    snprintf(gConfig.monitors[i].name, sizeof(gConfig.monitors[i].name), "North battery tank %u", (unsigned)(i + 1));
+    snprintf(gConfig.monitors[i].name, sizeof(gConfig.monitors[i].name), "North tank %u", (unsigned)(i + 1));
   }
   twoHoursOfPolls();
   gCurrentLoopI2cErrors = I2C_ERROR_ALERT_THRESHOLD - 1;
@@ -2589,7 +2645,7 @@ static void testSyncWhenTheLastIsLeftOut() {
   if (gNotes.size() == 2) {
     CHECK(!gNotes[0].sync && gNotes[1].sync);
     CHECK(gNotes[0].json.find("\"m\":true") != std::string::npos);
-    CHECK(gNotes[1].json.find("\"p\":1,\"m\":false,\"sensors\":[{\"n\":\"North battery tank 6\",\"k\":6,") != std::string::npos);
+    CHECK(gNotes[1].json.find("\"p\":1,\"m\":false,\"sensors\":[{\"n\":\"North tank 6\",\"k\":6,") != std::string::npos);
     CHECK(gNotes[1].json.find("\"m\":false") != std::string::npos);
   }
   CHECK(!checkSync());
@@ -3066,6 +3122,11 @@ static void testLargestFirstPartFits() {
         gEffectiveBatteryVoltage = value;
         gMillis = 0xFFFFFFFFUL;
         gPowerStateChangeMillis = 1;
+        // And the client has run for as long as its figure for that can say, 136 years, in a run with
+        // the longest mark.
+        gRunLookMillis = (uint32_t)gMillis;
+        gRunMs = 0xFFFFFFFFULL * 1000ULL + 999;
+        gChargerRun = 0xFFFFFFFFUL;
         // A weak signal, with every number at its longest, and a time without contact with Notehub.
         gSignal.rssi = gSignal.rsrp = gSignal.rsrq = INT_MIN;
         memset(gSignal.rat, '"', sizeof(gSignal.rat) - 1);
@@ -3137,16 +3198,18 @@ static void testLargestFirstPartFits() {
     // is there at its full length: 47 quotes of the device's id, 31 of the site's name, 7 of the
     // radio's technology, 95 of the Notecard's codes for a time without contact and, without a link,
     // the last error's, two characters each.
-    // The charger's day, with its time, is the last of the solar block, after the panel's.
-    CHECK(text.find("\"}," + std::string(up ? kFullCharger : kFullChargerDay) + ",\"at\":1796400030},") != std::string::npos);
+    // The charger's day, with its time and with the run's two figures at their longest, is the last of
+    // the solar block, after the panel's.
+    CHECK(text.find("\"}," + std::string(up ? kFullCharger : kFullChargerDay) +
+                    ",\"at\":1796400030,\"up\":4294967295,\"run\":4294967295},") != std::string::npos);
     CHECK_NUM(countText(text, "\\\""), 47 + 31 + 7 + 95 + (up ? 0 : SOLAR_ERROR_TEXT_ROOM - 1));
     CHECK_NUM(countText(text, "{\"k\":"), MAX_MONITORS);
     // The profile at its longest, after a comma: 84 characters (testProfileSizes()).
     CHECK_NUM(text.size() - withoutProfile(text).size(), 1 + 84);
     // Beside the firmware's version in "fv". (With the texts of the charger's faults and alarms,
     // which no client up to 2.4.0 could send, a link that answers had 1696.) A time without contact
-    // with Notehub is 235 of it.
-    CHECK_NUM(text.size(), (up ? 1661 : 1692) + strlen(FIRMWARE_VERSION));
+    // with Notehub is 235 of it, and the run's two figures are 33.
+    CHECK_NUM(text.size(), (up ? 1694 : 1725) + strlen(FIRMWARE_VERSION));
   }
   const std::string &largestText = longest[0].size() > longest[1].size() ? longest[0] : longest[1];
   const size_t largest = largestText.size();
@@ -3219,7 +3282,7 @@ static void testChargerInTheReport() {
     CHECK_TEXT(chargerIn(gNotes[0].json), lasting);
     // In the solar block, after the battery's figures. After it the block has the report's time to the
     // second, which the charger's alarms have too; the report's own is cut to the minute.
-    CHECK(gNotes[0].json.find("\"bvMax\":13.2," + lasting + ",\"at\":1796400030},\"sig\":{") != std::string::npos);
+    CHECK(gNotes[0].json.find("\"bvMax\":13.2," + lasting + ",\"at\":1796400030" + ran() + "},\"sig\":{") != std::string::npos);
     CHECK(gNotes[0].json.find("\"t\":1796400000,") != std::string::npos);
   }
 
@@ -3254,7 +3317,7 @@ static void testChargerInTheReport() {
       gNotes.clear();
       sendDailyReport();
       CHECK_TEXT(gNotes.size() == 1 ? chargerIn(gNotes[0].json) : "", "\"chg\":{}");
-      CHECK(gNotes.size() == 1 && (gNotes[0].json.find("\"at\":1796400030}") != std::string::npos) == (now > 0.0));
+      CHECK(gNotes.size() == 1 && (gNotes[0].json.find("\"at\":1796400030" + ran() + "}") != std::string::npos) == (now > 0.0));
       CHECK(gNotes.size() == 1 && (gNotes[0].json.find("\"at\":") != std::string::npos) == (now > 0.0));
     }
   }
@@ -3363,7 +3426,7 @@ static void testChargerInTheReport() {
     CHECK(gNotes.empty() || (gNotes[0].json.find("\"chg\"") == std::string::npos) == (report < GIVES_IT));
     CHECK(gNotes.empty() || (gNotes[0].json.find("\"at\":") == std::string::npos) == (report < GIVES_IT));
     CHECK(gNotes.empty() || report >= GIVES_IT || gNotes[0].json.find("\"solar\":{\"commOk\":1,\"scInit\":1,\"bv\":") != std::string::npos);
-    CHECK(gNotes.empty() || report < GIVES_IT || gNotes[0].json.find("},\"at\":1796400030},\"sig\":{") != std::string::npos);
+    CHECK(gNotes.empty() || report < GIVES_IT || gNotes[0].json.find("},\"at\":1796400030" + ran() + "},\"sig\":{") != std::string::npos);
     const bool asked = report == SILENT || report == WITHOUT_IT || report == GIVES_IT;
     CHECK_NUM(gRequests.size(), asked ? 1 : 0);
     CHECK(!asked || (gRequests[0].name == "hub.get" && gRequests[0].notesBefore == 0));
@@ -3417,6 +3480,84 @@ static void testChargerInTheReport() {
   CHECK_NUM(gRequests.size(), 0);
 }
 
+// The charger's day in the report says of which run of the client it is, and how long that run had
+// gone at the report's time: "run" and "up", after "at", as the charger's alarms have them
+// (appendChargerDayToDaily()). The server puts a run's reports and alarms in the order of "up"
+// (charger::runTime()): an alarm's note that waited in the note buffer, from before the clock was set,
+// is the older word after a report that the client made later.
+static uint32_t numberIn(const std::string &json, const char *name) {
+  const size_t at = json.find(std::string("\"") + name + "\":");
+  return at == std::string::npos ? 0 : (uint32_t)strtoul(json.c_str() + at + strlen(name) + 3, nullptr, 10);
+}
+static void testReportSaysItsRun() {
+  printf("== the run's mark and how long the run had gone, in the report's solar block\n");
+  wipeFlash();
+  start(1, true);
+  poll(kMin, kSunB, kSunP, kSunA);
+  CHECK_NUM(gChargerRun, 0);
+  // Two hours and 3.7 seconds into the run. Both figures of time are of one moment, taken before the
+  // block is made: the Notecard is asked for the signal after it, and takes four seconds to answer.
+  gMillis = 120 * kMin + 3700;
+  gSignalTakesMs = 4000;
+  sendDailyReport();
+  gSignalTakesMs = 0;
+  CHECK_NUM(gNotes.size(), 1);
+  if (gNotes.size() != 1) {
+    return;
+  }
+  CHECK(gMillis >= 120 * kMin + 3700 + 4000);
+  // The mark is of the time at which the first of them was made, and never 0.
+  const uint32_t mark = gChargerRun;
+  CHECK(mark != 0 && (mark & 1) == 1);
+  CHECK(mark >= (uint32_t)((120 * kMin + 3700) * 1000UL) && mark <= (uint32_t)(gMillis * 1000UL + 251));
+  CHECK(gNotes[0].json.find("\"chg\":{},\"at\":1796400030,\"up\":7203,\"run\":" + std::to_string(mark) + "},\"sig\":{") != std::string::npos);
+  // The next day's has the same mark, and a day more.
+  gMillis = 1560 * kMin + 999;
+  gNotes.clear();
+  sendDailyReport();
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK(gNotes.size() == 1 && gNotes[0].json.find("\"chg\":{},\"at\":1796400030,\"up\":93600,\"run\":" + std::to_string(mark) + "},") != std::string::npos);
+  CHECK_NUM(gChargerRun, mark);
+  // 50 days into the run, after millis() has started over (49.7 days): the figure counts on. loop() looks
+  // at the run's time in every pass, as it does at the clock; here once, on day 40.
+  const unsigned long kDay = 1440 * kMin;
+  gMillis = 40 * kDay;
+  CHECK(runMillis() == 40ULL * kDay);
+  gMillis = 50 * kDay + 1500;
+  CHECK(gMillis > 0xFFFFFFFFUL && (uint32_t)millis() == 25032704UL + 1500);
+  gNotes.clear();
+  sendDailyReport();
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK(gNotes.size() == 1 && gNotes[0].json.find("\"chg\":{},\"at\":1796400030,\"up\":4320001,\"run\":" + std::to_string(mark) + "},") != std::string::npos);
+  // Without a clock the block has no time, and the two all the same: the server then goes by the time
+  // of the report's note, and by where "up" puts it in its run.
+  gNow = 0.0;
+  gMillis += 5 * kMin;
+  gNotes.clear();
+  sendDailyReport();
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK(gNotes.size() == 1 && gNotes[0].json.find("\"chg\":{},\"up\":4320301,\"run\":" + std::to_string(mark) + "},") != std::string::npos);
+  CHECK(gNotes.size() == 1 && gNotes[0].json.find("\"at\":") == std::string::npos);
+  // Another run of the client has another mark, and begins at nothing.
+  start(1, true);
+  poll(kMin, kSunB, kSunP, kSunA);
+  gMillis = 120 * kMin + 3701;
+  sendDailyReport();
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK(gChargerRun != 0 && gChargerRun != mark);
+  CHECK(gNotes.size() == 1 && numberIn(gNotes[0].json, "run") == gChargerRun);
+  CHECK(gNotes.size() == 1 && numberIn(gNotes[0].json, "up") == 7203);
+  // A client without a charger says neither: its report has no solar block.
+  start(1, true);
+  gConfig.solarCharger.enabled = false;
+  gMillis = 120 * kMin;
+  sendDailyReport();
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK(gNotes.size() == 1 && gNotes[0].json.find("\"solar\"") == std::string::npos);
+  CHECK(gNotes.size() == 1 && gNotes[0].json.find("\"up\"") == std::string::npos && gNotes[0].json.find("\"run\"") == std::string::npos);
+  CHECK_NUM(gChargerRun, 0);
+}
+
 // The charger's day and its time go into the solar block whole or not at all
 // (appendChargerDayToDaily()): the document is filled up to every place before a pool's end and
 // past it, and then the heap gives a few blocks more, or none. Either both are there, as the watch
@@ -3448,7 +3589,7 @@ static void testChargerDayWholeOrNotAtAll() {
         gSerial.clear();
         gSerialLogs.clear();
         heapLeft(left, fails);
-        const bool carried = appendChargerDayToDaily(doc, 1796400030UL);
+        const bool carried = appendChargerDayToDaily(doc, 1796400030UL, 86430);
         const long failed = gAlloc.failed;
         heapLeft(-1);
         // Held over exactly where an allocation failed.
@@ -3456,7 +3597,7 @@ static void testChargerDayWholeOrNotAtAll() {
         if (carried) {
           ++whole;
           run = 0;
-          CHECK_TEXT(textOf(solar), "{\"commOk\":1,\"chg\":" + day + ",\"at\":1796400030}");
+          CHECK_TEXT(textOf(solar), "{\"commOk\":1,\"chg\":" + day + ",\"at\":1796400030" + ran(86430) + "}");
           CHECK(!doc.overflowed());
           CHECK_NUM(countText(gSerial, kChargerHeldPrint), 0);
           CHECK_NUM(logsSaying(kChargerHeldLog), 0);
@@ -3490,7 +3631,7 @@ static void testChargerDayWholeOrNotAtAll() {
     CHECK(doc.overflowed());
     gSerial.clear();
     gSerialLogs.clear();
-    CHECK(!appendChargerDayToDaily(doc, 1796400030UL));
+    CHECK(!appendChargerDayToDaily(doc, 1796400030UL, 86430));
     CHECK_TEXT(textOf(solar), "{\"commOk\":1}");
     CHECK_NUM(countText(gSerial, kChargerHeldPrint), 1);
     CHECK_NUM(logsSaying(kChargerHeldLog), 1);
@@ -3500,8 +3641,8 @@ static void testChargerDayWholeOrNotAtAll() {
     TestJsonDocument doc;
     JsonObject solar = doc["solar"].to<JsonObject>();
     solar["commOk"] = 1;
-    CHECK(appendChargerDayToDaily(doc, 0));
-    CHECK_TEXT(textOf(solar), "{\"commOk\":1,\"chg\":" + day + "}");
+    CHECK(appendChargerDayToDaily(doc, 0, 86430));
+    CHECK_TEXT(textOf(solar), "{\"commOk\":1,\"chg\":" + day + ran(86430) + "}");
   }
   // After a link that went down, or a library that did not come up again, the day alone is told:
   // nothing of now, and the faults with the mark that there may be others.
@@ -3510,9 +3651,9 @@ static void testChargerDayWholeOrNotAtAll() {
     gSolarManager._initialized = way == 0;
     TestJsonDocument doc;
     JsonObject solar = doc["solar"].to<JsonObject>();
-    CHECK(appendChargerDayToDaily(doc, 1796400030UL));
+    CHECK(appendChargerDayToDaily(doc, 1796400030UL, 86430));
     CHECK_TEXT(textOf(solar), "{\"chg\":{\"flt\":[0,2,0],\"fltp\":1,\"ai\":31,\"aih\":2,\"ao\":1,\"aoh\":2,\"pm\":55.1,\"vmp\":17.5,\"voc\":21.4,"
-                              "\"ta\":[4,19],\"th\":31,\"tb\":[-3,-3]},\"at\":1796400030}");
+                              "\"ta\":[4,19],\"th\":31,\"tb\":[-3,-3]},\"at\":1796400030" + ran(86430) + "}");
   }
   gSolarManager._data.communicationOk = true;
   gSolarManager._initialized = true;
@@ -3522,7 +3663,7 @@ static void testChargerDayWholeOrNotAtAll() {
     TestJsonDocument doc;
     doc["c"] = gDeviceUID;
     gSerial.clear();
-    CHECK(appendChargerDayToDaily(doc, 1796400030UL));
+    CHECK(appendChargerDayToDaily(doc, 1796400030UL, 86430));
     std::string text;
     serializeJson(doc, text);
     CHECK_TEXT(text, std::string("{\"c\":\"") + gDeviceUID + "\"}");
@@ -3535,7 +3676,7 @@ static void testChargerDayWholeOrNotAtAll() {
     JsonObject solar = doc["solar"].to<JsonObject>();
     solar["commOk"] = 1;
     heapLeft(0);
-    CHECK(appendChargerDayToDaily(doc, 1796400030UL));
+    CHECK(appendChargerDayToDaily(doc, 1796400030UL, 86430));
     heapLeft(-1);
     CHECK_TEXT(textOf(solar), "{\"commOk\":1}");
     CHECK(!doc.overflowed());
@@ -3624,7 +3765,7 @@ static void testChargerDayNotCarriedSaysNothingOfLoad() {
       }
       CHECK(!doc.overflowed());
       heapLeft(left);
-      const bool carried = appendChargerDayToDaily(doc, 1796400030UL);
+      const bool carried = appendChargerDayToDaily(doc, 1796400030UL, 86430);
       heapLeft(-1);
       CHECK(!cutIsNewsNow());  // the helper ends no day
       if (carried) {
@@ -3747,7 +3888,7 @@ static void testReportTriedAgain() {
                "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"t\":1796405400,\"p\":0,\"m\":false,\"v\":13.2,\"vs\":\"mppt\","
                "\"solar\":{\"commOk\":1,\"scInit\":1,\"bv\":13.2,\"av\":18.4,\"ic\":3,\"bvMin\":13.2,\"bvMax\":13.2,"
                "\"panel\":{\"seen\":89,\"sun\":89,\"vMax\":18.4,\"wMax\":39.6,\"wh\":59.4,\"pk\":39.6,"
-               "\"prof\":\"--------------------------------999-------------\"},\"chg\":{},\"at\":1796405430},"
+               "\"prof\":\"--------------------------------999-------------\"},\"chg\":{},\"at\":1796405430" + ran() + "},"
                "\"sig\":{\"bars\":1,\"rssi\":-89,\"rsrp\":-112,\"rsrq\":-14,\"rat\":\"lte\"},"
                "\"alarms\":[{\"k\":1,\"hi\":true,\"lo\":false}],"
                "\"sensors\":[{\"n\":\"Tank 1\",\"k\":1,\"ot\":\"tank\",\"st\":\"analog\",\"vt\":2.5,\"lvl\":40,\"cap\":96,\"t\":1796399880}],"
@@ -4591,6 +4732,7 @@ int main() {
   testLargestEntryFits();
   testLargestFirstPartFits();
   testChargerInTheReport();
+  testReportSaysItsRun();
   testChargerDayWholeOrNotAtAll();
   testChargerDayNotCarriedSaysNothingOfLoad();
   testReportTriedAgain();

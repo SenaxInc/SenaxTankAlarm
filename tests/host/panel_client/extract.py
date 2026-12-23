@@ -292,15 +292,21 @@ assert report.count('doc.overflowed()') == 2, report.count('doc.overflowed()')
 alarms_at = report.index('        JsonArray alarmsArr = doc["alarms"].to<JsonArray>();\n')
 check_at = report.index(give_up)
 panel_at = report.index('      appendPanelDayToDaily(doc, reportEpoch);\n')
-once(report, '      chargerDayHeldOver = !appendChargerDayToDaily(doc, second);\n', 'sendDailyReport()')
-charger_at = report.index('      chargerDayHeldOver = !appendChargerDayToDaily(doc, second);\n')
+once(report, '      chargerDayHeldOver = !appendChargerDayToDaily(doc, second, up);\n', 'sendDailyReport()')
+charger_at = report.index('      chargerDayHeldOver = !appendChargerDayToDaily(doc, second, up);\n')
 sensors_at = report.index('    JsonArray sensors = doc["sensors"].to<JsonArray>();\n')
 assert solar_at < alarms_at < check_at < panel_at < charger_at < sensors_at, 'the order of the first part'
-# The charger's day ("chg", with its time "at") is written in that one place and nowhere before the
-# check: the solar block's own function has none of it, and the day ends only where it was carried.
+# The charger's day ("chg", with its time "at", and with the run's "up" and "run") is written in that
+# one place and nowhere before the check: the solar block's own function has none of it, and the day
+# ends only where it was carried. The time and the run's time are of one moment, taken together
+# before the block is made.
 assert code.count('appendChargerDayToDaily(') == 2, code.count('appendChargerDayToDaily(')  # the definition and the call
 assert code.count('gChargerWatch.writeDay(') == 1 and 'gChargerWatch.writeDay(' in function('appendChargerDayToDaily')
-assert code.count('["at"]') == 1 and '    solar.remove("at");\n    solar.remove("chg");\n' in function('appendChargerDayToDaily')
+assert code.count('["at"]') == 1 and code.count('solar["up"]') == 1 and code.count('solar["run"]') == 1
+once(function('appendChargerDayToDaily'), '    solar.remove("run");\n    solar.remove("up");\n    solar.remove("at");\n'
+                                          '    solar.remove("chg");\n', 'appendChargerDayToDaily()')
+once(code_of(report), '      const uint32_t second = panelEpochAgo(0);\n      const uint32_t up = (uint32_t)(runMillis() / 1000ULL);\n'
+                      '      appendSolarDataToDaily(doc);\n', 'sendDailyReport()')
 once(report, '  if (firstPartSafe && haveDeviceUid()) {\n    if (!chargerDayHeldOver) {\n      gChargerWatch.finishDay();\n    }\n',
      'sendDailyReport()')
 assert code.count('gChargerWatch.finishDay()') == 2, code.count('gChargerWatch.finishDay()')  # and of a report with nothing in it
@@ -328,7 +334,7 @@ assert report.count('doc["m"] = ') == 2, report.count('doc["m"] = ')
 # follow.
 between_them = report[check_at + len(give_up):panel_at]
 assert all(line.lstrip().startswith('//') for line in between_them.split('\n') if line.strip()), between_them
-once(report, '      appendPanelDayToDaily(doc, reportEpoch);\n      chargerDayHeldOver = !appendChargerDayToDaily(doc, second);\n'
+once(report, '      appendPanelDayToDaily(doc, reportEpoch);\n      chargerDayHeldOver = !appendChargerDayToDaily(doc, second, up);\n'
              '    }\n\n    JsonArray sensors = doc["sensors"].to<JsonArray>();\n',
      'sendDailyReport()')
 # Nothing is published, counted or started over before the check.
@@ -679,7 +685,8 @@ reader.append('// What SolarManager::readRegisters() makes of the four registers
 # nothing by a sync, added to by keepClock() alone, and read by currentEpoch() and
 # ensureTimeSync(), which look first: nothing else of the sketch touches it.
 clock_globals = between('static unsigned long gLastConfigCheckMillis = 0;\n', 'static double gLastSyncedEpoch = 0.0;')
-for line in ['static unsigned long gClockLookMillis = 0;\n', 'static uint64_t gSinceSyncMs = 0;\n']:
+for line in ['static unsigned long gClockLookMillis = 0;\n', 'static uint64_t gSinceSyncMs = 0;\n',
+             'static uint32_t gRunLookMillis = 0;\n', 'static uint64_t gRunMs = 0;\n']:
     once(clock_globals, line, 'the clock\'s globals')
 assert code.count('gSinceSyncMs') == 5, code.count('gSinceSyncMs')  # defined, a sync, keepClock(), two reads
 assert code.count('gClockLookMillis') == 4, code.count('gClockLookMillis')  # defined, a sync, two in keepClock()
@@ -687,6 +694,13 @@ assert code.count('gLastSyncedEpoch = ') == 2, code.count('gLastSyncedEpoch = ')
 once(function('syncTimeFromNotecard'), '    gLastSyncedEpoch = time;\n    gClockLookMillis = millis();\n'
                                        '    gSinceSyncMs = 0;\n', 'syncTimeFromNotecard()')
 assert function('keepClock').count('gSinceSyncMs') == 1 and function('keepClock').count('gClockLookMillis') == 2
+# How long the client has run (runMillis()) is counted on by the same looks, and by its own where it
+# is asked for: for the charger's alarms and for the daily report. Nothing else touches it, a sync
+# neither: defined, added to and returned; defined and twice in the look.
+once(function('keepClock'), '  runMillis();\n', 'keepClock()')
+assert code.count('gRunMs') == 3 and function('runMillis').count('gRunMs') == 2, code.count('gRunMs')
+assert code.count('gRunLookMillis') == 3 and function('runMillis').count('gRunLookMillis') == 2, code.count('gRunLookMillis')
+assert code.count('runMillis()') == 4, code.count('runMillis()')  # the definition, the look, the alarm, the report
 for name in ['currentEpoch', 'ensureTimeSync']:
     body = '\n'.join(l for l in function(name).split('\n') if not l.lstrip().startswith('//'))
     assert body.count('keepClock();') == 1 and body.index('keepClock();') < body.index('gSinceSyncMs'), name
@@ -701,7 +715,8 @@ for word in ['return', 'gPowerState', 'ensureTimeSync', 'currentEpoch']:
     assert word not in look_head, (word, 'in loop() before its look at the clock')
 parts.append('// The clock, in a namespace of its own (client_harness.cpp, testClockPastTheWrap()).\n'
              'namespace clockcase {\n#define long int\n' + clock_globals + '\n'
-             + function('syncTimeFromNotecard') + '\n' + function('keepClock') + '\n' + function('currentEpoch') + '\n'
+             + function('syncTimeFromNotecard') + '\n' + function('runMillis') + '\n' + function('keepClock') + '\n'
+             + function('currentEpoch') + '\n'
              + function('ensureTimeSync') + '\n'
              + '// What loop() does first in every pass (above).\nstatic void loopLook() {\n  keepClock();\n}\n'
              + '#undef long\n}  // namespace clockcase\n')

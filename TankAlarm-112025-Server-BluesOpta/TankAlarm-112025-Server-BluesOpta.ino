@@ -16018,7 +16018,8 @@ static void handleTelemetry(JsonDocument &doc, double epoch) {
 // note that waited in the client's flash goes out after a newer one. So each alarm says of which run of
 // its client it is and how long that run had gone, and of one run the one that was found later is the
 // newer word here, whichever note came last and whichever of them has a time of its own
-// (charger::runTime()).
+// (charger::runTime()). A daily report's part on the charger says both as well, and has its place
+// among the run's alarms.
 static bool noteChargerAlarm(ClientMetadata &meta, JsonDocument &doc, double epoch) {
   charger::Alert alert;
   if (!charger::readAlert(doc.as<JsonObjectConst>(), &alert)) {
@@ -16681,10 +16682,14 @@ static void handleDaily(JsonDocument &doc, double epoch) {
   // that had no memory for it (its next report has the day), or of one that went by its device label,
   // which can be another client's id. Not of a report that reached the server before, as above: one
   // without a time of its own takes the time of the note that brings it, and would pass for a newer
-  // one the second time. (Two reports without one can be alike. A client makes such ones only until
-  // its Notecard has first reached Notehub, where that gets the time: they come together, and the
-  // second says nothing new.) With "chg" the block has the report's time to the second, "at", as the
-  // charger's alarms have theirs; `t` is cut to the minute.
+  // one the second time. (Two reports without one are not alike: each says how long its client had
+  // run, below.) With "chg" the block has the report's time to the second, "at", as the charger's
+  // alarms have theirs; `t` is cut to the minute. And as they do, it says of which run of its client
+  // it is and how long that run had gone, "run" and "up": the report goes in the order of its run
+  // among the alarms (charger::runTime()). An alarm's note that waited in the client's flash can be
+  // from before the client's clock was set, and goes by its note's time: after a report that the
+  // client made later it is the older word all the same, and a report that comes after it is the
+  // newer one, also where its own time is the earlier of the two.
   const JsonObjectConst chg = dailySolar["chg"].as<JsonObjectConst>();
   if (!chg.isNull()) {
     const uint32_t report = panelday::reportHash(doc.as<JsonVariantConst>());
@@ -16692,7 +16697,12 @@ static void handleDaily(JsonDocument &doc, double epoch) {
     if (meta) {
       gChargerReportsTaken.add(report);
       const double reported = dailySolar["at"] | (doc["t"] | 0.0);
-      charger::noteDay(chg, panelday::noteTime(reported, epoch, currentEpoch()), &meta->solarCharger);
+      uint32_t at = panelday::noteTime(reported, epoch, currentEpoch());
+      if (dailySolar["run"].is<uint32_t>() && dailySolar["up"].is<uint32_t>()) {
+        at = charger::runTime(dailySolar["run"].as<uint32_t>(), dailySolar["up"].as<uint32_t>(), at,
+                              panelday::isTime(reported) && at == (uint32_t)reported, &meta->solarCharger.runs);
+      }
+      charger::noteDay(chg, at, &meta->solarCharger);
       tellHeldChargerAlarms(*meta, doc["s"] | "");
     }
   }
