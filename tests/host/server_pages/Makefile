@@ -28,7 +28,8 @@ NODE     ?= node
 CXXFLAGS := -std=gnu++14 -Wall -Wextra
 # The lifted code is found in the build folder alone (the test includes it with <>), so a copy
 # left beside the test cannot be built in its place.
-CPPFLAGS  = -I$(SUITE_DIR)/stub -I$(BUILD_DIR) -isystem $(ARDUINOJSON_DIR)
+# The sketch's folder is for TankAlarm_SensorNumbers.h.
+CPPFLAGS  = -I$(SUITE_DIR)/stub -I$(BUILD_DIR) -I$(dir $(SERVER)) -isystem $(ARDUINOJSON_DIR)
 # Only the plain build uses -Werror, as in config_time: the sanitizers' instrumentation makes GCC
 # warn falsely in ArduinoJson (maybe-uninitialized), which that build leaves out.
 SANITIZE := -O1 -g -fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all \
@@ -54,7 +55,8 @@ SERVER_FUNCTIONS := findClientConfigSnapshot configuredAlarmText addContactSite 
                     handleSerialLog saveConfig saveConfigOverUnread parseDottedQuad \
                     takeSettingText settingSwitch settingNumber takeFingerprint takeViewerNetwork \
                     takeFtpSettings takeServerSettings useServerConfig setServerSettings \
-                    handleServerSettingsPost handleConfigPost isValidPin pinMatches \
+                    handleServerSettingsPost handleConfigPost clientConfigAnswered \
+                    handleClientConfigGet isValidPin pinMatches \
                     handleLoginPost phoneDigits samePhoneNumber sendSensorJson
 # In the shared header.
 COMMON_DEFINES   := MAX_SENSOR_RECORDS CLIENT_SERIAL_BUFFER_SIZE FIRMWARE_VERSION
@@ -65,7 +67,8 @@ SERVER_LIFTED := $(BUILD_DIR)/server_pages_lifted.inc
 SERVER_BLOCKS := $(BUILD_DIR)/server_pages_blocks.inc
 COMMON_LIFTED := $(BUILD_DIR)/server_pages_common.inc
 SRC           := $(SUITE_DIR)/server_pages_test.cpp
-DEPS          := $(SRC) $(SERVER_LIFTED) $(SERVER_BLOCKS) $(COMMON_LIFTED) $(SUITE_DIR)/stub/Arduino.h
+DEPS          := $(SRC) $(SERVER_LIFTED) $(SERVER_BLOCKS) $(COMMON_LIFTED) $(SUITE_DIR)/stub/Arduino.h \
+                 $(dir $(SERVER))TankAlarm_SensorNumbers.h
 PAGE_TEST     := $(SUITE_DIR)/server_pages_test.js
 
 TEST_SAN := $(BUILD_DIR)/server_pages_test_san

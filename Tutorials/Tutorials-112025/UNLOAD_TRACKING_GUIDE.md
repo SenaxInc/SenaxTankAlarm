@@ -85,7 +85,7 @@ Configure the Client on its configuration page first and wait until it has confi
 
 3. The answer is `OK`. The Client takes the settings over the next time it looks for a configuration: within 10 minutes on grid power, up to 2 hours on solar.
 
-> ⚠️ **The configuration page does not know these settings.** When you save the page later, the Client keeps them, but the Server's copy no longer has them. So a new or reset Client does not get them back: repeat the steps above after replacing one. To turn the tracking off, send `trackUnloads: false` in the same way.
+> ⚠️ **The configuration page does not know these settings.** When you save the page later, the Client keeps them, but the Server's copy no longer has them. So a new or reset Client does not get them back: repeat the steps above after replacing one. The Client also keeps them for a place in its list of sensors, not for a sensor: when you remove one that is not the last, the ones after it move up, so repeat the steps then, too. To turn the tracking off, send `trackUnloads: false` in the same way.
 
 More on this method: [settings without a field](ADVANCED_CONFIGURATION_GUIDE.md#settings-without-a-field).
 
@@ -99,7 +99,7 @@ More on this method: [settings without a field](ADVANCED_CONFIGURATION_GUIDE.md#
 North Farm #1 unloaded: 68.5 in delivered (peak 74.0, now 5.5)
 ```
 
-"Delivered" is the amount taken out of the tank. `#1` is the sensor's internal number, not its Display Number: the configuration page numbers the sensors from 1 in their order. The email comes at once, with the subject "TankAlarm Unload Report". Unloads are not part of the daily email.
+"Delivered" is the amount taken out of the tank. `#1` is the sensor's internal number, not its Display Number: the configuration page has it in the sensor's heading. The email comes at once, with the subject "TankAlarm Unload Report". Unloads are not part of the daily email.
 
 **The list:** open `http://<server>/api/unloads` in the browser in which you are logged in. It has the last 50 unloads, newest first. They are held in memory: a restart of the Server clears the list.
 

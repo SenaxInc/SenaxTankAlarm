@@ -12,6 +12,10 @@
 //     stored" either when it could not be read;
 //   - a text (sendSmsAlert(), sendSingleSms()).
 //
+// A client's configuration that comes in (handleConfigPost()) is held against the stored one, where
+// alone the highest sensor number that this client ever had is kept. Without memory to read it, the
+// new one is not taken: it would lower that mark, or give a sensor the number of one that is gone.
+//
 // A sensor's calibration is kept here and in its client, which works out its alarms with it. A new
 // one, or its reset (handleCalibrationPost(), handleCalibrationDelete()), is a change of three files
 // and a configuration to send: wherever memory, a write or the sending fails, the answer says how
@@ -326,6 +330,7 @@ static bool samePhoneNumber(const char *a, const char *b);
 
 #include "TankAlarm_CalibrationLog.h"
 #include "TankAlarm_Config.h"
+#include "TankAlarm_SensorNumbers.h"
 
 // The log is read and added to as a file: a copy of it, which takes its place when it is closed.
 static std::map<FILE *, std::string> added;
@@ -409,6 +414,7 @@ static bool sendConfigViaNotecard(const char *, const char *config) {
   return !notecardFails;
 }
 static void saveClientConfigSnapshots();
+static bool setServerSettings(EthernetClient &, JsonObjectConst, bool) { return false; }  // none comes in here
 
 #include <short_memory_utils.inc>  // tankalarm_signalIsWeak()
 #define fopen hostOpen
@@ -1169,6 +1175,68 @@ static void testCalibrationEntry() {
   CHECK(back && back->entryCount == 255 && back->tempEntryCount == 255 && back->hasTempCompensation);
 }
 
+// --- A client's configuration that comes in ---
+
+static void testConfigPost() {
+  startWith(Calibrated());
+  const JsonDocument first = json("{\"site\":\"North field\",\"sensors\":[{\"number\":1},{\"number\":2},{\"number\":4}],\"snh\":5}");
+  CHECK(dispatchClientConfig(NORTH, first.as<JsonVariantConst>()) == ConfigDispatchStatus::Ok);
+  const Calibrated before = held();
+  const std::string stored = before.configs[0].payload;
+  const auto bodyWith = [](const std::string &sensors) {
+    return "{\"pin\":\"4321\",\"client\":\"" + std::string(NORTH) + "\",\"config\":{\"site\":\"North field, by the road\"," +
+           "\"sensors\":[" + sensors + "]}}";
+  };
+  EthernetClient client;
+  String request;
+
+  // From a file that is older than the mark: taken with the mark, or not at all.
+  const std::string older = bodyWith("{\"number\":1},{\"number\":4}");
+  const std::string wanted = "{\"site\":\"North field, by the road\",\"sensors\":[{\"number\":1},{\"number\":4}],\"snh\":5}";
+  int taken = 0, refused = 0;
+  withEachRefused(
+      [&]() {
+        startWith(before);
+        request = older.c_str();
+      },
+      [&]() { handleConfigPost(client, request); },
+      [&](bool wasRefused) {
+        if (status == 200) {
+          CHECK_TEXT(gClientConfigs[0].payload, wanted);
+          CHECK(configsSent.size() == 1 && configsSent[0] == wanted);
+          ++taken;
+        } else {
+          CHECK(wasRefused && (status == 503 || status == 400));
+          CHECK_TEXT(gClientConfigs[0].payload, stored);
+          CHECK(configsSent.empty());
+          ++refused;
+        }
+      });
+  CHECK(taken >= 2 && refused >= 20);
+
+  // With the number of a sensor that is gone: whatever else is said, it is not taken.
+  const std::string reused = bodyWith("{\"number\":1},{\"number\":3}");
+  int told = 0, other = 0;
+  withEachRefused(
+      [&]() {
+        startWith(before);
+        request = reused.c_str();
+      },
+      [&]() { handleConfigPost(client, request); },
+      [&](bool wasRefused) {
+        if (status == 409) {
+          CHECK_TEXT(answer, "Sensor numbers already used: 3");
+          ++told;
+        } else {
+          CHECK(wasRefused && (status == 503 || status == 400));
+          ++other;
+        }
+        CHECK_TEXT(gClientConfigs[0].payload, stored);
+        CHECK(configsSent.empty());
+      });
+  CHECK(told >= 2 && other >= 10);
+}
+
 int main() {
   testSettingsFile();
   testHeartbeat();
@@ -1176,6 +1244,7 @@ int main() {
   testContactsPage();
   testReportFormat();
   testTexts();
+  testConfigPost();
   testCalibrationReset();
   testCalibrationEntry();
   printf("short_memory: %d checks, %d failures\n", checks, failures);

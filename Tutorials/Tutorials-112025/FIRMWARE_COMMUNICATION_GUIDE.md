@@ -76,7 +76,7 @@ Telemetry, alarms and the entries of the daily report describe a sensor in the s
 
 | Field | Meaning |
 |-------|---------|
-| `k` | The sensor's internal number: `number` in its configuration. The configuration page numbers the sensors from 1 in their order |
+| `k` | The sensor's internal number: `number` in its configuration. The configuration page gives each new sensor the next number that the Client never had (up to v2.5.0: its place on the page) |
 | `un` | The number the user gave it (**Display Number**); left out without one |
 | `n` | Its name (not in `alarm.qo`) |
 | `ot` | What it watches: `tank`, `engine`, `pump`, `gas`, `flow` |
