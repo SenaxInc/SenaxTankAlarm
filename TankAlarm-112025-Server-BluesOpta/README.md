@@ -1,86 +1,25 @@
 # TankAlarm 112025 Server - Blues Opta
 
-Central data aggregation server for TankAlarm system using Arduino Opta with Blues Wireless Notecard and Ethernet connectivity.
+The office side of TankAlarm: an Arduino Opta with a Blues Notecard and an Ethernet port. It takes in the Clients' readings and alarms through Blues Notehub, shows them on web pages, sends texts and emails, and sends the Clients their settings.
 
-## Overview
+**To set one up:** [Server Installation Guide](../Tutorials/Tutorials-112025/SERVER_INSTALLATION_GUIDE.md). **What each page does:** [Dashboard Guide](../Tutorials/Tutorials-112025/DASHBOARD_GUIDE.md). This file covers what those two leave out: the solar panel and battery checks, the solar charger, the web API, the stored files and the notes.
 
-The TankAlarm 112025 Server receives tank level data from multiple clients, displays real-time status on a web dashboard, sends SMS/email alerts, and enables remote client configuration. Key features include:
+*Checked against firmware v2.3.1, December 2026*
 
-- **Web dashboard** - Real-time tank monitoring via Ethernet
-- **Remote configuration** - Update clients from web interface
-- **Alert distribution** - SMS and email notifications for alarms
-- **Daily reports** - Scheduled email summaries
-- **Fleet management** - Centralized control of multiple clients
-- **Persistent storage** - LittleFS internal flash (no SD card needed)
-- **Blues Notehub integration** - Cellular data aggregation
+## Contents
 
-## Hardware
+- [Solar Panel and Battery Checks](#solar-panel-and-battery-checks)
+- [The Solar Charger](#the-solar-charger), with [its own log](#the-chargers-own-log)
+- [Web Pages and API](#web-pages-and-api)
+- [Stored Files](#stored-files)
+- [How Alarms and Reports Go Out](#how-alarms-and-reports-go-out)
+- [FTP Backup and Restore](#ftp-backup-and-restore)
+- [Notes To and From the Clients](#notes-to-and-from-the-clients)
+- [Development](#development)
 
-- **Arduino Opta Lite** - Industrial controller
-- **Blues Wireless for Opta** - Cellular Notecard carrier
-- **Ethernet connection** - RJ45 cable for network connectivity
-- **12-24V DC power supply** - For continuous operation
+## Solar Panel and Battery Checks
 
-## Quick Start
-
-### 1. Hardware Setup
-1. Install Blues Wireless for Opta carrier on Arduino Opta
-2. Activate Notecard with Blues Wireless (see [blues.io](https://blues.io))
-3. Connect Ethernet cable to local network
-4. Connect 12-24V DC power supply
-
-### 2. Software Setup
-1. Install Arduino IDE 2.x or later
-2. Install Arduino Mbed OS Opta Boards core via Boards Manager
-3. Install required libraries:
-   - **ArduinoJson** (version 7.x or later)
-   - **Blues Wireless Notecard** (latest)
-   - **Ethernet** (built-in)
-   - LittleFS (built into Mbed core)
-4. Open `TankAlarm-112025-Server-BluesOpta.ino` in Arduino IDE
-5. Compile and upload to Arduino Opta
-6. Access the web dashboard and set your Blues Notehub **Product UID** in **Server Settings**
-
-**For detailed step-by-step instructions, see [INSTALLATION.md](INSTALLATION.md)**
-
-**For Notecard I2C diagnostics/recovery, see [../Tutorials/Tutorials-112025/I2C_UTILITY_GUIDE.md](../Tutorials/Tutorials-112025/I2C_UTILITY_GUIDE.md)**
-
-### 3. Blues Notehub Setup
-1. Create account at [notehub.io](https://notehub.io)
-2. Create a product for your tank alarm system
-3. Create three fleets:
-   - `tankalarm-server` - For the server device
-   - `tankalarm-clients` - For all client devices
-   - `tankalarm-viewer` - For viewer device(s)
-4. Assign server Notecard to server fleet
-5. Assign client Notecards to client fleet
-6. Claim all Notecards into the product
-
-**For detailed fleet setup, see [FLEET_SETUP.md](FLEET_SETUP.md)**
-
-### 4. Access Web Dashboard
-1. Power on the server and wait for Ethernet connection
-2. Check serial monitor (115200 baud) for IP address
-3. From a computer on the same network, navigate to: `http://<server-ip>/`
-4. The dashboard displays real-time tank levels from all clients
-
-## Web Dashboard Features
-
-### Real-Time Monitoring
-- **Tank Levels**: Current levels from all connected clients
-- **Alarm Status**: Visual indicators for high/low alarms
-- **Last Update**: Timestamp of most recent data from each client
-- **System Status**: Server and client connectivity
-
-### Client Configuration
-Update client settings remotely via the dashboard:
-- Site name and device label
-- Server fleet name
-- Sample interval and level change threshold
-- Tank configurations (up to 8 per client)
-- Individual tank alarms and calibration
-- The solar panel's label, for a client that reads its SunSaver MPPT over RS-485
-- The battery's capacity and model, beside its type and pack voltage
+A Client's configuration page takes the figures of its solar panel and its battery, and the Server judges both by what the daily reports bring.
 
 **Solar panel label.** For a client whose Voltage Monitor is *RS485 (SunSaver Modbus)*, the page shows a **Solar Panel** block for the figures on the panel's label sticker: the model, the rated power of one panel (Pmax, W), Vmp, Imp, Voc, Isc and the number of panels. They are saved with the client's settings as `solarPanel`, and only with the rated power: the page refuses the other figures without it, and figures out of range. The figures are typed into text fields that bring up a keypad for numbers, so that the page sees what was typed and can say what is wrong with it. A phone's keypad for numbers may offer only its region's decimal comma, so the page reads a figure of digits with one comma and one or two digits after it ("16,9", "4,14") with the comma as its point. It refuses any other comma in the rated power, Vmp, Imp, Voc or Isc (a thousands separator, as in "1,000", or one beside a point) with "Solar panel: the rated power has a comma that is not a decimal one. Write decimals as 70.5 or 70,5, and no thousands separator, as 1000." (naming the first figure that has one); a rated power of one to three digits, the first not 0, a point and three digits ("1.000", as many of the regions that write 16,9 write a thousand, which would be read as 1 W: a label gives the rated power to a tenth at the most), with "Solar panel: the rated power has a point that may be a thousands separator. Write a thousand as 1000, and decimals as 70.5 or 70,5."; a figure with text in it, such as "70 W", with what the figure must be ("Solar panel: the rated power must be a number of watts above 0 and at most 20000."); and a label that comes to under half a watt in all, which the server would read as no label and which is most likely a rated power typed in kW, with "Solar panel: 0.4 W is under half a watt, which the server reads as no label. Enter the rated power in watts, not kW." (for 0.4 W). While the block is hidden (another voltage monitor) its inputs are disabled: the browser and the page check none of them, they are not sent, and they keep what they hold, which a save sends once the block is shown again. The page disables them once the server has answered its first request, and not in its markup: a browser that brings the page back from its history (Back, or a tab that it restores) gives back what each input held, but nothing to an input that is disabled when it does so, and the figures typed would be lost. Chromium gives them back only once the page has loaded, and on every Back tried in Chromium 157 the server's answer came after that, from its cache too; other browsers were not tried. Until that answer the block stays hidden, as its markup has it, with what was given back in its inputs, and a save (Save, or Enter in a field) is stopped with "The page is still loading, so nothing was saved. Try again in a moment.": the form has no handler of its own until then, and the browser would load the page again, empty. From the client's next daily report on, the server judges the panel's days against the panels' rated power (the rated power of one panel times the number of panels), to say when the panel looks weak or too small for its site (below), and a lead-acid battery's size against it. Without a rated power it judges none of these. The other figures are kept for reference, and the client takes no notice of any of them. The block adds at most 275 bytes to the settings (103 for a typical label with every figure), which the server keeps, and sends to the client, only while they are under 4,096 bytes: a save that would go over is refused whole with "Config payload too large", and the stored settings stay as they were.
 
@@ -90,7 +29,7 @@ Update client settings remotely via the dashboard:
 
 **The file of estimates.** The server keeps the estimates in a file of their own, `/panel_estimates.ndjson`, apart from the panel's days: a head with the time of its save, `{"v":1,"t":1765040000}`, then a line for each client whose estimate holds a day, or was cleared by another number of panels where the server held a day of the client, such as `{"c":"dev:123456789012345","e":[1765000000,1,0,12],"p":[521,0,23,0,52,0,209,0]}` (100 bytes at most with a Notecard's id; the Common README gives the fields). The server writes the file at most once a day by the time in its head, whatever restarts come between, and only when an estimate has changed, as a day taken in changes one: once that time is 24 hours old, or at once when the head has no time or one ahead of the clock (the clock was set back), and never while the server's clock is not set. A write that fails is tried again 5 minutes later. Whatever the time in its head, the server also writes the file at once when a client that has an estimate is removed, when a save of a client's settings enters another number of panels and so clears an estimate where the server holds a day of the client (in the estimate or among its panel's days), before a firmware update when an estimate has changed, at every FTP backup and after a restore that brings the file; and within 5 minutes when it finds another number of panels as it reads a client's settings at a start or after a restore into an estimate that has a line in the file, and so clears it. Each write is counted in `flash.writes` of `/api/system-status`. The file's first save, and the first after it was moved aside (below), is made by a temporary file and a rename; every other write rewrites the file in one step, as the server does with the other files that it saves on its own schedule (the panel's days among them), which keeps the old contents whole through a power loss just as the other way does. On the Opta's file system a write in one step erases one of the two flash blocks that hold the directory of `/fs` once, where a save by a temporary file and a rename erases them 5 times between them, whatever the file's size (as measured with the LittleFS that the Opta mounts): 1 erase a day while clients report, 1 for each write at a removal, a change of the number of panels, a firmware update or a backup, and 2 at a restore that brings the file (the restore's own write of it, then the merge's), which Restore on boot makes at every start. At a start the server reads the file once it has read the panel's days; a file that does not read whole is tried again 5 minutes later, 6 times in all, and then given up. While the clients' saved settings are there and cannot be read (the server tries them again every minute), the file is not read at all: it waits for them, looked at again every 5 minutes without a try counted, as the line of a client that has settings and is not in the table of panels could not be told from a removed client's (below). The days that arrive meanwhile wait among the panel's days, and go into the estimates once the file is read. A file that is given up is not written over: the first write after that moves it aside, to `panel_estimates.ndjson.unread` (an older one there is replaced), and starts a new file. A file of which no line is a client's estimate while some line is passed over (one of another version, say, or one whose lines carry ids that no client can have) is not tried again: the first write moves it aside to `panel_estimates.ndjson.bad` in the same way. When such a move fails, nothing is written to the file until the server restarts.
 
-**The estimates in the FTP backup.** Every FTP backup carries the file, as `panel_estimates.ndjson`: the server writes it just before the backup, also when nothing has changed (with no estimate, the head alone), once it has read the file at its start. A restore merges the file into what the server holds, client by client, and keeps the days of both records: each half-year takes the higher power and Voc and the larger count of each kind of day, and the newest day is the later of the two. Where both records were made with a number of panels entered and the two numbers differ, the newer record is kept whole. The line of a client that the server holds no settings of, as a removed client, is left out, and that of a client that has settings but is not in the server's table of panels is taken while the table has room. The server then reads each client's settings into its estimate again, before it takes in any more of the client's days where the estimate holds a number of panels: settings that enter another number than the estimate's (the restore may bring other settings) clear it, its newest day kept. Where the restored settings do not read (their reload failed), the server waits for them: until they read it takes no more of a client's days into an estimate that holds a number of panels, shows no estimate on the site page, and does not read a restored file of estimates. The file is then written at once, with the clears that the read of the settings made. A restore from a backup made before the server kept estimates counts the file among those that failed (its answer says "... files restored, 1 failed" where no other file failed, and names `panel_estimates.ndjson` in `failedFiles`), as it counts any file that a backup lacks, and the server keeps the estimates it holds and reads the settings into them again in the same way, writing a clear within 5 minutes. Under FTPS the backup waits 65 s before each file after the first, to let the Opta's network sockets drain, so the file makes every FTPS backup about 65 s longer. Until PR 334 is merged, the restore reads each file into a buffer of 2,048 bytes, which holds a file of 2,046 bytes under FTPS (2,047 under plain FTP): the file of 20 clients at the widest figures fits while every client's id has 20 characters or fewer (2,043 bytes; a Notecard's id, "dev:" and 15 digits, has 19, and the file then takes 2,023). With longer ids the file alone can fail to restore, and the restore goes on with the other files. PR 334 restores each file through a buffer of 24 KB.
+**The estimates in the FTP backup.** Every FTP backup carries the file, as `panel_estimates.ndjson`: the server writes it just before the backup, also when nothing has changed (with no estimate, the head alone), once it has read the file at its start. A restore merges the file into what the server holds, client by client, and keeps the days of both records: each half-year takes the higher power and Voc and the larger count of each kind of day, and the newest day is the later of the two. Where both records were made with a number of panels entered and the two numbers differ, the newer record is kept whole. The line of a client that the server holds no settings of, as a removed client, is left out, and that of a client that has settings but is not in the server's table of panels is taken while the table has room. The server then reads each client's settings into its estimate again, before it takes in any more of the client's days where the estimate holds a number of panels: settings that enter another number than the estimate's (the restore may bring other settings) clear it, its newest day kept. Where the restored settings do not read (their reload failed), the server waits for them: until they read it takes no more of a client's days into an estimate that holds a number of panels, shows no estimate on the site page, and does not read a restored file of estimates. The file is then written at once, with the clears that the read of the settings made. A restore from a backup made before the server kept estimates counts the file among those that failed (its answer says "... files restored, 1 failed" where no other file failed, and names `panel_estimates.ndjson` in `failedFiles`), as it counts any file that a backup lacks, and the server keeps the estimates it holds and reads the settings into them again in the same way, writing a clear within 5 minutes. Under FTPS the backup waits 65 s before each file after the first, to let the Opta's network sockets drain, so the file makes every FTPS backup about 65 s longer. The restore takes each file through the buffer that the backup uploads it from, of 24,576 bytes (`FTP_MAX_FILE_BYTES`), so the file comes back whatever the clients' ids are: for 20 clients at the widest figures it has 2,023 bytes with a Notecard's ids ("dev:" and 15 digits, 19 characters), and 2,583 with ids of 47 characters, the longest the server holds. (The restore's own buffer used to take a file of 2,046 bytes under FTPS and 2,047 under plain FTP, less than the file has with ids of more than 20 characters.)
 
 **Battery capacity and model.** Beside the battery's type and pack voltage, the page has two fields for the battery: **Battery Capacity (Ah)**, the capacity of the whole bank in amp hours from its label (for lead-acid, the 20-hour rate: two 75 Ah batteries side by side make 150 Ah, and two in series for 24 V make 75 Ah), and **Battery Model**, up to 40 characters, kept for reference. They are saved with the client's settings in `batteryConfig`, as `capacityAh` (whole amp hours from 1 to 5000: the page rounds what is typed) and `model`, and the model only with a capacity: the page refuses a model without one, and a capacity out of range. The capacity is a text field with a keypad for numbers, as the panel's figures are, and the page reads a decimal comma in it as in theirs ("75,5" is saved as 76 Ah): it refuses any other comma with "Battery: the capacity has a comma that is not a decimal one. Write decimals as 75.5 or 75,5, and no thousands separator, as 1000.", a thousand written with a point as in the rated power ("1.000", which would be saved as 1 Ah) with "Battery: the capacity has a point that may be a thousands separator. Write a thousand as 1000, and decimals as 75.5 or 75,5.", and text, such as "75 Ah", with "Battery: the capacity must be a number of amp hours from 1 to 5000." For no battery and for LiPo the two are hidden and their inputs disabled: neither is checked or sent, and they keep what they hold. The client takes no notice of either. From the client's next daily report on, the server judges the battery with its capacity, type and voltage, and without a capacity it judges neither the battery's size nor its days of backup. While the figures are typed, for a lead-acid battery (AGM, SLA, gel or flooded) of 12 or 24 V on a client with the *RS485 (SunSaver Modbus)* monitor, the page works out the current that the panels' rated power gives the battery at a clear noon (about three quarters of it, 77%, at 14.5 V for a 12 V battery) and shows a note under the Solar Panel block: "Note: this battery is on the big side for the panel" from C/13 to C/20 (C/11 to C/20 for a flooded battery), and "Warning: this battery is too big for the panel" at C/21 or slower, each with its figures and the panel that a better rate takes. The note never stops a save.
 
@@ -112,151 +51,157 @@ Each of the three shows on the site page as the client's badge (**Battery: too b
 
 The site's use is what the charger's LOAD output gave on a typical day of the last week (the median of the days measured, once there are 3 of them; 1 keeps a warning said), with the SunSaver's own draw of 35 mA added (its datasheet's figure: 10 Wh a day at 12 V, 20 Wh at 24 V), which neither of its current readings sees. So the use is measured only where the TankAlarm takes its power from the LOAD output. Wired to the battery's posts, its draw does not pass that output, the use reads as nothing (a typical draw under 40 mA, reckoned at the pack's nominal 12 or 24 V, counts as none), and neither the panel's keeping up nor the days of backup is judged. On the LOAD output the TankAlarm is behind the charger's low voltage disconnect, which cuts its days short while the battery is flat. So once the margin or the backup is said, and no day of the last week that the server judges (20 hours of polls) has the use, days that polls covered for 6 hours or more hold it with any use over the 40 mA that they give, and end it where none of them has the figure, or theirs is under the 40 mA: otherwise it could end while the battery is flat, and begin again, with a second email, once it is back. They begin neither. A week in which polls covered no day for 6 hours shows nothing of the use, as a few hours could give any figure (as where the daily report comes a few hours after the disconnect lets the TankAlarm back on, and the disconnect cuts it off again before its next copy of the day to flash): it begins neither, and holds one said without a use, while what else ends it still does (too small or weak, or the days showing the panel keeping up, for the margin; the capacity taken out, for the backup; a change of the settings, below). While days cut short hold one alone, its figure is not given, as a figure from those days could say the opposite: the words say that the panel barely keeps up with the site's use, or that the battery holds few days of it, its email gives the rest without the figure (or, while a week that shows nothing of the use holds it, the site and those words alone), and the badge of such a backup reads **Battery: little backup**, without the use or the days. A change of the settings that could make it less true, a bigger battery say, has it judged on those days' use that day, and ends it where they show none. The client's README says what to check on the bench before the use is trusted. The capacity adds 16 bytes to the settings for 75 Ah, and the model 11 more than its length in UTF-8 (32 for "Optima YELLOWTOP D31T"). A save that would take the settings to 4,096 bytes or more is refused whole with "Config payload too large: the server keeps at most 4,095 bytes of a client's settings. Leave out what is not needed: the battery's model, the solar panel's model and its figures other than the rated power, or optional sensor settings." The page shows each of its messages for 300 ms a word, and never under 3 s, so that one as long as this can be read.
 
-### Server Configuration
-Configure server behavior:
-- Server name
-- Client fleet name (for routing)
-- SMS phone numbers (primary, secondary, tertiary)
-- Email recipients for daily reports
-- Daily report schedule (time of day)
+## The Solar Charger
 
-### API Endpoints
+*After firmware v2.4.0.* A Client that reads a SunSaver MPPT over RS-485 sends alarms of the charger's own (`load_cut_near`, `load_cut`, `load_cut_clear`, `load_on` and `charger_fault`), and in its daily report what the charger says of itself (`solar.chg`). Both are described in the [Client's README](../TankAlarm-112025-Client-BluesOpta/README.md#the-chargers-own-alarms-and-figures). The Server makes two things of them.
 
-The server exposes a simple REST API:
+**A badge on the site page**, beside the panel's. Press it for the details: the voltage at which LOAD is switched off, where the Client knew it, the faults and alarms by name, every one of them however many there are (and whether all of them were read), the amp hours into the battery and out of LOAD, each with the hours in which they came (usually about a day), the best sweep of the panel, and the temperatures.
 
-- `GET /` - Web dashboard (HTML)
-- `GET /client-console` - Client configuration console (HTML)
-- `GET /serial-monitor` - Server + client serial log viewer (HTML)
-- `GET /calibration` - Calibration dashboard (HTML)
-- `GET /api/tanks` - Tank records (JSON)
-- `GET /api/clients` - Client metadata + cached configs (JSON)
-- `GET /api/calibration` - Calibration status (JSON)
-- `GET /api/serial-logs?...` - Fetch serial logs (JSON)
-- `GET /api/serial-export?...` - Download serial logs (CSV)
-- `POST /api/pin` - Set/verify/change admin PIN
-- `POST /api/config` - Update server settings and/or push client configuration (PIN required)
-- `POST /api/refresh` - Trigger manual refresh of a client (PIN required)
-- `POST /api/relay` - Send relay command to a client (PIN required)
-- `POST /api/relay/clear` - Clear a relay alarm on a client tank (PIN required if PIN configured)
-- `POST /api/pause` - Pause/resume Notecard processing (PIN required if PIN configured)
-- `POST /api/ftp-backup` - Backup configs to FTP (PIN required)
-- `POST /api/ftp-restore` - Restore configs from FTP (PIN required)
+| Badge | What it says |
+|---|---|
+| **Charger OK** | LOAD is on, and the charger reports no fault. The details can still name something that raises no alarm, such as a charger that was hot |
+| **Charger: LOAD on** | LOAD is on. The charger's faults are not known, or not all of them |
+| **Charger: near LOAD cut-off** | The battery is close to the voltage at which LOAD is switched off |
+| **Charger: LOAD off, low battery** | LOAD was switched off at that voltage |
+| **Charger: LOAD off** | LOAD is off after a fault or by a command |
+| **Charger: fault** | The charger reports a fault or an alarm |
+| **Charger: LOAD not known** | It is not known whether LOAD is on: the last report did not say, as when the charger does not answer the Client or was just starting up, or no note has said it for two days |
+| **Charger: no recent report** | Nothing was heard of the charger for two days. The details give what the badge said before |
 
-Example: Push config to client
+Each part goes by its own time, as an alarm of a fault says nothing new of LOAD, nor an alarm of LOAD of the faults. Beside a newer note, what is more than two days old (LOAD's state and its cut-off, a fault, the last report's figures) is not shown as how things are now.
+
+The chargers' figures are the last thing that the client list gets (`chg` in each client's entry of `/api/clients`), after the panels' badges and estimates. Where the Server's memory runs short on them, or ran short on the badges or the estimates before them, the list goes out without them, and the serial monitor names what did not fit first: the pages then show no charger badge, where they would otherwise show no client at all.
+
+**A text and an email** for each alarm that asks for one, in words. The text message has 160 characters: of many faults at once it names those that fit and counts the others ("+10 more"). The email names every one of them. (For a Client without a site's name, its id stands in the text. With an id of over 41 characters, a warning's text message has a shorter sentence than its email.) An alarm of LOAD that says the same as the last text did gets none within 12 hours of it, as a Client that restarted finds the same again. A fault gets none within 12 hours of the last that named it: where such a Client tells of an old and a new one together, the text names the new one alone. Where a note says that it was over in between (an alarm of LOAD, or a daily report), it is news again and gets both, also where that note comes later than the alarm, unless a newer alarm of LOAD has been told by then. The controller keeps a fault until its day ends, after dark. So a fault that is over can be told once more when the Client restarts later than those 12 hours: the Client cannot know whether it came back meanwhile, and one that runs from LOAD may have restarted because it did. Nor does an alarm get one that comes late, after a newer note that says otherwise: one of LOAD after a note that has LOAD in another state (where a fault or a command had switched it off, that calls off `load_on` alone, as it says nothing of the battery), one of a fault after a daily report that has none of its faults. That holds also where LOAD is in that state again since, or the fault is back: that is news of its own. A daily report that could not read the one or the other, or only some of the faults, says nothing of it.
+
+A text or an email that the Notecard does not take is tried again 5 minutes later, and so is one for which the contacts cannot be read (a text goes to the phone numbers of the Server's own settings meanwhile, where there are any), and an email while the Server does not know its own device id yet (the email's id begins with it, and is the same at every try, so that the email bridge sends it once). Every try names the site that the note of that text or email gave, as the texts of the Client's other system alarms name their note's: the Server keeps it with each one that is still to go out, because by itself it knows a site only of a Client whose configuration it holds or that has a sensor. A newer note of another kind does not change it, also where the Client has another name by then, and an alarm that was held back and is told later is told under the site of its own note, with that note's battery voltage. Where two alarms of different faults are held back and a late report shows only one of the two to be news, the text is of that one's own note, also where it is the older of the two. (The Server keeps the notes of the four newest such alarms of a Client. The fault of an older one is held all the same, and is told without a voltage, as one whose note gave no site.) Where its note gave none, the site that the Server knows stands in the text, and else the Client's id. A text is a note of its own for each phone number: where the Notecard took some of them, the others alone are tried again, and nobody gets it twice, also where the contacts have a number written another way by then. Where the Notecard gives no answer for a number, that try ends there, and the numbers after it get the text at the next one, so that the Server waits for two requests and not for twenty: the Notecard's library gives a request up only after as many as six tries of its own, each of which can wait 30 seconds for an answer. (That library reports a Notecard that does not answer as an error with `{io}` in it. What the Notecard itself refuses is an answer, and the next number is asked at once.) (Where the contacts change between two tries, it goes to 12 numbers at most: as many as the ten contacts and the two numbers of the Server's own settings.) Each goes by its own last try, so that others that keep failing do not hold it back, and the same alarm arriving a second time does not bring it forward. That ends when it goes out, when nobody is left to send it to, or when a newer note says otherwise. A fault that comes meanwhile goes out together with those that are still to be told and not over, or by a text of its own where some of the numbers have the first one already. Where a third one comes before everybody has those two, one text with both goes to each number that lacks either of them. The Server keeps this in memory only, so a restart of the Server loses what was still to go out. (With more than 20 Clients, a new one takes the place of another in that memory: of one with something still to go out only where all have.)
+
+Notes can arrive in another order than they were made. The Server goes by their times (a daily report's is `solar.at`, to the second, and that of an older Client's its `t`): LOAD's state is that of the newest note that has it, the voltage at which it is switched off is that of the newest alarm of LOAD or daily report (none, where that one has none: the Client did not know it any more), and the faults are those that the last daily report names and those of the alarms since. After a report of a Client that could read nothing of its charger (its `solar.chg` is empty), all three are not known until a newer note tells of them. A report without `solar.chg` says nothing of the charger, and changes none of this: it is of a Client's older firmware, of a Client that had no memory for that part and sends the day's figures with its next report, or of one that went by its device label. A daily report that arrives twice counts once. The Server knows it by its content, because a Client whose clock is not set gives its notes no time. An alarm of such a Client goes by the time at which its note reached Notehub, and is known by its content as well: a note with the same content that reached Notehub less than 12 hours before or after it is the same alarm again, and changes nothing. (Every alarm of the charger says how long the Client had run when it found it, `up`, so that what a Client without a clock finds a second time has another content, also at the same voltages. It also has a mark of the Client's run, `run`, so that what such a Client finds after it restarted has another content too, where it finds it at the same second of its run. By the two the Server takes the alarms of one run in the order in which the Client found them, whichever note reached Notehub last and whichever of them has a time of its own: a note that the Client could not hand to its Notecard waits in the Client's flash and goes out after a newer one, and a warning that comes after the all-clear of an hour later is then the older of the two, with no text and no change on the page, also where the Client's clock was set between the two. Each alarm says that its run began no later than `up` before its time, and the earliest of those counts as the run's beginning: an alarm without a time goes by that and its `up`, which is no later than its note came, and one with a time goes by its own. Where those times are in another order than the Client found the alarms, the one that it found later goes by a later time, by a second at least. A daily report's part on the charger says the two as well, for the time of the report, and has its place among the run's alarms by them: a warning without a time, whose note comes out of the Client's flash after a report that the Client made later, is the older word, and a report that the Client made after an all-clear is the newer one also where a late warning had put that all-clear after the report's own time. The Server keeps this for a Client's last three runs and the four newest alarms and reports of each, up to a week back. An alarm of a run before those, and one of a Client of firmware that names no run, goes by its own time or its note's. So does the first that the Server hears of a run where that is an alarm without a time: what the Client said after it in that run then goes by later times than its own, by as much as that note was late. Where the Client numbers its runs (`rn`), the runs are in their order as well: what a run said goes by an earlier time than the beginning of a run after it, and what a later run says by a later time than the newest word of a run before it, where the order within its own run leaves room for that, which comes first. So a warning from before the Client started again, which waited in its flash and comes after the new run's daily report, is the older word, with no text and no change on the page, though the Server never heard of its run before; where its note is read first, it has its text, and the report is the newer word on the page. A run that began after the one whose note comes keeps its place among the three, so the same holds for a Client that started again several times and left a warning each time.) Later than that it is taken, as what a Client says again is. An alarm with a time of its own is that alarm whenever its note arrives again: the content has the time, to the second, so no other alarm has the same. The Server knows the last 32 of these, and the last 16 of the others, since its last start.
+
+The Server keeps all this in memory: after it restarts, a Client's badge is back with that Client's next alarm or daily report. The report has the day's amp hours whole, as the Client counts them.
+
+### The Charger's Own Log
+
+*After firmware v2.4.0.* A SunSaver MPPT keeps a log of its last 30 days or so by itself, also while the Client hibernates or is off because LOAD is. The Client reads it and sends the records as the charger gives them ([when](../TankAlarm-112025-Client-BluesOpta/README.md#the-chargers-own-log)). The Server gives them their dates and makes figures of them.
+
+**On the site page**, **Charger Log** on a Client's card opens it. Each day has the battery's lowest and highest voltage, the amp hours into the battery and out of LOAD, the panel's highest voltage, the minutes in absorption, equalizing (where there were any) and float, and the faults of that day by name. A figure that cannot be is shown as "--". New days come with the daily reports.
+
+- **Read charger log** asks the Client for all of the log. The Client answers at its next look for notes from the Server: within about 2 hours on a solar site with a good battery, 5 hours in the state `ECO`, 13 in `LOW_POWER`, and not before the battery is better in `CRITICAL_HIBERNATE`. Until there is an answer, a second press within the hour sends no second request.
+- **The dates** are made of the charger's hourmeter, to the hour. It stands still while the charger itself has no power. So the days from before such a time are dated too late, by as long as that was, unless the Server had them before.
+- **What nobody has checked yet:** the layout of a record is Morningstar's specification's, which contradicts itself about the last four figures, and nobody on this project has read the log of a real charger. So **The words as the charger gave them** has the 16 registers of each record beside the figures. The Server alone makes figures of them (`chargerlog::dayOf()` in `TankAlarm_ChargerLog.h`), so a correction needs no new firmware on a Client.
+
+**In the daily email**, under "Solar panels:", a line tells of the days without a daily report once the Client is back: how low and how high the battery was in that time, and the amp hours into it and out of LOAD, by the charger's own log. It comes once, with the first email that goes out within two days of the Client's return. (After a restart of the Server in those two days it can come a second time.) It needs the last report before those days and the first one after them, which the Server keeps over a restart of its own, and the log's days of the time between them. Without those there is no such line.
+
+The Server keeps the log in memory, about 1.4 KB for each Client that has sent any of one, and nothing of it in its flash: the charger has it. After its own restart it has none, and asks a Client for all of it with the first part that arrives. It does the same when a part that the Client sent did not arrive: each one names the one before it. It asks once a day until it has all of it. A Client sends all of it after its own start as well, so a new Server, or one restored from an old backup, has up to a month of each site within a day or so. A Client with firmware up to v2.4.0 sends none, and answers such a request with nothing.
+
+## Web Pages and API
+
+The pages load without a login, but hold no data. Every address under `/api/` except `/api/login` and `/api/session/check` needs a session, which a login with the PIN gives. The Server keeps **one** session: each login ends the one before, in the browser as well.
+
+| Pages | |
+|---|---|
+| `/` | Dashboard |
+| `/client-console`, `/site-config?site=...`, `/config-generator?uid=...` | Clients, one site, one Client's configuration |
+| `/historical` | History |
+| `/contacts`, `/email-format` | Contacts, daily email layout |
+| `/server-settings`, `/serial-monitor`, `/transmission-log` | Settings and tools |
+| `/calibration`, `/email-setup`, `/sms-setup` | Calibration, set-up guides |
+
+| Read (`GET`) | Answer |
+|---|---|
+| `/api/clients`, `/api/clients?summary=1` | Clients with their sensors, the Server's state (`srv`) and settings |
+| `/api/sensors` | Sensor records |
+| `/api/client?uid=...` | One Client's stored configuration |
+| `/api/charger-log?client=...` | The log of a Client's solar charger, the newest day first. After v2.4.0 |
+| `/api/history`, `/api/history/archived` | Readings, alarms and voltages; removed Clients |
+| `/api/history/compare`, `/api/history/yoy` | Month against month, year against year. No page uses them yet |
+| `/api/unloads` | Unload events. No page shows them yet |
+| `/api/contacts`, `/api/email-format`, `/api/calibration` | As on the pages |
+| `/api/serial-logs`, `/api/serial-export` | Log lines as JSON or CSV |
+| `/api/system-status`, `/api/notecard/status`, `/api/dfu/status`, `/api/github/update`, `/api/ftp-backup-status`, `/api/transmission-log`, `/api/location`, `/api/debug/sensors` | State and diagnostics |
+
+| Change (`POST`) | What it does |
+|---|---|
+| `/api/login`, `/api/logout`, `/api/pin` | Session and PIN |
+| `/api/config`, `/api/config/retry`, `/api/config/cancel`, `/api/sync-request` | A Client's configuration |
+| `/api/request-update` | Ask a Client for a reading |
+| `/api/charger-log` | Ask a Client for all of its solar charger's log. After v2.4.0 |
+| `/api/relay`, `/api/relay/clear` | Relay commands. The relays do not switch in Client firmware up to v2.4.0 |
+| `/api/alarm/snooze` | Stop or resume the reminders of an alarm |
+| `/api/contacts`, `/api/email-format`, `/api/sms/optout`, `/api/email/optout`, `/api/sms/test`, `/api/email/test` | People and messages |
+| `/api/server-settings`, `/api/pause` | The Server itself |
+| `/api/calibration` (also `DELETE`) | Calibration readings; reset |
+| `/api/client` (`DELETE` only) | Remove a Client |
+| `/api/ftp-test`, `/api/ftp-discover-fingerprint`, `/api/ftp-backup`, `/api/ftp-restore` | Backup |
+| `/api/ota/expect`, `/api/dfu/check`, `/api/dfu/enable` | Firmware |
+| `/api/serial-request`, `/api/location`, `/api/refresh` | Ask for a Client's log or position; look for new notes in the Server's Notecard now |
+
+Request bodies are JSON, at most 16 KB (less for most addresses). The Server's own settings go to `/api/server-settings`, or as `server` in a request to `/api/config`. All of them are taken or none: a text that is too long or an address that is none is refused with the reason, and what the request leaves out stays as it is. Example, from a computer on the same network:
+
 ```bash
-curl -X POST http://server-ip/api/config \
-  -H "Content-Type: application/json" \
-  -d '{
-    "client": "dev:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
-    "config": {
-      "sampleSeconds": 1800,
-      "tanks": [
-        {
-          "id": "A",
-          "name": "North Tank",
-          "highAlarm": 110.0,
-          "lowAlarm": 18.0
-        }
-      ]
-    }
-  }'
+# Log in; the session comes as a cookie. This logs out the browser that was logged in before
+curl -c jar.txt -H "Content-Type: application/json" -d '{"pin":"<your PIN>"}' http://<server>/api/login
+
+# Read all Clients
+curl -b jar.txt http://<server>/api/clients
+
+# Send a Client its configuration. The Server stores exactly what it gets as this Client's
+# configuration, so send the whole one ("Download JSON" on the configuration page), not a part
+curl -b jar.txt -H "Content-Type: application/json" \
+  -d "{\"client\":\"dev:864475044123456\",\"config\":$(cat client.json)}" http://<server>/api/config
 ```
 
-## Configuration
+## Stored Files
 
-### Server Configuration
+The Server keeps these files in its flash memory, under `/fs`. They survive restarts and firmware updates.
 
-Stored in `/server_config.json` on LittleFS. Default values:
+| File | Holds | In the FTP backup |
+|------|-------|:---:|
+| `server_config.json` | Settings, with the PIN | yes |
+| `contacts_config.json` | Contacts, recipients, opt-outs | yes |
+| `email_format.json` | Daily email layout | yes |
+| `client_config_cache.txt` | Each Client's configuration, one per line (at most 20 Clients, 4,095 bytes each) | yes |
+| `sensor_registry.json`, `client_metadata.json` | Last readings and what is known of each Client | yes |
+| `calibration_log.txt`, `calibration_data.txt` | Calibration readings and results | yes |
+| `panel_estimates.ndjson` | Estimates of each solar panel (above) | yes |
+| `history_settings.json` | How long history is kept | yes |
+| `panel_days.ndjson` | The last days of each solar panel | no |
+| `history/hot_tier.json`, `history/daily_YYYYMM.json` | Readings: see [Historical Data Architecture](HISTORICAL_DATA_ARCHITECTURE.md) | no |
+| `archived_clients.json` | List of removed Clients | no |
+| `server_heartbeat.json` | Time stamp for noticing a power outage | no |
 
-```json
-{
-  "serverName": "Tank Alarm Server",
-  "clientFleet": "tankalarm-clients",
-  "smsPrimary": "+15555555555",
-  "smsSecondary": "+15555555555",
-  "smsTertiary": "",
-  "emailPrimary": "alerts@example.com",
-  "emailSecondary": "",
-  "dailyReportHour": 7,
-  "dailyReportMinute": 0
-}
-```
+A new Server starts with the name "Tank Alarm Server", DHCP, texts for high and low alarms, reminders every 6 hours, the daily email at 6:00, FTP and Viewer off, and **paused**.
 
-### Client Configuration Cache
+## How Alarms and Reports Go Out
 
-The server caches configuration for each client in `/client_configs/<device-uid>.json`. This allows the dashboard to display current client settings.
+- **An alarm** arrives as a note in `alarm.qi`. The Server shows it on the dashboard and queues one text (`sms.qo`) and one email (`email.qo`) for the contacts it belongs to. Limits: 2 texts per sensor and hour, 5 minutes apart. While it lasts, a reminder goes out every 6 hours unless it is snoozed.
+- **Sensor faults** (`sensor-fault`, `sensor-stuck`) are shown on the dashboard only.
+- **System alarms** of a solar site (battery, charger, panel) go to all recipients, at most one in 5 minutes per Client. The alarms that the charger itself raises stand apart from that limit: see [The Solar Charger](#the-solar-charger).
+- **A Client that is silent for 49 hours** brings one text to the recipients of Server events. After 7 days it is marked for removal, which somebody has to approve on the **Client Console**.
+- **A Client that loses its power** (from v2.4.0 on): its Notecard says so itself, on a small capacitor. The Server waits 2 minutes, as the note of the return may be right behind, and sends one email to the contacts under **Admin Email Recipients** on the settings page, to nobody else, and no text. At most two in 3 hours per Client; then one that says how often the power went. It needs [Route #6](../Tutorials/Tutorials-112025/NOTEHUB_ROUTES_SETUP.md#step-8-create-route-6--powertoserverrelay-optional). What it owes is lost at a restart of the Server.
+- **The daily email** lists every sensor with its last level and the change over 24 hours, and lines about solar panels and batteries that need attention. Its time, time zone and recipients are on the **Contacts** page.
 
-## Operation
+## FTP Backup and Restore
 
-### Data Flow
+With FTP or FTPS enabled, the server backs its files up to the FTP server (on demand, or after a change of the settings), restores them from there, and stores a month's history and a removed client's records there (see `HISTORICAL_DATA_ARCHITECTURE.md`).
 
-1. **Clients → Server**:
-   - Clients send telemetry, alarms, and daily reports
-   - Data routed via Blues Notehub using fleet targeting
-   - Server receives notes in `.qi` inbox files
+- **A file is uploaded under a temporary name**, `<name>.part`, and takes its name once the FTP server tells that it holds all of it (`SIZE`, then `RNFR`/`RNTO`). An upload that is cut on its way leaves the file of the backup before under the name, with at most a `.part` file beside it, which nothing reads and the next backup writes over or removes. On a server that does not rename onto a file that is there (pyftpdlib on Windows, ProFTPD with `AllowOverwrite off`), the old file is renamed to `<name>.prev` while the new one takes the name, and removed after that: no file is deleted before its new copy has the name. If the connection is lost between those two renames, the name is empty until the next backup, and the old file is under `<name>.prev`. A copy that is left under `<name>.prev` is removed by a later upload only when it is in the way of that upload's old file, and only after the FTP server has told that the name holds a file (`SIZE`): with the name empty it is the one copy of the old file. A server that renames nothing gets the file straight onto its name, as every upload used to go, and so does one that tells no size where such a copy is in the way.
+- **A restore replaces a local file only with a file that came whole**: as long as the FTP server tells it is, not empty, without a 0 byte in it (no file of a backup has one), and for a `.json` file one whole JSON text with nothing after it. A client's configuration is looked at in the same way, over all of what came, and a list of clients with a 0 byte in it rebuilds no cache. Any other is counted as failed and named in the restore's answer, and the local file stays as it is. A file of up to 24,576 bytes (`FTP_MAX_FILE_BYTES`) is backed up and restored.
+- **The folders are made level by level**, so the first backup works on an FTP server that has none of the path.
+- **A client's configuration that the FTP server did not take is counted and named** in the backup's answer, as the server's own files are. It is stored as `clients/dev_<UID>.json`. Firmware up to v2.3.1 kept the `:` of `dev:` in the name, which a Windows FTP server refuses; a restore still reads those files where the new name is not there.
+- **What memory holds of a restored file is brought up to it.** The contacts and the history settings are the backup's from then on, but whoever has opted out since stays opted out, and the times of the last archive and prune do not go back. The sensors and the client data are merged: the later reading stays, and what only the backup or only the server knows stays as well. Each file is written once, merged, so a restart right after the restore changes nothing. (Up to v2.3.1 the server kept its own copy until a restart, and wrote it over the restored file at the next save.)
+- **While a backup, a restore or an archive runs, the web pages do not answer**: the listener is closed, which leaves its socket to the transfer (the Opta has four). The watchdog is then also kicked from a timer, 8 times at most, 5 s apart, after the sketch itself last ran: a connect to an FTP host that is off is held in the network stack for up to 31 s, longer than the watchdog's 30 s, and no longer restarts the server. A call that never returns still ends in a restart, 65 to 70 s after the sketch last ran.
 
-2. **Server Processing**:
-   - Polls Notecard for incoming notes every 5 seconds
-   - Processes telemetry to update dashboard
-   - Handles alarms and triggers SMS/email
-   - Aggregates daily reports
+These parts are host-tested in `tests/host/ftp_transfer`.
 
-3. **Server → Clients**:
-   - Configuration updates pushed from web interface
-   - Routed via Blues Notehub using device-specific targeting
-   - Clients receive and apply configuration immediately
+## Notes To and From the Clients
 
-### Alert Processing
+The devices do not talk to each other directly. Notehub routes copy each note: see the [Notehub Routes Setup Guide](../Tutorials/Tutorials-112025/NOTEHUB_ROUTES_SETUP.md).
 
-When an alarm is received:
-1. Server detects alarm in incoming `alarm.qi` note
-2. Composes SMS message with tank details
-3. Queues SMS for delivery via Blues Notehub
-4. Updates dashboard to show alarm status
-5. Logs alarm in system memory
-
-### Daily Reports
-
-The server generates daily reports:
-1. Aggregates data from all clients at scheduled time
-2. Formats email with current levels and changes
-3. Queues email for delivery via Blues Notehub
-4. Includes alarm history and status summary
-
-## Communication
-
-### Notes Received from Clients
-
-1. **Telemetry** (`telemetry.qi`)
-   - Tank levels and sensor data
-   - Timestamp and client identifier
-   - Used to update dashboard
-
-2. **Alarms** (`alarm.qi`)
-   - Immediate notification of threshold breach
-   - Tank ID, name, level, threshold
-   - Triggers SMS/email alerts
-
-3. **Daily Reports** (`daily.qi`)
-   - Once per day summary
-   - All tanks and status
-   - Used for email reporting
-
-### Notes Sent to Clients
-
-1. **Configuration** (via `command.qo`)
-   - Pushed from web interface
-   - Sent to `command.qo` with `_target` (device UID) and `_type: "config"` in body
-   - ServerToClientRelay route delivers as `config.qi` on the target client
-   - Contains updated settings for client
-
-2. **SMS Requests** (`sms.qo`)
-   - Outbound SMS via Blues Notehub integration
-   - Can be routed to Twilio or other SMS provider
-
-3. **Email Requests** (`email.qo`)
-   - Outbound email via Blues Notehub integration
-   - Can be routed to SendGrid or other email provider
+- **From the Clients:** `telemetry.qi`, `alarm.qi`, `daily.qi`, `unload.qi`, `config_ack.qi`, `relay_forward.qi`, `serial_log.qi`, `serial_ack.qi`, `location_response.qi`, and `power.qi`, which the Client's Notecard writes itself (Route #6). The Server asks its Notecard for new notes every 5 seconds.
+- **To the Clients:** everything goes out as `command.qo`, with `_target` (the Client's device UID) and `_type` (`config`, `relay`, `serial_request`, `location_request`, `telemetry_request`, `sync_request`) in the body. Route #2 turns it into the right file on that Client.
+- **To the Viewer:** `viewer_summary.qo`, every 6 hours. Contact changes and update requests come back from it as `viewer_contacts.qi` and `viewer_request.qi`.
+- **Texts and emails:** `sms.qo` with `message` and `to`; `email.qo`. Replies come back as `sms_inbound.qi` and `email_inbound.qi`.
    - Each note carries a message `id` (left out only if the note would not fit with it); the
      Apps Script bridge on `/email-setup` uses it and the Notehub event ID to skip route
      retries of an email it has already sent. Each alert email about a solar panel or its
@@ -265,140 +210,15 @@ The server generates daily reports:
      the server has none (its Notecard gave none at the start), it asks the Notecard again at
      each try, and the alert waits for the UID
 
-## Troubleshooting
-
-### Cannot Access Dashboard
-
-**Check Network Connection:**
-- Verify Ethernet cable is connected
-- Check link lights on Ethernet port
-- Ensure server obtained IP via DHCP
-- Check serial monitor for IP address
-
-**Check Firewall:**
-- Allow port 80 through firewall
-- Verify computer is on same network/subnet
-- Try accessing from different device
-
-**Check Server Status:**
-- Serial monitor should show "Server listening on port 80"
-- Try pinging the IP address
-- Verify power supply is adequate
-
-### Dashboard Shows No Data
-
-**Verify Client Communication:**
-- Check that clients have checked in (sample interval)
-- Verify fleet configuration in Blues Notehub
-- Check Blues Notehub Events for note traffic
-- Confirm clients are configured with correct server fleet
-
-**Check Server Processing:**
-- Serial monitor shows "Polling for client data..."
-- Verify Notecard is connected and syncing
-- Check that server is in correct fleet
-
-### Cannot Update Client Config
-
-**Verify Client UID:**
-- Copy UID directly from Blues Notehub device page
-- Format: `dev:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx`
-- Check for typos or truncation
-
-**Check Notehub Configuration:**
-- Verify client is assigned to correct fleet
-- Check that client is online and syncing
-- Review Events for config note delivery
-
-**Check Network:**
-- Ensure server can communicate with Notecard
-- Verify I2C connection to Notecard
-- Check serial monitor for error messages
-
-### SMS/Email Not Sending
-
-**Configure Downstream Routes:**
-- SMS and email require additional Blues Notehub routes
-- Route `sms.qo` to Twilio or SMS provider
-- Route `email.qo` to SendGrid or email provider
-- See Blues Notehub documentation for route setup
-
-**Verify Phone Numbers/Emails:**
-- Check format in server configuration
-- Phone: +1XXXXXXXXXX format
-- Email: valid email addresses
-- Test with known good numbers/addresses
-
 ## Development
 
-### Serial Console Output
-Monitor at 115200 baud for diagnostic information:
-- Server startup and IP assignment
-- Notecard connection status
-- Incoming note processing
-- Configuration updates
-- Alarm processing
-- Error messages
-
-### Memory Usage
-- Flash: ~70-85% (server is larger than client)
-- RAM: ~50-70% during operation
-- LittleFS: <5KB for all configuration files
-
-### Network Configuration
-
-**Default: DHCP**
-The server obtains an IP address automatically.
-
-**Static IP (if needed):**
-Modify the code before `Ethernet.begin()`:
-```cpp
-IPAddress ip(192, 168, 1, 100);
-IPAddress dns(192, 168, 1, 1);
-IPAddress gateway(192, 168, 1, 1);
-IPAddress subnet(255, 255, 255, 0);
-Ethernet.begin(mac, ip, dns, gateway, subnet);
-```
-
-## Security Considerations
-
-**Intranet Use Only:**
-- Read-only pages and `GET` endpoints have no authentication
-- Control endpoints are protected by a 4-digit admin PIN once configured
-- Designed for trusted local networks only
-- Do not expose port 80 to internet
-- Use firewall rules to restrict access
-
-**For Internet Access:**
-- Implement authentication (not included) and avoid exposing the Opta directly
-- Use HTTPS with valid certificates
-- Consider VPN for remote access
-- Add rate limiting and input validation
-
-## Documentation
-
-- **[INSTALLATION.md](INSTALLATION.md)** - Complete setup guide with Arduino IDE and library installation
-- **[FLEET_SETUP.md](FLEET_SETUP.md)** - Simplified fleet-based configuration
-- **[WEBSITE_PREVIEW.md](WEBSITE_PREVIEW.md)** - Dashboard features and screenshots
-
-## Additional Resources
-
-- [Arduino Opta Documentation](https://docs.arduino.cc/hardware/opta)
-- [Blues Wireless Developer Portal](https://dev.blues.io)
-- [ArduinoJson Documentation](https://arduinojson.org/)
-- [Arduino Ethernet Library](https://www.arduino.cc/reference/en/libraries/ethernet/)
-- [TankAlarm 112025 Client](../TankAlarm-112025-Client-BluesOpta/)
-
-## Support
-
-For issues or questions:
-1. Check [INSTALLATION.md](INSTALLATION.md) troubleshooting section
-2. Review serial console output at 115200 baud
-3. Verify network connectivity (ping test)
-4. Check Blues Notehub note traffic
-5. Consult Blues Wireless documentation
-6. Check GitHub issues in this repository
+- Serial output at 115200 baud. The first line names the version.
+- Libraries and board: [Quick Start Guide](../Tutorials/Tutorials-112025/QUICK_START_GUIDE.md#step-2-install-the-tools). Building: [Firmware Update Guide](../Tutorials/Tutorials-112025/FIRMWARE_UPDATE_GUIDE.md#part-3-build-it-yourself).
+- The web pages are strings in the sketch. `python3 check_web_pages.py` checks their HTML and JavaScript, and CI runs it on every change. `update_html.py` takes the configuration page out into a file and puts it back.
+- The program is about 1.2 MB.
+- Host tests that build parts of this sketch on a PC: [tests/host](../tests/host/README.md).
+- Pages with screenshots: [WEBSITE_PREVIEW.md](WEBSITE_PREVIEW.md).
 
 ## License
 
-See [LICENSE](../LICENSE) file in repository root.
+See the [LICENSE](../LICENSE) file in the repository root.

@@ -19,6 +19,7 @@ SUITE_DIR := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
 REPO_ROOT := $(abspath $(SUITE_DIR)/../../..)
 SKETCH    := $(REPO_ROOT)/TankAlarm-112025-Client-BluesOpta/TankAlarm-112025-Client-BluesOpta.ino
 CONFIG_H  := $(REPO_ROOT)/TankAlarm-112025-Common/src/TankAlarm_Config.h
+SOLAR_H   := $(REPO_ROOT)/TankAlarm-112025-Common/src/TankAlarm_Solar.h
 BUILD_DIR ?= $(SUITE_DIR)/build
 
 ARDUINOJSON_DIR ?=
@@ -32,9 +33,10 @@ CPPFLAGS  = -I$(SUITE_DIR)/stub -I$(BUILD_DIR)
 SANITIZE := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
 OPTIMIZE := -O2
 
-# What is lifted, by name: from the client sketch, and the solar client's inbound interval from
-# the Common library's TankAlarm_Config.h. When one of these is renamed, split or moved, the
-# lifting stops the build and names it: these lists then follow the sketch.
+# What is lifted, by name: from the client sketch, the solar client's inbound interval from the
+# Common library's TankAlarm_Config.h, and how long a poll of the solar charger waits after a
+# request without an answer from its TankAlarm_Solar.h. When one of these is renamed, split or
+# moved, the lifting stops the build and names it: these lists then follow the sketch.
 LIFT_DEFINES   := USER_BUTTON_DEBOUNCE_MS USER_BUTTON_SYNC_COOLDOWN_MS UPDATE_WATCH_MS \
                   UPDATE_WATCH_LOOK_MS DAILY_DFU_CHECK_INTERVAL_MS DAILY_DFU_BOOT_GRACE_MS \
                   POWER_NORMAL_SLEEP_MS POWER_ECO_SLEEP_MS POWER_LOW_SLEEP_MS POWER_CRITICAL_SLEEP_MS \
@@ -43,19 +45,23 @@ LIFT_VARIABLES := notecard gPowerState gNotecardAvailable gLastDfuCheckMillis \
                   gLastDailyDfuCheckMillis gDfuUpdateAvailable gDfuInProgress \
                   gUserButtonInitialized gUserButtonLastState gUserButtonChangeTime \
                   gUserButtonLastSyncTime gServiceWindowUntil gServiceWindowActive \
-                  gUpdateWatchOn gUpdateWatchStart gUpdateWatchLastLook
-LIFT_FUNCTIONS := dfuKickWatchdog getPowerStateSleepMs initializeUserButton checkUserButton \
+                  gUpdateWatchOn gUpdateWatchStart gUpdateWatchLastLook \
+                  gNotecardInboundMinutes gNotecardOutboundMinutes
+LIFT_FUNCTIONS := dfuKickWatchdog getPowerStateSleepMs loopSleepMs initializeUserButton checkUserButton \
                   startUpdateWatch runUpdateWatch openServiceWindow dfuRestoreHubMode
 CONFIG_DEFINES := SOLAR_INBOUND_INTERVAL_MINUTES
+SOLAR_DEFINES  := SOLAR_LATE_REPLY_MS
 
 LIFT          := $(SUITE_DIR)/../tools/lift_from_sketch.py
 EXTRACT       := $(SUITE_DIR)/extract.py
 LIFTED        := $(BUILD_DIR)/update_watch_lifted.inc
 CONFIG_LIFTED := $(BUILD_DIR)/update_watch_config.inc
+SOLAR_LIFTED  := $(BUILD_DIR)/update_watch_solar.inc
 ENUM          := $(BUILD_DIR)/update_watch_enum.inc
 LOOP          := $(BUILD_DIR)/update_watch_loop.inc
 SRC           := $(SUITE_DIR)/update_watch_test.cpp
-DEPS          := $(SRC) $(LIFTED) $(CONFIG_LIFTED) $(ENUM) $(LOOP) $(SUITE_DIR)/stub/Arduino.h
+DEPS          := $(SRC) $(LIFTED) $(CONFIG_LIFTED) $(SOLAR_LIFTED) $(ENUM) $(LOOP) \
+                 $(SUITE_DIR)/stub/Arduino.h
 
 TEST_SAN := $(BUILD_DIR)/update_watch_test_san
 TEST_O2  := $(BUILD_DIR)/update_watch_test_o2
@@ -78,6 +84,11 @@ $(LIFTED): $(SKETCH) $(LIFT) $(SUITE_DIR)/Makefile
 $(CONFIG_LIFTED): $(CONFIG_H) $(LIFT) $(SUITE_DIR)/Makefile
 	@mkdir -p $(BUILD_DIR)
 	$(PYTHON) $(LIFT) $(CONFIG_H) $@.part $(addprefix --define ,$(CONFIG_DEFINES))
+	mv $@.part $@
+
+$(SOLAR_LIFTED): $(SOLAR_H) $(LIFT) $(SUITE_DIR)/Makefile
+	@mkdir -p $(BUILD_DIR)
+	$(PYTHON) $(LIFT) $(SOLAR_H) $@.part $(addprefix --define ,$(SOLAR_DEFINES))
 	mv $@.part $@
 
 # extract.py writes both files at once, from this one rule, each under another name first. With

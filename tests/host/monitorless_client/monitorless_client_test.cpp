@@ -33,6 +33,7 @@
 #include <vector>
 
 #include <ArduinoJson.h>
+#include <TankAlarm_ChargerWatch.h>  // charger::Record, and whether it still owes a text or an email
 
 #include "Arduino.h"  // the suite's stub: F(), HEX, a Serial that keeps what is printed, millis()
 
@@ -113,6 +114,7 @@ struct ClientMetadata {
   uint16_t solarLastMaddr;
   uint32_t solarLastOkAgoS;
   double solarTelemetryEpoch;
+  charger::Record solarCharger;
 };
 
 #define CLIENT_CONFIG_SNAPSHOT_PAYLOAD_MAX 4096
@@ -158,6 +160,7 @@ static void telemetryGoesOn(const char *clientUid, JsonDocument &doc, double epo
   wentOn.push_back(WentOn{clientUid, epoch, doc["k"] | -1});
 }
 
+#include <monitorless_utils.inc>  // tankalarm_signalIsWeak(); made as the next
 #define strlcpy hostStrlcpy
 #include <monitorless_lifted.inc>  // made by lift_from_sketch.py, in the build folder
 #include <monitorless_starts.inc>  // made by lift_starts.py, there too
@@ -571,10 +574,10 @@ static void testMetadataFields() {
   hostStrlcpy(meta->otaDetail, "staged", sizeof(meta->otaDetail));
   meta->staleDeletionPending = true;
   meta->updateRequestedEpoch = 1779990000.0;
-  meta->signalBars = 3;
-  meta->signalRssi = -71;
-  meta->signalRsrp = -98;
-  meta->signalRsrq = -11;
+  meta->signalBars = 1;
+  meta->signalRssi = -89;
+  meta->signalRsrp = -112;
+  meta->signalRsrq = -14;
   hostStrlcpy(meta->signalRat, "lte", sizeof(meta->signalRat));
   meta->signalEpoch = 1779990100.0;
   meta->solarTelemetrySeen = true;
@@ -590,14 +593,13 @@ static void testMetadataFields() {
   meta->solarLastOkAgoS = 400;
   meta->solarTelemetryEpoch = 1779990200.0;
   ClientConfigSnapshot &snap = configure("dev:full1", NO_MONITORS);
-  // Its times are written as they always were, as doubles: ArduinoJson writes one of 10^7 or more
-  // in exponent form, with nine digits after the point (1.7799964e9 is 1779996400; the pages read
-  // either form). Only "lh" is written in whole seconds (addEpochSeconds()).
+  // Its times are whole seconds. As doubles ArduinoJson wrote them in exponent form, and one that a
+  // float holds exactly with 7 digits only: minutes off.
   const std::string expected =
-      "{\"c\":\"dev:full1\",\"v\":12.5,\"ve\":1.7799964e9,\"fv\":\"2.3.1\",\"os\":\"pending\",\"efv\":\"2.3.2\","
-      "\"od\":\"staged\",\"dp\":true,\"ureq\":1.77999e9,\"sig\":{\"bars\":3,\"rssi\":-71,\"rsrp\":-98,\"rsrq\":-11,"
-      "\"rat\":\"lte\",\"epoch\":1.7799901e9},\"sol\":{\"init\":1,\"ok\":1,\"last\":0,\"spv\":1,\"ever\":1,\"impl\":1,"
-      "\"err\":\"to\",\"resMs\":120,\"maddr\":49,\"lastOkS\":400,\"epoch\":1.7799902e9},\"cm\":0}";
+      "{\"c\":\"dev:full1\",\"v\":12.5,\"ve\":1779996400,\"fv\":\"2.3.1\",\"os\":\"pending\",\"efv\":\"2.3.2\","
+      "\"od\":\"staged\",\"dp\":true,\"ureq\":1779990000,\"sig\":{\"bars\":1,\"rssi\":-89,\"rsrp\":-112,\"rsrq\":-14,"
+      "\"rat\":\"lte\",\"epoch\":1779990100},\"sol\":{\"init\":1,\"ok\":1,\"last\":0,\"spv\":1,\"ever\":1,\"impl\":1,"
+      "\"err\":\"to\",\"resMs\":120,\"maddr\":49,\"lastOkS\":400,\"epoch\":1779990200},\"cm\":0}";
   const std::string entry = configOnlyEntry(snap);
   CHECK(entry == expected);
   if (entry != expected) {
@@ -610,6 +612,14 @@ static void testMetadataFields() {
   meta->vinVoltageEpoch = hostNow - 3600.0;
   meta->vinVoltage = 5.1f;
   CHECK(!has(configOnlyEntry(snap), "\"v\":"));
+
+  // The signal is given only while it is especially weak, one bar: more bars are none of it, nor is a
+  // reading of none (0), nor no signal known (-1).
+  CHECK(has(configOnlyEntry(snap), "\"sig\":{\"bars\":1,"));
+  for (int bars = -1; bars <= 4; ++bars) {
+    meta->signalBars = (int8_t)bars;
+    CHECK(has(configOnlyEntry(snap), "\"sig\":") == (bars == 1));
+  }
 
   // Nothing from no metadata at all.
   JsonDocument doc;

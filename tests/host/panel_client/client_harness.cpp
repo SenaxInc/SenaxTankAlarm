@@ -211,6 +211,24 @@ struct SolarManagerStub {
   }
 };
 static SolarManagerStub gSolarManager;
+// The watch of the charger's other registers, the rounds in which they are read and the reader of the
+// charger's own log (TankAlarm_ChargerWatch.h, TankAlarm_ChargerLog.h; tests/host/charger_watch runs
+// them): here only whether a config update left them as they were, or made new ones
+// (testChargerWatchStartsOver()).
+namespace charger {
+struct Watch {
+  int polls = 0;
+};
+struct Rounds {
+  int polls = 0;
+};
+}  // namespace charger
+static charger::Watch gChargerWatch;
+static charger::Rounds gChargerRounds;
+struct {
+  int polls;
+  void reset() { polls = 0; }
+} static gChargerLog;
 struct ClientConfig {
   char siteName[32];
   bool solarPowered;
@@ -301,6 +319,10 @@ struct TankAlarmDfuStatus {
 };
 struct Notecard {};
 static Notecard notecard;
+// What the client keeps of the Notecard's intervals (followPowerStateWithNotecard()): a failed
+// staging forgets them.
+static int gNotecardInboundMinutes = 0;
+static int gNotecardOutboundMinutes = 0;
 static bool gDfuUpdateAvailable = false;
 static char gDfuVersion[32] = {0};
 static bool gDfuInProgress = false;
@@ -3690,9 +3712,14 @@ static void testFirmwareUpdate() {
   CHECK_TEXT(flashDay(), "{\"ver\":1,\"seen\":21540,\"sun\":21540,\"vMax\":18.4,\"wMax\":39.6,\"dark\":0,\"al\":0,\"rep\":0,\"dSun\":0}");
   const std::string now = watchText();
   CHECK_TEXT(dayOf(now), "{\"ver\":1,\"seen\":42000,\"sun\":36000,\"vMax\":18.4,\"wMax\":39.6,\"dark\":6000,\"al\":0,\"rep\":0,\"dSun\":0}");
-  // An update is ready. Its staging fails this time, so the function runs to its end.
+  // An update is ready. Its staging fails this time, so the function runs to its end. The
+  // Notecard's intervals that the client kept (ECO's) are not known after it.
   updateReady();
+  gNotecardInboundMinutes = 240;
+  gNotecardOutboundMinutes = 720;
   enableDfuMode();
+  CHECK_NUM(gNotecardInboundMinutes, 0);
+  CHECK_NUM(gNotecardOutboundMinutes, 0);
   CHECK_NUM(gDfuCalls.size(), 1);
   if (gDfuCalls.size() == 1) {
     CHECK_TEXT(gDfuCalls[0].flash, now);  // the copy was written before the update was staged
@@ -3730,7 +3757,11 @@ static void testFirmwareUpdate() {
   updateReady();
   gConfigDirty = true;
   gDfuResult = true;
+  gNotecardInboundMinutes = 240;
+  gNotecardOutboundMinutes = 720;
   enableDfuMode();
+  CHECK_NUM(gNotecardInboundMinutes, 240);
+  CHECK_NUM(gNotecardOutboundMinutes, 720);
   CHECK_NUM(gDfuCalls.size(), 1);
   if (gDfuCalls.size() == 1) {
     CHECK_TEXT(gDfuCalls[0].flash, hour);
@@ -4358,6 +4389,61 @@ static unsigned long hibernateDayWithBursts() {
   CHECK(!gPanelWatch.alert());
   CHECK_NUM(gNotes.size(), 0);
   return ms;
+}
+
+// The watch of the charger's other registers starts over with a config update by which the charger
+// may be another one, or after which it is read again for the first time in a while: what it knew,
+// and which alarms it had sent, was of the other one, or of then. So does the reader of the charger's
+// own log, which owes the server all of that then. Else they go on, also where the solar reader itself
+// is started again.
+static void testChargerWatchStartsOver() {
+  struct Case {
+    const char *update;
+    const char *reader;  // what the reader did: e it was stopped, b it was begun
+    bool over;
+  };
+  static const Case CASES[] = {
+      {"{\"solarCharger\":{\"slaveId\":2}}", "eb", true},
+      {"{\"solarCharger\":{\"baudRate\":19200}}", "eb", true},
+      {"{\"solarCharger\":{\"baudRate\":19200,\"timeoutMs\":2000}}", "eb", true},
+      {"{\"solarCharger\":{\"timeoutMs\":2000}}", "eb", false},
+      {"{\"solarCharger\":{\"slaveId\":0,\"baudRate\":1200}}", "eb", false},  // neither is allowed: 1 and 9600 are taken
+      {"{\"solarCharger\":{\"slaveId\":1,\"baudRate\":9600,\"timeoutMs\":1000}}", "", false},
+      {"{\"solarCharger\":{\"pollIntervalSec\":30}}", "", false},
+      {"{\"solarCharger\":{\"batteryLowV\":11.9,\"alertOnFault\":false}}", "", false},
+      {"{\"solarCharger\":{\"enabled\":true}}", "", false},
+      {"{\"site\":\"Silas\"}", "", false},
+  };
+  for (const Case &c : CASES) {
+    start();
+    gChargerWatch.polls = gChargerRounds.polls = gChargerLog.polls = 7;
+    configUpdate(c.update);
+    CHECK_TEXT(gDfuOrder, c.reader);
+    CHECK_NUM(gChargerWatch.polls, c.over ? 0 : 7);
+    CHECK_NUM(gChargerRounds.polls, c.over ? 0 : 7);
+    CHECK_NUM(gChargerLog.polls, c.over ? 0 : 7);
+  }
+  // Switched off and, some time later, on again with the same settings.
+  start();
+  gChargerWatch.polls = gChargerRounds.polls = gChargerLog.polls = 7;
+  configUpdate("{\"solarCharger\":{\"enabled\":false}}");
+  CHECK_NUM(gChargerLog.polls, 7);  // the server can still ask for what was read
+  configUpdate("{\"solarCharger\":{\"enabled\":true}}");
+  CHECK_TEXT(gDfuOrder, "eeb");
+  CHECK_NUM(gChargerWatch.polls, 0);
+  CHECK_NUM(gChargerRounds.polls, 0);
+  CHECK_NUM(gChargerLog.polls, 0);
+  // A firmware update that fails starts the reader again, at the same charger minutes later.
+  start();
+  wipeFlash();
+  gChargerWatch.polls = gChargerRounds.polls = gChargerLog.polls = 7;
+  updateReady();
+  gDfuResult = false;
+  enableDfuMode();
+  CHECK(gSolarManager.isEnabled() && gSolarManager.begins == 1);
+  CHECK_NUM(gChargerWatch.polls, 7);
+  CHECK_NUM(gChargerRounds.polls, 7);
+  CHECK_NUM(gChargerLog.polls, 7);
 }
 
 // The first alarm cannot be told for a day, for lack of memory, and its repeat falls due. What
@@ -7708,12 +7794,19 @@ static void testClockPastTheWrap() {
   syncNow(kT0);
   CHECK_NUM(clockcase::gAsks, 1);
   CHECK_NUM(clockcase::currentEpoch(), kT0);
+  // How long the client has run counts on by the same looks (runMillis()): the solar charger's alarms
+  // and daily reports say it, and the server puts a run's in the order of that figure.
+  const uint64_t ranAtSync = clockcase::runMillis();
+  CHECK(ranAtSync == 0x100000000ULL - 3600000ULL);
   // The panel goes dark on day 48 and comes back on day 51, after the wrap (49.7 days): the alarm
   // notes' times are the clock's, as the sketch writes them.
   hibernate(48 * kDay);
   const double dark = clockcase::currentEpoch();
+  CHECK(clockcase::gRunMs == ranAtSync + 48 * kDay);  // loop()'s look alone kept it
   hibernate(51 * kDay);
   const double back = clockcase::currentEpoch();
+  CHECK(clockcase::runMillis() == ranAtSync + 51 * kDay);
+  CHECK(clockcase::gRunMs > 0x100000000ULL && (uint32_t)clockcase::gRunMs == clockcase::gMs);
   CHECK_NUM(clockcase::gAsks, 1);  // no sync in all that time
   CHECK_NUM(dark, kT0 + 48 * 86400.0);
   CHECK_NUM(back, kT0 + 51 * 86400.0);
@@ -7743,12 +7836,15 @@ static void testClockPastTheWrap() {
   CHECK_NUM(clockcase::currentEpoch(), kT0 + kWrapAndAnHour / 1000.0);
   // The Notecard takes 2 s to answer: its time is that of its answer, and the clock counts on from
   // there, not from the ask.
+  const uint64_t ranBeforeTheAsk = clockcase::runMillis();
   clockcase::gAnswer = {kT0 + 5000000.0, nullptr};
   clockcase::gAnswerTakesMs = 2000;
   clockcase::ensureTimeSync();
   clockcase::gAnswerTakesMs = 0;
   CHECK_NUM(clockcase::gAsks, 2);
   CHECK_NUM(clockcase::currentEpoch(), kT0 + 5000000.0);
+  // A sync starts the time since the sync over, and not how long the client has run.
+  CHECK(clockcase::runMillis() == ranBeforeTheAsk + 2000);
   // The next pass, a second later, does not ask again: the sync started the 6 hours over.
   clockcase::gMs += 1000;
   clockcase::loopLook();
@@ -7868,6 +7964,7 @@ int main() {
   testSaveFails();
   testNoteWithoutMemory();
   testReaderStops();
+  testChargerWatchStartsOver();
   testFirstAlarmNeverSent();
   testAlarmToldLate();
   testLateReturnTellsItsOwnReadings();

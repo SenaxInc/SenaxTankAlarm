@@ -1602,11 +1602,12 @@ static void testH23Replay() {
             found == yoy.foundAnyMonth);
     }
     WarmMonthSensor sensorsBuf[20] = {};
-    WarmMonthSummary summary = {sensorsBuf, 20, 0};
+    WarmMonthSummary summary;
+    warmMonthSummaryInit(summary, sensorsBuf, 20, nullptr, 0);
     CHECK(warmScanFile(path.c_str(), false, cfg.maxFileBytes, 0, warmMonthSummaryVisitor, &summary, h, nullptr,
                        nullptr) == WARM_OK);
     const std::vector<WarmMonthSensor> want = legacyMonthSummary(doc, 20);
-    CHECK((size_t)summary.count == want.size());
+    CHECK((size_t)summary.count == want.size() && !summary.full);
     for (size_t i = 0; i < want.size() && i < (size_t)summary.count; ++i) {
       const WarmMonthSensor &a = summary.sensors[i];
       const WarmMonthSensor &b = want[i];
@@ -1614,9 +1615,226 @@ static void testH23Replay() {
             a.maxL == b.maxL && a.sumL == b.sumL && a.sumV == b.sumV && a.count == b.count &&
             a.voltCount == b.voltCount);
     }
+    if (want.size() > 1) {
+      // One place too few: the last sensor is left out, and the summary says so.
+      const uint8_t places = (uint8_t)(want.size() - 1);
+      warmMonthSummaryInit(summary, sensorsBuf, places, nullptr, 0);
+      CHECK(!summary.full);
+      CHECK(warmScanFile(path.c_str(), false, cfg.maxFileBytes, 0, warmMonthSummaryVisitor, &summary, h, nullptr,
+                         nullptr) == WARM_OK);
+      CHECK(summary.full && summary.count == places);
+      for (uint8_t i = 0; i < places; ++i) {
+        CHECK(strcmp(summary.sensors[i].clientUid, want[i].clientUid) == 0 && summary.sensors[i].count == want[i].count);
+      }
+    }
     clearDir(dir);
     rmdir(dir.c_str());
   }
+}
+
+// ============================================================================
+// A sensor's month for the FTP archive: each day from its row or the hot tier (S-D04)
+// ============================================================================
+// September 2026 as archiveMonthToFtp() adds it up: the month's rows, then the hot tier
+static std::vector<WarmMonthSensor> archivedSeptember(const WarmRollupConfig &cfg, const WarmHooks &h, Fleet &fleet,
+                                                      uint8_t places = 20) {
+  std::vector<WarmMonthSensor> sensors(places);
+  WarmMonthSummary sum;
+  warmMonthSummaryInit(sum, sensors.data(), places, fleet.series(), fleet.count());
+  const WarmStatus status = warmScanFile(monthFile(cfg.dir, 2026, 9).c_str(), false, cfg.maxFileBytes, 0,
+                                         warmMonthSummaryVisitor, &sum, h, nullptr, nullptr);
+  CHECK(status == WARM_OK || status == WARM_ABSENT);
+  warmMonthSummaryAddRing(sum, 2026, 9);
+  sensors.resize(sum.count);
+  return sensors;
+}
+
+static void testMonthOfSensor() {
+  const std::string dir = makeDir("month_of_sensor");
+  const WarmRollupConfig cfg = defaultConfig(dir);
+  const WarmHooks h = makeHooks(nullptr);
+  const uint32_t kAllDays = 0x3FFFFFFFu;
+
+  // One sensor is read every hour, the other once a day. The hot tier keeps 90 readings of each:
+  // under four days of the first, and more than the month of the second.
+  auto september = [&](Fleet &fleet, WarmRollupState &state, int rolledDays) {
+    clearDir(dir);
+    fleet.rings.assign({LegacyRing("dev:a", 1, 90), LegacyRing("dev:a", 2, 90)});
+    state = WarmRollupState();
+    fleet.rings[1].add(epochOf(2026, 8, 31, 7200.0), 500.0f, 0.0f);
+    for (int day = 1; day <= 30; ++day) {
+      for (int hour = 0; hour < 24; ++hour) {
+        fleet.rings[0].add(epochOf(2026, 9, day, hour * 3600.0 + 60.0), (float)(day * 10 + (hour == 12 ? 5 : 0)), 12.5f);
+      }
+      fleet.rings[1].add(epochOf(2026, 9, day, 7200.0), 100.0f - (float)day, 0.0f);
+      if (day <= rolledDays) {
+        CHECK(tickUntilIdle(state, fleet, epochOf(2026, 9, day, 86400.0 + 600.0), cfg, h) >= 0);
+      }
+    }
+    fleet.rings[0].add(epochOf(2026, 10, 1, 60.0), 900.0f, 13.0f);
+    fleet.rings[1].add(epochOf(2026, 10, 1, 7200.0), 900.0f, 13.0f);
+  };
+  auto wholeMonth = [&](const std::vector<WarmMonthSensor> &month) {
+    CHECK(month.size() == 2 && strcmp(month[0].clientUid, "dev:a") == 0 && month[0].sensorIndex == 1);
+    CHECK(month[0].count == 720 && month[0].minL == 10.0f && month[0].maxL == 305.0f && month[0].voltCount == 720);
+    CHECK(fabsf(month[0].sumL / 720.0f - (155.0f + 5.0f / 24.0f)) < 0.05f && fabsf(month[0].sumV / 720.0f - 12.5f) < 0.01f);
+    CHECK(month[1].count == 30 && month[1].minL == 70.0f && month[1].maxL == 99.0f && month[1].voltCount == 0);
+    CHECK(month[1].sumL == 30.0f * 84.5f && month[1].sensorIndex == 2);
+  };
+
+  Fleet fleet;
+  WarmRollupState state;
+  september(fleet, state, 30);
+  std::vector<WarmMonthSensor> month = archivedSeptember(cfg, h, fleet);
+  wholeMonth(month);
+  CHECK(month[0].rowDays == kAllDays && month[1].rowDays == kAllDays);
+
+  // The rollup of the last days failed, or has not come yet: those are in the hot tier alone, and
+  // the month's highest levels with them.
+  for (int rolled = 27; rolled < 30; ++rolled) {
+    september(fleet, state, rolled);
+    month = archivedSeptember(cfg, h, fleet);
+    wholeMonth(month);
+    CHECK(month[0].rowDays == (1u << rolled) - 1u && month[1].rowDays == (1u << rolled) - 1u);
+  }
+  // No row at all: what the hot tier has.
+  clearDir(dir);
+  month = archivedSeptember(cfg, h, fleet);
+  CHECK(month[0].count == 89 && month[0].minL == 270.0f && month[0].rowDays == 0);
+  CHECK(month[1].count == 30 && month[1].rowDays == 0);
+
+  // Late readings of a day that has its row already: the day is counted once, with all of them.
+  september(fleet, state, 30);
+  for (int late = 0; late < 5; ++late) {
+    fleet.rings[1].add(epochOf(2026, 9, 10, 40000.0 + late * 3600.0), 200.0f + (float)late, 0.0f);
+  }
+  month = archivedSeptember(cfg, h, fleet);
+  CHECK(month[1].count == 35 && month[1].maxL == 204.0f && month[1].rowDays == (kAllDays & ~(1u << 9)));
+  CHECK(month[1].sumL == 30.0f * 84.5f + 1010.0f);
+
+  // What a daily row leaves out is not counted here either: a reading that is not a number, and
+  // the entries of an older firmware.
+  Fleet odd;
+  odd.rings.push_back(LegacyRing("dev:b", 1, 90));
+  clearDir(dir);
+  odd.rings[0].add(epochOf(2026, 9, 2, 600.0), 0.0f, 9.0f);
+  odd.rings[0].legacyCount = 1;
+  odd.rings[0].add(epochOf(2026, 9, 2, 1200.0), 40.0f, NAN);
+  odd.rings[0].add(epochOf(2026, 9, 2, 1800.0), NAN, 11.0f);
+  odd.rings[0].add(NAN, 5.0f, 11.0f);
+  odd.rings[0].add(epochOf(2026, 9, 3, 1800.0), 42.0f, 12.0f);
+  month = archivedSeptember(cfg, h, odd);
+  CHECK(month.size() == 1 && month[0].count == 2 && month[0].minL == 40.0f && month[0].sumL == 82.0f);
+  CHECK(month[0].voltCount == 1 && month[0].sumV == 12.0f);
+  // Nor do they make more of a day in the hot tier than its row has.
+  WarmRollupState oddState;
+  CHECK(tickUntilIdle(oddState, odd, epochOf(2026, 9, 4, 600.0), cfg, h) >= 0);
+  month = archivedSeptember(cfg, h, odd);
+  CHECK(month[0].count == 2 && month[0].sumL == 82.0f && month[0].rowDays == (1u << 1 | 1u << 2));
+  clearDir(dir);
+  odd.rings[0].legacyCount = 200;  // more than the ring holds
+  CHECK(archivedSeptember(cfg, h, odd)[0].count == 0);
+
+  // Sensors that only the rows know of come after those of the hot tier. Where there is no place
+  // for all, it is those of the hot tier that have one.
+  Fleet former;
+  former.addSensors(6, 90);
+  former.fill(dnOf(2026, 9, 1), dnOf(2026, 9, 8), 3, 20.0f);
+  WarmRollupState formerState;
+  CHECK(tickUntilIdle(formerState, former, epochOf(2026, 9, 9, 600.0), cfg, h) >= 0);
+  Fleet left;
+  left.rings.push_back(former.rings[4]);
+  left.rings.push_back(LegacyRing("dev:new", 1, 90));
+  left.rings[1].add(epochOf(2026, 9, 9, 60.0), 7.0f, 0.0f);
+  month = archivedSeptember(cfg, h, left);
+  CHECK(month.size() == 7 && month[0].clientUid == former.rings[4].clientUid && month[0].count == 24);
+  CHECK(strcmp(month[1].clientUid, "dev:new") == 0 && month[1].count == 1 && month[1].rowDays == 0);
+  for (size_t i = 2; i < month.size(); ++i) {
+    CHECK(month[i].clientUid == former.rings[i - 2 < 4 ? i - 2 : 5].clientUid && month[i].count == 24);
+  }
+  month = archivedSeptember(cfg, h, left, 3);
+  CHECK(month.size() == 3 && month[0].count == 24 && month[1].count == 1);
+  CHECK(month[2].clientUid == former.rings[0].clientUid && month[2].count == 24);
+  left.rings.resize(2, left.rings[0]);
+  month = archivedSeptember(cfg, h, left, 1);
+  CHECK(month.size() == 1 && month[0].count == 24);
+
+  clearDir(dir);
+  rmdir(dir.c_str());
+}
+
+// The same by chance: sensors that report now and then, readings that come late, days that are
+// rolled up in time, days later or never. Held against each day's better count, worked out
+// from a list of all readings.
+static void testMonthOfSensorByChance() {
+  const std::string dir = makeDir("month_by_chance");
+  const WarmRollupConfig cfg = defaultConfig(dir);
+  const WarmHooks h = makeHooks(nullptr);
+  std::mt19937 rng(20260930);
+  auto chance = [&](int of) { return (int)(rng() % (unsigned)of); };
+  int fromBoth = 0;
+  for (int run = 0; run < 60; ++run) {
+    clearDir(dir);
+    Fleet fleet;
+    const int sensorCount = 1 + chance(4);
+    for (int i = 0; i < sensorCount; ++i) {
+      fleet.rings.push_back(LegacyRing(i % 2 ? "dev:a" : "dev:b", (uint8_t)(1 + i / 2), (uint16_t)(10 + chance(80))));
+    }
+    WarmRollupState state;
+    // Of each sensor and day: how many readings its row has, and their sum
+    std::vector<std::vector<std::pair<int, float>>> rows(sensorCount, std::vector<std::pair<int, float>>(30, {0, 0.0f}));
+    auto inRing = [&](int sensor, int day) {
+      std::pair<int, float> got(0, 0.0f);
+      const LegacyRing &ring = fleet.rings[sensor];
+      for (uint16_t j = 0; j < ring.snapshotCount; ++j) {
+        if (warmEpochToDn(ring.snapshots[j].timestamp) == dnOf(2026, 9, day)) {
+          got.first++;
+          got.second += ring.snapshots[j].level;
+        }
+      }
+      return got;
+    };
+    const int rollupChance = 1 + chance(6);
+    for (int day = 1; day <= 30; ++day) {
+      for (int i = 0; i < sensorCount; ++i) {
+        for (int n = chance(1 + i * 6 + 6); n > 0; --n) {
+          const int of = (chance(5) == 0) ? 1 + chance(day) : day;
+          const double ts = epochOf(2026, 9, of, (double)chance(86400));
+          fleet.rings[i].add(ts, (float)chance(400), 0.0f);  // whole numbers: a row does not round them
+          warmNoteSnapshot(state, ts);
+        }
+      }
+      if (chance(rollupChance) == 0) {
+        CHECK(tickUntilIdle(state, fleet, epochOf(2026, 9, day, 86400.0 + 60.0), cfg, h) >= 0);
+        for (int i = 0; i < sensorCount; ++i) {
+          for (int of = 1; of <= day; ++of) {
+            const std::pair<int, float> now = inRing(i, of);
+            if (now.first > rows[i][of - 1].first) rows[i][of - 1] = now;
+          }
+        }
+      }
+    }
+    const std::vector<WarmMonthSensor> month = archivedSeptember(cfg, h, fleet);
+    CHECK(month.size() == (size_t)sensorCount);
+    for (int i = 0; i < sensorCount; ++i) {
+      int count = 0;
+      float sum = 0.0f;
+      uint32_t rowDays = 0;
+      for (int day = 1; day <= 30; ++day) {
+        const std::pair<int, float> ring = inRing(i, day), row = rows[i][day - 1];
+        const bool fromRow = row.first > 0 && row.first >= ring.first;
+        if (fromRow) rowDays |= 1u << (day - 1);
+        count += fromRow ? row.first : ring.first;
+        sum += fromRow ? row.second : ring.second;
+      }
+      CHECK_MSG(month[i].count == count && month[i].rowDays == rowDays && fabsf(month[i].sumL - sum) < 0.06f * (float)count + 0.01f,
+                "run %d, sensor %d: %d readings, wanted %d", run, i, (int)month[i].count, count);
+      if (rowDays != 0 && month[i].count > 0 && rowDays != 0x3FFFFFFFu) ++fromBoth;
+    }
+  }
+  CHECK(fromBoth > 60);
+  clearDir(dir);
+  rmdir(dir.c_str());
 }
 
 // ============================================================================
@@ -2618,6 +2836,8 @@ int main() {
       {"scheduler", testScheduler},
       {"fault injection", testFaultInjection},
       {"H-23 replay", testH23Replay},
+      {"month of a sensor", testMonthOfSensor},
+      {"month of a sensor, by chance", testMonthOfSensorByChance},
       {"manifest", testManifest},
       {"provenance", testProvenance},
       {"tmp recovery", testTmpRecovery},

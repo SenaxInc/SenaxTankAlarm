@@ -1,7 +1,7 @@
-# TankAlarm v1.9.3 - Industrial Tank Monitoring System
+# TankAlarm v2.4.0 - Industrial Tank Monitoring System
 
-**Release Date:** June 11, 2026  
-**Version:** 1.9.3  
+**Release Date:** December 22, 2026  
+**Version:** 2.4.0 ([release notes](release-notes/v2.4.0.md))  
 **Platform:** Arduino Opta + Blues Wireless Notecard
 
 A production-ready industrial monitoring system for remote tank level monitoring, alarm management, and fleet coordination using cellular IoT connectivity.
@@ -18,7 +18,7 @@ The system consists of three components:
 
 - **Client** - Remote monitoring device (deployed at tank sites)
 - **Server** - Central data aggregation and alerting hub (office/headquarters)
-- **Viewer** - Read-only monitoring device (optional, for remote viewing)
+- **Viewer** - Display for a second office (optional): shows the readings and can edit the list of alarm contacts, nothing else
 
 ```
        ┌─────────────┐                  ┌─────────────┐
@@ -39,7 +39,7 @@ The system consists of three components:
                               ▼
                        ┌─────────────┐
                        │   VIEWER    │
-                       │ (Read-Only) │
+                       │  (Display)  │
                        └──────┬──────┘
                               │
                          Ethernet LAN
@@ -52,50 +52,68 @@ The system consists of three components:
 
 ### Client (Remote Monitoring)
 - **Multi-Sensor Support** - Monitor up to 8 objects per device
-  - Analog voltage (0-10V)
-  - 4-20mA current loop (pressure sensors, level transmitters)
-  - Digital on/off (float switches)
-  - Pulse counting (flow meters, RPM sensors)
-- **Flexible Object Types** - Tanks, engines, pumps, gas systems, flow meters
-- **Intelligent Alarming** - Configurable high/low thresholds with hysteresis and debouncing
+  - 4-20mA current loop (pressure sensors, level transmitters) on the A0602 expansion
+  - Analog voltage (0-10V) on the Opta's own inputs
+  - Digital on/off (float switches), see [Known Limitations](#-known-limitations)
+  - Pulse counting (Hall RPM sensors), see [Known Limitations](#-known-limitations)
+- **Object Types** - Tanks, gas pressure, engine RPM
+- **Intelligent Alarming** - High/low thresholds with hysteresis; an alarm needs three readings in a row
 - **Rate Limiting** - Prevents alert flooding during transient conditions
-- **Relay Control** - Automated shutoff with multiple modes (momentary, until_clear, manual_reset)
-- **Remote Configuration** - Update all settings via server web interface
-- **Persistent Storage** - LittleFS internal flash (no SD card required)
+- **Relay Control** - Relay modes momentary, until_clear and manual_reset, also for relays on another client, see [Known Limitations](#-known-limitations)
+- **Remote Configuration** - Update the settings via the server's web pages
+- **Persistent Storage** - LittleFS on the Opta's QSPI flash (no SD card required)
 - **Watchdog Protection** - Automatic recovery from system hangs
-- **Low Power Design** - Optimized for battery/solar operation
+- **Low Power Design** - Power states for battery/solar sites: as the battery drops, the client samples less often and its Notecard checks in less often
+- **Modem Watch** - Tells the server when the Notecard loses its supply, reports a weak cellular signal, and asks for a connection, then restarts the Notecard, when it has stayed out of contact
+- **Solar Watch** - Reads a SunSaver MPPT charger over RS-485 and reports the battery, the panel and a panel that stops giving power; after v2.4.0 also the charger's own faults, the log that it keeps of its last 30 days or so, and a warning before it switches the site off at a low battery
+- **Over-the-Air Updates** - Firmware images through Notehub, checked for damage and rolled back when they do not start (MCUboot)
 
 ### Server (Central Hub)
-- **Web Dashboard** - Real-time monitoring of all clients
-- **SMS & Email Alerts** - Immediate notifications for alarm conditions
+- **Web Dashboard** - Latest readings, alarms and 24-hour change of all sensors; an **Update** button asks a client for a fresh reading
+- **SMS & Email Alerts** - Notifications for alarm conditions, per contact and per alarm, with reminders that can be snoozed
 - **Daily Reports** - Scheduled email summaries
-- **Remote Client Management** - Configure any client from web interface
-- **RESTful API** - Programmatic access for automation
-- **Fleet Management** - Centralized control via Blues Notehub
-- **FTP Backup/Restore** - Configuration archiving
-- **Client Console** - Real-time serial log viewing for troubleshooting
-- **PIN Authentication** - Secure access with constant-time comparison and rate limiting
-- **Configuration Import/Export** - JSON-based backup and templating
-- **Config Comparison** - Visual diff before deploying changes
-- **Unsaved Changes Warning** - Prevents accidental data loss
-- **Audit Log** - Track configuration changes with timestamps
+- **Power-Loss Emails** - An email to the admin contacts when a client loses its supply and when it is back (needs one more Notehub route)
+- **History** - Level trends, alarm frequency and supply voltage, with CSV export; months archived to FTP
+- **Calibration** - Learns a sensor's slope and offset from manual readings
+- **Remote Client Management** - Configure any client from the web pages
+- **Web API** - The JSON addresses that the pages use (`/api/...`), after signing in
+- **FTP/FTPS Backup/Restore** - Settings, contacts and client configurations
+- **Client Console** - Client list, location request and removal of clients
+- **Serial Monitor** - Log messages of the server and of clients, on request
+- **PIN Authentication** - Constant-time comparison, back-off and lockout
+- **Configuration Import/Export** - A client's configuration as a JSON file
+- **Transmission Log** - The last 50 alerts, commands and configurations sent
 - **Contextual Tooltips** - Inline help for complex configuration options
 
-### Viewer (Read-Only Display)
-- **Dashboard-Only** - No configuration access
+### Viewer (Display)
+- **Dashboard** - The server's readings, refreshed every 6 hours or on **Request Update**
+- **Contacts** - Add and remove alarm contacts on the server. The viewer has no sign-in: anyone on its network can do this
 - **Stale Data Warnings** - Visual indicators for outdated readings
-- **Minimal Attack Surface** - Secure deployment for public areas
-- **Notecard Sync** - Automatic data updates from server
+- **Daily Print** - Optional plain-text report to a network printer
+
+---
+
+## 🚧 Known Limitations
+
+As of firmware v2.4.0:
+
+- **Relays R1-R4 do not switch.** The client drives them by the wrong pin numbers: a relay command lights a status LED and leaves the relay open. Do not rely on relay control for a shutoff. The fix is in preparation ([pull request 322](https://github.com/SenaxInc/SenaxTankAlarm/pull/322)).
+- **Float switches, Hall RPM sensors and a clear button on the Opta's inputs I1-I8 are not read**, for the same reason. 4-20mA sensors on the A0602 and the SunSaver MPPT over RS-485 are read correctly.
+- **0-10V sensors on I1-I8 and a battery over a resistor divider are read by the Opta's data sheet figures, which were not yet compared on one of our boards.** Since v2.4.0 the firmware takes the inputs' full scale as 10.877V and counts their own 8.9 kΩ to minus. Compare the first reading with a meter.
+- **The server and the viewer are updated over USB only.** The server's settings page says so, and can tell that a newer version waits in Notehub.
+- **HTTP only.** Neither the server nor the viewer speaks HTTPS: keep them on a trusted local network.
+
+Firmware up to v2.3.1 has three more, which v2.4.0 cures: 0-10V sensors on I1-I8 read about 8% too low; a battery over the Voltage Divider setting reads far too low, so leave that setting off there; and sensor ranges in meters, feet, inches or centimeters are taken wrongly ([the figures](Tutorials/Tutorials-112025/SENSOR_CALIBRATION_GUIDE.md#3-get-the-settings-right-first)).
 
 ---
 
 ## 🔧 Hardware Requirements
 
 ### Client Hardware
-- **Arduino Opta Lite** - Industrial controller (STM32H747XI dual-core)
+- **Arduino Opta** - Industrial controller (STM32H747XI dual-core). Any model will do for sensors; reading a SunSaver MPPT charger needs a model with RS-485: Opta RS485 (AFX00001) or Opta WiFi (AFX00002), not the Opta Lite (AFX00003)
 - **Blues Wireless for Opta** - Cellular Notecard carrier board
 - **Arduino Opta Ext A0602** (optional) - 4-20mA analog expansion for sensors
-- **Sensors** - Compatible with 0-10V, 4-20mA, digital, or pulse outputs
+- **Sensors** - With 4-20mA, 0-10V, digital, or pulse outputs (see [Known Limitations](#-known-limitations))
 - **Power Supply** - 12-24V DC (solar + battery recommended for remote sites)
 
 ### Server Hardware
@@ -121,14 +139,15 @@ The system consists of three components:
 | Pressure Transmitter | Dwyer 626-06-CB-P1-E5-S1 | 4-20mA | Tank level (0-5 PSI) |
 | Float Switch | Dayton 3BY75 | Digital | High/low level detection |
 | Hall Effect Sensor | Generic | Pulse | Engine RPM monitoring |
-| Flow Meter | Generic | Pulse | Liquid flow rate |
 
 ### Sensor Interface Types
 
-- **Digital (Float Switches)** - Binary on/off, 3.3V/5V compatible
-- **Analog Voltage** - 0-10V (via Opta Ext A0602)
-- **4-20mA Current Loop** - Pressure transmitters, level sensors
-- **Pulse Counting** - Flow meters, RPM sensors (up to 10 kHz)
+- **4-20mA Current Loop** - Pressure transmitters, level sensors, on the A0602's channels
+- **Analog Voltage** - 0-10V, on the Opta's own inputs I1-I8
+- **Digital (Float Switches)** - Binary on/off on I1-I8. These are 0-24V inputs: by Arduino's datasheet they need more than about 6 V to read high, so a 3.3V or 5V signal does not switch them
+- **Pulse Counting** - Hall RPM sensors on I1-I8
+
+See [Known Limitations](#-known-limitations) for the digital and pulse inputs.
 
 ---
 
@@ -154,25 +173,30 @@ The system consists of three components:
 - Arduino IDE 2.x or later
 - Arduino Mbed OS Opta Boards core (via Boards Manager)
 
-**Required Libraries:**
-- ArduinoJson v7.x or later
-- Blues Wireless Notecard (latest)
-- LittleFS (built into Mbed core)
-- Ethernet (built-in)
+**Required Libraries** (Library Manager, unless noted):
+- ArduinoJson v7.x
+- Blues Wireless Notecard
+- Ethernet
+- Arduino_Opta_Blueprint (client: the A0602 expansion)
+- ArduinoRS485 and ArduinoModbus (client: the SunSaver MPPT)
+- [FTPSclientOPTA](https://github.com/dorkmo/FTPSclientOPTA) (server: backups over FTPS)
+- LittleFS comes with the Mbed core
+
+**Ready-made binaries:** each [release](https://github.com/SenaxInc/SenaxTankAlarm/releases) has the compiled firmware of the client, the server and the viewer. The [Firmware Update Guide](Tutorials/Tutorials-112025/FIRMWARE_UPDATE_GUIDE.md) tells how to load it.
 
 **Installation:**
 1. Clone this repository
 2. Install TankAlarm-112025-Common library:
    ```powershell
    # Windows PowerShell (as Admin)
-   New-Item -ItemType Junction -Path "$env:USERPROFILE\Documents\Arduino\libraries\TankAlarm-112025-Common" -Target "C:\path\to\ArduinoSMSTankAlarm\TankAlarm-112025-Common"
+   New-Item -ItemType Junction -Path "$env:USERPROFILE\Documents\Arduino\libraries\TankAlarm-112025-Common" -Target "C:\path\to\SenaxTankAlarm\TankAlarm-112025-Common"
    ```
 3. Open the appropriate sketch in Arduino IDE:
    - Client: `TankAlarm-112025-Client-BluesOpta/TankAlarm-112025-Client-BluesOpta.ino`
    - Server: `TankAlarm-112025-Server-BluesOpta/TankAlarm-112025-Server-BluesOpta.ino`
    - Viewer: `TankAlarm-112025-Viewer-BluesOpta/TankAlarm-112025-Viewer-BluesOpta.ino`
-4. Update `PRODUCT_UID` to match your Blues Notehub project
-5. Compile and upload
+4. Enter the product UID of your Blues Notehub project: copy the sketch's `ClientConfig.h.example`, `ServerConfig.h.example` or `ViewerConfig.h.example` to the same name without `.example` and fill it in. The server's can also be entered on its settings page
+5. Compile and upload. The client needs the build flag `-DTANKALARM_DFU_MCUBOOT` and an Opta that was provisioned once over USB: see the [Client MCUboot Provisioning Guide](Tutorials/Tutorials-112025/CLIENT_MCUBOOT_PROVISIONING_GUIDE.md)
 
 ### 3. Blues Notehub Configuration
 
@@ -183,7 +207,8 @@ The system consists of three components:
    - `tankalarm-clients` - For all client devices
    - `tankalarm-viewer` - For viewer device(s)
 4. Claim all Notecards into the product
-5. Assign each Notecard to the appropriate fleet
+5. Assign each Notecard to its fleet in Notehub (a device does not join a fleet by itself)
+6. Create the routes that carry the notes between the devices: [Notehub Routes Setup](Tutorials/Tutorials-112025/NOTEHUB_ROUTES_SETUP.md)
 
 **Detailed Instructions:**
 - Client Setup: [TankAlarm-112025-Client-BluesOpta/README.md](TankAlarm-112025-Client-BluesOpta/README.md)
@@ -195,59 +220,54 @@ The system consists of three components:
 1. Power on the server and wait for network connection
 2. Check serial monitor (115200 baud) for IP address
 3. Navigate to: `http://<server-ip>/`
-4. Configure server settings and SMS/email recipients
-5. Configure clients remotely via the dashboard
+4. Sign in with a four-digit PIN. On a new server the first PIN that is entered becomes the PIN, so do this right after the installation
+5. A new server starts **paused**: press **Unpause** in the page header once its settings are done
+6. Configure server settings and the SMS/email recipients (Contacts page)
+7. Configure clients remotely from the Client Console
 
 ---
 
 ## 📊 Technical Specifications
 
 ### Client Specifications
-- **Lines of Code:** 5,488
-- **Memory Footprint:** ~150KB flash, ~30KB RAM
+- **Program Size:** about 410 KB of the Opta's flash
 - **Monitors per Device:** Up to 8
 - **Sample Interval:** Configurable (default: 30 minutes)
-- **Alarm Hysteresis:** Configurable per monitor
+- **Reports:** one daily report, alarms, readings on request; optionally each time a level has moved by a set amount
 - **Watchdog Timeout:** 30 seconds
-- **Cellular Connectivity:** Blues Wireless Notecard (LTE-M/NB-IoT)
-- **Data Persistence:** LittleFS internal flash
-- **Power Requirements:** 12-24V DC, ~2W typical
+- **Cellular Connectivity:** Blues Wireless Notecard
+- **Data Persistence:** LittleFS on the 16 MB QSPI flash
+- **Power Requirements:** 12-24V DC
 
 ### Server Specifications
-- **Lines of Code:** 10,328
-- **Memory Footprint:** ~300KB flash, ~100KB RAM
-- **Max Clients:** 32 (expandable)
-- **Max Tanks:** 64 total across all clients
-- **Web Server:** HTTP (port 80)
-- **API Endpoints:** 15+ RESTful endpoints
-- **Network:** Ethernet (10/100 Mbps)
-- **Data Persistence:** LittleFS internal flash
-- **Power Requirements:** 12-24V DC, ~3W typical
+- **Program Size:** about 1.2 MB of the Opta's flash
+- **Max Clients:** 20 (`MAX_CLIENT_CONFIG_SNAPSHOTS`, `MAX_CLIENT_METADATA`)
+- **Max Sensors:** 64 total across all clients (`MAX_SENSOR_RECORDS`); 20 of them with a history
+- **Web Server:** HTTP (port 80), one signed-in browser at a time
+- **Network:** Ethernet (10/100 Mbps), DHCP or a static address
+- **Data Persistence:** LittleFS on the 16 MB QSPI flash
+- **Power Requirements:** 12-24V DC
 
 ### Viewer Specifications
-- **Lines of Code:** 763
-- **Memory Footprint:** ~100KB flash, ~20KB RAM
-- **Web Server:** HTTP (port 80) - read-only
-- **Network:** Ethernet (10/100 Mbps)
-- **Power Requirements:** 12-24V DC, ~2W typical
+- **Program Size:** about 330 KB of the Opta's flash
+- **Web Server:** HTTP (port 80), no sign-in
+- **Network:** Ethernet (10/100 Mbps), DHCP with a static fallback
+- **Power Requirements:** 12-24V DC
 
 ---
 
 ## 📡 Communication Architecture
 
-### Fleet-Based Routing (Blues Notehub)
+### Routing (Blues Notehub)
 
-The system uses Blues Notehub fleet-based routing for device-to-device communication:
+The devices never talk to each other directly. Each one adds notes to its own outbound files (`.qo`), and routes in Notehub put them into the inbound files (`.qi`) of the device they are for:
 
-1. **Client → Server:** Telemetry and alarms routed to `tankalarm-server` fleet
-2. **Server → Client:** Configuration updates routed to specific client device IDs
-3. **Server → Viewer:** Status updates sent for dashboard display
+1. **Client → Server:** Telemetry, alarms and reports go to the server's device
+2. **Server → Client:** The server puts every command into `command.qo` with the client's device UID and the kind of command; one route delivers them all
+3. **Server → Viewer:** A summary of the readings, every 6 hours and on request
+4. **Server → SMS and email:** `sms.qo` through a Twilio route, `email.qo` through an HTTP route
 
-**Advantages:**
-- No hardcoded device IDs in firmware
-- Simplified fleet management
-- Automatic routing via Notehub
-- Scalable to hundreds of devices
+No device UID of another device is built into the firmware: the routes hold the server's and the viewer's, and the server learns a client's from its first note. The fleets limit which devices a route listens to. See [Notehub Routes Setup](Tutorials/Tutorials-112025/NOTEHUB_ROUTES_SETUP.md).
 
 ### Data Flow
 
@@ -256,19 +276,21 @@ CLIENT                      BLUES NOTEHUB              SERVER
   │                               │                       │
   ├─── telemetry.qo ──────────────┤                       │
   │         (level data)          │                       │
-  │                               ├─── fleet routing ────▶│
+  │                               ├─── telemetry.qi ─────▶│
   │                               │                       │
   ├─── alarm.qo ──────────────────┤                       │
   │      (alarm event)            │                       │
-  │                               ├─── fleet routing ────▶│
+  │                               ├─── alarm.qi ─────────▶│
   │                               │                       │
   │                               │                       ├─ SMS/Email
   │                               │                       │  Alerts
   │                               │                       │
-  │                               │◀─── config_push.qi ───┤
+  │                               │◀─── command.qo ───────┤
   │                               │   (new config)        │
-  │◀──── route: device_id ────────┤                       │
+  │◀──── config.qi ───────────────┤                       │
   │     (config received)         │                       │
+  ├─── config_ack.qo ─────────────┤                       │
+  │                               ├─── config_ack.qi ────▶│
 ```
 
 ---
@@ -279,8 +301,9 @@ CLIENT                      BLUES NOTEHUB              SERVER
 - **PIN-based Access Control** - Protect configuration endpoints
 - **Constant-Time PIN Comparison** - Prevents timing attack analysis
 - **Authentication Rate Limiting** - Exponential backoff with lockout after 5 failures
-- **Optional PIN** - Can be disabled for trusted networks
-- **Session-based** - PIN verified per-session
+- **PIN Required** - Four digits, set at the first sign-in and changed under Server Settings. It cannot be switched off
+- **One Session** - Signing in from another browser ends the earlier session
+- **Viewer** - Has no sign-in. Its Contacts page adds and removes alarm contacts on the server
 
 ### Input Validation
 - All POST endpoints validate JSON structure
@@ -288,7 +311,7 @@ CLIENT                      BLUES NOTEHUB              SERVER
 - Range checking on numeric values
 - Client UID length validation with diagnostic logging
 - Hash table bounds checking to prevent out-of-bounds access
-- HTTP 400/401/429/500 status codes for error conditions
+- HTTP 4xx/5xx status codes for error conditions
 
 ### Network Security
 - **HTTP Only** - Deploy on trusted local networks
@@ -305,7 +328,9 @@ CLIENT                      BLUES NOTEHUB              SERVER
 - **Tutorials Index:** [Tutorials/Tutorials-112025/README.md](Tutorials/Tutorials-112025/README.md)
 - **Client:** [TankAlarm-112025-Client-BluesOpta/README.md](TankAlarm-112025-Client-BluesOpta/README.md)
 - **Server:** [TankAlarm-112025-Server-BluesOpta/README.md](TankAlarm-112025-Server-BluesOpta/README.md)
+- **Viewer:** [TankAlarm-112025-Viewer-BluesOpta/README.md](TankAlarm-112025-Viewer-BluesOpta/README.md)
 - **Fleet Setup:** [TankAlarm-112025-Server-BluesOpta/FLEET_SETUP.md](TankAlarm-112025-Server-BluesOpta/FLEET_SETUP.md)
+- **Notehub Routes:** [Tutorials/Tutorials-112025/NOTEHUB_ROUTES_SETUP.md](Tutorials/Tutorials-112025/NOTEHUB_ROUTES_SETUP.md)
 
 ### Firmware Updates & Provisioning
 - **Firmware Update Guide (OTA):** [Tutorials/Tutorials-112025/FIRMWARE_UPDATE_GUIDE.md](Tutorials/Tutorials-112025/FIRMWARE_UPDATE_GUIDE.md)
@@ -313,15 +338,23 @@ CLIENT                      BLUES NOTEHUB              SERVER
 - **MCUboot Bootloader Options:** [CODE REVIEW/MCUBOOT_BOOTLOADER_OPTIONS.md](CODE%20REVIEW/MCUBOOT_BOOTLOADER_OPTIONS.md)
 - **Server/Viewer Update Strategy:** [CODE REVIEW/MCUBOOT_SERVER_VIEWER_SUGGESTIONS_06112026.md](CODE%20REVIEW/MCUBOOT_SERVER_VIEWER_SUGGESTIONS_06112026.md)
 
-> **Update model:** The **Client** (field-deployed) supports secure, rollback-protected
+> **Update model:** The **Client** (field-deployed) supports rollback-protected
 > over-the-air (OTA) updates via MCUboot. The **Server** and **Viewer** are updated locally
-> over USB. See the Server/Viewer strategy note above for the rationale.
+> over USB. See the Server/Viewer strategy note above for the rationale. The update images are
+> signed with Arduino's public default keys: that guards against damage, not against a forged
+> image ([mcuboot_keys/README.md](mcuboot_keys/README.md)).
 
 ### Advanced Features
 - **Relay Control:** [TankAlarm-112025-Client-BluesOpta/RELAY_CONTROL.md](TankAlarm-112025-Client-BluesOpta/RELAY_CONTROL.md)
 - **Unload Tracking:** [TankAlarm-112025-Client-BluesOpta/UNLOAD_TRACKING.md](TankAlarm-112025-Client-BluesOpta/UNLOAD_TRACKING.md)
-- **Device-to-Device API:** [TankAlarm-112025-Client-BluesOpta/DEVICE_TO_DEVICE_API.md](TankAlarm-112025-Client-BluesOpta/DEVICE_TO_DEVICE_API.md)
-- **Migration Guide:** [TankAlarm-112025-Client-BluesOpta/MIGRATION_GUIDE.md](TankAlarm-112025-Client-BluesOpta/MIGRATION_GUIDE.md)
+- **Messages between the devices, with all fields:** [Tutorials/Tutorials-112025/FIRMWARE_COMMUNICATION_GUIDE.md](Tutorials/Tutorials-112025/FIRMWARE_COMMUNICATION_GUIDE.md)
+- **Moving from an older version:** [TankAlarm-112025-Client-BluesOpta/MIGRATION_GUIDE.md](TankAlarm-112025-Client-BluesOpta/MIGRATION_GUIDE.md)
+
+### Tools
+- **OptaView** (SunSaver MPPT register viewer, runs on an Opta): [OptaView/README.md](OptaView/README.md)
+- **I2C Utility** (Notecard and bus checks over USB): [Tutorials/Tutorials-112025/I2C_UTILITY_GUIDE.md](Tutorials/Tutorials-112025/I2C_UTILITY_GUIDE.md)
+- **Host Tests** (firmware functions tested on a PC): [tests/host/README.md](tests/host/README.md)
+- **CI Workflows:** [.github/workflows/README.md](.github/workflows/README.md)
 
 ### Security & Architecture
 - **Security Fixes (Feb 2026):** [CODE REVIEW/SECURITY_FIXES_02062026.md](CODE%20REVIEW/SECURITY_FIXES_02062026.md)
@@ -330,6 +363,8 @@ CLIENT                      BLUES NOTEHUB              SERVER
 - **Common Header Audit:** [CODE REVIEW/COMMON_HEADER_AUDIT_02192026.md](CODE%20REVIEW/COMMON_HEADER_AUDIT_02192026.md)
 
 ### Code Reviews & Release History
+- **Release Notes since v2.0.0:** [release-notes/](release-notes)
+- **Open Items:** [CODE REVIEW/TODO.md](CODE%20REVIEW/TODO.md)
 - **v1.8.4 Release Notes:** [CODE REVIEW/V1.8.4_RELEASE_NOTES.md](CODE%20REVIEW/V1.8.4_RELEASE_NOTES.md)
 - **v1.1.8 Release Notes:** [CODE REVIEW/V1.1.8_RELEASE_NOTES.md](CODE%20REVIEW/V1.1.8_RELEASE_NOTES.md)
 - **v1.1.7 Release Notes:** [CODE REVIEW/V1.1.7_RELEASE_NOTES.md](CODE%20REVIEW/V1.1.7_RELEASE_NOTES.md)
@@ -351,12 +386,13 @@ CLIENT                      BLUES NOTEHUB              SERVER
 
 - [ ] **Hardware Validation**
   - [ ] All sensors reading correctly
-  - [ ] Relay control functioning
+  - [ ] Relay control: not usable up to v2.4.0 (see Known Limitations)
   - [ ] Cellular connectivity stable
   - [ ] Ethernet connectivity stable
   
 - [ ] **Software Validation**
-  - [ ] Firmware version 1.9.3 confirmed
+  - [ ] Firmware version confirmed (first line of the serial output, Server Settings page)
+  - [ ] Server unpaused
   - [ ] All clients reporting to server
   - [ ] Alarms triggering correctly
   - [ ] SMS/email alerts delivering
@@ -376,30 +412,20 @@ CLIENT                      BLUES NOTEHUB              SERVER
 
 ### Deployment Checklist
 
-1. Flash all devices with v1.9.3 firmware
+1. Flash all devices with the latest release
 2. Configure Blues Notehub fleet assignments
 3. Set server IP address and network configuration
 4. Configure SMS/email recipients
 5. Test alarm notifications
-6. Test relay control
-7. Verify web dashboard access
-8. Document device serial numbers and locations
-9. Establish backup schedule (FTP recommended)
+6. Verify web dashboard access
+7. Document device serial numbers and locations
+8. Set up FTP backups (Server Settings, "Auto-backup on save")
 
 ---
 
 ## 🔮 Roadmap
 
-### v1.2 (Planned)
-- [ ] Enhanced email formatting (HTML, attachments)
-- [ ] Historical data logging (30-day retention)
-- [ ] Graphical trend charts
-- [ ] Common header consolidation (centralize duplicated constants)
-- [ ] Event-driven Notecard polling (`file.changes` + change trackers)
-
-### v2.0 (Future)
-- [ ] Advanced analytics and reporting
-- [ ] Predictive maintenance alerts
+What is open is tracked in [CODE REVIEW/TODO.md](CODE%20REVIEW/TODO.md) and in the [open issues](https://github.com/SenaxInc/SenaxTankAlarm/issues). The largest open item is the Opta's own inputs and relays (see [Known Limitations](#-known-limitations)).
 
 ---
 
@@ -426,20 +452,45 @@ For technical support, bug reports, or feature requests, please open an issue on
 SenaxTankAlarm/
 ├── TankAlarm-112025-Client-BluesOpta/    # Remote monitoring client
 ├── TankAlarm-112025-Server-BluesOpta/    # Central server & dashboard
-├── TankAlarm-112025-Viewer-BluesOpta/    # Read-only viewer
-├── TankAlarm-112025-Common/              # Shared library
+├── TankAlarm-112025-Viewer-BluesOpta/    # Viewer
+├── TankAlarm-112025-Common/              # Shared library (TankAlarm-112025-Common.zip: the same, for the IDE)
+├── TankAlarm-112025-KeyProvisioning/     # One-time preparation of a client for over-the-air updates
+├── TankAlarm-112025-I2C_Utility/         # Notecard and I2C bus checks over USB
+├── TankAlarm-112025-Sensor_Utility/      # A0602 and current-loop bench sketches
+├── TankAlarm-112025-A0602_Diagnostic/    # A0602 diagnostic sketch
+├── TankAlarm-112025-FTPS_Server_Test/    # FTPS test sketch and a small FTPS server for the PC
+├── OptaView/                             # Register viewer for the SunSaver MPPT
+├── firmware/                             # Built binaries (112025/) and RS-485 bench sketches
+├── mcuboot_keys/                         # Arduino's default keys for the client's update images
+├── tests/host/                           # Tests that run on a PC and in CI
+├── .github/workflows/                    # CI, releases, screenshots
+├── release-notes/                        # One file per release since v2.0.0
+├── Tutorials/                            # Getting started guides
 ├── CODE REVIEW/                          # Code reviews & documentation
 ├── RecycleBin/                           # Archived versions
-├── Tutorials/                            # Getting started guides
-├── TankAlarm-112025-BillOfMaterials.md    # Hardware BOM
+├── TankAlarm-112025-BillOfMaterials.md   # Hardware BOM
 └── README.md                             # This file
 ```
 
 ---
 
----
-
 ## 📋 Changelog
+
+Since v2.0.0 each release has its own file in [release-notes/](release-notes). The larger ones:
+
+| Version | Date | What it brought |
+|---------|------|-----------------|
+| [2.4.0](release-notes/v2.4.0.md) | December 22, 2026 | Power-loss emails, weak signal and a watch on a silent modem; the full review's fixes to readings, alarms, FTP restore, pages, viewer and updates |
+| [2.3.1](release-notes/v2.3.1.md) | December 20, 2026 | FTP backups that survive a cut transfer, no restart loop without a network, true units and day change on the pages |
+| [2.3.0](release-notes/v2.3.0.md) | December 17, 2026 | Solar panel and battery watch, stored files that survive a bad read |
+| [2.2.16](release-notes/v2.2.16.md) | September 24, 2026 | Accurate daily history, alarms need consecutive readings, no duplicate emails |
+| [2.2.15](release-notes/v2.2.15.md) | September 15, 2026 | Server pages: dead controls, lossless configuration round trips, calibration identity |
+| [2.2.13](release-notes/v2.2.13.md) | August 18, 2026 | Alarm reminders can be snoozed |
+| [2.2.12](release-notes/v2.2.12.md) | July 21, 2026 | Viewer: DHCP first with a static fallback, network settings sent by the server |
+| [2.2.11](release-notes/v2.2.11.md) | July 20, 2026 | Server pages repaired (Client Console, History, Contacts), separate recipients for server events |
+| [2.2.0](release-notes/v2.2.0.md) | July 6, 2026 | New viewer dashboard with contacts, one SMS note per recipient, alarms buffered while offline |
+| [2.1.0](release-notes/v2.1.0.md) | July 2, 2026 | 4-20mA sensors powered from the A0602's DAC output |
+| [2.0.0](release-notes/v2.0.0.md) | June 22, 2026 | Dashboard data integrity: no stale or made-up values |
 
 ### v1.9.3 (June 11, 2026)
 - **Fixed Client OTA blocker (ODFU regression):** The Client boot sequence was again configuring the Notecard for STM32 Outboard DFU (`card.dfu {"name":"stm32"}`) — the same setting v1.8.6 removed because the Blues Wireless for Opta carrier cannot drive ODFU. This caused every Notehub firmware update to fail with `{odfu-fail}: stmConnectToBootloader: timeout` even though the image downloaded into the Notecard completely. The Client now sends `card.dfu {"name":"-"}` at boot to **actively clear** the outboard host type (more robust than simply omitting the call, since the Notecard persists the prior setting). Notehub-delivered firmware now stays in Notecard storage for the host to pull via `dfu.get` and apply through MCUboot.
@@ -564,4 +615,4 @@ SenaxTankAlarm/
 
 **Built with ❤️ for industrial IoT applications**
 
-*Last Updated: June 11, 2026*
+*Last Updated: December 21, 2026*

@@ -1,8 +1,8 @@
 # TankAlarm 112025 - Bill of Materials
 
-**Version:** 1.8.6  
+**Checked against firmware:** 2.3.1  
 **Platform:** Arduino Opta + Blues Wireless  
-**Last Updated:** April 18, 2026
+**Last Updated:** December 21, 2026 (parts; the prices are those of January 2026)
 
 ---
 
@@ -12,12 +12,13 @@
 
 Qty | Component | Part Number | Link | Notes
 --- | --------- | ----------- | ---- | -----
-1 | Arduino Opta Lite | AFX00003 | [Arduino USA Store](https://store-usa.arduino.cc/products/opta-lite) | Industrial controller (STM32H747XI) - $151
-1 | Blues Wireless for Opta | N/A | [Blues Store](https://shop.blues.com/collections/accessories/products/wireless-for-opta) | Cellular Notecard carrier - $170
-1 | Blues Notecard (North America) | NOTE-NBGL | [Blues Store](https://shop.blues.com/collections/notecard/products/notecard-cellular) | LTE-M/NB-IoT cellular - $45-49
+1 | Arduino Opta Lite | AFX00003 | [Arduino USA Store](https://store-usa.arduino.cc/products/opta-lite) | Industrial controller (STM32H747XI) - $151. **For a site with a SunSaver MPPT take the Opta RS485 (AFX00001) or Opta WiFi (AFX00002) instead: the Lite has no RS-485 port**
+1 | Blues Wireless for Opta | N/A | [Blues Store](https://shop.blues.com/collections/accessories/products/wireless-for-opta) | Cellular expansion with its Notecard (LTE Cat 1), two antennas and 10 years / 500 MB of data - $170
 1 | Arduino Opta Ext A0602 (Optional) | AFX00007 | [Arduino USA Store](https://store-usa.arduino.cc/products/opta-ext-a0602) | 4-20mA analog expansion - $229
 1 | 24V DC Power Supply | N/A | Various | DIN rail mount recommended - $30-50
-1 | Solar Charge Controller (Optional) | SunKeeper-6 | [Solar Electric](https://www.solar-electric.com/mosupamoco6a.html) | For remote solar installations - ~$60
+1 | Solar Charge Controller that the client can read (Optional) | SunSaver MPPT (SS-MPPT-15L) | Morningstar dealers | Reports the battery, the panel and the load over Modbus. Needs the MRC-1 below
+1 | RS-485 Adapter for it | MRC-1 | Morningstar dealers | MeterBus to EIA-485, between the SunSaver MPPT and the Opta's RS-485 terminals - ~$40
+1 | Simple Solar Charge Controller (Optional) | SunKeeper-6 | [Solar Electric](https://www.solar-electric.com/mosupamoco6a.html) | Charges the battery but has no data link: the client cannot report the charger or the panel - ~$60
 1 | Battery (Optional) | Optima D31T | [Walmart](https://www.walmart.com/ip/OPTIMA-YellowTop-Dual-Purpose-Battery-Group-d31t/579876980) | For backup/solar power - ~$250
 
 ### Server System (Office/Headquarters)
@@ -25,8 +26,7 @@ Qty | Component | Part Number | Link | Notes
 Qty | Component | Part Number | Link | Notes
 --- | --------- | ----------- | ---- | -----
 1 | Arduino Opta Lite | AFX00003 | [Arduino USA Store](https://store-usa.arduino.cc/products/opta-lite) | Industrial controller - $151
-1 | Blues Wireless for Opta | N/A | [Blues Store](https://shop.blues.com/collections/accessories/products/wireless-for-opta) | Cellular Notecard carrier - $170
-1 | Blues Notecard (North America) | NOTE-NBGL | [Blues Store](https://shop.blues.com/collections/notecard/products/notecard-cellular) | LTE-M/NB-IoT cellular - $45-49
+1 | Blues Wireless for Opta | N/A | [Blues Store](https://shop.blues.com/collections/accessories/products/wireless-for-opta) | Cellular expansion with its Notecard (LTE Cat 1), two antennas and 10 years / 500 MB of data - $170
 1 | Ethernet Cable | Cat5e/Cat6 | Various | RJ45 to local network - $5-10
 1 | 24V DC Power Supply | N/A | Various | DIN rail mount recommended - $30-50
 
@@ -35,8 +35,7 @@ Qty | Component | Part Number | Link | Notes
 Qty | Component | Part Number | Link | Notes
 --- | --------- | ----------- | ---- | -----
 1 | Arduino Opta Lite | AFX00003 | [Arduino USA Store](https://store-usa.arduino.cc/products/opta-lite) | Industrial controller - $151
-1 | Blues Wireless for Opta | N/A | [Blues Store](https://shop.blues.com/collections/accessories/products/wireless-for-opta) | Cellular Notecard carrier - $170
-1 | Blues Notecard (North America) | NOTE-NBGL | [Blues Store](https://shop.blues.com/collections/notecard/products/notecard-cellular) | LTE-M/NB-IoT cellular - $45-49
+1 | Blues Wireless for Opta | N/A | [Blues Store](https://shop.blues.com/collections/accessories/products/wireless-for-opta) | Cellular expansion with its Notecard (LTE Cat 1), two antennas and 10 years / 500 MB of data - $170
 1 | Ethernet Cable | Cat5e/Cat6 | Various | RJ45 to local network - $5-10
 1 | 24V DC Power Supply | N/A | Various | DIN rail mount recommended - $30-50
 
@@ -49,7 +48,7 @@ Qty | Component | Part Number | Link | Notes
 Qty | Component | Part Number | Link | Notes
 --- | --------- | ----------- | ---- | -----
 1+ | Pressure Transmitter 4-20mA (0-5 PSI) | 626-06-CB-P1-E5-S1 | [Dwyer](http://www.dwyer-inst.com/configurator/index.cfm?Group_ID=98) | Bottom-mounted pressure sensor
-1+ | Float Switch (N.C.) | 3BY75 | [Grainger](https://www.grainger.com/product/DAYTON-Float-Switch-3BY75) | High/low level detection
+1+ | Float Switch (N.C.) | 3BY75 | [Grainger](https://www.grainger.com/product/DAYTON-Float-Switch-3BY75) | High/low level detection. **Not read by firmware up to 2.4.0**, see [Known Limitations](README.md#-known-limitations)
 N/A | Analog Voltage Sensor (0-10V) | Various | N/A | General purpose analog sensors
 
 ### M12 Connectors (for field wiring)
@@ -60,11 +59,12 @@ Qty | Component | Part Number | Link | Notes
 2+ | M12 Plug Male | 21032211405 | [Mouser](https://www.mouser.com/ProductDetail/617-21032211405) | Field cable connector
 2+ | M12 Plug Female | 21032212405 | [Mouser](https://www.mouser.com/ProductDetail/617-21032212405) | Field cable connector
 
-### Relay & Control
+### Field Wiring
+
+The Opta has four relays of its own (10A, 250VAC, normally open), so no relay module is needed. Firmware up to 2.4.0 does not switch them yet, see [Known Limitations](README.md#-known-limitations).
 
 Qty | Component | Part Number | Link | Notes
 --- | --------- | ----------- | ---- | -----
-1 | 2-Channel 5V Relay Module (Optional) | N/A | [RobotShop](https://www.robotshop.com/en/2-channel-5v-relay-module-elf.html) | For valve control (if needed)
 1 | Terminal Block | GTB-406 | [Home Depot](https://www.homedepot.com/p/Gardner-Bender-22-10-AWG-6-Circuit-Terminal-Block-1-Pack-GTB-406/202522482) | For field wiring
 
 ### Wiring & Cables
@@ -95,9 +95,9 @@ Qty | Component | Link | Notes
 Qty | Component | Link | Notes
 --- | --------- | ---- | -----
 1 | Solar Panel (50-100W) | Various | 12V nominal output
-1 | Solar Charge Controller | [Solar Electric](https://www.solar-electric.com/mosupamoco6a.html) | SunKeeper-6 or equivalent
+1 | Solar Charge Controller | Morningstar dealers | SunSaver MPPT with an MRC-1 adapter, if the client is to watch the battery and the panel; otherwise a SunKeeper-6 or equivalent
 1 | Deep Cycle Battery | [Walmart](https://www.walmart.com/ip/OPTIMA-YellowTop-Dual-Purpose-Battery-Group-d31t/579876980) | Optima D31T or equivalent
-1 | DC-DC Buck Converter (24V to 12V, 3A+) | Various (e.g. Victron Orion 24/12, DROK) | **REQUIRED for 24V battery banks.** The Opta/A0602 supply limit is 28.8V (12-24VDC +/-20%); a 24V bank reaches 28.2-30.6V while charging (absorption/equalization plus cold-weather temperature compensation), which exceeds the Opta's rating. Power the Opta and A0602 from the buck's regulated 12V output. Not needed for 12V banks.
+1 | DC-DC Buck Converter (24V to 12V, 3A+) | Various (e.g. Victron Orion 24/12, DROK) | **REQUIRED for 24V battery banks.** By Arduino's datasheets the Opta may be supplied with 10.2-27.6V and the A0602 with 9.6-28.8V; a 24V bank reaches 28.2-30.6V while charging (absorption/equalization plus cold-weather temperature compensation), which exceeds these ratings. Power the Opta and A0602 from the buck's regulated 12V output. Not needed for 12V banks.
 1 | Solar Panel Mounting Hardware | Various | Ground or pole mount
 
 ### External Antenna System (Optional — Recommended for Metal Enclosures)
@@ -157,27 +157,25 @@ Qty | Component | Link | Notes
 
 Item | Link | Notes
 ---- | ---- | -----
-Blues Notehub Account | [notehub.io](https://notehub.io) | Free tier available; 500MB/month included
-Cellular Data Plan | [Blues Wireless](https://blues.io/pricing/) | Pay-as-you-go or prepaid options
+Blues Notehub Account | [notehub.io](https://notehub.io) | See [Blues' pricing](https://blues.io/pricing/) for what the free plan covers
+Cellular Data | Comes with the Notecard | 500 MB in all, for up to 10 years
 
 ---
 
 ## Cost Estimates (USA Pricing, January 2026)
 
 ### Basic Client System
-- Arduino Opta Lite: $151
-- Blues Wireless for Opta: $170
-- Blues Notecard Cellular: $45-49
+- Arduino Opta Lite: $151 (the RS485 and WiFi models cost more)
+- Blues Wireless for Opta, with its Notecard: $170
 - Power Supply: $30-50
-- **Subtotal: ~$396-420**
+- **Subtotal: ~$351-371**
 
 ### Basic Server System
 - Arduino Opta Lite: $151
-- Blues Wireless for Opta: $170
-- Blues Notecard Cellular: $45-49
+- Blues Wireless for Opta, with its Notecard: $170
 - Power Supply: $30-50
 - Ethernet Cable: $5-10
-- **Subtotal: ~$401-430**
+- **Subtotal: ~$356-381**
 
 ### Sensors (per tank)
 - Pressure Transmitter (4-20mA): $150-250
@@ -190,7 +188,7 @@ Cellular Data Plan | [Blues Wireless](https://blues.io/pricing/) | Pay-as-you-go
 
 ### Optional Solar System (per remote site)
 - Solar Panel: $80-150
-- Charge Controller: $60
+- Charge Controller: $60 (SunKeeper-6; a SunSaver MPPT with its MRC-1 costs more)
 - Battery: $250
 - DC-DC Buck Converter 24V→12V (24V banks only): $20-70
 - Mounting Hardware: $50
@@ -213,14 +211,15 @@ Cellular Data Plan | [Blues Wireless](https://blues.io/pricing/) | Pay-as-you-go
 ## Compatibility Notes
 
 ### Arduino Opta Models
-- **Opta Lite** (AFX00003) - Recommended for most installations
-- **Opta WiFi** (AFX00002) - Includes built-in RS485 and WiFi/BLE
-- **Opta RS485** (AFX00001) - Includes built-in RS485 (no WiFi/BLE)
+- **Opta Lite** (AFX00003) - No RS-485, no WiFi/BLE. Fine for the server, the viewer and clients without a SunSaver MPPT
+- **Opta RS485** (AFX00001) - RS-485, no WiFi/BLE. For clients that read a SunSaver MPPT
+- **Opta WiFi** (AFX00002) - RS-485 and WiFi/BLE. As the RS485 model; the firmware does not use WiFi or BLE
 
-### Blues Notecard Models
-- **NOTE-NBGL-500** - North America (LTE-M/NB-IoT)
-- **NOTE-WBEX-500** - Global (LTE-M/NB-IoT)
-- **NOTE-CELL-500** - Global (2G/3G fallback)
+### Blues Wireless for Opta Models
+- **LTE Cat 1 North America** (992-00155-C)
+- **LTE Cat 1 EMEA** (992-00156-C)
+
+The Notecard is part of the expansion: none is bought separately.
 
 ### Blues Wireless for Opta Antenna Details
 - The Wireless for Opta includes **2 SMA connectors** and **2 LTE stub antennas** (MAIN + DIV)
@@ -234,9 +233,9 @@ Cellular Data Plan | [Blues Wireless](https://blues.io/pricing/) | Pay-as-you-go
 ### Sensor Compatibility
 The system supports multiple sensor types:
 - **4-20mA Current Loop** - Requires Arduino Opta Ext A0602
-- **0-10V Analog** - Requires Arduino Opta Ext A0602
-- **Digital On/Off** - Direct connection to Opta digital inputs
-- **Pulse/Frequency** - Direct connection to Opta digital inputs
+- **0-10V Analog** - Direct connection to the Opta's inputs I1-I8
+- **Digital On/Off** - Direct connection to the Opta's inputs I1-I8 (not read by firmware up to 2.4.0, see [Known Limitations](README.md#-known-limitations))
+- **Pulse (Hall RPM)** - Direct connection to the Opta's inputs I1-I8 (not read by firmware up to 2.4.0)
 
 ---
 

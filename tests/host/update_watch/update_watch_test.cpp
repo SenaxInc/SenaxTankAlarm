@@ -1,8 +1,8 @@
 // Host tests for the client's firmware update watch: a press of the USER button looks for a
 // firmware update at once, then once a minute for 30 minutes and once more when they are up, in
-// any power state, and applies the first one that it finds. A look stands for the check that loop() makes in that power state
-// (the hourly one, or the daily one in LOW_POWER and CRITICAL_HIBERNATE), which counts its time
-// from it. See README.md.
+// any power state, and applies the first one that it finds. A look stands for the check that
+// loop() makes in that power state (the hourly one, or the daily one in LOW_POWER and
+// CRITICAL_HIBERNATE), which counts its time from it. See README.md.
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -15,6 +15,7 @@
 #define TANKALARM_WATCHDOG_AVAILABLE 1
 
 #include <update_watch_config.inc>  // SOLAR_INBOUND_INTERVAL_MINUTES, from TankAlarm_Config.h
+#include <update_watch_solar.inc>   // SOLAR_LATE_REPLY_MS, from TankAlarm_Solar.h
 #include <update_watch_enum.inc>    // the sketch's PowerState
 
 // ---- The watchdog: counts its kicks ----
@@ -25,7 +26,7 @@ struct MbedWatchdogStandIn {
 static MbedWatchdogStandIn mbedWatchdog;
 
 // ---- The Notecard library, as far as the requests go: it keeps their names in order, and the
-// mode that each hub.set asks for ----
+// mode that each hub.set asks for. While `answers` is false every request fails ----
 struct J {
   std::string name;
   std::string mode;
@@ -40,14 +41,15 @@ class Notecard {
     requests.push_back(req->name);
     if (req->name == "hub.set") hubModes.push_back(req->mode);
     delete req;
-    return true;
+    return answers;
   }
   J *requestAndResponse(J *req) {
     requests.push_back(req->name);
     delete req;
-    return new J{"response", ""};
+    return answers ? new J{"response", ""} : nullptr;
   }
   void deleteResponse(J *rsp) { delete rsp; }
+  bool answers = true;
   std::vector<std::string> requests;
   std::vector<std::string> hubModes;
 };
@@ -57,6 +59,14 @@ struct ClientConfig {
   bool solarPowered = true;
 };
 static ClientConfig gConfig;
+
+// ---- The reader of the solar charger, as far as a pass's sleep goes (loopSleepMs()): whether a
+// poll of the charger is still without its answer ----
+struct SolarManagerStandIn {
+  bool underWay = false;
+  bool pollUnderWay() const { return underWay; }
+};
+static SolarManagerStandIn gSolarManager;
 
 // ---- What the lifted code calls besides: declared here, defined below (they use its variables) ----
 static void checkForFirmwareUpdate();
@@ -94,8 +104,10 @@ static void checkForFirmwareUpdate() {
 }
 
 // enableDfuMode(): stages the update and restarts the client into it, or fails, clears the flag
-// and comes back, as the sketch's does. It keeps the hub mode that the sketch's would put back
-// when the staging fails, which the sketch's takes from dfuRestoreHubMode() as it begins
+// and comes back, as the sketch's does. The Notecard still has the update after a staging that
+// failed: the sketch's tells it to stop that update, but the request can be lost with the ones
+// before it, and Notehub can send the update again. It keeps the hub mode that the sketch's would
+// put back when the staging fails, which the sketch's takes from dfuRestoreHubMode() as it begins
 // (extract.py checks that).
 static void enableDfuMode() {
   gApplies.push_back(hostMillis);
@@ -154,7 +166,7 @@ static int requestsNamed(const char *name) {
 static const uint32_t PASS_WORK_MS = 40;
 
 // From the start of a pass to the start of the next, in the power state the client is in.
-static uint32_t passMs() { return PASS_WORK_MS + getPowerStateSleepMs(gPowerState); }
+static uint32_t passMs() { return PASS_WORK_MS + loopSleepMs(); }
 
 // One pass of loop(), as far as this goes: it reads the USER button, runs its firmware update
 // checks, in that order as loop() does (extract.py checks it), and sleeps for its power state's
@@ -193,6 +205,7 @@ static void reset(const char *name, PowerState state = POWER_STATE_NORMAL, uint3
   notecard = Notecard();
   mbedWatchdog = MbedWatchdogStandIn();
   gConfig = ClientConfig();
+  gSolarManager = SolarManagerStandIn();
   gPowerState = state;
   gNotecardAvailable = true;
   gDfuUpdateAvailable = false;
@@ -210,6 +223,8 @@ static void reset(const char *name, PowerState state = POWER_STATE_NORMAL, uint3
   gRestoreModes.clear();
   gServiceWindowActive = false;
   gServiceWindowUntil = 0;
+  gNotecardInboundMinutes = 60;  // the Notecard has NORMAL's intervals
+  gNotecardOutboundMinutes = 360;
   gSerialLog.clear();
   hostButtonDown = false;
   hostButtonMode = -1;
@@ -308,8 +323,8 @@ static void testDownloadThenReady() {
   CHECK(gRestarted);
 }
 
-// A staging that fails ends the watch: the same update is not tried each minute. The hourly check
-// counts its hour from that look. Another press tries again.
+// A staging that fails ends the watch: the same update is not tried each minute, though the
+// Notecard still has it. The hourly check counts its hour from that look. Another press tries again.
 static void testFailedStagingOncePerPress() {
   reset("failed staging, once per press");
   gCard = CARD_READY;
@@ -432,6 +447,60 @@ static void testNotecardAbsentAtThePress() {
   CHECK_EQ(gLooks.size(), 1);
   CHECK_EQ(gApplies.size(), 1);
   if (gApplies.size() == 1) CHECK_EQ(gApplies[0], backAt);
+}
+
+// A press whose requests the Notecard does not take (it counts as there until its next health
+// check): the hub.sync and the service window's hub.set fail, and the watch looks all the same, at
+// once and a minute later.
+static void testRequestsFailAtThePress() {
+  reset("requests fail at the press");
+  notecard.answers = false;
+  const uint32_t pressAt = press(300);
+  CHECK(printed("  hub.sync command failed\n"));
+  CHECK(printed("  Service window: hub.set continuous failed\n"));
+  CHECK(!gServiceWindowActive);
+  CHECK_EQ(gNotecardInboundMinutes, 0);  // not known, so loop() sends the intervals again
+  CHECK_EQ(gNotecardOutboundMinutes, 0);
+  CHECK_EQ(gLooks.size(), 1);
+  if (gLooks.size() == 1) CHECK_EQ(gLooks[0], pressAt);
+  CHECK(gUpdateWatchOn);
+  notecard.answers = true;
+  gCard = CARD_READY;
+  runFor(61000);
+  CHECK_EQ(gLooks.size(), 2);
+  CHECK_EQ(gApplies.size(), 1);
+  if (gApplies.size() == 1) CHECK(gApplies[0] - pressAt < 60000UL + passMs());
+}
+
+// While a poll of the solar charger is without its answer, loop() sleeps for 5 s in every power
+// state (loopSleepMs()), so in CRITICAL_HIBERNATE passes come close together at a wake whose poll
+// is tried again. A press held over two of those is taken, and the watch still looks once at each
+// wake, not in each pass.
+static void testWhileTheChargerIsPolled() {
+  reset("while the charger is polled: CRITICAL_HIBERNATE", POWER_STATE_CRITICAL_HIBERNATE);
+  gSolarManager.underWay = true;
+  CHECK_EQ(passMs(), PASS_WORK_MS + SOLAR_LATE_REPLY_MS);
+  const uint32_t pressAt = press(passMs() + 1000);  // over two passes: about 6 s
+  CHECK_EQ(gLooks.size(), 1);
+  if (gLooks.size() == 1) CHECK_EQ(gLooks[0], pressAt);
+  gSolarManager.underWay = false;
+  loopPass();  // the poll is over: a pass that sleeps for 5 minutes
+  CHECK_EQ(gLooks.size(), 1);
+  // Wakes 5 minutes apart, with the poll's three tries at each.
+  for (size_t wake = 1; wake <= 7; ++wake) {
+    const uint32_t wakeAt = hostMillis;
+    gSolarManager.underWay = true;
+    loopPass();
+    loopPass();
+    gSolarManager.underWay = false;
+    loopPass();
+    // The last look is at the first wake after the 30 minutes, the sixth.
+    CHECK_EQ(gLooks.size(), 1 + (wake < 6 ? wake : 6));
+    if (wake <= 6 && !gLooks.empty()) CHECK_EQ(gLooks.back(), wakeAt);
+    CHECK_EQ(gUpdateWatchOn, wake < 6);
+  }
+  CHECK_EQ(gLastDailyDfuCheckMillis, gLooks.empty() ? 0 : gLooks.back());
+  CHECK_EQ(printedTimes("USER button: no firmware update found, update watch ended\n"), 1);
 }
 
 // No look while an update is being staged (enableDfuMode() under way).
@@ -675,6 +744,8 @@ int main() {
   testDailyDueAtThePress();
   testEveryPowerState();
   testNotecardAbsentAtThePress();
+  testRequestsFailAtThePress();
+  testWhileTheChargerIsPolled();
   testNoLookWhileStaging();
   testThrottledPress();
   testAcrossTheClockWrap();

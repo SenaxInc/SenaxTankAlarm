@@ -91,7 +91,7 @@ A definition is looked for only before that place. If none is found there, the t
 
 The test carries its own cases, which run first: a small model of a hash and its save function, and changes to it in one place each. The mistakes among them have to fail with the right words, and the changes that are no mistakes have to pass. So a change to the reading that lets one of these through fails the suite.
 
-What the test does not see: a function that the four call, another function that writes the same file, what a macro makes of the sketch's text (a macro that holds a brace, that takes a definition as its argument, or that gives one of a definition's words another meaning), what a file that the sketch includes holds, and what a save function does outside its loop, preprocessor lines there included (there it only may not name the record or the records' array, and not declare a type): the loop stands in a `#if` block of its function today, and the test does not ask whether the build takes that block. It does not read the loaders either: whether a restart reads back what was saved is not its question, nor whether a field that was left unwritten because it was not set comes back as not set. What a field holds while it is not set is said in the test by a person, as the readings are: the test holds every condition to that, and cannot tell whether it was said rightly. What a field is saved with is said by a person too: the test holds that list and the sketch's conditions to each other, and cannot tell when both are wrong in the same way. It does not ask how ArduinoJson spells a number (a `double` is written with nine decimal places at most, and with six when a `float` holds its value exactly). And it cannot tell whether a field was sorted rightly, only that it was sorted. A reading that the test names and the sketch does not save is no fault (`readingEpoch` is pull request 332's).
+What the test does not see: a function that the four call, another function that writes the same file, what a macro makes of the sketch's text (a macro that holds a brace, that takes a definition as its argument, or that gives one of a definition's words another meaning), what a file that the sketch includes holds, and what a save function does outside its loop, preprocessor lines there included (there it only may not name the record or the records' array, and not declare a type): the loop stands in a `#if` block of its function today, and the test does not ask whether the build takes that block. It does not read the loaders either: whether a restart reads back what was saved is not its question, nor whether a field that was left unwritten because it was not set comes back as not set. What a field holds while it is not set is said in the test by a person, as the readings are: the test holds every condition to that, and cannot tell whether it was said rightly. What a field is saved with is said by a person too: the test holds that list and the sketch's conditions to each other, and cannot tell when both are wrong in the same way. It does not ask how ArduinoJson spells a number (a `double` is written with nine decimal places at most, and with six when a `float` holds its value exactly). And it cannot tell whether a field was sorted rightly, only that it was sorted. A reading that the test names and the sketch does not save is no fault.
 
 Each test is built twice, with ASan and UBSan at `-O1` and plain at `-O2`, and all six programs run. The sanitizer build makes a shorter long run of power cuts. The field test's sanitizer build also has the standard library's own checks on (`-D_GLIBCXX_DEBUG`): it reads the sketch by index, and a read outside of a text stops it there, also where ASan sees none.
 
@@ -101,12 +101,12 @@ Each test is built twice, with ASan and UBSan at `-O1` and plain at `-O2`, and a
 
 | A day of saves | Folder changes of /fs a day | Years to 100,000 erases on each of its two blocks |
 |---|---|---|
-| master, quiet | 160 | 3.4 |
-| this change, quiet | 20 | 27.4 |
-| master, busy | 3,010 | 0.2 |
-| this change, busy | 42 | 13.0 |
+| up to v2.2.16, quiet | 160 | 3.4 |
+| since v2.3.0, quiet | 20 | 27.4 |
+| up to v2.2.16, busy | 3,010 | 0.2 |
+| since v2.3.0, busy | 42 | 13.0 |
 
-One FTPS backup of 11 files saved the marker file 405 times on master (1,013 erases on each of the two blocks) and saves it 29 times now (17 erases).
+One FTPS backup of 11 files saved the marker file 405 times up to v2.2.16 (1,013 erases on each of the two blocks) and saves it 29 times since v2.3.0 (17 erases).
 
 ## What is not tested here
 

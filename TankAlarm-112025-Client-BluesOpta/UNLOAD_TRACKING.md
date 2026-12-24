@@ -1,160 +1,73 @@
-# Tank Unload Tracking Feature
+# Unload Tracking: Reference
 
-## Overview
+What the function does, its settings and how to turn it on: [Unload Tracking Guide](../Tutorials/Tutorials-112025/UNLOAD_TRACKING_GUIDE.md). This page has the formats, for work on the firmware or on a program of your own.
 
-The unload tracking feature monitors fill-and-empty tanks (like fuel delivery tanks, milk tanks, etc.) and logs when they are unloaded. This is different from tanks that fluctuate through in/out ports - it's specifically for tanks that:
-- Fill up gradually over time
-- Are then emptied (unloaded) in a single event
-- Repeat this cycle
+## Settings
 
-## How It Works
+Keys of an entry in the configuration's `sensors` array. A key that is left out leaves the Client's setting as it is.
 
-### Detection Algorithm
+| Key | Type | Default | Taken as |
+|-----|------|---------|----------|
+| `trackUnloads` | bool | `false` | When the key is there, tracking starts anew |
+| `unloadDropPercent` | number | 50 | Limited to 10 to 95 |
+| `unloadDropThreshold` | number | 0 | Negative counts as 0. 0: not used |
+| `unloadEmptyHeight` | number | 2.0 | Negative counts as 0. 0: the default |
+| `unloadAlarmSms` | bool | `false` | |
+| `unloadAlarmEmail` | bool | `true` | |
 
-1. **Peak Tracking**: Once a tank reaches a minimum fill level (default 12 inches), the system starts tracking the peak (highest) level.
+Fixed at build time: `UNLOAD_MIN_PEAK_HEIGHT` (12.0) and `UNLOAD_DEBOUNCE_COUNT` (3). The code is in `evaluateUnload()` and `sendUnloadEvent()`.
 
-2. **Unload Detection**: When the level drops by a significant percentage (default 50%) from the peak, an unload event is triggered.
+## The Note
 
-3. **Empty Height Handling**: If the level drops to or below the sensor mount height, a configurable default empty height is used instead of the actual reading (which may be unreliable at very low levels).
-
-4. **Debouncing**: Requires multiple consecutive low readings (default 3) to confirm an unload, preventing false triggers from sensor noise.
-
-5. **State-Based Rate Limiting**: After an unload is detected, tracking stops until the tank refills above the minimum peak height (default 12 inches). This prevents duplicate logging while the tank remains empty.
-
-## Configuration
-
-### Per-Tank Settings
-
-Add these settings to each tank's configuration in the client:
+The Client adds one note to `unload.qo`. The Notehub route **ClientToServerRelay** delivers it to the Server as `unload.qi`.
 
 ```json
 {
-  "monitors": [
-    {
-      "name": "Fuel Tank",
-      "trackUnloads": true,           // Enable unload tracking for this tank
-      "unloadEmptyHeight": 2.0,       // Default empty reading when at/below sensor (inches)
-      "unloadDropThreshold": 0.0,     // Absolute drop threshold (0 = use percentage)
-      "unloadDropPercent": 50.0,      // Drop percentage to trigger (default 50%)
-      "unloadAlarmSms": true,         // Send SMS notification on unload
-      "unloadAlarmEmail": true        // Include in email summary
-    }
-  ]
+  "c": "dev:864475044123456",
+  "s": "North Farm",
+  "k": 1,
+  "pk": 90.0,
+  "em": 4.5,
+  "pt": 1766300400,
+  "t": 1766354400,
+  "pma": 19.2,
+  "ema": 4.3,
+  "sms": true,
+  "email": true
 }
 ```
 
-### Configuration Options
+| Field | Meaning |
+|-------|---------|
+| `c`, `s`, `k` | Client UID, site, the sensor's internal number: `number` in its configuration, which the configuration page counts from 1. It is not the Display Number (`userNumber`) |
+| `pk`, `em` | Peak and level left, in the sensor's unit |
+| `pt`, `t` | Time of the peak and of the unload: seconds since 1970 (UTC), cut to whole minutes |
+| `pma`, `ema` | The sensor's current at both times. Only from 4 mA up, so only with 4-20mA sensors |
+| `mu` | Unit. Left out when the Client has none set; the Server then takes inches |
+| `sms`, `email` | Only there when `true` |
 
-| Setting | Type | Default | Description |
-|---------|------|---------|-------------|
-| `trackUnloads` | bool | false | Enable/disable unload tracking for this tank |
-| `unloadEmptyHeight` | float | 2.0 | Height to report when tank is at/below sensor |
-| `unloadDropThreshold` | float | 0.0 | Absolute drop in inches to trigger (0 = use percentage) |
-| `unloadDropPercent` | float | 50.0 | Percentage drop from peak to trigger (10-95%) |
-| `unloadAlarmSms` | bool | false | Send SMS notification when tank is unloaded |
-| `unloadAlarmEmail` | bool | true | Include unload events in daily email summary |
+If the Notecard cannot be reached, the note waits in the Client's buffer in flash and goes out later.
 
-### Tuning Tips
+## The Server
 
-- **For small tanks (< 48")**: Consider lowering `unloadDropPercent` to 40-50%
-- **For large tanks (> 100")**: Consider using `unloadDropThreshold` with an absolute value
-- **For tanks that always empty completely**: Set `unloadEmptyHeight` to the actual empty reading
-- **For tanks with unreliable low-level readings**: Set `unloadEmptyHeight` to a conservative value (e.g., 2-5 inches)
+`handleUnload()` writes the unload into a list of the last 50 (`MAX_UNLOAD_LOG_ENTRIES`, in memory), sends the text and the email, and sets the sensor's present level to `em`.
 
-## Notifications
-
-### SMS Notification
-
-When `unloadAlarmSms` is enabled and SMS is configured on the server:
-
-```
-Site Name #1 unloaded: 85.5 in delivered (peak 90.0, now 4.5)
-```
-
-### Email Summary
-
-When `unloadAlarmEmail` is enabled, unload events are included in the daily email summary.
-
-## API Endpoints
-
-### GET /api/unloads
-
-Returns the unload event log (up to 50 most recent events):
+`GET /api/unloads` (needs a login) returns the list, newest first:
 
 ```json
 {
-  "count": 5,
+  "count": 1,
   "unloads": [
     {
-      "t": 1735142400,           // Event timestamp (epoch)
-      "pt": 1735056000,          // Peak timestamp
-      "s": "Main Site",          // Site name
-      "c": "dev:xxx",            // Client UID
-      "n": "Fuel Tank",          // Tank label
-      "k": 1,                    // Tank number
-      "pk": 90.0,                // Peak height (inches)
-      "em": 4.5,                 // Empty height (inches)
-      "dl": 85.5,                // Delivered amount (inches)
-      "pma": 19.2,               // Peak sensor mA (if available)
-      "ema": 4.3,                // Empty sensor mA (if available)
-      "sms": true                // SMS notification sent
+      "t": 1766354400, "pt": 1766300400,
+      "s": "North Farm", "c": "dev:864475044123456", "n": "Tank", "k": 1,
+      "pk": 90, "em": 4.5, "dl": 85.5,
+      "pma": 19.2, "ema": 4.3,
+      "mu": "inches",
+      "sms": false
     }
   ]
 }
 ```
 
-## Notecard Message Format
-
-The client sends unload events via the `unload.qo` notefile (delivered as `unload.qi` on the server via the ClientToServerRelay route):
-
-```json
-{
-  "c": "dev:xxx",          // Client UID
-  "s": "Main Site",        // Site name
-  "n": "Fuel Tank",        // Tank label
-  "k": 1,                  // Tank number
-  "type": "unload",        // Event type
-  "pk": 90.0,              // Peak height
-  "em": 4.5,               // Empty height
-  "pt": 1735056000,        // Peak timestamp (epoch, whole minute)
-  "t": 1735142400,         // Event timestamp (epoch, whole minute)
-  "pma": 19.2,             // Peak sensor mA
-  "ema": 4.3,              // Empty sensor mA
-  "sms": true,             // Request SMS notification
-  "email": true,           // Include in email
-  "mu": "inches"           // Measurement unit
-}
-```
-
-## Best Practices
-
-1. **Enable only for appropriate tanks**: Don't enable `trackUnloads` for tanks that fluctuate gradually through in/out ports.
-
-2. **Set appropriate thresholds**: If your tank normally fills to ~80% before unloading, set `unloadDropPercent` to 60-70% to avoid false triggers.
-
-3. **Use absolute thresholds for consistency**: If tank capacity varies, use `unloadDropThreshold` with an absolute value (e.g., 48 inches).
-
-4. **Consider notification fatigue**: Enable `unloadAlarmSms` only for critical tanks to avoid alert fatigue.
-
-5. **Monitor the unload log**: Check `/api/unloads` periodically to verify the system is detecting unloads correctly.
-
-## Troubleshooting
-
-### Unloads not being detected
-
-- Check that `trackUnloads` is enabled for the tank
-- Verify the tank reaches the minimum peak height (12 inches by default)
-- Check if the drop percentage or threshold is set too high
-- Ensure the sensor is reading correctly at low levels
-
-### False unload triggers
-
-- Increase `unloadDropPercent` or `unloadDropThreshold`
-- Check for sensor noise or intermittent readings
-- The debounce count (3 readings) should filter out most noise
-
-### SMS not being sent
-
-- Verify `unloadAlarmSms` is enabled for the tank
-- Check server SMS configuration (`smsPrimary`, `smsSecondary`)
-- Check server logs for rate limiting messages
+`dl` is `pk` less `em`. Two fields say less than their names: `n` is always `Tank`, because the note carries no label, and `sms` says that the Client asked for a text, not that one went out. Up to v2.3.1 `sms` is always `false`.
