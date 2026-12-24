@@ -955,6 +955,30 @@ test('configuration page: two tabs give their new sensors the same number, and t
   }
 });
 
+test('configuration page: two tabs that repair the same configuration give out the same number, and the second one asks', async () => {
+  const { config } = sample.answersAt(NOW).server.reads['/api/client']();
+  const sensors = [1, 1].map((number, i) => ({ ...config.sensors[0], id: 'AB'[i], number, name: 'Tank ' + i, loopChannel: i }));
+  const opened = () => openPage('CONFIG_GENERATOR_HTML', '/config-generator?uid=' + encodeURIComponent(NORTH), {
+    'GET /api/client': () => ({ config: { ...config, sensors, snh: 2 } }),
+    'POST /api/config': ({ body }) => ((body.newNumbers || []).includes(taken)
+      ? { status: 409, text: 'Sensor numbers already used: ' + taken } : { status: 200, text: 'OK' }),
+  }, { confirm: () => false });
+  let taken = 0;
+  const east = await opened();
+  const west = await opened();
+  await east.click('#sendConfigBtn');
+  const [first] = east.sent('POST', '/api/config');
+  checkEq('the first one is sent with its new number', [first.body.config.sensors.map((t) => t.number), first.body.newNumbers], [[1, 3], [3]]);
+  taken = 3;
+  await east.click('#sendConfigBtn');
+  checkEq('which is its own from then on', [east.sent('POST', '/api/config').length, east.dialogs], [2, []]);
+  await west.click('#sendConfigBtn');
+  checkHas('the second one asks', west.dialogs[0] || '', 'Sensor number(s) 3 are already used on this client');
+  checkEq('no script errors', [...east.errors, ...west.errors], []);
+  east.close();
+  west.close();
+});
+
 test('configuration page: a form that was filled in before its client was typed asks for the numbers that client has', async () => {
   const { config } = sample.answersAt(NOW).server.reads['/api/client']();
   const page = await openPage('CONFIG_GENERATOR_HTML', '/config-generator', {

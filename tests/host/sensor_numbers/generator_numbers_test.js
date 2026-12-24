@@ -184,15 +184,15 @@ for (const bad of [1.5, '3', -1, 256, true]) {
 // Without snh, the client runs a number it cannot use (is<uint8_t>() fails) as its position, so the
 // page keeps the position (the sensor's history, contacts and calibration stay on it) and warns.
 checkEq('number 300 without snh is reported', load([{ number: 300 }]),
-  { nums: [1], high: 1, repaired: [{ position: 1, number: 1 }] });
+  { nums: [1], high: 1, repaired: [{ position: 1, number: 1, kept: true }] });
 checkEq('number 300 without snh keeps the position the client runs', load([{ number: 300 }, { number: 2 }, { number: 3 }]),
-  { nums: [1, 2, 3], high: 3, repaired: [{ position: 1, number: 1 }] });
+  { nums: [1, 2, 3], high: 3, repaired: [{ position: 1, number: 1, kept: true }] });
 for (const bad of [-1, 1.5, '3', null, 256, true]) {
   checkEq('number ' + JSON.stringify(bad) + ' without snh keeps the position', load([{ number: 1 }, { number: bad }]),
-    { nums: [1, 2], high: 2, repaired: [{ position: 2, number: 2 }] });
+    { nums: [1, 2], high: 2, repaired: [{ position: 2, number: 2, kept: true }] });
 }
 checkEq('number "2" without snh is reported, not taken as 2', load([{ number: 1 }, { number: '2' }]),
-  { nums: [1, 2], high: 2, repaired: [{ position: 2, number: 2 }] });
+  { nums: [1, 2], high: 2, repaired: [{ position: 2, number: 2, kept: true }] });
 checkEq('number 300 without snh: position taken, so renumbered', load([{ number: 300 }, { number: 1 }]),
   { nums: [2, 1], high: 2, repaired: [{ position: 1, number: 2 }] });
 // 0 is a number the client does run (k=0), and a duplicate is really in use, so neither takes the
@@ -202,7 +202,7 @@ checkEq('zero without snh does not take the position', load([{ number: 0 }, { nu
 checkEq('duplicate without snh does not take the position', load([{ number: 3 }, { number: 3 }, { number: 1 }]),
   { nums: [3, 4, 1], high: 4, repaired: [{ position: 2, number: 4 }] });
 checkEq('warnings are listed in page order', load([{ number: 0 }, { number: 300 }]),
-  { nums: [3, 2], high: 3, repaired: [{ position: 1, number: 3 }, { position: 2, number: 2 }] });
+  { nums: [3, 2], high: 3, repaired: [{ position: 1, number: 3 }, { position: 2, number: 2, kept: true }] });
 checkEq('snh 0 counts as present', load([{}], 0), { nums: [1], high: 1, repaired: [{ position: 1, number: 1 }] });
 checkEq('no sensors keep snh', load(undefined, 4), { nums: [], high: 4, repaired: [] });
 checkEq('invalid snh ignored', load([{ number: 1 }], 'x'), { nums: [1], high: 1, repaired: [] });
@@ -218,7 +218,7 @@ checkEq('floor above snh: a duplicate lands past the floor', load([{ number: 2 }
   { nums: [2, 6], high: 6, repaired: [{ position: 2, number: 6 }] });
 // hasSnh still comes from the file: without snh the position rule is unchanged under a floor.
 checkEq('no snh under a floor: missing and unusable numbers keep the position', load([{}, { number: 'x' }], undefined, 5),
-  { nums: [1, 2], high: 5, repaired: [{ position: 2, number: 2 }] });
+  { nums: [1, 2], high: 5, repaired: [{ position: 2, number: 2, kept: true }] });
 checkEq('no snh under a floor: missing numbers are the positions', load([{}, {}], undefined, 5),
   { nums: [1, 2], high: 5, repaired: [] });
 checkEq('no snh under a floor: 0 lands past the floor', load([{ number: 0 }, { number: 1 }], undefined, 5),
@@ -382,12 +382,14 @@ let flowTests = null;
   ctx.showDispatch = () => {};
   vm.runInContext(extractAsyncFunction(page, 'submitConfig'), ctx);
   // The loader's Device UID and numbering, as window.loadConfig runs them (pinned below); null
-  // throws like the page.
+  // throws like the page. What it notes of the numbers that it gave out is the page's own text.
+  const notes = page.match(/reusedNumbers=loadedNumbers\.[^;]*;givenNumbers=[^;]*;/);
+  if (!notes) throw new Error('the loader notes neither reused nor given numbers');
   vm.runInContext('var loadConfig=function(c,floor){if(c===null)throw new TypeError("null config");' +
     "if(els.clientUid)els.clientUid.value=c.deviceUid||'';" +
     'const loadedNumbers=loadSensorNumbers(c.sensors,c.snh,floor);' +
     "sensorNumberHigh=loadedNumbers.high;sensorHighUid='';formLoads++;" +
-    'reusedNumbers=loadedNumbers.repaired.filter(r=>r.reused).map(r=>r.number);givenNumbers=[];' +
+    notes[0] +
     '__setCards(loadedNumbers.nums);};', ctx);
   // collectConfig's number handling: each card's number, snh = max(mark, numbers in use).
   vm.runInContext('var collectConfig=function(){const ns=__nums();return {sensors:ns.map(n=>({number:n})),' +
@@ -986,6 +988,33 @@ let flowTests = null;
           [[1, 2, 4, 6, 7], [7], 2]);
       }
     }
+    // The number that a repair gives out is as new as that of an added sensor. The place in the list is
+    // not, which stands for a number that the client runs so already, nor is one that is asked for by itself.
+    for (const [label, file, expected] of [
+      ['a zero', { snh: 2, sensors: [{ number: 1 }, { number: 0 }] }, [3]],
+      ['a duplicate and none', { snh: 2, sensors: [{ number: 2 }, { number: 2 }, {}] }, [3, 4]],
+      ['whole numbers', { snh: 2, sensors: [{ number: 1 }, { number: 2 }] }, []],
+      ['an older list', { sensors: [{}, { number: 300 }] }, []],
+      ['an older list with a zero', { sensors: [{ number: 1 }, { number: 0 }] }, [3]],
+      ['every number used', { snh: 255, sensors: [{ number: 2 }, { number: 2 }] }, []],
+    ]) {
+      reset();
+      const two = { ...known.config, snh: 2, sensors: [{ number: 1 }, { number: 2 }] };
+      stored = { 'dev:A': { config: two } };
+      confirmAnswer = true;
+      await importFile(JSON.stringify({ deviceUid: 'dev:A', ...file }));
+      await submit();
+      checkEq('a loaded file, ' + label, given(), [expected]);
+    }
+    // Two tabs that repaired the same file: the second one's new sensor is not the first one's.
+    reset();
+    stored = { 'dev:A': { config: { ...known.config, snh: 2, sensors: [{ number: 1 }, { number: 2 }] } } };
+    postReply = guard;
+    await importFile(JSON.stringify({ deviceUid: 'dev:A', snh: 2, sensors: [{ number: 1 }, { number: 0 }] }));
+    stored = { 'dev:A': { config: { ...known.config, snh: 3, sensors: [{ number: 1 }, { number: 3 }] } } };
+    await submit();
+    check('a file repaired in two tabs: asked', confirms.length === 1 && confirms[0].includes(' 3 are already used'), confirms[0]);
+    checkEq('and sent once', posts.length, 1);
     // A form that was filled in before its client was typed: that client has other sensors with these numbers.
     reset();
     setHighUid('dev:A');  // (asked for already, so that addSensor() does not wait)
@@ -1002,16 +1031,24 @@ let flowTests = null;
     ctx.addSensor();
     await submit();
     checkEq('commissioning from a template', given(), [[1, 2, 3]]);
-    // Another form took this one's place while its send was on the way
+    // Another form took this one's place while its send was on the way, and has the same new numbers
     reset();
-    stored = { 'dev:A': known };
-    await loadClient('dev:A');
+    ctx.startCommissioning('dev:B');
     ctx.addSensor();
     onPost = () => { ctx.__setCards([]); ctx.startCommissioning('dev:C'); ctx.addSensor(); };
     await submit();
     onPost = null;
     await submit();
-    checkEq('the new form keeps its own', given(), [[6], [1, 2]]);
+    await submit();
+    checkEq('the new form keeps its own', given(), [[1, 2], [1, 2], []]);
+    // What was used a second time in the file before is no question for a client that is new
+    reset();
+    stored = { 'dev:A': { config: { ...known.config, snh: 255, sensors: [{ number: 255 }] } } };
+    await importFile(JSON.stringify({ deviceUid: 'dev:A', snh: 255, sensors: [{ number: 255 }, { number: 255 }] }));
+    checkEq('a file with every number used', nums(), [255, 1]);
+    ctx.startCommissioning('dev:C');
+    await submit();
+    checkEq('a new client after it: not asked', [confirms.length, given()], [0, [[1, 2]]]);
   };
 }
 
@@ -1032,7 +1069,8 @@ check('alarm-contact id uses the number', page.includes("const num=cardSensorNum
 check('loader keeps numbers',
   page.includes('window.loadConfig=function(c,floor){') &&
   page.includes("const loadedNumbers=loadSensorNumbers(c.sensors,c.snh,floor);sensorNumberHigh=loadedNumbers.high;sensorHighUid='';formLoads++;" +
-    'reusedNumbers=loadedNumbers.repaired.filter(r=>r.reused).map(r=>r.number);givenNumbers=[];') &&
+    'reusedNumbers=loadedNumbers.repaired.filter(r=>r.reused).map(r=>r.number);' +
+    'givenNumbers=loadedNumbers.repaired.filter(r=>!r.kept&&!r.reused).map(r=>r.number);') &&
   page.includes('addSensorCard(loadedNumbers.nums[ti])') && !page.includes('forEach(t=>{addSensor();'));
 check('loader reports repaired numbers', page.includes('if(loadedNumbers.repaired.length){') &&
   page.includes("sensor numbers repaired (missing, duplicate, 0 or invalid): '") &&
