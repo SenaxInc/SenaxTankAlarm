@@ -23,7 +23,8 @@ SERVER    ?= $(REPO_ROOT)/TankAlarm-112025-Server-BluesOpta/TankAlarm-112025-Ser
 UTILS_H   ?= $(REPO_ROOT)/TankAlarm-112025-Common/src/TankAlarm_Utils.h
 COMMON_H  ?= $(REPO_ROOT)/TankAlarm-112025-Common/src/TankAlarm_Common.h
 BUILD_DIR ?= $(SUITE_DIR)/build
-# The words for a time and for how long: TankAlarm_ClientPower.h, which the sketch takes them from
+# The words for a time and for how long, TankAlarm_ClientPower.h, and for a float switch's state,
+# TankAlarm_DigitalDisplay.h, which the sketch takes them from
 HEADERS   := $(REPO_ROOT)/TankAlarm-112025-Server-BluesOpta
 
 ARDUINOJSON_DIR  ?=
@@ -63,7 +64,8 @@ LIFT_BLOCKS := $(SUITE_DIR)/../ftp_transfer/lift_blocks.py
 BLOCKS      := $(BUILD_DIR)/daily_email_blocks.inc
 LIFTED      := $(BUILD_DIR)/daily_email_server.inc
 SRC         := $(SUITE_DIR)/daily_email_test.cpp
-DEPS        := $(SRC) $(BLOCKS) $(LIFTED) $(STUB)/Arduino.h $(HEADERS)/TankAlarm_ClientPower.h
+DEPS        := $(SRC) $(BLOCKS) $(LIFTED) $(STUB)/Arduino.h $(HEADERS)/TankAlarm_ClientPower.h \
+               $(HEADERS)/TankAlarm_DigitalDisplay.h
 
 STRING_SAN := $(BUILD_DIR)/String_san.o
 STRING_O2  := $(BUILD_DIR)/String_o2.o

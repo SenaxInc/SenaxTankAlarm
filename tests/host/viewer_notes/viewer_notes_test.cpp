@@ -676,6 +676,8 @@ static void addSensor(const char *uid, const char *label, float level, float mA)
 static void testSummary() {
   start();
   addSensor("dev:1", "Wellhead", 31.84f, 14.17f);
+  addSensor("dev:2", "New", NAN, 0.0f);      // no reading yet
+  addSensor("dev:3", "Empty", 0.0f, 4.0f);  // a 0 is a reading
   server::metadata.vinVoltage = 11.94f;
   server::metadata.vinVoltageEpoch = now - 3600.0;
 
@@ -685,7 +687,7 @@ static void testSummary() {
   CHECK(viewerSensors()["rc"] == 0);
   runViewer(31);
   JsonDocument page = viewerSensors();
-  CHECK(page["rc"] == 1);
+  CHECK(page["rc"] == 3);
   CHECK_TEXT(text(page["sn"]), "\"Tulsa\"");
   CHECK_TEXT(text(page["si"]), "\"dev:server\"");
   // Whole seconds, all of them
@@ -700,6 +702,9 @@ static void testSummary() {
   CHECK_TEXT(text(page["sensors"][0]["d"]), "-1.9");
   CHECK_TEXT(text(page["sensors"][0]["v"]), "11.94");
   CHECK_TEXT(text(page["sensors"][0]["mu"]), "\"psi\"");
+  CHECK_TEXT(text(page["sensors"][1]["n"]), "\"New\"");
+  CHECK_TEXT(text(page["sensors"][1]["l"]), "null");
+  CHECK_TEXT(text(page["sensors"][2]["l"]), "0");
 }
 
 static void testSummaryInbox() {

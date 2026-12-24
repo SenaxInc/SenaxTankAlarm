@@ -47,6 +47,7 @@ char *dtostrf(double, signed char, unsigned char, char *) { abort(); }
 }
 
 #include "TankAlarm_ClientPower.h"
+#include "TankAlarm_DigitalDisplay.h"
 
 static int failures = 0, checks = 0;
 // Counts a failure. The first ones are printed: a loop can bring thousands of the same.
@@ -291,6 +292,46 @@ static void testTheSameReadingInTwoEmails() {
   CHECK_TEXT(said(back, 0, "readAt"), "1:45 AM on Dec 31");
   CHECK_TEXT(said(back, 0, "oldFor"), "-");
   CHECK_TEXT(subjectOf(back), "Daily Sensor Summary - 2026-12-31");
+}
+
+// A float switch has a state and no level: the script prints it as ON or OFF by its type, which no
+// other sensor names. When it was read is said of it as of any other.
+static void testAFloatSwitchInTheEmail() {
+  freshServer();
+  SensorRecord &rec = sensor("Silas", 1, cst(12, 23, 1, 15));
+  strlcpy(rec.sensorType, "digital", sizeof(rec.sensorType));
+  rec.currentValue = 1.0f;
+  strlcpy(sensor("Silas", 2, cst(12, 24, 1, 15)).sensorType, "currentLoop", sizeof(rec.sensorType));
+  const std::string email = emailAt(cst(12, 24, 4, 0));
+  CHECK_TEXT(said(email, 0, "sensorType"), "digital");
+  CHECK_TEXT(said(email, 0, "readAt"), "1:15 AM on Dec 23");
+  CHECK_TEXT(said(email, 0, "oldFor"), "26 h 45 min");
+  CHECK_TEXT(said(email, 1, "sensorType"), "-");
+}
+
+// A sensor that the server knows from a list of alarms alone has given no reading: the email says so
+// in place of a level (null, not a 0), and has no time for it. After a day the subject names its site.
+static void testNoReadingYet() {
+  freshServer();
+  SensorRecord &rec = sensor("Silas", 1, 0.0, cst(12, 23, 5, 0));
+  rec.currentValue = NAN;
+  rec.sensorMa = 0.0f;
+  rec.alarmActive = true;
+  strlcpy(rec.alarmType, "high", sizeof(rec.alarmType));
+  std::string email = emailAt(cst(12, 24, 4, 0));
+  CHECK(email.find("\"levelInches\":null") != std::string::npos);
+  CHECK_TEXT(said(email, 0, "readAt"), "-");
+  CHECK_TEXT(said(email, 0, "oldFor"), "-");
+  CHECK_TEXT(subjectOf(email), "Daily Sensor Summary");
+  email = emailAt(cst(12, 25, 4, 0));
+  CHECK(email.find("\"levelInches\":null") != std::string::npos);
+  CHECK_TEXT(said(email, 0, "readAt"), "-");
+  CHECK_TEXT(subjectOf(email), "Daily Sensor Summary - NO NEW READING: Silas");
+  rec.currentValue = 0.0f;  // a 0 is a reading
+  rec.readingEpoch = rec.lastUpdateEpoch = cst(12, 26, 1, 15);
+  email = emailAt(cst(12, 26, 4, 0));
+  CHECK_TEXT(said(email, 0, "levelInches"), "0");
+  CHECK_TEXT(said(email, 0, "readAt"), "1:15 AM on Dec 26");
 }
 
 static void testWhenAReadingIsOld() {
@@ -600,12 +641,37 @@ static void testTheRemindersReading() {
   }
   CHECK(rec.lastSmsAlertEpoch == now && gSensorRegistryDirty);
 
+  // A float switch has a state, and neither a value nor a unit
+  alerts.clear();
+  strlcpy(rec.sensorType, "digital", sizeof(rec.sensorType));
+  strlcpy(rec.alarmType, "triggered", sizeof(rec.alarmType));
+  rec.currentValue = 1.0f;
+  now += 6 * HOUR;
+  checkAlarmReminders();
+  CHECK_TEXT(alerts.empty() ? std::string() : alerts[0],
+             "sms dev:860000000000001_1: REMINDER: Silas sensor 1 still in triggered alarm (ON, read at 1:15 AM on Dec 23)");
+  strlcpy(rec.sensorType, "", sizeof(rec.sensorType));
+  strlcpy(rec.alarmType, "high", sizeof(rec.alarmType));
+  rec.currentValue = 43.8f;
+
   // No note said when it was read
   alerts.clear();
   rec.readingEpoch = 0.0;
   now += 6 * HOUR;
   checkAlarmReminders();
   CHECK(!alerts.empty() && alerts[0].find("(43.8 psi, read at an unknown time)") != std::string::npos);
+
+  // Nor has one come yet, of a float switch either
+  for (int i = 0; i < 2; ++i) {
+    alerts.clear();
+    strlcpy(rec.sensorType, i == 0 ? "" : "digital", sizeof(rec.sensorType));
+    rec.currentValue = NAN;
+    now += 6 * HOUR;
+    checkAlarmReminders();
+    CHECK_TEXT(alerts.empty() ? std::string() : alerts[0],
+               "sms dev:860000000000001_1: REMINDER: Silas sensor 1 still in high alarm (no reading yet)");
+  }
+  strlcpy(rec.sensorType, "", sizeof(rec.sensorType));
 
   // The longest one is whole, in one text message
   alerts.clear();
@@ -629,6 +695,8 @@ static void testTheRemindersReading() {
 
 int main() {
   testTheSameReadingInTwoEmails();
+  testAFloatSwitchInTheEmail();
+  testNoReadingYet();
   testWhenAReadingIsOld();
   testTheServersClock();
   testTheSubjectsSites();

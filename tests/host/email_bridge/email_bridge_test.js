@@ -503,9 +503,19 @@ try {
           'Silas Cox Wellhead #1: NO NEW READING for 3 days. Last: 31.7 (8.23 mA), read at 1:15 AM on Dec 23  ** ALARM: low **');
   checkEq('(u) no current and a time that is not known', line({ sensorMa: undefined, readAt: 'an unknown time' }),
           'Silas Cox Wellhead #1: 31.7, read at an unknown time');
+  checkEq('(u) a float switch', line({ sensorType: 'digital', levelInches: 1, sensorMa: 0, readAt: '1:15 AM on Dec 23', oldFor: '3 days' }),
+          'Silas Cox Wellhead #1: NO NEW READING for 3 days. Last: ON, read at 1:15 AM on Dec 23');
   // A server leaves the times out of an email that is too large with them, and one of v2.4.0 or before has none
   checkEq('(u) without a time', line({}), 'Silas Cox Wellhead #1: 31.7 (8.23 mA)');
-  checkEq('(u) five emails', br.sent.length, 5);
+  // A sensor that has given no reading yet (the server knows its alarm alone): the level is null
+  checkEq('(u) no reading yet', line({ levelInches: null, sensorMa: 0, alarm: true, alarmType: 'high' }),
+          'Silas Cox Wellhead #1: no reading yet  ** ALARM: high **');
+  checkEq('(u) none for days', line({ levelInches: null, sensorMa: 0, oldFor: '3 days' }), 'Silas Cox Wellhead #1: no reading yet');
+  checkEq('(u) none of a float switch', line({ sensorType: 'digital', levelInches: null, sensorMa: 0 }),
+          'Silas Cox Wellhead #1: no reading yet');
+  checkEq('(u) no level at all', line({ levelInches: undefined }), 'Silas Cox Wellhead #1: no reading yet');
+  checkEq('(u) a 0 is a reading', line({ levelInches: 0, sensorMa: 4 }), 'Silas Cox Wellhead #1: 0 (4 mA)');
+  checkEq('(u) eleven emails', br.sent.length, 11);
 }
 
 // (i) both body shapes render as before
@@ -542,6 +552,27 @@ try {
     'North Tank 2 #2: 10  ** ALARM: high **',
   ].join('\n'));
   checkEq('(i) two emails', br.sent.length, 2);
+}
+
+// (i2) S3: a float (sensorType "digital") prints ON/OFF and no mA; analog lines are unchanged
+{
+  const br = makeBridge(source);
+  checkEq('(i2) daily with floats ok', br.post(routed('ev-0502', {
+    to: 'ops@example.com', subject: 'Daily Sensor Summary - 2026-09-24', id: 'dev:1-1790000420-9',
+    sensors: [
+      { client: 'dev:4', site: 'East', label: 'High Float', sensorIndex: 3, levelInches: 1,
+        sensorMa: 0, alarm: true, alarmType: 'triggered', sensorType: 'digital' },
+      { client: 'dev:4', site: 'East', label: 'Low Float', sensorIndex: 4, levelInches: 0,
+        sensorMa: 0, alarm: false, alarmType: 'clear', sensorType: 'digital' },
+      { client: 'dev:2', site: 'Silas', label: 'Cox Wellhead', sensorIndex: 1, levelInches: 43.8,
+        sensorMa: 8.2, alarm: false, alarmType: 'clear' },
+    ],
+  })), 'ok');
+  checkEq('(i2) float lines', (br.sent[0] || {}).body, [
+    'East High Float #3: ON  ** ALARM: triggered **',
+    'East Low Float #4: OFF',
+    'Silas Cox Wellhead #1: 43.8 (8.2 mA)',
+  ].join('\n'));
 }
 
 // (k) a repeat that arrives while the first call is sending waits, and is a duplicate

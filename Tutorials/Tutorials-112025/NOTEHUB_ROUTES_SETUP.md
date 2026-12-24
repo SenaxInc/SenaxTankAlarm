@@ -474,6 +474,10 @@ READING`) prints such a reading like a new one, and only the subject tells. For 
 paste the current version from the server's `/email-setup` page and deploy it as a new version,
 as "Retries and duplicates" under Option B says.
 
+`levelInches` is `null`, and `readAt` is left out, for a sensor that has given no reading yet: one
+whose alarm the server knows from the client's daily report alone. Both layouts print `no reading
+yet` for it.
+
 When a client's solar panel needs a look, the daily report also carries `panels`, with one
 entry for each such panel and a line of text that is ready to print:
 
@@ -575,7 +579,7 @@ none at the start), it asks the Notecard again at each try, and the email waits 
 
 **JSONata expression** — converts both body shapes into a SendGrid v3 payload (splits the
 comma-joined `to` list and builds a plain-text body from either the alarm `message` or the
-daily `sensors` array):
+daily `sensors` array; a float switch, sent with `sensorType: "digital"`, prints ON or OFF):
 
 ```jsonata
 {
@@ -588,8 +592,10 @@ daily `sensors` array):
       ? body.message
       : $join($map(body.sensors, function($s) {
           $s.site & " " & $s.label & " #" & $string($s.sensorIndex) & ": " &
-          ($s.oldFor ? "NO NEW READING for " & $s.oldFor & ". Last: " : "") & $string($s.levelInches) &
-          ($s.readAt ? ", read at " & $s.readAt : "") &
+          ($type($s.levelInches) != "number" ? "no reading yet" :
+            ($s.oldFor ? "NO NEW READING for " & $s.oldFor & ". Last: " : "") &
+            ($s.sensorType = "digital" ? ($s.levelInches > 0.5 ? "ON" : "OFF") : $string($s.levelInches)) &
+            ($s.readAt ? ", read at " & $s.readAt : "")) &
           ($s.alarm ? "  ** ALARM: " & $s.alarmType & " **" : "")
         }), "\n")
   }]

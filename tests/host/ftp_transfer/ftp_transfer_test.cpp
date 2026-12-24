@@ -1416,6 +1416,9 @@ static void ftpsTraceCallback(const char *) {}
 
 #include <ftp_transfer_utils.inc>  // tankalarm_signalIsWeak() of the Common library, made the same way
 
+// As the sketch declares it: a caller that does not ask whether the record is new leaves that out
+static SensorRecord *upsertSensorRecord(const char *clientUid, uint8_t sensorIndex, bool *created = nullptr);
+
 // The memory that the sketch itself asks for
 static bool sketchHasMemory = true;
 static void *sketchMalloc(size_t size) { return sketchHasMemory ? hostMalloc(size) : nullptr; }
