@@ -9,7 +9,7 @@ The office side of TankAlarm: an Arduino Opta with a Blues Notecard and an Ether
 ## Contents
 
 - [Solar Panel and Battery Checks](#solar-panel-and-battery-checks)
-- [The Solar Charger](#the-solar-charger)
+- [The Solar Charger](#the-solar-charger), with [its own log](#the-chargers-own-log)
 - [Web Pages and API](#web-pages-and-api)
 - [Stored Files](#stored-files)
 - [How Alarms and Reports Go Out](#how-alarms-and-reports-go-out)
@@ -80,6 +80,20 @@ Notes can arrive in another order than they were made. The Server goes by their 
 
 The Server keeps all this in memory: after it restarts, a Client's badge is back with that Client's next alarm or daily report. The report has the day's amp hours whole, as the Client counts them.
 
+### The Charger's Own Log
+
+*After firmware v2.4.0.* A SunSaver MPPT keeps a log of its last 30 days or so by itself, also while the Client hibernates or is off because LOAD is. The Client reads it and sends the records as the charger gives them ([when](../TankAlarm-112025-Client-BluesOpta/README.md#the-chargers-own-log)). The Server gives them their dates and makes figures of them.
+
+**On the site page**, **Charger Log** on a Client's card opens it. Each day has the battery's lowest and highest voltage, the amp hours into the battery and out of LOAD, the panel's highest voltage, the minutes in absorption, equalizing (where there were any) and float, and the faults of that day by name. A figure that cannot be is shown as "--". New days come with the daily reports.
+
+- **Read charger log** asks the Client for all of the log. The Client answers at its next look for notes from the Server: within about 2 hours on a solar site with a good battery, 5 hours in the state `ECO`, 13 in `LOW_POWER`, and not before the battery is better in `CRITICAL_HIBERNATE`. Until there is an answer, a second press within the hour sends no second request.
+- **The dates** are made of the charger's hourmeter, to the hour. It stands still while the charger itself has no power. So the days from before such a time are dated too late, by as long as that was, unless the Server had them before.
+- **What nobody has checked yet:** the layout of a record is Morningstar's specification's, which contradicts itself about the last four figures, and nobody on this project has read the log of a real charger. So **The words as the charger gave them** has the 16 registers of each record beside the figures. The Server alone makes figures of them (`chargerlog::dayOf()` in `TankAlarm_ChargerLog.h`), so a correction needs no new firmware on a Client.
+
+**In the daily email**, under "Solar panels:", a line tells of the days without a daily report once the Client is back: how low and how high the battery was in that time, and the amp hours into it and out of LOAD, by the charger's own log. It comes once, with the first email that goes out within two days of the Client's return. (After a restart of the Server in those two days it can come a second time.) It needs the last report before those days and the first one after them, which the Server keeps over a restart of its own, and the log's days of the time between them. Without those there is no such line.
+
+The Server keeps the log in memory, about 1.4 KB for each Client that has sent any of one, and nothing of it in its flash: the charger has it. After its own restart it has none, and asks a Client for all of it with the first part that arrives. It does the same when a part that the Client sent did not arrive: each one names the one before it. It asks once a day until it has all of it. A Client sends all of it after its own start as well, so a new Server, or one restored from an old backup, has up to a month of each site within a day or so. A Client with firmware up to v2.4.0 sends none, and answers such a request with nothing.
+
 ## Web Pages and API
 
 The pages load without a login, but hold no data. Every address under `/api/` except `/api/login` and `/api/session/check` needs a session, which a login with the PIN gives. The Server keeps **one** session: each login ends the one before, in the browser as well.
@@ -98,6 +112,7 @@ The pages load without a login, but hold no data. Every address under `/api/` ex
 | `/api/clients`, `/api/clients?summary=1` | Clients with their sensors, the Server's state (`srv`) and settings |
 | `/api/sensors` | Sensor records |
 | `/api/client?uid=...` | One Client's stored configuration |
+| `/api/charger-log?client=...` | The log of a Client's solar charger, the newest day first. After v2.4.0 |
 | `/api/history`, `/api/history/archived` | Readings, alarms and voltages; removed Clients |
 | `/api/history/compare`, `/api/history/yoy` | Month against month, year against year. No page uses them yet |
 | `/api/unloads` | Unload events. No page shows them yet |
@@ -110,6 +125,7 @@ The pages load without a login, but hold no data. Every address under `/api/` ex
 | `/api/login`, `/api/logout`, `/api/pin` | Session and PIN |
 | `/api/config`, `/api/config/retry`, `/api/config/cancel`, `/api/sync-request` | A Client's configuration |
 | `/api/request-update` | Ask a Client for a reading |
+| `/api/charger-log` | Ask a Client for all of its solar charger's log. After v2.4.0 |
 | `/api/relay`, `/api/relay/clear` | Relay commands. The relays do not switch in Client firmware up to v2.4.0 |
 | `/api/alarm/snooze` | Stop or resume the reminders of an alarm |
 | `/api/contacts`, `/api/email-format`, `/api/sms/optout`, `/api/email/optout`, `/api/sms/test`, `/api/email/test` | People and messages |

@@ -52,7 +52,7 @@ On the configuration page, choose **Voltage Monitor**: *RS485 (SunSaver Modbus)*
 | `alertOnLow` | true | Texts and emails for a critical battery, for a LOAD output that is about to go off, is off or is on again, and for a panel without sun |
 | `alertOnFault` | true | Texts and emails for the charger's own faults. No effect up to v2.4.0 |
 | `alertOnCommFail` | false | Alert when the charger does not answer five times in a row |
-| `includeInDaily` | true | The charger's figures in the daily report |
+| `includeInDaily` | true | The charger's figures in the daily report, and after v2.4.0 [its own log](#the-chargers-own-log) with them |
 
 The three voltages are for a 12V battery and are not converted for a 24V one: enter them yourself there.
 
@@ -125,6 +125,18 @@ North Tank Farm: the solar charger reports: overload on LOAD (battery 12.7V).
 | `tb` | The lowest and highest temperature at the battery, °C, where a remote sensor is connected |
 
 **Not confirmed on a controller yet.** Of all these registers only `0x0008` to `0x000C` were read on the bench so far; the rest go by the document. A word of faults that has a bit without a meaning in it is not taken. Two things are for the bench to show: whether the controller still sweeps the panel while the battery is full, when the charge current alone tells little of the panel; and in which of the two alarm words the bits 16 and up stand. The other way round, bits 0 and 1 would read as 16 and 17, so until then no alarm goes by one of these four. That leaves out the alarm of the controller's 12V supply (bit 16). Every voltage here is on the scale of the Client's other readings of the controller (96.667V full scale), where the document gives 100V for these registers. The warning compares two voltages of one scale, so the scale changes its distances by 3%. It can change one thing more where the battery's type does not settle what it is (AGM, which the settings also say where no type was entered, none, LiPo or custom): the Client takes a switch-off voltage over 12.3V for a lithium battery's by its own scale, and if the document's scale is the true one, that is 12.72V. A battery whose LOAD is set to go off between 12.3V and 12.72V (24.6V and 25.44V) would then pass for a lead-acid one, and its warning come within 0.2V and not 0.1V. With LiFePO4 or Li-ion entered as the battery's type it is 0.1V on either scale, and with flooded, gel or sealed lead-acid 0.2V.
+
+### The Charger's Own Log
+
+*After firmware v2.4.0.* The SunSaver MPPT keeps a log of its days by itself: 32 records of 16 registers each, from `0x8000` on, as a rule one record a day. It goes on while the Client hibernates, and while the Client is off because LOAD is. The Client reads it and sends the records to the Server as the controller gave them. The Server makes figures of them ([what it shows](../TankAlarm-112025-Server-BluesOpta/README.md#the-chargers-own-log)). Here too nothing is written to the controller.
+
+- **It is read** after a poll that succeeded, when what the alarms and figures above need has been read: up to 16 registers, one after the other, under the same limits (none after one that gets no answer, and 2 seconds for all reads after a poll). With the usual poll interval all of the log is read about 40 minutes after a start. Every 3 hours the Client looks again: at the first two registers of each record, which tell whether it is a new one, and at all of the newest two, because no document says when the controller writes the last figures of a day.
+- **It is sent** once in full after a start of the Client (about 1.6 KB), and again with what is left of it when the Client finds that the log was cleared. With each daily report goes what is new or has changed since then, as a rule one or two records (about 200 bytes). All of this needs `includeInDaily`, and goes out with the Notecard's next session. When the Server asks for the log, all of it goes out at once, whatever `includeInDaily` says. The Client looks for such a request as often as for the Server's other notes. A Client that has just started answers when it has read all of the log, or after 2 hours with what it has by then. Nothing of the log is sent before the Client's clock is set, which it is after the Notecard's first session.
+- **In `CRITICAL_HIBERNATE`** the log is read, but nothing of it is sent.
+- **A controller that has no such registers** says so. The Client asks by the other read function too (Modbus functions 4 and 3), as the specification does not say which of them gives the log, and tries again 3 hours later. It tells the Server only when that asks.
+- **It is kept in memory only** (1.1 KB). While the Notecard does not answer, no note is made for the daily report or after a start: the controller still has the records, and they go out later.
+
+The notes are in the [Firmware Communication Guide](../Tutorials/Tutorials-112025/FIRMWARE_COMMUNICATION_GUIDE.md#the-solar-chargers-own-log). A build with `SOLAR_HW_TEST_SERIAL` also prints the records on the USB serial port each time that the Client has gone through the log. **Not confirmed on a controller yet:** nobody on this project has read the log of a real one.
 
 ## Solar Panel Watch
 

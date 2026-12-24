@@ -110,6 +110,8 @@ static const Register REGISTERS[] = {
     REGISTER(SS_REG_LOAD_CUTOFF, "V_lvd", 0),
     REGISTER(SS_REG_LOAD_AH_HI, "Ahl_t", 0),
     REGISTER(SS_REG_LOAD_AH_LO, "Ahl_t", 1),
+    REGISTER(SS_REG_HOURMETER_HI, "hourmeter", 0),
+    REGISTER(SS_REG_HOURMETER_LO, "hourmeter", 1),
     REGISTER(SS_REG_ALARM_HI, "alarm", 0),
     REGISTER(SS_REG_ALARM_LO, "alarm", 1),
     REGISTER(SS_REG_SWEEP_VMP, "Sweep_Vmp", 0),

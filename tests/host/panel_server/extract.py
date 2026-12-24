@@ -78,6 +78,8 @@ assert 'panelday::' not in re.sub(r'//[^\n]*', '', parts[0]), 'the client metada
 # ... with what waits for the file, which is declared right after it.
 parts.append(between('struct PanelClient {\n', 'static panelday::Arrivals gPanelWaiting;\n', True))
 assert parts[-1].count('static uint8_t gPanelClientCount = 0;\n') == 1
+# What came of the solar chargers' own logs, and how long an asking for one stands.
+parts.append(between('struct ChargerLog {\n', 'static const uint32_t CHARGER_LOG_ASK_AGAIN_SEC = 24UL * 3600UL;\n', True))
 # The panel's globals, whole: the file's state, its tries, and the alert emails' retry and turn.
 # (up to the end of the lines that hold the turn, whatever they set the retry to: the harness tests
 # the time)
@@ -122,6 +124,9 @@ parts.append('static void storeNoteLoad(uint8_t store, TankAlarmStored found);\n
 protos = between('static const char *panelSiteName(const char *clientUid);\n', 'static void retryPanelDaysLoad();\n', True)
 parts.append('static ClientMetadata *findClientMetadata(const char *clientUid);\n'
              'static ClientMetadata *findOrCreateClientMetadata(const char *clientUid);\n' + protos)
+parts.append(between('static ChargerLog *findChargerLog(const char *clientUid);\n',
+                     'static void handleChargerLogNote(JsonDocument &doc, double epoch);\n', True) +
+             'static void addChargerLogsToDailyEmail(JsonDocument &doc, double now);\n')
 # The contacts, as the email alert reads them (readContactsConfig(), master's since PR 344): the
 # declaration of the reader for callers that only read, and the functions themselves further down.
 parts.append(between('static bool loadContactsConfig(JsonDocument &doc);\n', '\n', True))
@@ -157,7 +162,11 @@ for name in ['isValidClientUid', 'fnv1a32', 'findClientMetadata', 'findOrCreateC
              'learnServerUid', 'retryOwedPanelAlerts', 'notePanelAlarm', 'panelSaidOtherwiseSince',
              'noteChargerAlarm', 'tellNewChargerAlarm', 'tellHeldChargerAlarms', 'tellChargerAlarm',
              'retryOwedChargerAlarms',
-             'addPanelsToDailyEmail', 'savePanelDays', 'savePanelDaysIfDirty',
+             'addPanelsToDailyEmail', 'addPanelLine', 'savePanelDays', 'savePanelDaysIfDirty',
+             # The chargers' own logs: their notes, which come among the daily reports, and their line in
+             # the daily email. (tests/host/charger_log has the rest of them.)
+             'findChargerLog', 'findOrCreateChargerLog', 'removeChargerLog', 'askForChargerLog',
+             'handleChargerLogNote', 'addChargerLogsToDailyEmail', 'chargerLogLinesTold',
              'readPanelDays', 'settlePanelDays', 'loadPanelDays', 'retryPanelDaysLoad', 'storeNoteLoad', 'storeMaySave',
              'loadStoreJson', 'readContactsConfig', 'loadContactsConfig',
              'emailListHas', 'addToEmailList', 'sendEmailAlert', 'addPanelStatus', 'addPanelsToClientList',
@@ -264,7 +273,8 @@ first = '  for (uint8_t i = 0; i < gClientMetadataCount; ++i) {\n'
 last = '  if (!storeUsable(STORE_CLIENT_CONFIGS)) {\n'
 assert whole.count(first) == 1 and whole.count(last) == 1 and whole.index(first) < whole.index(last)
 removal = whole[whole.index(first):whole.index(last)]
-assert LOOSE or ('removePanelClient(clientUid)' in removal and 'savePanelDaysIfDirty(true);' in removal)
+assert LOOSE or ('removePanelClient(clientUid)' in removal and 'savePanelDaysIfDirty(true);' in removal and
+                 'removeChargerLog(clientUid)' in removal)
 parts.append('static bool removeClientMetadata(const char *clientUid) {\n  bool removedAny = false;\n' + removal +
              '  return removedAny;\n}\n')
 
@@ -315,7 +325,8 @@ if not LOOSE:
 lines = between('  if (doc.overflowed()) {\n    Serial.println(F("Daily email JSON document overflowed"));\n',
                 '  buffer[len] = \'\\0\';\n\n  J *req = notecard.newRequest("note.add");\n')
 assert LOOSE or (lines.count('doc.remove("panels");') == 2 and 'doc.remove("id");' in lines and
-                 lines.count('addPanelsToDailyEmail(doc, now);') == 1 and lines.count('doc.overflowed()') == 2)
+                 lines.count('addPanelsToDailyEmail(doc, now);\n  addChargerLogsToDailyEmail(doc, now);') == 1 and
+                 lines.count('doc.overflowed()') == 2)
 # The levels' check comes before the panels' lines, and the panels' own after them.
 assert LOOSE or lines.index('doc.overflowed()') < lines.index('addPanelsToDailyEmail(doc, now);') < lines.rindex('doc.overflowed()')
 lines = lines.replace('    return;\n', '    return 0;\n')
@@ -328,6 +339,11 @@ parts.append('static size_t dailyEmailBody(JsonDocument &doc, double now, char *
              '  char messageId[80];\n'
              '  snprintf(messageId, sizeof(messageId), "%s", doc["id"] | "");\n' + lines +
              '  buffer[len] = \'\\0\';\n  if (len < outSize) memcpy(out, buffer, len + 1);\n  return len;\n}\n')
+# And its end, with the document as the above left it: what the server notes once the Notecard has the email.
+ending = between('  if (emailSent) {\n    gLastDailyEmailSentEpoch = now;\n', '}\n\nstatic void publishViewerSummary() {\n')
+assert LOOSE or function('sendDailyEmail').rstrip().endswith(ending + '}')
+parts.append('static double gLastDailyEmailSentEpoch = 0.0;\n'
+             'static void dailyEmailSent(JsonDocument &doc, double now, bool emailSent) {\n' + ending + '}\n')
 
 # The contacts' copy in memory is a std::string here (server_harness.cpp), which a String() is not.
 for i, part in enumerate(parts):

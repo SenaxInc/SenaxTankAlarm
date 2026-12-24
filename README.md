@@ -65,7 +65,7 @@ The system consists of three components:
 - **Watchdog Protection** - Automatic recovery from system hangs
 - **Low Power Design** - Power states for battery/solar sites: as the battery drops, the client samples less often and its Notecard checks in less often
 - **Modem Watch** - Tells the server when the Notecard loses its supply, reports a weak cellular signal, and asks for a connection, then restarts the Notecard, when it has stayed out of contact
-- **Solar Watch** - Reads a SunSaver MPPT charger over RS-485 and reports the battery, the panel and a panel that stops giving power; after v2.4.0 also the charger's own faults, and a warning before it switches the site off at a low battery
+- **Solar Watch** - Reads a SunSaver MPPT charger over RS-485 and reports the battery, the panel and a panel that stops giving power; after v2.4.0 also the charger's own faults, the log that it keeps of its last 30 days or so, and a warning before it switches the site off at a low battery
 - **Over-the-Air Updates** - Firmware images through Notehub, checked for damage and rolled back when they do not start (MCUboot)
 
 ### Server (Central Hub)

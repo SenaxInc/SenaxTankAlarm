@@ -48,15 +48,16 @@ const tests = [];
 const test = (name, run) => tests.push({ name, run });
 
 // A page with the sample's answers. `answers` replaces some of them: { 'GET /api/x': (request) =>
-// what to answer }, as JSON, or as { status, json | text } when it has a status, or { lost: true }.
+// what to answer }, as JSON, or as { status, json | text } when it has a status, or { lost: true }; or
+// a promise of one of these, for an answer that is still on its way.
 async function openPage(name, url, answers = {}, options = {}) {
   const page = await open(SKETCH, name, Object.assign({
     url,
     now: NOW,
-    answer: (request) => {
+    answer: async (request) => {
       const own = answers[request.method + ' ' + request.path];
       if (own) {
-        const given = own(request);
+        const given = await own(request);
         return given && (given.status || given.lost) ? given : { json: given };
       }
       const usual = sample.answersAt(NOW).server;
@@ -234,6 +235,323 @@ test('removing a client: the message tells of an archive that failed, and stays 
     checkEq(name + ': no script errors', page.errors, []);
     page.close();
   }
+});
+
+// ---------------------------------------------------------------------------
+// Site page: the log that a client's solar charger keeps
+// ---------------------------------------------------------------------------
+
+// The page of a site with `clients`, and with `log` (a function of the client's id) as the log.
+const sitePage = (clients, log, answers) => openPage('SITE_CONFIG_HTML', '/site-config?site=South', Object.assign({
+  'GET /api/clients': () => fleet(typeof clients === 'function' ? clients() : clients)(),
+  'GET /api/charger-log': (request) => log(request.query.get('client')),
+}, answers));
+const solarClient = (uid, name, more) => tankClient(uid, 'South', Object.assign({ sol: { ok: true, init: true, last: NOW } }, more), { n: name });
+const logRows = (page) => page.$$('#logDays tbody tr').map((r) => r.children.map((c) => c.textContent));
+const logSaid = (page) => page.$('#logSaid').textContent;
+const logIsOpen = (page) => !page.$('#logCard').hidden;
+const logAsked = (page) => page.sent('GET', '/api/charger-log').map((r) => r.query.get('client'));
+// What stands below the table: how to read it, and the head of the words.
+const LOG_NOTES = 'The charger writes a record by itself, as a rule once a day, also while the TankAlarm is off. The days are dated by its '
+  + 'hourmeter, which stands still while the charger has no power.The words as the charger gave them16 registers for each record, after its '
+  + 'place in the log. The figures above read them as Morningstar\'s specification has them, which has not been checked on a real charger yet.';
+const logDay = (more) => Object.assign({ h: 20339, end: NOW - 9 * HOUR, bMin: 11.94, bMax: 14.4, in: 17.6, out: 8, pMax: 20.4, ab: 92,
+  eq: 0, fl: 140, place: 4, raw: '004F 7300' }, more);
+
+test('site page: the button stands with a client whose solar charger is heard of', async () => {
+  const page = await sitePage([
+    tankClient(NORTH, 'South', {}, { n: 'Grid' }), solarClient(SOUTH, 'Polled'),
+    tankClient('dev:3', 'South', { chg: { at: NOW, ls: 1 } }, { n: 'Charger' }),
+    tankClient('dev:4', 'South', { pan: { st: 'ok', at: NOW } }, { n: 'Panel' })], () => ({}));
+  checkEq('of these', page.$$('.sc-log').map((b) => b.dataset.uid), [SOUTH, 'dev:3', 'dev:4']);
+  const buttons = (uid) => page.$('.sc-remove[data-uid="' + uid + '"]').parentNode.textContent;
+  checkEq('among its others', [buttons(SOUTH), buttons(NORTH)],
+    ['Edit ConfigExpect UpdateCharger LogRemove Client', 'Edit ConfigExpect UpdateRemove Client']);
+  check('nothing is open', !logIsOpen(page));
+  await page.run(5 * MINUTE * 1000);
+  checkEq('nor asked for before it is', logAsked(page), []);
+  // The server's own code answers what the page asks for.
+  const sketch = fs.readFileSync(SKETCH, 'utf8');
+  for (const route of ['method == "GET" && path.startsWith("/api/charger-log?")', 'method == "POST" && path == "/api/charger-log"']) {
+    check('the route ' + route, sketch.split(route).length === 2);
+  }
+  page.close();
+});
+
+test('site page: the days of the log', async () => {
+  const page = await openPage('SITE_CONFIG_HTML', '/site-config?site=South%20Lease');
+  await page.click('.sc-log');
+  check('its card opens', logIsOpen(page));
+  checkEq('of the client', logAsked(page), [SOUTH]);
+  checkEq('with its name', page.$('#logName').textContent, ' - Wellhead');
+  checkEq('and when it was read', logSaid(page), 'Last read 6/15/2026, 1:00 AM.');
+  const rows = logRows(page);
+  checkEq('thirty days', rows.length, 30);
+  checkEq('the newest', rows[0], ['Jun 14, 7 PM', '12.52 to 14.38 V', '17.6 Ah', '17.1 Ah', '20.4 V', '92 min', '140 min', 'none']);
+  checkEq('a dark one', rows[11], ['Jun 3, 7 PM', '11.94 to 12.61 V', '3.1 Ah', '17.2 Ah', '16.2 V', '0 min', '0 min', 'none']);
+  const words = page.$('#logDays pre').textContent.split('\n');
+  checkEq('the words of each', words.length, 30);
+  checkEq('after their place', words[0], '#4  004F 7300 0000 1094 130B 00B0 00AB 0000 0000 1B03 005C 0000 008C 0000 0000 0000');
+  check('which stand behind the figures', !page.$('#logDays details').open);
+  checkEq('no script errors', page.errors, []);
+  page.close();
+});
+
+test('site page: what cannot be, and what is rare, in the log', async () => {
+  const page = await sitePage([solarClient(SOUTH, 'Well')], () => ({ open: false, whole: true, read: NOW - HOUR, hours: 20345, days: [
+    logDay({ eq: 1, faults: 'overload on LOAD, <b>short</b>' }),
+    { h: 20315, place: 3, raw: '004F 5B00' }] }));
+  await page.click('.sc-log');
+  checkEq('the columns', page.$$('#logDays th').map((h) => h.textContent),
+    ['Day', 'Battery', 'Into battery', 'Out of LOAD', 'Panel at most', 'Absorption', 'Equalize', 'Float', 'Faults']);
+  checkEq('a day', logRows(page)[0], ['Jun 15, 1 AM', '11.94 to 14.40 V', '17.6 Ah', '8.0 Ah', '20.4 V', '92 min', '1 min', '140 min', 'overload on LOAD, <b>short</b>']);
+  checkEq('one without a date or a figure', logRows(page)[1], ['Hour 20315', '--', '--', '--', '--', '--', '--', '--', 'none']);
+  checkEq('all of it', page.$('#logDays').textContent, 'DayBatteryInto batteryOut of LOADPanel at mostAbsorptionEqualizeFloatFaults'
+    + 'Jun 15, 1 AM11.94 to 14.40 V17.6 Ah8.0 Ah20.4 V92 min1 min140 minoverload on LOAD, <b>short</b>Hour 20315--------------none' + LOG_NOTES
+    + '#4  004F 7300\n#3  004F 5B00');
+  page.close();
+});
+
+test('site page: what stands above the days of the log', async () => {
+  const said = async (log) => {
+    const page = await sitePage([solarClient(SOUTH, 'Well')], () => Object.assign({ open: false, whole: false, days: [] }, log));
+    await page.click('.sc-log');
+    checkEq('the table, or nothing', page.$('#logDays').textContent, log.days ? 'DayBatteryInto batteryOut of LOADPanel at mostAbsorption'
+      + 'FloatFaultsJun 15, 1 AM11.94 to 14.40 V17.6 Ah8.0 Ah20.4 V92 min140 minnone' + LOG_NOTES + '#4  004F 7300' : '');
+    const text = logSaid(page);
+    page.close();
+    return text;
+  };
+  checkEq('nothing came yet', await said({}), 'Nothing of this log has reached the server since the server started. A client sends all of it '
+    + 'after its own start, and what is new with each daily report. One with firmware up to v2.4.0 does not.');
+  checkEq('a charger without a log', await said({ no: 1 }), 'The charger answers that it keeps no log.');
+  checkEq('one that is silent', await said({ no: 2 }), 'The client gets no answer from its charger, or does not read one.');
+  checkEq('an empty one', await said({ whole: true }), 'The log is empty.');
+  checkEq('a part', await said({ read: NOW - HOUR, days: [logDay()] }), 'Last read 6/15/2026, 9:00 AM. Not all of the log is here yet.');
+  checkEq('all, read at a time that is not known', await said({ whole: true, days: [logDay()] }), '');
+  checkEq('days, and a charger that is silent since', await said({ whole: true, read: NOW - HOUR, no: 2, days: [logDay()] }),
+    'The client gets no answer from its charger, or does not read one. Last read 6/15/2026, 9:00 AM.');
+  checkEq('asked, beside what there is', await said({ open: true, asked: NOW - 2 * MINUTE, whole: true, read: NOW - HOUR, days: [logDay()] }),
+    'Asked 6/15/2026, 9:58 AM. The answer comes with the client\'s next check-in: within about 2 hours on a good battery, later on a low one. '
+    + 'Last read 6/15/2026, 9:00 AM.');
+  checkHas('asked at a time that is not known', await said({ open: true }), 'Asked. The answer comes');
+});
+
+test('site page: the log stays as it is read while the page refreshes, and follows what is new', async () => {
+  let days = [logDay()];
+  let label = 'Well';
+  const page = await sitePage(() => [solarClient(SOUTH, label), solarClient(NORTH, 'Other')], () => ({ open: false, whole: true, read: NOW, hours: 20345, days }));
+  const button = (uid) => page.$('.sc-log[data-uid="' + uid + '"]');
+  const pressed = () => page.$$('.sc-log').map((b) => b.getAttribute('aria-expanded'));
+  const scrolled = () => page.scrolledTo.map((e) => e.id);
+  checkEq('closed', pressed(), ['false', 'false']);
+  await page.click(button(SOUTH));
+  checkEq('open', pressed(), ['true', 'false']);
+  checkEq('and brought into view', scrolled(), ['logCard']);
+  const row = page.$('#logDays tbody tr');
+  page.$('#logDays details').open = true;
+  label = 'Another name';
+  await page.run(2 * MINUTE * 1000);
+  check('the page refreshed', page.sent('GET', '/api/clients').length > 1 && page.$('.sc-log').dataset.name.startsWith(label));
+  check('and asked for the log again', logAsked(page).length > 1);
+  check('the same rows stand there', page.$('#logDays tbody tr') === row && page.$('#logDays details').open);
+  checkEq('and the button says so', pressed(), ['true', 'false']);
+  days = [logDay({ h: 20363, end: NOW + 15 * HOUR, place: 5 }), logDay()];
+  await page.run(MINUTE * 1000);
+  checkEq('a new day', logRows(page).map((r) => r[0]), ['Jun 16, 1 AM', 'Jun 15, 1 AM']);
+  check('the words stay open', page.$('#logDays details').open);
+  checkEq('the page stays where it is', scrolled(), ['logCard']);
+
+  await page.click('#logClose');
+  check('closed', !logIsOpen(page));
+  checkEq('with nothing left in it', [page.$('#logName').textContent, page.$('#logDays').textContent], ['', '']);
+  checkEq('and the button says so', pressed(), ['false', 'false']);
+  const before = logAsked(page).length;
+  await page.run(5 * MINUTE * 1000);
+  checkEq('nothing is asked for while it is', logAsked(page).length, before);
+  await page.click(button(SOUTH));
+  check('open again', logIsOpen(page) && logRows(page).length === 2);
+  await page.click(button(SOUTH));
+  check('the button closes it too', !logIsOpen(page));
+  await page.click(button(SOUTH));
+  await page.click(button(NORTH));
+  checkEq('another client\'s takes its place', [pressed(), page.$('#logName').textContent], [['false', 'true'], ' - Other']);
+  checkEq('no script errors', page.errors, []);
+  page.close();
+});
+
+test('site page: an answer that comes late is not another client\'s log', async () => {
+  let release;
+  let slow = new Promise((resolve) => { release = resolve; });
+  const page = await sitePage([solarClient(SOUTH, 'Slow'), solarClient(NORTH, 'Quick')], (uid) => {
+    const log = { open: false, whole: true, days: [logDay({ h: uid === SOUTH ? 1 : 2, end: undefined })] };
+    return uid === SOUTH ? slow.then((bad) => bad || log) : log;
+  });
+  await page.click('.sc-log[data-uid="' + SOUTH + '"]');
+  checkEq('on its way', [logSaid(page), page.$('#logDays').textContent], ['Loading...', '']);
+  await page.click('.sc-log[data-uid="' + NORTH + '"]');
+  checkEq('the other one', logRows(page).map((r) => r[0]), ['Hour 2']);
+  const scrolls = page.scrolledTo.length;
+  release();
+  await page.run(1000);
+  checkEq('stays', logRows(page).map((r) => r[0]), ['Hour 2']);
+  checkEq('where it is', page.scrolledTo.length, scrolls);
+  await page.click('.sc-log[data-uid="' + SOUTH + '"]');
+  checkEq('and it is shown when it is asked for', logRows(page).map((r) => r[0]), ['Hour 1']);
+  // Nor is what went wrong with it.
+  for (const wrong of [{ status: 500, text: 'busy' }, { lost: true }]) {
+    slow = new Promise((resolve) => { release = resolve; });
+    await page.run(MINUTE * 1000);  // a refresh, which asks again
+    await page.click('.sc-log[data-uid="' + NORTH + '"]');
+    release(wrong);
+    await page.run(1000);
+    checkEq('one that fails late', [logSaid(page), logRows(page).map((r) => r[0])], ['', ['Hour 2']]);
+    slow = Promise.resolve();
+    await page.click('.sc-log[data-uid="' + SOUTH + '"]');
+  }
+  page.close();
+});
+
+test('site page: of the answers for one client the newest counts, in whatever order they come', async () => {
+  const waiting = [];  // each request's answer, to be given later
+  const page = await sitePage([solarClient(SOUTH, 'Well')], () => new Promise((resolve) => { waiting.push(resolve); }));
+  const answer = async (request, h, more) => {
+    waiting[request](h ? Object.assign({ open: false, whole: true, days: [logDay({ h, end: undefined })] }, more) : more);
+    await page.run(10);
+  };
+  const shows = () => [logSaid(page), logRows(page).map((r) => r[0])];
+  await page.click('.sc-log');
+  await page.run(MINUTE * 1000);
+  checkEq('asked with each refresh, though none was answered', waiting.length, 3);
+  await answer(0, 1);
+  checkEq('the first one is shown while newer ones are on their way', shows(), ['', ['Hour 1']]);
+  await answer(2, 3, { open: true });
+  checkHas('and then the newest', shows()[0], 'Asked. The answer comes');
+  const now = shows();
+  checkEq('with its days', now[1], ['Hour 3']);
+  await answer(1, 2);
+  checkEq('which one that was asked for before it does not undo', shows(), now);
+
+  // Nor does what went wrong with an older one, and what went wrong with the newest is told.
+  await page.run(MINUTE * 1000);
+  checkEq('two more', waiting.length, 5);
+  await answer(4, 5);
+  await answer(3, 0, { status: 500, text: 'busy' });
+  checkEq('the server had no answer to the older one', shows(), ['', ['Hour 5']]);
+  await page.run(MINUTE * 1000);
+  await answer(6, 7);
+  await answer(5, 0, { lost: true });
+  checkEq('it was lost', shows(), ['', ['Hour 7']]);
+  await page.run(MINUTE * 1000);
+  await answer(7, 8);
+  await answer(8, 0, { status: 500, text: 'busy' });
+  checkEq('the newest', shows(), ['The log could not be loaded. busy', ['Hour 8']]);
+  await page.run(MINUTE * 1000);
+  await answer(9, 0, { status: 500, text: 'busy still' });
+  checkEq('or the newest so far', shows(), ['The log could not be loaded. busy still', ['Hour 8']]);
+  await answer(10, 11);
+  checkEq('until one comes', shows(), ['', ['Hour 11']]);
+
+  // An answer from before the log was closed is not shown, also where the same one is open again.
+  await page.run(MINUTE / 2 * 1000);
+  await page.click('#logClose');
+  await answer(11, 12);
+  checkEq('closed', [logIsOpen(page), page.$('#logDays').textContent], [false, '']);
+  await page.click('.sc-log');
+  await page.click('.sc-log');
+  await page.click('.sc-log');
+  checkEq('open again', [logIsOpen(page), waiting.length], [true, 14]);
+  await answer(12, 13);
+  checkEq('waits for its own', shows(), ['Loading...', []]);
+  await answer(13, 14);
+  checkEq('and has it', shows(), ['', ['Hour 14']]);
+
+  // What went wrong with the newest stays told when an older one is answered after that, well or not.
+  for (const wrong of [{ status: 500, text: 'busy' }, { lost: true }]) {
+    const first = waiting.length;
+    await page.run(MINUTE * 1.5 * 1000);
+    checkEq('three on their way', waiting.length, first + 3);
+    await answer(first + 2, 0, wrong);
+    const told = shows();
+    checkHas('the newest is lost', told[0], 'The log could not be loaded.');
+    await answer(first + 1, 20);
+    checkEq('an older one has days', shows(), told);
+    await answer(first, 0, { status: 500, text: 'busy before' });
+    checkEq('or none', shows(), told);
+    await page.run(MINUTE / 2 * 1000);
+    await answer(first + 3, 14);
+    checkEq('the next one is shown', shows(), ['', ['Hour 14']]);
+  }
+  checkEq('no script errors', page.errors, []);
+  page.close();
+});
+
+test('site page: a log that does not load says so', async () => {
+  let answer = { status: 500, text: 'Not enough memory for the charger\'s log' };
+  const page = await sitePage([solarClient(SOUTH, 'Well')], () => answer);
+  await page.click('.sc-log');
+  checkEq('with the server\'s reason', logSaid(page), 'The log could not be loaded. Not enough memory for the charger\'s log');
+  answer = { status: 500, text: '' };
+  await page.run(MINUTE * 1000);
+  checkEq('or without one', logSaid(page), 'The log could not be loaded. ');
+  answer = { open: false, whole: true, read: NOW - HOUR, days: [logDay()] };
+  await page.run(MINUTE * 1000);
+  checkEq('it comes with a refresh', [logRows(page).length, logSaid(page)], [1, 'Last read 6/15/2026, 9:00 AM.']);
+  const row = page.$('#logDays tbody tr');
+  answer = { lost: true };
+  await page.run(MINUTE * 1000);
+  checkHas('and one that is lost', logSaid(page), 'The log could not be loaded.');
+  check('keeps the days', page.$('#logDays tbody tr') === row);
+  answer = { open: false, whole: true, read: NOW - HOUR, days: [logDay()] };
+  await page.run(MINUTE * 1000);
+  checkEq('until the next good one', logSaid(page), 'Last read 6/15/2026, 9:00 AM.');
+  checkEq('no script errors', page.errors, []);
+  page.close();
+});
+
+test('site page: Read charger log asks the client', async () => {
+  let open = false;
+  let answer = { status: 200, text: 'Asked \u2014 the client answers at its next check-in' };
+  const page = await sitePage([solarClient(SOUTH, 'Well')], () => ({ open, asked: open ? NOW : undefined, whole: false, days: [] }), {
+    'POST /api/charger-log': () => { open = open || answer.status === 200; return answer; },
+  });
+  await page.click('.sc-log');
+  const toast = page.$('#toast');
+  await page.click('#logRead');
+  checkEq('sent', page.sent('POST', '/api/charger-log').map((r) => [r.body, r.headers['content-type']]), [[{ client: SOUTH }, 'application/json']]);
+  checkEq('told', toast.textContent, answer.text);
+  checkHasNot('no warning', toast.style.background, '#dc2626');
+  checkHas('and the page says it at once', logSaid(page), 'Asked 6/15/2026, 10:00 AM.');
+  const press = async (given) => {
+    answer = given;
+    toast.style.background = '';
+    const before = logAsked(page).length;
+    await page.click('#logRead');
+    return [toast.textContent, toast.style.background === '#dc2626' ? 'a warning' : 'none', logAsked(page).length - before];
+  };
+  checkEq('one that did not go out', await press({ status: 500, text: 'Failed to send the request' }), ['Failed to send the request', 'a warning', 0]);
+  checkEq('nor did one that is lost', await press({ lost: true }), ['Request failed', 'a warning', 0]);
+  checkEq('an answer without a word', [await press({ status: 200, text: '' }), await press({ status: 500, text: '' })],
+    [['Asked', 'none', 1], ['Failed', 'a warning', 0]]);
+  checkEq('no script errors', page.errors, []);
+  page.close();
+});
+
+test('site page: the log goes with its client', async () => {
+  let clients = [solarClient(SOUTH, 'Well'), solarClient(NORTH, 'Other')];
+  const page = await sitePage(() => clients, () => ({ open: false, whole: true, days: [logDay()] }), {
+    'DELETE /api/client': (request) => { clients = clients.filter((c) => c.c !== request.body.client); return { status: 200, text: 'Client removed' }; },
+  });
+  await page.click('.sc-log[data-uid="' + SOUTH + '"]');
+  await page.click('.sc-remove[data-uid="' + NORTH + '"]');
+  check('another one\'s removal leaves it', logIsOpen(page) && logRows(page).length === 1);
+  await page.click('.sc-remove[data-uid="' + SOUTH + '"]');
+  check('its own closes it', !logIsOpen(page));
+  const before = logAsked(page).length;
+  await page.run(5 * MINUTE * 1000);
+  checkEq('and it is asked for no more', logAsked(page).length, before);
+  checkEq('no script errors', page.errors, []);
+  page.close();
 });
 
 // ---------------------------------------------------------------------------

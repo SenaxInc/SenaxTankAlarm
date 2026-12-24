@@ -810,6 +810,8 @@ Items from the COMMON_HEADER_AUDIT_02192026.md that need cleanup.
 - [ ] **Modularization** — Break monolithic `.ino` files into modular compilation units. Blocked by Arduino IDE constraints. Consider PlatformIO migration.
 - [ ] **Power State Machine Test Automation** — Execute the 7 documented test scenarios (POWER_STATE_TEST_COVERAGE.md). Currently test procedures exist, but execution status is unknown.
 - [ ] **Pre-LVD Emergency Save/Sync Path (Client)** — After hardware validation confirms baseline behavior, add an optional pre-LVD path that triggers one-time state save + telemetry sync when battery/load indicators show imminent disconnect risk. Keep this deferred until code-hardware validation is complete.
+- [ ] **The SunSaver's own log, on a real charger (S)(C)** Built after v2.4.0 by Morningstar's document alone (`TankAlarm_ChargerLog.h`). On the site page, hold the words of a few days under **Charger Log** against the daily reports of the same days: the last four figures stand at bytes 18, 20, 22 and 24 by the document's C structure, and at 18 to 21 by its table. If the figures are right, take the sentence that nobody has checked them out of the page and of the READMEs; if not, `chargerlog::dayOf()` on the server is the one place to change. Look too whether the log outlives a time in which the charger has no power.
+- [ ] **What the SunSaver's log could still be used for** (from the plan of December 23, 2026; none of it is begun): a warning when less goes into the battery than out of LOAD for days on end, once a few weeks of real days are in; the charge state by the half hour beside the panel's profile, once register `0x0011` is proven; days without charge counted by the client itself, if a text at its start is wanted.
 
 ---
 
