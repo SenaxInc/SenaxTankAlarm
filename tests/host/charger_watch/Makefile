@@ -45,8 +45,10 @@ LIFT_DEFINES   := POWER_NORMAL_SLEEP_MS POWER_ECO_SLEEP_MS POWER_LOW_SLEEP_MS PO
                   POWER_ECO_ENTER_VOLTAGE POWER_LOW_ENTER_VOLTAGE POWER_CRITICAL_ENTER_VOLTAGE \
                   POWER_ECO_EXIT_VOLTAGE POWER_LOW_EXIT_VOLTAGE POWER_CRITICAL_EXIT_VOLTAGE \
                   POWER_STATE_DEBOUNCE_COUNT POWER_STATE_TRANSITION_LOG_MIN_MS POWER_STATE_PERIODIC_LOG_MS \
-                  SOLAR_BAT_FAIL_DECAY_MS CHARGER_RUN_COUNT_REGISTER
+                  SOLAR_BAT_FAIL_DECAY_MS CHARGER_RUN_COUNT_REGISTER \
+                  CHARGER_LOG_ANSWER_MS TELEMETRY_REQUEST_COOLDOWN_MS TELEMETRY_REQUESTS_PER_POLL
 LIFT_VARIABLES := gChargerReadMillis gChargerRun gChargerRunNumber gRunLookMillis gRunMs \
+                  gChargerLogNoteTime gChargerLogAsked gChargerLogAskedMillis gLastTelemetryRequestHandledMillis \
                   gPowerState gPreviousPowerState gEffectiveBatteryVoltage gPowerStateDebounce \
                   gBattery24VReads gBattery24VLastRead \
                   gPowerStateChangeMillis gLastPowerStateLogMillis gLastPowerStateTransitionLogMillis \
@@ -54,20 +56,23 @@ LIFT_VARIABLES := gChargerReadMillis gChargerRun gChargerRunNumber gRunLookMilli
                   gSolarOnlyStartupComplete gSolarOnlySensorsReady
 LIFT_FUNCTIONS := chargerBattery noteChargerPoll noteChargerStartRead sendOwedChargerAlarms sendChargerAlarm \
                   chargerRunNumber chargerRun noteChargerRun runMillis haveDeviceUid lookUpDeviceUid panelEpochAgo publishNote fillNoteRequest \
+                  sendChargerLog sendChargerLogNews answerChargerLogRequest printChargerLog solarBlockInDailyReport \
+                  pollForTelemetryRequests takeTelemetryRequest \
                   loopSleepMs getPowerStateSleepMs getPowerStateDescription batteryIs24V \
                   powerStateLimit updatePowerState
 
 LIFT   := $(SUITE_DIR)/../tools/lift_from_sketch.py
 LIFTED := $(BUILD_DIR)/charger_client_lifted.inc
 
-HEADERS := $(COMMON_DIR)/TankAlarm_ChargerWatch.h $(COMMON_DIR)/TankAlarm_Solar.h
+HEADERS := $(COMMON_DIR)/TankAlarm_ChargerWatch.h $(COMMON_DIR)/TankAlarm_ChargerLog.h $(COMMON_DIR)/TankAlarm_Solar.h
 WATCH_SRC   := $(SUITE_DIR)/charger_watch_test.cpp
 WATCH_DEPS  := $(WATCH_SRC) $(HEADERS)
 WATCH_FLAGS := -DPROFILE='"$(PROFILE)"' -DSOLAR_HEADER='"$(COMMON_DIR)/TankAlarm_Solar.h"'
 # stub/ comes first, for its Arduino.h.
 CLIENT_SRC   := $(SUITE_DIR)/charger_client_test.cpp
 CLIENT_DEPS  := $(CLIENT_SRC) $(LIFTED) $(HEADERS) $(COMMON_DIR)/TankAlarm_Solar.cpp $(COMMON_DIR)/TankAlarm_Battery.h \
-                $(SUITE_DIR)/../panel_client/failing_alloc.h $(wildcard $(SUITE_DIR)/stub/*.h)
+                $(COMMON_DIR)/TankAlarm_PanelDay.h $(SUITE_DIR)/../panel_client/failing_alloc.h \
+                $(wildcard $(SUITE_DIR)/stub/*.h)
 CLIENT_FLAGS := -I$(SUITE_DIR)/stub -I$(BUILD_DIR) -DCLIENT_SKETCH='"$(SKETCH)"'
 
 WATCH_SAN  := $(BUILD_DIR)/charger_watch_test_san

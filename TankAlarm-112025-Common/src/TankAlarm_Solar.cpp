@@ -596,7 +596,7 @@ void SolarManager::resetModbusErrorStats() {
 
 bool SolarManager::lastPollClean() const { return _data.lastPollOk && _pollTries == 0 && solarLineQuiet(); }
 
-SolarManager::ExtraRead SolarManager::readExtra(uint16_t address, uint16_t *word) {
+SolarManager::ExtraRead SolarManager::readExtra(uint16_t address, uint16_t *word, bool otherFunction) {
   // Only beside a poll that succeeded, which is what lastPollClean() says: after one that failed, and
   // while one is under way, nothing is asked for here either, whoever calls.
   if (!_initialized || !_data.lastPollOk || _pollTries != 0) {
@@ -611,8 +611,9 @@ SolarManager::ExtraRead SolarManager::readExtra(uint16_t address, uint16_t *word
   TANKALARM_WATCHDOG_KICK(Watchdog::get_instance());
   const uint32_t askedMs = (uint32_t)millis();
   drainRS485Rx();
+  const bool byInputs = (_cachedHoldingFC == 4) != otherFunction;
   const bool answered = ModbusRTUClient.requestFrom(
-      _config.modbusSlaveId, _cachedHoldingFC == 4 ? INPUT_REGISTERS : HOLDING_REGISTERS, address, 1) != 0;
+      _config.modbusSlaveId, byInputs ? INPUT_REGISTERS : HOLDING_REGISTERS, address, 1) != 0;
   sSolarExtraMs += (uint32_t)millis() - askedMs;
   if (!answered && solarErrorIsRefusal(ModbusRTUClient.lastError())) {
     return EXTRA_READ_REFUSED;
@@ -786,8 +787,8 @@ uint16_t SolarManager::getLastModbusResponseMs() const { return 0; }
 bool SolarManager::wasLastReadImplausible() const { return false; }
 void SolarManager::resetModbusErrorStats() {}
 bool SolarManager::lastPollClean() const { return false; }
-SolarManager::ExtraRead SolarManager::readExtra(uint16_t address, uint16_t *word) {
-  (void)address; (void)word;
+SolarManager::ExtraRead SolarManager::readExtra(uint16_t address, uint16_t *word, bool otherFunction) {
+  (void)address; (void)word; (void)otherFunction;
   return EXTRA_READ_NOT_ASKED;
 }
 // R1/R5 (v2.0.53) no-op stubs for the non-Opta build branch.

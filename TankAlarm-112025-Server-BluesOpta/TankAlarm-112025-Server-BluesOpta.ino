@@ -61,6 +61,8 @@
 // Each client's solar charger, from the same notes: LOAD's cut-off, faults, amp hours, the panel's
 // best sweep, temperatures (it needs ArduinoJson too; host-tested in tests/host/charger_watch)
 #include <TankAlarm_ChargerWatch.h>
+// And the log that the charger itself keeps of its last 30 days or so (host-tested in tests/host/charger_log)
+#include <TankAlarm_ChargerLog.h>
 // The text of an answer to a browser (host-tested in tests/host/web_answer)
 #include <TankAlarm_WebAnswer.h>
 
@@ -843,6 +845,23 @@ struct ClientPower {
 };
 static ClientPower gClientPower[MAX_CLIENT_METADATA];
 static uint8_t gClientPowerCount = 0;
+
+// What came of the log that a client's solar charger keeps (handleChargerLogNote()), and when the server
+// last asked the client for it. In RAM only: the charger has the log, and after a start the server asks for
+// it again. An entry takes 1.4 KB of the heap, and only a client that sent some of a log, or was asked for
+// one, has one.
+struct ChargerLog {
+  char clientUid[48] = {0};
+  uint32_t askedAt = 0;  // by the server's clock; 0: not since the start
+  bool open = false;     // ... and there was no answer since
+  chargerlog::GapsTold told;  // by the daily emails (addChargerLogsToDailyEmail())
+  chargerlog::Copy copy;
+};
+static ChargerLog *gChargerLogs[MAX_CLIENT_METADATA];  // null: free
+// The server asks a client by itself no sooner than this after it last asked it, ...
+static const uint32_t CHARGER_LOG_ASK_AGAIN_SEC = 24UL * 3600UL;
+// ... and for a person at the site page not again within this, while there was no answer.
+static const uint32_t CHARGER_LOG_ASKED_SEC = 3600UL;
 
 static ServerSerialBuffer gServerSerial;
 static ClientSerialBuffer gClientSerialBuffers[MAX_CLIENT_SERIAL_LOGS];
@@ -3545,10 +3564,10 @@ async function fetchLocationInfo(clientUid){if(!clientUid || !els.locationInfo)r
 if(els.refreshSelectedBtn)els.refreshSelectedBtn.addEventListener('click',()=>{if(!state.selected){showToast('Select a client first.',true);return;}triggerManualRefresh(state.selected);});if(els.requestLocationBtn)els.requestLocationBtn.addEventListener('click',()=>{requestLocation(state.selected);});refreshData().then(()=>{if(state.selected)fetchLocationInfo(state.selected);});async function approveDeletion(uid){if(!confirm('Remove client '+uid+' and all its sensor data? This cannot be undone.'))return;try{const res=await fetch('/api/client',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:uid})});const said=await res.text();if(!res.ok){throw new Error(said||'Deletion failed');}showToast(said,said!=='Client removed');state.selected=null;await refreshData();}catch(err){showToast(err.message||'Failed to remove client',true);}}window.approveDeletion=approveDeletion;})();
 </script></body></html>)HTML";
 
-static const char SITE_CONFIG_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Site Configuration - TankAlarm</title><link rel="stylesheet" href="/style.css"><style>.site-title{font-size:1.5rem;font-weight:700;margin:0;}.site-subtitle{color:var(--muted);font-size:0.9rem;margin-top:4px;}.client-grid{display:grid;grid-template-columns:minmax(0,1fr);gap:16px;margin-top:16px;}.client-card{background:var(--card-bg);border:1px solid var(--card-border);border-radius:8px;padding:16px;}.client-card.has-alarm{border-left:4px solid var(--danger);}.client-header{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:12px;}@media(max-width:720px){.client-header{flex-wrap:wrap;gap:8px;}.client-header>div{flex-wrap:wrap;min-width:0;}}.client-name{font-weight:600;font-size:1.05rem;}.client-uid{font-family:monospace;font-size:0.8rem;color:var(--muted);margin-top:2px;overflow-wrap:anywhere;}.sensor-list{display:grid;gap:8px;}.sensor-row{display:flex;justify-content:space-between;align-items:center;padding:8px 12px;background:var(--bg);border-radius:6px;font-size:0.9rem;}.sensor-row.alarm{background:rgba(220,38,38,0.08);}.sensor-level{font-weight:600;font-size:1.1rem;}.sensor-status{font-size:0.85rem;}.uid-table{width:100%;border-collapse:collapse;margin-top:12px;font-size:0.9rem;}.uid-table th,.uid-table td{padding:8px 12px;text-align:left;border-bottom:1px solid var(--card-border);}.uid-table th{font-weight:600;color:var(--muted);font-size:0.8rem;text-transform:uppercase;}.uid-table td code{font-size:0.85rem;cursor:pointer;}.uid-table td code:hover{color:var(--accent);}.copy-toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#10b981;color:#fff;padding:8px 16px;border-radius:6px;font-size:0.85rem;opacity:0;transition:opacity 0.3s;pointer-events:none;}.copy-toast.show{opacity:1;}</style></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill secondary" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;"><div><h1 class="site-title" id="siteTitle">Loading...</h1><p class="site-subtitle" id="siteSubtitle"></p></div><div style="display:flex;gap:8px;flex-wrap:wrap;"><button id="addClientBtn" class="pill">+ Add Client</button><button id="backBtn" class="pill secondary" onclick="window.location.href='/client-console'">Back to Console</button></div></div></div><div class="card"><h2 style="margin-top:0;">Client Devices</h2><div id="clientGrid" class="client-grid"><div class="empty-state">Loading site data...</div></div></div><div class="card"><h2 style="margin-top:0;">Client UID Quick Reference</h2><p style="color:var(--muted);font-size:0.9rem;margin-bottom:8px;">Click any UID to copy it. Use these UIDs for relay target configuration.</p><table class="uid-table"><thead><tr><th>Device Label</th><th>Client UID</th><th>Sensors</th><th>Firmware</th><th>Status</th></tr></thead><tbody id="uidTableBody"></tbody></table></div></main><div id="toast"></div><div class="copy-toast" id="copyToast">UID copied to clipboard</div>)HTML" R"HTML(<script>(async ()=>{const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);function escapeHtml(s){if(!s)return'';return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');}function otaBadge(c){if(!c||!c.otaState||c.otaState==='ok')return '';var col=c.otaState==='pending'?'#f59e0b':'#dc2626';var tgt=c.expectedFw?'&rarr;v'+escapeHtml(c.expectedFw):'';return ' <span title="'+escapeHtml(c.otaDetail||'')+'" style="background:'+col+';color:#fff;padding:1px 5px;border-radius:3px;font-size:0.7rem;white-space:nowrap;">OTA '+escapeHtml(c.otaState)+tgt+'</span>';}
+static const char SITE_CONFIG_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Site Configuration - TankAlarm</title><link rel="stylesheet" href="/style.css"><style>.site-title{font-size:1.5rem;font-weight:700;margin:0;}.site-subtitle{color:var(--muted);font-size:0.9rem;margin-top:4px;}.client-grid{display:grid;grid-template-columns:minmax(0,1fr);gap:16px;margin-top:16px;}.client-card{background:var(--card-bg);border:1px solid var(--card-border);border-radius:8px;padding:16px;}.client-card.has-alarm{border-left:4px solid var(--danger);}.client-header{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:12px;}@media(max-width:720px){.client-header{flex-wrap:wrap;gap:8px;}.client-header>div{flex-wrap:wrap;min-width:0;}}.client-name{font-weight:600;font-size:1.05rem;}.client-uid{font-family:monospace;font-size:0.8rem;color:var(--muted);margin-top:2px;overflow-wrap:anywhere;}.sensor-list{display:grid;gap:8px;}.sensor-row{display:flex;justify-content:space-between;align-items:center;padding:8px 12px;background:var(--bg);border-radius:6px;font-size:0.9rem;}.sensor-row.alarm{background:rgba(220,38,38,0.08);}.sensor-level{font-weight:600;font-size:1.1rem;}.sensor-status{font-size:0.85rem;}.uid-table{width:100%;border-collapse:collapse;margin-top:12px;font-size:0.9rem;}.uid-table th,.uid-table td{padding:8px 12px;text-align:left;border-bottom:1px solid var(--card-border);}.uid-table th{font-weight:600;color:var(--muted);font-size:0.8rem;text-transform:uppercase;}.uid-table td code{font-size:0.85rem;cursor:pointer;}.uid-table td code:hover{color:var(--accent);}.copy-toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#10b981;color:#fff;padding:8px 16px;border-radius:6px;font-size:0.85rem;opacity:0;transition:opacity 0.3s;pointer-events:none;}.copy-toast.show{opacity:1;}#logCard{scroll-margin-top:120px;}.log-head{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;}.log-note{color:var(--muted);font-size:0.9rem;margin:8px 0;}.log-table{overflow-x:auto;}.log-table td:not(:last-child),.log-table th{white-space:nowrap;}#logCard pre{overflow-x:auto;font-size:0.8rem;margin:0;}</style></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill secondary" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;"><div><h1 class="site-title" id="siteTitle">Loading...</h1><p class="site-subtitle" id="siteSubtitle"></p></div><div style="display:flex;gap:8px;flex-wrap:wrap;"><button id="addClientBtn" class="pill">+ Add Client</button><button id="backBtn" class="pill secondary" onclick="window.location.href='/client-console'">Back to Console</button></div></div></div><div class="card"><h2 style="margin-top:0;">Client Devices</h2><div id="clientGrid" class="client-grid"><div class="empty-state">Loading site data...</div></div></div><div class="card" id="logCard" hidden><div class="log-head"><h2 style="margin:0;">Solar Charger's Own Log<span id="logName"></span></h2><div><button class="pill secondary" id="logRead">Read charger log</button><button class="pill secondary" id="logClose">Close</button></div></div><p class="log-note" id="logSaid" role="status"></p><div id="logDays"></div></div><div class="card"><h2 style="margin-top:0;">Client UID Quick Reference</h2><p style="color:var(--muted);font-size:0.9rem;margin-bottom:8px;">Click any UID to copy it. Use these UIDs for relay target configuration.</p><table class="uid-table"><thead><tr><th>Device Label</th><th>Client UID</th><th>Sensors</th><th>Firmware</th><th>Status</th></tr></thead><tbody id="uidTableBody"></tbody></table></div></main><div id="toast"></div><div class="copy-toast" id="copyToast">UID copied to clipboard</div>)HTML" R"HTML(<script>(async ()=>{const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);function escapeHtml(s){if(!s)return'';return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');}function otaBadge(c){if(!c||!c.otaState||c.otaState==='ok')return '';var col=c.otaState==='pending'?'#f59e0b':'#dc2626';var tgt=c.expectedFw?'&rarr;v'+escapeHtml(c.expectedFw):'';return ' <span title="'+escapeHtml(c.otaDetail||'')+'" style="background:'+col+';color:#fff;padding:1px 5px;border-radius:3px;font-size:0.7rem;white-space:nowrap;">OTA '+escapeHtml(c.otaState)+tgt+'</span>';}
 function panelBadge(c){if(!c||!c.pan)return '';var p=c.pan;var now=Date.now()/1000;var dayOld=p.day!==undefined&&now-p.day>172800;var hrs=function(m){return (m/60).toFixed(1)+' h';};var fig=p.v===undefined||dayOld?'':' In its last day it read '+p.v.toFixed(1)+' V at most and gave '+p.w.toFixed(1)+' W at best.';var usual=p.usual?' '+hrs(p.usual)+' of sun a day is usual for it.':'';var said=p.txt?' '+p.txt.charAt(0).toUpperCase()+p.txt.slice(1)+'.':'';var useS=p.vd&64?'':p.use?' The site uses about '+p.use+' Wh a day'+(p.bk!==undefined?', so the battery\'s usable charge lasts about '+p.bk.toFixed(1)+' days.':'.'):p.bah&&!(p.vd&32)?' The site\'s use is not measured: that takes the TankAlarm on the charger\'s LOAD output, with readings on 3 days of the last week.':'';var best=p.pk===undefined||!p.lbl||(p.vd&1)&&p.txt?'':' At its best it gave '+p.pk.toFixed(1)+' W for half an hour, against its rated '+p.lbl+' W.';var look=p.st==='weak'?'looks weak':p.st==='small'?'looks too small':p.st==='shade'?'looks shaded':'';var bat=p.st==='bigBattery'?['Battery: too big for the panel',' The battery looks too big for the solar panel.']:p.st==='margin'?['Panel: barely keeps up',' The solar panel barely keeps up with the site\'s use.']:p.st==='backup'?[p.bk!==undefined?'Battery: only '+p.bk.toFixed(1)+' days of backup':'Battery: little backup',' The battery holds few days of the site\'s use.']:null;var m;if(p.st==='noSun')m=['Panel: NO STEADY SUN '+p.h+' h','var(--danger)','No steady sun on the solar panel for '+p.h+' hours of readings.'+fig];else if(p.st==='darkDay')m=[p.sun>0?'Panel: '+p.sun+' min sun last day':'Panel: no sun last day','var(--danger)','Under half an hour of sun on the solar panel in its last day'+(p.sun>0?': '+p.sun+' min.':'.')+fig];else if(p.st==='drop')m=['Panel: dropping out','var(--warn)','The solar panel shows sun for much less of the day than is usual for it'+(p.sun===undefined?'.':': '+hrs(p.sun)+' in its last day.')+usual+said+useS+best+fig];else if(look)m=['Panel: '+look,'var(--warn)',(said||' The solar panel '+look+'.').slice(1)+useS+best+fig];else if(bat)m=[bat[0],'var(--warn)',(said||bat[1]).slice(1)+useS+best+fig];else if(p.st==='ok'&&p.sun===undefined)m=['Panel: not judged','var(--muted)','Readings covered under 20 hours of the last day of the solar panel, too little to judge it.'+said+useS+best+fig];else if(p.st==='ok')m=['Panel OK','var(--ok)','Sun on the solar panel for '+hrs(p.sun)+' in its last day.'+usual+said+useS+best+fig];else return '';if(p.at&&now-p.at>172800)m=['Panel: no recent day','var(--muted)','Nothing heard of the solar panel since '+formatEpoch(p.at)+'. Before that: '+m[0]+'.'];else if(dayOld&&p.st!=='noSun')m=['Panel: no recent day','var(--muted)','No daily report has brought a day of the solar panel since '+formatEpoch(p.day)+'. Before that: '+m[0]+'.'];var est=c.pe,ew='';if(est){if(est.p)ew+=' Estimated from '+est.p[2]+' clear days: about '+Math.round(est.p[0]/10)+' W went into the battery for half an hour at its best'+(est.p[1]>0?' (about '+(est.p[1]/10).toFixed(1)+' A)':'')+'. This is not the panel\'s rated power: enter the rated power printed on the panel.';else if(est.wp==='f')ew+=' Its power is not estimated: the battery fills before the panel\'s best hours.';else if(est.wp==='n')ew+=' Its power is not estimated yet: that takes 3 clear days on which the battery takes all the panel gives.';if(est.o)ew+=' Estimated from '+est.o[1]+' days the battery filled: the panel\'s open-circuit voltage is about '+Math.round(est.o[0]/10)+' V.';else if(est.wo==='n')ew+=' Its open-circuit voltage is not estimated yet: that takes 3 days on which the battery fills.';m[2]+=ew;}var open=panelOpen.has(c.uid);return ' <button type="button" class="panel-badge" data-uid="'+escapeHtml(c.uid)+'" aria-expanded="'+open+'" style="font:inherit;font-size:0.7rem;color:'+m[1]+';background:none;border:1px solid '+m[1]+';border-radius:3px;margin:0 0 0 8px;padding:1px 6px;white-space:nowrap;transform:none;box-shadow:none;">'+escapeHtml(m[0])+' <span aria-hidden="true">'+(open?'&#9652;':'&#9662;')+'</span></button><div'+(open?'':' hidden')+' style="flex-basis:100%;font-size:0.8rem;font-weight:400;color:var(--muted);margin-top:2px;">'+escapeHtml(m[2])+'</div>';}var panelOpen=new Set();document.addEventListener('click',function(e){var b=e.target&&e.target.closest?e.target.closest('.panel-badge'):null;if(!b)return;var open=b.getAttribute('aria-expanded')!=='true';b.setAttribute('aria-expanded',String(open));var g=b.querySelector('span');if(g)g.innerHTML=open?'&#9652;':'&#9662;';if(b.nextElementSibling)b.nextElementSibling.hidden=!open;if(open)panelOpen.add(b.dataset.uid);else panelOpen.delete(b.dataset.uid);});
 function chargerBadge(c){if(!c||!c.chg)return '';var g=c.chg;var deg=function(t){return Math.round(t*9/5+32);};var span=function(r){return deg(r[0])+(r[0]===r[1]?'':' to '+deg(r[1]))+' \u00b0F';};var m;if(g.cut===2)m=['Charger: LOAD off, low battery','var(--danger)','The battery is low, and the solar charger switched its LOAD output off.'];else if(g.ls>2)m=['Charger: LOAD off','var(--danger)','The solar charger\'s LOAD output is off.'];else if(g.cut===1)m=['Charger: near LOAD cut-off','var(--warn)','The battery is close to the voltage at which the solar charger switches its LOAD output off.'];else if(!g.ls)m=['Charger: LOAD not known','var(--muted)','It is not known whether the solar charger\'s LOAD output is on.'];else m=[g.flt===undefined||g.fltp?'Charger: LOAD on':'Charger OK','var(--ok)','The solar charger\'s LOAD output is on.'];if(g.al&&g.cut!==2){m[0]='Charger: fault';m[1]='var(--danger)';}if(g.lvd)m[2]+=' The cut-off is at '+g.lvd.toFixed(1)+' V.';m[2]+=g.flt?' The charger reports: '+g.flt+'.'+(g.fltp?' Its other faults are not known.':''):g.flt===''?' The charger reports no fault.':' The charger\'s faults are not known.';var ah=[];if(g.aih)ah.push((g.ai/10).toFixed(1)+' Ah went into the battery in '+g.aih+' h');if(g.aoh)ah.push((g.ao/10).toFixed(1)+' Ah went out of LOAD in '+g.aoh+' h');if(ah.length)m[2]+=' Up to its last report '+ah.join(' and ')+'.';if(g.pm!==undefined)m[2]+=' The panel could give '+g.pm.toFixed(1)+' W at the best sweep of its last day, at '+g.vmp.toFixed(1)+' V, and read '+g.voc.toFixed(1)+' V without load.';var heat=[];if(g.ta)heat.push('inside the charger '+span(g.ta));if(g.th!==undefined)heat.push('its heatsink '+deg(g.th)+' \u00b0F at most');if(g.tb)heat.push('at the battery '+span(g.tb));if(heat.length)m[2]+=' Temperatures: '+heat.join(', ')+'.';if(Date.now()/1000-g.at>172800)m=['Charger: no recent report','var(--muted)','Nothing heard of the solar charger since '+formatEpoch(g.at)+'. Before that: '+m[0]+'.'];var id='c|'+c.uid;var open=panelOpen.has(id);return ' <button type="button" class="panel-badge" data-uid="'+escapeHtml(id)+'" aria-expanded="'+open+'" style="font:inherit;font-size:0.7rem;color:'+m[1]+';background:none;border:1px solid '+m[1]+';border-radius:3px;margin:0 0 0 8px;padding:1px 6px;white-space:nowrap;transform:none;box-shadow:none;">'+escapeHtml(m[0])+' <span aria-hidden="true">'+(open?'&#9652;':'&#9662;')+'</span></button><div'+(open?'':' hidden')+' style="flex-basis:100%;font-size:0.8rem;font-weight:400;color:var(--muted);margin-top:2px;">'+escapeHtml(m[2])+'</div>';}
-function solarBadge(c){if(!c||!c.sol)return '';var s=c.sol;var color,label,tooltip='';if(!s.init){color='var(--danger)';label='RS-485 init FAIL';tooltip='Modbus library failed to initialize at boot. Check serial log.';}else if(s.ok&&s.last){color='#10b981';label='RS-485 OK';tooltip='Comm healthy. '+(s.ever?'Link has succeeded since boot.':'');}else if(s.ok&&!s.last){color='#f59e0b';label='RS-485 last poll FAIL';tooltip='Last single poll failed but 5-poll smoothing still up. '+(s.err?'Err='+s.err:'')+(s.resMs?' ('+s.resMs+'ms)':'');}else{color='var(--danger)';if(!s.ever){label='RS-485 NEVER OK';tooltip='No successful poll since boot. '+(s.err?'Err='+s.err:'')+(s.maddr?' reg=0x'+s.maddr.toString(16):'');}else{label='RS-485 DOWN'+(s.lastOkS?' '+s.lastOkS+'s':'');tooltip='Link down. '+(s.err?'Err='+s.err:'')+(s.resMs?' ('+s.resMs+'ms)':'')+(s.impl?' [value implausible]':'');}}return ' <span title="'+escapeHtml(tooltip)+'" style="font-size:0.7rem;color:'+color+';margin-left:8px;padding:1px 6px;border:1px solid '+color+';border-radius:3px;white-space:nowrap;">'+escapeHtml(label)+'</span>';}async function expectUpdate(uid){const v=prompt('Expected firmware version for this client (leave blank to use the server build):');if(v===null)return;try{const r=await fetch('/api/ota/expect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:uid,version:(v||'').trim()})});const t=await r.text();showToast(t||(r.ok?'Expectation set':'Failed'),!r.ok);if(r.ok)setTimeout(loadSiteData,500);}catch(e){showToast('Request failed',true);}}function formatNumber(v){return(typeof v==='number'&&isFinite(v))?v.toFixed(1):'--';}function formatEpoch(e){if(!e)return'--';const d=new Date(e*1000);if(isNaN(d.getTime()))return'--';return d.toLocaleString(undefined,{year:'numeric',month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit',hour12:true});}function getQueryParam(n){return new URLSearchParams(window.location.search).get(n)||'';}const siteName=getQueryParam('site');if(!siteName){document.getElementById('siteTitle').textContent='No site specified';document.getElementById('clientGrid').innerHTML='<div class="empty-state">Use ?site=SiteName in the URL or navigate from the Client Console.</div>';return;}document.getElementById('siteTitle').textContent=siteName;document.title=siteName+' - Site Configuration';document.getElementById('addClientBtn').addEventListener('click',()=>{window.location.href='/config-generator?site='+encodeURIComponent(siteName);});function showToast(msg,isErr){const t=document.getElementById('toast');t.textContent=msg;t.style.background=isErr?'#dc2626':'#0284c7';t.classList.add('show');clearTimeout(t._t);t._t=setTimeout(()=>t.classList.remove('show'),Math.max(2500,String(msg).split(/\s+/).length*300));}function copyUid(uid){navigator.clipboard.writeText(uid).then(()=>{const ct=document.getElementById('copyToast');ct.classList.add('show');setTimeout(()=>ct.classList.remove('show'),1500);}).catch(()=>{showToast('Copy failed',true);});}window.copyUid=copyUid;)HTML" R"HTML(async function loadSiteData(){try{const r=await fetch('/api/clients?summary=1');if(!r.ok)throw new Error('Failed to fetch');const raw=await r.json();const srv=raw.srv||{};const allClients=(raw.cs||[]).map(c=>({uid:c.c||'',site:c.s||'Unknown Site',label:c.n||'',sensorIndex:c.k||'',alarm:!!c.a,alarmType:c.at||'',lastUpdate:c.u||0,monitors:c.cm,heard:c.lh||0,currentValue:c.l,sensorMa:c.ma,vinVoltage:c.v,vinVoltageEpoch:c.ve,firmwareVersion:c.fv||'',otaState:c.os||'',expectedFw:c.efv||'',otaDetail:c.od||'',sol:c.sol||null,pan:c.pan||null,pe:c.pe||null,chg:c.chg||null,sensorCount:c.tc||0,sensors:(c.ts||[]).map(t=>({label:t.n||'',sensorIndex:t.k||'',userNumber:t.un||0,currentValue:t.l,alarm:!!t.a,alarmType:t.at||'',lastUpdate:t.u||0,sensorType:t.st||'',objectType:t.ot||'',measurementUnit:t.mu||'',contents:t.ct||'',change24h:t.d,fault:t.flt||'',sensorMa:t.ma}))}));const siteClients=allClients.filter(c=>c.site===siteName);const uniqueMap=new Map();siteClients.forEach(c=>{if(!uniqueMap.has(c.uid)){uniqueMap.set(c.uid,{uid:c.uid,monitors:c.monitors,heard:c.heard,label:c.label,alarm:false,vinVoltage:c.vinVoltage,vinVoltageEpoch:c.vinVoltageEpoch,firmwareVersion:c.firmwareVersion,otaState:c.otaState,expectedFw:c.expectedFw,otaDetail:c.otaDetail,sol:c.sol||null,pan:c.pan||null,pe:c.pe||null,chg:c.chg||null,sensors:[]});}const entry=uniqueMap.get(c.uid);if(c.sensors&&c.sensors.length){c.sensors.forEach(t=>entry.sensors.push(t));}else if(c.lastUpdate){entry.sensors.push({label:c.label||'',sensorIndex:c.sensorIndex,currentValue:c.currentValue,alarm:c.alarm,alarmType:c.alarmType,lastUpdate:c.lastUpdate,objectType:'',measurementUnit:'',contents:''});}if(c.alarm)entry.alarm=true;entry.sensors.forEach(t=>{if(t.alarm)entry.alarm=true;});});const clients=Array.from(uniqueMap.values());document.getElementById('siteSubtitle').textContent=clients.length+' client device'+(clients.length===1?'':'s')+' at this site';renderClients(clients);renderUidTable(clients);}catch(e){console.error(e);document.getElementById('clientGrid').innerHTML='<div class="empty-state">Error loading site data.</div>';}}function objectTypeLabel(ot){const map={tank:'Tank',gas:'Gas Monitor',engine:'Engine',pump:'Pump',flow:'Flow Meter'};return map[ot]||'Sensor';}function sensorDisplayName(t){const ot=t.objectType||'';const lbl=t.label||objectTypeLabel(ot);return lbl+(t.userNumber?' #'+t.userNumber:'');}function unitLabel(mu,ot){const abr={inches:'in',psi:'psi',rpm:'rpm',gpm:'gpm'};if(mu){const k=mu.toLowerCase();return abr[k]||mu;}if(ot==='gas')return'psi';if(ot==='rpm')return'rpm';if(ot==='flow')return'gpm';return'in';}function noMonitorsHeard(c){return!c.sensors.length&&c.monitors===0&&c.heard>0;}function renderClients(clients){const grid=document.getElementById('clientGrid');grid.innerHTML='';if(!clients.length){grid.innerHTML='<div class="empty-state">No client devices found at this site.</div>';return;})HTML" R"HTML(clients.forEach(client=>{const card=document.createElement('div');card.className='client-card'+(client.alarm?' has-alarm':'');let tanksHtml='';client.sensors.forEach(t=>{const alarmClass=t.alarm?' alarm':'';const statusHtml=t.alarm?`<span class="sensor-status" style="color:var(--danger);font-weight:600;">ALARM: ${escapeHtml(t.alarmType)}</span>`:'<span class="sensor-status status-ok">Normal</span>';const mu=unitLabel(t.measurementUnit,t.objectType);const changeHtml=(typeof t.change24h==='number')?`<span style="font-size:0.8rem;color:var(--muted);">${t.change24h>=0?'+':''}${t.change24h.toFixed(1)} ${mu}/24h</span>`:'';const contentsHtml=t.contents?`<span style="font-size:0.8rem;color:var(--muted);margin-left:6px;">(${escapeHtml(t.contents)})</span>`:'';tanksHtml+=`<div class="sensor-row${alarmClass}"><div><strong>${escapeHtml(sensorDisplayName(t))}</strong>${contentsHtml} ${changeHtml}</div><div style="text-align:right;">${t.fault?`<span class="sensor-level" style="color:var(--danger);">FAULT</span> <small style="color:var(--danger);">${escapeHtml(t.fault)}</small>`:`<span class="sensor-level">${t.sensorType==='digital'?(t.currentValue>0.5?'ON':'OFF'):formatNumber(t.currentValue)}</span> <small style="color:var(--muted)">${t.sensorType==='digital'?'':mu}</small>${(typeof t.sensorMa==='number'&&t.sensorMa>0)?`<div style="font-size:0.75rem;color:var(--muted);">${t.sensorMa.toFixed(2)} mA</div>`:''}`}<div style="font-size:0.8rem;color:var(--muted);">${formatEpoch(t.lastUpdate)}</div></div></div>`;});if(!client.sensors.length){tanksHtml=noMonitorsHeard(client)?`<div class="sensor-row"><div><strong>No monitors</strong></div><div style="font-size:0.8rem;color:var(--muted);">Last heard ${formatEpoch(client.heard)}</div></div>`:'<div class="sensor-row"><div style="color:var(--muted);">Awaiting first report</div></div>';}const voltageHtml=(typeof client.vinVoltage==='number'&&client.vinVoltage>=6.0)?`<span style="font-size:0.85rem;color:var(--muted);">VIN: ${client.vinVoltage.toFixed(2)}V</span>`:'';const versionHtml=client.firmwareVersion?`<span style="font-size:0.75rem;color:var(--muted);margin-left:8px;background:var(--chip);padding:2px 6px;text-transform:lowercase;font-weight:600;">v${escapeHtml(client.firmwareVersion)}</span>`:'';card.innerHTML=`<div class="client-header"><div><div class="client-name" style="display:flex;align-items:center;flex-wrap:wrap;">${escapeHtml(client.label||'Client Device')}${versionHtml}${otaBadge(client)}${solarBadge(client)}${panelBadge(client)}${chargerBadge(client)}</div><div class="client-uid">${escapeHtml(client.uid)}</div>${voltageHtml}</div><div style="display:flex;gap:6px;"><button class="pill secondary sc-edit" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;">Edit Config</button><button class="pill secondary sc-expect" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;">Expect Update</button><button class="pill secondary sc-remove" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;color:var(--danger);border-color:var(--danger);">Remove Client</button></div></div><div class="sensor-list">${tanksHtml}</div>`;grid.appendChild(card);});}async function deleteClient(uid){if(!confirm('Remove client '+uid+' and all its sensor data? This action cannot be undone.'))return;try{const res=await fetch('/api/client',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:uid})});const said=await res.text();if(!res.ok){throw new Error(said||'Delete failed');}showToast(said,said!=='Client removed');loadSiteData();}catch(err){showToast(err.message||'Failed to remove client',true);}}document.addEventListener('click',e=>{const el=e.target.closest('.sc-edit,.sc-expect,.sc-remove,.sc-uid');if(!el)return;const uid=el.dataset.uid||'';if(el.classList.contains('sc-edit'))window.location.href='/config-generator?uid='+encodeURIComponent(uid);else if(el.classList.contains('sc-expect'))expectUpdate(uid);else if(el.classList.contains('sc-remove'))deleteClient(uid);else copyUid(uid);});function renderUidTable(clients){const tbody=document.getElementById('uidTableBody');tbody.innerHTML='';if(!clients.length){tbody.innerHTML='<tr><td colspan="5" style="text-align:center;color:var(--muted);">No clients at this site.</td></tr>';return;}clients.forEach(client=>{const tr=document.createElement('tr');const hasAlarm=client.sensors.some(t=>t.alarm);const statusHtml=hasAlarm?'<span style="color:var(--danger);font-weight:600;">ALARM</span>':client.sensors.length?'<span class="status-ok">Normal</span>':'<span style="color:var(--muted);">'+(noMonitorsHeard(client)?'No monitors':'Awaiting first report')+'</span>';tr.innerHTML=`<td>${escapeHtml(client.label||'Client Device')}</td><td><code class="sc-uid" data-uid="${escapeHtml(client.uid)}" title="Click to copy">${escapeHtml(client.uid)}</code></td><td>${client.sensors.length}</td><td>${escapeHtml(client.firmwareVersion?'v'+client.firmwareVersion:'--')}${otaBadge(client)}</td><td>${statusHtml}</td>`;tbody.appendChild(tr);});}loadSiteData();setInterval(loadSiteData,30000);})();</script></body></html>)HTML";
+function solarBadge(c){if(!c||!c.sol)return '';var s=c.sol;var color,label,tooltip='';if(!s.init){color='var(--danger)';label='RS-485 init FAIL';tooltip='Modbus library failed to initialize at boot. Check serial log.';}else if(s.ok&&s.last){color='#10b981';label='RS-485 OK';tooltip='Comm healthy. '+(s.ever?'Link has succeeded since boot.':'');}else if(s.ok&&!s.last){color='#f59e0b';label='RS-485 last poll FAIL';tooltip='Last single poll failed but 5-poll smoothing still up. '+(s.err?'Err='+s.err:'')+(s.resMs?' ('+s.resMs+'ms)':'');}else{color='var(--danger)';if(!s.ever){label='RS-485 NEVER OK';tooltip='No successful poll since boot. '+(s.err?'Err='+s.err:'')+(s.maddr?' reg=0x'+s.maddr.toString(16):'');}else{label='RS-485 DOWN'+(s.lastOkS?' '+s.lastOkS+'s':'');tooltip='Link down. '+(s.err?'Err='+s.err:'')+(s.resMs?' ('+s.resMs+'ms)':'')+(s.impl?' [value implausible]':'');}}return ' <span title="'+escapeHtml(tooltip)+'" style="font-size:0.7rem;color:'+color+';margin-left:8px;padding:1px 6px;border:1px solid '+color+';border-radius:3px;white-space:nowrap;">'+escapeHtml(label)+'</span>';}async function expectUpdate(uid){const v=prompt('Expected firmware version for this client (leave blank to use the server build):');if(v===null)return;try{const r=await fetch('/api/ota/expect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:uid,version:(v||'').trim()})});const t=await r.text();showToast(t||(r.ok?'Expectation set':'Failed'),!r.ok);if(r.ok)setTimeout(loadSiteData,500);}catch(e){showToast('Request failed',true);}}function formatNumber(v){return(typeof v==='number'&&isFinite(v))?v.toFixed(1):'--';}function formatEpoch(e){if(!e)return'--';const d=new Date(e*1000);if(isNaN(d.getTime()))return'--';return d.toLocaleString(undefined,{year:'numeric',month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit',hour12:true});}function getQueryParam(n){return new URLSearchParams(window.location.search).get(n)||'';}const siteName=getQueryParam('site');if(!siteName){document.getElementById('siteTitle').textContent='No site specified';document.getElementById('clientGrid').innerHTML='<div class="empty-state">Use ?site=SiteName in the URL or navigate from the Client Console.</div>';return;}document.getElementById('siteTitle').textContent=siteName;document.title=siteName+' - Site Configuration';document.getElementById('addClientBtn').addEventListener('click',()=>{window.location.href='/config-generator?site='+encodeURIComponent(siteName);});function showToast(msg,isErr){const t=document.getElementById('toast');t.textContent=msg;t.style.background=isErr?'#dc2626':'#0284c7';t.classList.add('show');clearTimeout(t._t);t._t=setTimeout(()=>t.classList.remove('show'),Math.max(2500,String(msg).split(/\s+/).length*300));}function copyUid(uid){navigator.clipboard.writeText(uid).then(()=>{const ct=document.getElementById('copyToast');ct.classList.add('show');setTimeout(()=>ct.classList.remove('show'),1500);}).catch(()=>{showToast('Copy failed',true);});}window.copyUid=copyUid;)HTML" R"HTML(async function loadSiteData(){try{const r=await fetch('/api/clients?summary=1');if(!r.ok)throw new Error('Failed to fetch');const raw=await r.json();const srv=raw.srv||{};const allClients=(raw.cs||[]).map(c=>({uid:c.c||'',site:c.s||'Unknown Site',label:c.n||'',sensorIndex:c.k||'',alarm:!!c.a,alarmType:c.at||'',lastUpdate:c.u||0,monitors:c.cm,heard:c.lh||0,currentValue:c.l,sensorMa:c.ma,vinVoltage:c.v,vinVoltageEpoch:c.ve,firmwareVersion:c.fv||'',otaState:c.os||'',expectedFw:c.efv||'',otaDetail:c.od||'',sol:c.sol||null,pan:c.pan||null,pe:c.pe||null,chg:c.chg||null,sensorCount:c.tc||0,sensors:(c.ts||[]).map(t=>({label:t.n||'',sensorIndex:t.k||'',userNumber:t.un||0,currentValue:t.l,alarm:!!t.a,alarmType:t.at||'',lastUpdate:t.u||0,sensorType:t.st||'',objectType:t.ot||'',measurementUnit:t.mu||'',contents:t.ct||'',change24h:t.d,fault:t.flt||'',sensorMa:t.ma}))}));const siteClients=allClients.filter(c=>c.site===siteName);const uniqueMap=new Map();siteClients.forEach(c=>{if(!uniqueMap.has(c.uid)){uniqueMap.set(c.uid,{uid:c.uid,monitors:c.monitors,heard:c.heard,label:c.label,alarm:false,vinVoltage:c.vinVoltage,vinVoltageEpoch:c.vinVoltageEpoch,firmwareVersion:c.firmwareVersion,otaState:c.otaState,expectedFw:c.expectedFw,otaDetail:c.otaDetail,sol:c.sol||null,pan:c.pan||null,pe:c.pe||null,chg:c.chg||null,sensors:[]});}const entry=uniqueMap.get(c.uid);if(c.sensors&&c.sensors.length){c.sensors.forEach(t=>entry.sensors.push(t));}else if(c.lastUpdate){entry.sensors.push({label:c.label||'',sensorIndex:c.sensorIndex,currentValue:c.currentValue,alarm:c.alarm,alarmType:c.alarmType,lastUpdate:c.lastUpdate,objectType:'',measurementUnit:'',contents:''});}if(c.alarm)entry.alarm=true;entry.sensors.forEach(t=>{if(t.alarm)entry.alarm=true;});});const clients=Array.from(uniqueMap.values());document.getElementById('siteSubtitle').textContent=clients.length+' client device'+(clients.length===1?'':'s')+' at this site';renderClients(clients);renderUidTable(clients);if(logUid)loadLog();}catch(e){console.error(e);document.getElementById('clientGrid').innerHTML='<div class="empty-state">Error loading site data.</div>';}}function objectTypeLabel(ot){const map={tank:'Tank',gas:'Gas Monitor',engine:'Engine',pump:'Pump',flow:'Flow Meter'};return map[ot]||'Sensor';}function sensorDisplayName(t){const ot=t.objectType||'';const lbl=t.label||objectTypeLabel(ot);return lbl+(t.userNumber?' #'+t.userNumber:'');}function unitLabel(mu,ot){const abr={inches:'in',psi:'psi',rpm:'rpm',gpm:'gpm'};if(mu){const k=mu.toLowerCase();return abr[k]||mu;}if(ot==='gas')return'psi';if(ot==='rpm')return'rpm';if(ot==='flow')return'gpm';return'in';}function noMonitorsHeard(c){return!c.sensors.length&&c.monitors===0&&c.heard>0;}function renderClients(clients){const grid=document.getElementById('clientGrid');grid.innerHTML='';if(!clients.length){grid.innerHTML='<div class="empty-state">No client devices found at this site.</div>';return;})HTML" R"HTML(clients.forEach(client=>{const card=document.createElement('div');card.className='client-card'+(client.alarm?' has-alarm':'');let tanksHtml='';client.sensors.forEach(t=>{const alarmClass=t.alarm?' alarm':'';const statusHtml=t.alarm?`<span class="sensor-status" style="color:var(--danger);font-weight:600;">ALARM: ${escapeHtml(t.alarmType)}</span>`:'<span class="sensor-status status-ok">Normal</span>';const mu=unitLabel(t.measurementUnit,t.objectType);const changeHtml=(typeof t.change24h==='number')?`<span style="font-size:0.8rem;color:var(--muted);">${t.change24h>=0?'+':''}${t.change24h.toFixed(1)} ${mu}/24h</span>`:'';const contentsHtml=t.contents?`<span style="font-size:0.8rem;color:var(--muted);margin-left:6px;">(${escapeHtml(t.contents)})</span>`:'';tanksHtml+=`<div class="sensor-row${alarmClass}"><div><strong>${escapeHtml(sensorDisplayName(t))}</strong>${contentsHtml} ${changeHtml}</div><div style="text-align:right;">${t.fault?`<span class="sensor-level" style="color:var(--danger);">FAULT</span> <small style="color:var(--danger);">${escapeHtml(t.fault)}</small>`:`<span class="sensor-level">${t.sensorType==='digital'?(t.currentValue>0.5?'ON':'OFF'):formatNumber(t.currentValue)}</span> <small style="color:var(--muted)">${t.sensorType==='digital'?'':mu}</small>${(typeof t.sensorMa==='number'&&t.sensorMa>0)?`<div style="font-size:0.75rem;color:var(--muted);">${t.sensorMa.toFixed(2)} mA</div>`:''}`}<div style="font-size:0.8rem;color:var(--muted);">${formatEpoch(t.lastUpdate)}</div></div></div>`;});if(!client.sensors.length){tanksHtml=noMonitorsHeard(client)?`<div class="sensor-row"><div><strong>No monitors</strong></div><div style="font-size:0.8rem;color:var(--muted);">Last heard ${formatEpoch(client.heard)}</div></div>`:'<div class="sensor-row"><div style="color:var(--muted);">Awaiting first report</div></div>';}const voltageHtml=(typeof client.vinVoltage==='number'&&client.vinVoltage>=6.0)?`<span style="font-size:0.85rem;color:var(--muted);">VIN: ${client.vinVoltage.toFixed(2)}V</span>`:'';const versionHtml=client.firmwareVersion?`<span style="font-size:0.75rem;color:var(--muted);margin-left:8px;background:var(--chip);padding:2px 6px;text-transform:lowercase;font-weight:600;">v${escapeHtml(client.firmwareVersion)}</span>`:'';card.innerHTML=`<div class="client-header"><div><div class="client-name" style="display:flex;align-items:center;flex-wrap:wrap;">${escapeHtml(client.label||'Client Device')}${versionHtml}${otaBadge(client)}${solarBadge(client)}${panelBadge(client)}${chargerBadge(client)}</div><div class="client-uid">${escapeHtml(client.uid)}</div>${voltageHtml}</div><div style="display:flex;flex-wrap:wrap;gap:6px;"><button class="pill secondary sc-edit" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;">Edit Config</button><button class="pill secondary sc-expect" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;">Expect Update</button>${client.sol||client.chg||client.pan?`<button class="pill secondary sc-log" data-uid="${escapeHtml(client.uid)}" data-name="${escapeHtml(client.label)}" aria-controls="logCard" aria-expanded="${client.uid===logUid}" style="font-size:0.8rem;padding:4px 12px;">Charger Log</button>`:''}<button class="pill secondary sc-remove" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;color:var(--danger);border-color:var(--danger);">Remove Client</button></div></div><div class="sensor-list">${tanksHtml}</div>`;grid.appendChild(card);});}let logUid='',logText='',logAsks=0,logFrom=0;funct)HTML" R"HTML(ion showLog(d){const days=d.days||[];const said=[];if(d.open)said.push('Asked'+(d.asked?' '+formatEpoch(d.asked):'')+'. The answer comes with the client\'s next check-in: within about 2 hours on a good battery, later on a low one.');if(d.no===1)said.push('The charger answers that it keeps no log.');else if(d.no)said.push('The client gets no answer from its charger, or does not read one.');if(days.length)said.push((d.read?'Last read '+formatEpoch(d.read)+'. ':'')+(d.whole?'':'Not all of the log is here yet.'));else if(!d.no)said.push(d.whole?'The log is empty.':'Nothing of this log has reached the server since the server started. A client sends all of it after its own start, and what is new with each daily report. One with firmware up to v2.4.0 does not.');document.getElementById('logSaid').textContent=said.join(' ').trim();const fig=(v,n,u)=>v===undefined?'--':v.toFixed(n)+' '+u;const eq=days.some(y=>y.eq>0);const was=document.querySelector('#logDays details');document.getElementById('logDays').innerHTML=days.length?'<div class="log-table" role="region" aria-label="Days of the charger\'s log" tabindex="0"><table class="uid-table"><thead><tr><th>Day</th><th>Battery</th><th>Into battery</th><th>Out of LOAD</th><th>Panel at most</th><th>Absorption</th>'+(eq?'<th>Equalize</th>':'')+'<th>Float</th><th>Faults</th></tr></thead><tbody>'+days.map(y=>'<tr><td>'+(y.end?escapeHtml(new Date(y.end*1000).toLocaleString(undefined,{month:'short',day:'numeric',hour:'numeric'})):'Hour '+y.h)+'</td><td>'+(y.bMin===undefined?'--':y.bMin.toFixed(2)+' to '+fig(y.bMax,2,'V'))+'</td><td>'+fig(y.in,1,'Ah')+'</td><td>'+fig(y.out,1,'Ah')+'</td><td>'+fig(y.pMax,1,'V')+'</td><td>'+fig(y.ab,0,'min')+'</td>'+(eq?'<td>'+fig(y.eq,0,'min')+'</td>':'')+'<td>'+fig(y.fl,0,'min')+'</td><td>'+escapeHtml(y.faults||'none')+'</td></tr>').join('')+'</tbody></table></div><p class="log-note">The charger writes a record by itself, as a rule once a day, also while the TankAlarm is off. The days are dated by its hourmeter, which stands still while the charger has no power.</p><details'+(was&&was.open?' open':'')+'><summary>The words as the charger gave them</summary><p class="log-note">16 registers for each record, after its place in the log. The figures above read them as Morningstar\'s specification has them, which has not been checked on a real charger yet.</p><pre>'+escapeHtml(days.map(y=>('#'+y.place).padEnd(4)+y.raw).join('\n'))+'</pre></details>':'';}async funct)HTML" R"HTML(ion loadLog(){const ask=++logAsks;try{const r=await fetch('/api/charger-log?client='+encodeURIComponent(logUid));const t=await r.text();if(ask<logFrom)return;logFrom=ask;if(!r.ok)throw new Error(t);if(t!==logText){showLog(JSON.parse(t));logText=t;}}catch(e){if(ask<logFrom)return;logFrom=ask;logText='';document.getElementById('logSaid').textContent='The log could not be loaded. '+(e.message||'');}}funct)HTML" R"HTML(ion openLog(uid,name){logUid=uid;logText='';logFrom=logAsks+1;const card=document.getElementById('logCard');card.hidden=!uid;document.getElementById('logName').textContent=name?' - '+name:'';document.getElementById('logSaid').textContent='Loading...';document.getElementById('logDays').innerHTML='';document.querySelectorAll('.sc-log').forEach(b=>b.setAttribute('aria-expanded',String(b.dataset.uid===uid)));if(uid)loadLog().then(()=>{if(uid===logUid)card.scrollIntoView();});}async funct)HTML" R"HTML(ion readLog(){try{const r=await fetch('/api/charger-log',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:logUid})});const t=await r.text();showToast(t||(r.ok?'Asked':'Failed'),!r.ok);if(r.ok&&logUid)loadLog();}catch(e){showToast('Request failed',true);}}document.getElementById('logRead').addEventListener('click',readLog);document.getElementById('logClose').addEventListener('click',()=>openLog(''));async function deleteClient(uid){if(!confirm('Remove client '+uid+' and all its sensor data? This action cannot be undone.'))return;try{const res=await fetch('/api/client',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:uid})});const said=await res.text();if(!res.ok){throw new Error(said||'Delete failed');}showToast(said,said!=='Client removed');if(uid===logUid)openLog('');loadSiteData();}catch(err){showToast(err.message||'Failed to remove client',true);}}document.addEventListener('click',e=>{const el=e.target.closest('.sc-edit,.sc-expect,.sc-remove,.sc-uid,.sc-log');if(!el)return;const uid=el.dataset.uid||'';if(el.classList.contains('sc-edit'))window.location.href='/config-generator?uid='+encodeURIComponent(uid);else if(el.classList.contains('sc-expect'))expectUpdate(uid);else if(el.classList.contains('sc-remove'))deleteClient(uid);else if(el.classList.contains('sc-log'))openLog(uid===logUid?'':uid,el.dataset.name);else copyUid(uid);});function renderUidTable(clients){const tbody=document.getElementById('uidTableBody');tbody.innerHTML='';if(!clients.length){tbody.innerHTML='<tr><td colspan="5" style="text-align:center;color:var(--muted);">No clients at this site.</td></tr>';return;}clients.forEach(client=>{const tr=document.createElement('tr');const hasAlarm=client.sensors.some(t=>t.alarm);const statusHtml=hasAlarm?'<span style="color:var(--danger);font-weight:600;">ALARM</span>':client.sensors.length?'<span class="status-ok">Normal</span>':'<span style="color:var(--muted);">'+(noMonitorsHeard(client)?'No monitors':'Awaiting first report')+'</span>';tr.innerHTML=`<td>${escapeHtml(client.label||'Client Device')}</td><td><code class="sc-uid" data-uid="${escapeHtml(client.uid)}" title="Click to copy">${escapeHtml(client.uid)}</code></td><td>${client.sensors.length}</td><td>${escapeHtml(client.firmwareVersion?'v'+client.firmwareVersion:'--')}${otaBadge(client)}</td><td>${statusHtml}</td>`;tbody.appendChild(tr);});}loadSiteData();setInterval(loadSiteData,30000);})();</script></body></html>)HTML";
 
 static void initializeStorage();
 static void ensureConfigLoaded();
@@ -3708,7 +3727,16 @@ static void handleOtaResult(const char *clientUid, const char *status, JsonDocum
 static void handleConfigCancelPost(EthernetClient &client, const String &body);
 static void handleSyncRequestPost(EthernetClient &client, const String &body);
 static void handleTelemetryRequestPost(EthernetClient &client, const String &body);
-static bool sendTelemetryRequestCommand(const char *clientUid);
+static bool sendTelemetryRequestCommand(const char *clientUid, const char *request);
+static ChargerLog *findChargerLog(const char *clientUid);
+static ChargerLog *findOrCreateChargerLog(const char *clientUid, double now);
+static bool removeChargerLog(const char *clientUid);
+static bool askForChargerLog(ChargerLog &log, double now);
+static void handleChargerLogNote(JsonDocument &doc, double epoch);
+static void handleChargerLogGet(EthernetClient &client, const String &query);
+static void handleChargerLogPost(EthernetClient &client, const String &body);
+static void addChargerLogsToDailyEmail(JsonDocument &doc, double now);
+static void chargerLogLinesTold();
 static bool loopCurrentIsReading(float mA);
 static float convertMaToLevelWithTemp(const char *clientUid, uint8_t sensorIndex, float mA, float currentTempF);
 static float resolveLevel(const char *clientUid, uint8_t sensorIndex, const char *sensorType, JsonObjectConst src);
@@ -3721,6 +3749,7 @@ static int panelOffsetMinutes();
 static bool notePanelDay(const char *clientUid, JsonObjectConst day, uint32_t end, uint32_t report, bool ownTime);
 static bool notePanelAlarm(const char *clientUid, JsonDocument &doc, double epoch, panelday::Alert *alert);
 static bool panelSaidOtherwiseSince(const char *clientUid, uint32_t at, bool dark);
+static void addPanelLine(JsonDocument &doc, const char *clientUid, const char *text);
 static void addPanelsToDailyEmail(JsonDocument &doc, double now);
 static void addPanelStatus(JsonObject clientObj, const char *clientUid);
 static void addPanelsToClientList(JsonDocument &doc, JsonArray clientsArr);
@@ -12610,6 +12639,14 @@ static void handleWebRequests() {
     } else {
       handleTelemetryRequestPost(client, body);
     }
+  } else if (method == "GET" && path.startsWith("/api/charger-log?")) {
+    handleChargerLogGet(client, path.substring(path.indexOf('?') + 1));
+  } else if (method == "POST" && path == "/api/charger-log") {
+    if (contentLength > 256) {
+      respondStatus(client, 413, "Payload Too Large");
+    } else {
+      handleChargerLogPost(client, body);
+    }
   } else if (method == "POST" && path == "/api/pin") {
     if (contentLength > 256) {
       respondStatus(client, 413, "Payload Too Large");
@@ -13994,8 +14031,10 @@ static void handleSyncRequestPost(EthernetClient &client, const String &body) {
 // _type = "telemetry_request". Route #2 delivers it to telemetry_request.qi on
 // the target. The client takes a fresh sensor reading, publishes a telemetry
 // note, then forces hub.sync so the new reading reaches Notehub immediately.
+// `request` is "telemetry" for that, or chargerlog::REQUEST for all of its solar
+// charger's log and no reading (a client up to v2.4.0 does nothing at that word).
 // Returns true if the Notecard accepted the outbound note.
-static bool sendTelemetryRequestCommand(const char *clientUid) {
+static bool sendTelemetryRequestCommand(const char *clientUid, const char *request) {
   if (!clientUid || clientUid[0] == '\0') return false;
   if (gConfig.productUid[0] == '\0') return false;
 
@@ -14012,7 +14051,7 @@ static bool sendTelemetryRequestCommand(const char *clientUid) {
   }
   JAddStringToObject(body, "_target", clientUid);
   JAddStringToObject(body, "_type", "telemetry_request");
-  JAddStringToObject(body, "request", "telemetry");
+  JAddStringToObject(body, "request", request);
   JAddStringToObject(body, "source", "server-dashboard");
   stampSchemaVersion(body);
   JAddItemToObject(req, "body", body);
@@ -14033,7 +14072,9 @@ static bool sendTelemetryRequestCommand(const char *clientUid) {
 
   Serial.print(F("Queued telemetry request for client "));
   Serial.println(clientUid);
-  logTransmission(clientUid, "", "telemetry_request", "outbox", "On-demand telemetry update requested");
+  logTransmission(clientUid, "", "telemetry_request", "outbox",
+                  strcmp(request, chargerlog::REQUEST) == 0 ? "Solar charger's log requested"
+                                                            : "On-demand telemetry update requested");
   return true;
 }
 
@@ -14076,7 +14117,7 @@ static void handleTelemetryRequestPost(EthernetClient &client, const String &bod
     return;
   }
 
-  if (!sendTelemetryRequestCommand(clientUid)) {
+  if (!sendTelemetryRequestCommand(clientUid, "telemetry")) {
     respondStatus(client, 500, F("Failed to send telemetry request"));
     return;
   }
@@ -14087,6 +14128,223 @@ static void handleTelemetryRequestPost(EthernetClient &client, const String &bod
   }
 
   respondStatus(client, 200, F("Update request sent to client"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// The solar charger's own log (SunSaver MPPT)
+// ---------------------------------------------------------------------------------------------
+// A client with a SunSaver MPPT sends the records of the log that the charger keeps by itself, about
+// one for each of its last 30 days: all of them once after its start, with each daily report those that
+// are new, and all of them when the server asks. They come in notes of their own in the daily reports'
+// file (handleDaily()). The server keeps what came in RAM (gChargerLogs[]), shows it on the site page
+// (GET /api/charger-log), and has a line of it in the daily email after days without a daily report. The
+// notes, the records and the figures made of them are in TankAlarm_ChargerLog.h, tested in
+// tests/host/charger_log.
+
+// What there is of a client's log, or null.
+static ChargerLog *findChargerLog(const char *clientUid) {
+  for (uint8_t i = 0; i < MAX_CLIENT_METADATA; ++i) {
+    if (gChargerLogs[i] && strcmp(gChargerLogs[i]->clientUid, clientUid) == 0) {
+      return gChargerLogs[i];
+    }
+  }
+  return nullptr;
+}
+
+// The same, with a new entry for a client that has none. Null for an id that is not a client's, without the
+// memory for an entry, and where every place is taken and none gives way: one does whose client was neither
+// heard of by a note of its log nor asked for it in the last two days (as in the table of panels,
+// findOrCreatePanelClient()), the one of longest ago first.
+static ChargerLog *findOrCreateChargerLog(const char *clientUid, double now) {
+  ChargerLog *found = findChargerLog(clientUid);
+  if (found || !isValidClientUid(clientUid)) {
+    return found;
+  }
+  uint8_t place = 0;
+  uint32_t longest = 0xFFFFFFFFUL;
+  for (uint8_t i = 0; i < MAX_CLIENT_METADATA; ++i) {
+    if (!gChargerLogs[i]) {
+      place = i;
+      break;
+    }
+    const uint32_t heard = max(gChargerLogs[i]->copy.when(), gChargerLogs[i]->askedAt);
+    if (heard < longest) {
+      longest = heard;
+      place = i;
+    }
+  }
+  if (gChargerLogs[place]) {
+    if (now - (double)longest <= (double)panelday::FRESH_SEC) {
+      return nullptr;
+    }
+    delete gChargerLogs[place];
+  }
+  gChargerLogs[place] = new (std::nothrow) ChargerLog();
+  if (gChargerLogs[place]) {
+    strlcpy(gChargerLogs[place]->clientUid, clientUid, sizeof(gChargerLogs[place]->clientUid));
+  }
+  return gChargerLogs[place];
+}
+
+// True where there was one.
+static bool removeChargerLog(const char *clientUid) {
+  for (uint8_t i = 0; i < MAX_CLIENT_METADATA; ++i) {
+    if (gChargerLogs[i] && strcmp(gChargerLogs[i]->clientUid, clientUid) == 0) {
+      delete gChargerLogs[i];
+      gChargerLogs[i] = nullptr;
+      return true;
+    }
+  }
+  return false;
+}
+
+// Asks the client for all of its charger's log. False where the request did not go out.
+static bool askForChargerLog(ChargerLog &log, double now) {
+  if (!sendTelemetryRequestCommand(log.clientUid, chargerlog::REQUEST)) {
+    return false;
+  }
+  log.askedAt = now > 0.0 ? (uint32_t)now : 0;
+  log.open = true;
+  return true;
+}
+
+// A note of the daily reports' file with records of a client's charger's log, or with the reason why there
+// are none.
+static void handleChargerLogNote(JsonDocument &doc, double epoch) {
+  const char *clientUid = doc["c"] | "";
+  const double now = currentEpoch();
+  ChargerLog *log = findOrCreateChargerLog(clientUid, now);
+  const JsonObjectConst said = doc["log"].as<JsonObjectConst>();
+  // The client's own time of it, which every note of the log has (sendChargerLog() in its sketch): it can
+  // come late, after newer ones.
+  const uint32_t when = panelday::noteTime(doc["t"] | 0.0, epoch, now);
+  const bool taken = log && log->copy.take(said, when);
+  Serial.print(F("Solar charger's log from "));
+  Serial.print(clientUid);
+  Serial.println(taken ? F(": taken") : log ? F(": not one that this server reads") : F(": no room for it"));
+  if (!taken) {
+    return;
+  }
+  if (chargerlog::answers(said)) {
+    // One from before the request is no answer to it. The two clocks can differ by as much as the server
+    // lets a client's be ahead of its own.
+    if ((double)when + panelday::CLOCK_AHEAD_SEC >= (double)log->askedAt) {
+      log->open = false;
+    }
+  } else if (!log->copy.whole() && now > 0.0 &&
+             (log->askedAt == 0 || now - (double)log->askedAt >= (double)CHARGER_LOG_ASK_AGAIN_SEC)) {
+    // A part of a log of which the rest is not here: the server was started since the client sent that, or a
+    // note before this one did not come (chargerlog::Copy::whole()).
+    askForChargerLog(*log, now);
+  }
+}
+
+// GET /api/charger-log?client=<UID>
+// For the site page: chargerlog::Copy::writePage(), with "asked", when the server last asked for the log,
+// and "open" while there was no answer. A client of whose log nothing came has no days.
+static void handleChargerLogGet(EthernetClient &client, const String &query) {
+  const String clientUid = getQueryParam(query, "client");
+  if (clientUid.length() == 0) {
+    respondStatus(client, 400, F("Missing 'client' UID"));
+    return;
+  }
+  JsonDocument doc;
+  JsonObject out = doc.to<JsonObject>();
+  const ChargerLog *log = findChargerLog(clientUid.c_str());
+  if (log) {
+    if (log->askedAt != 0) {
+      out["asked"] = log->askedAt;
+    }
+    out["open"] = log->open;
+    log->copy.writePage(out);
+  } else {
+    out["open"] = false;
+    out["whole"] = false;
+    out["days"].to<JsonArray>();
+  }
+  if (doc.overflowed()) {
+    respondStatus(client, 500, F("Not enough memory for the charger's log"));
+    return;
+  }
+  respondJson(client, doc);
+}
+
+// POST /api/charger-log
+// "Read charger log" on the site page: asks the client for all of its charger's log, which it sends at its
+// next look for inbound notes. Where it was asked within the hour and there was no answer yet, no second
+// request goes out.
+static void handleChargerLogPost(EthernetClient &client, const String &body) {
+  JsonDocument doc;
+  if (deserializeJson(doc, body)) {
+    respondStatus(client, 400, F("Invalid JSON"));
+    return;
+  }
+  if (!requireValidPin(client, doc["pin"].as<const char *>())) {
+    return;
+  }
+  const char *clientUid = doc["client"] | "";
+  if (!isValidClientUid(clientUid)) {
+    respondStatus(client, 400, F("Missing or invalid 'client' UID"));
+    return;
+  }
+  if (gConfig.productUid[0] == '\0') {
+    respondStatus(client, 500, F("Product UID not configured \u2014 cannot ask for the charger's log"));
+    return;
+  }
+  const double now = currentEpoch();
+  ChargerLog *log = findOrCreateChargerLog(clientUid, now);
+  if (!log) {
+    respondStatus(client, 500, F("The server has no room for this charger's log"));
+    return;
+  }
+  if (log->open && log->askedAt != 0 && now - (double)log->askedAt < (double)CHARGER_LOG_ASKED_SEC) {
+    respondStatus(client, 200, F("Already asked \u2014 the client answers at its next check-in"));
+    return;
+  }
+  if (!askForChargerLog(*log, now)) {
+    respondStatus(client, 500, F("Failed to send the request"));
+    return;
+  }
+  respondStatus(client, 200, F("Asked \u2014 the client answers at its next check-in"));
+}
+
+// For the daily email, among the lines of the solar panels: what the charger's own log says of the days
+// between two daily reports of a client, where the ones between them did not come (describeGap()). The first
+// email that goes out after the client is back tells it, and no later one. It looks at every report of the
+// last two days, not at the newest alone: the next one can come before that email, or before the log does.
+// The panel's days tell when the reports came: every report has one of a client whose charger answers, and
+// they outlast a restart of the server.
+static void addChargerLogsToDailyEmail(JsonDocument &doc, double now) {
+  for (uint8_t i = 0; i < gPanelClientCount; ++i) {
+    const PanelClient &held = gPanelClients[i];
+    ChargerLog *log = findChargerLog(held.clientUid);
+    if (!log) {
+      continue;
+    }
+    log->told.begin();
+    const panelday::Strip &strip = held.panel.strip;
+    for (uint8_t day = 1; day < strip.size(); ++day) {
+      const uint32_t from = strip.at((uint8_t)(day - 1)).end;
+      const uint32_t until = strip.at(day).end;
+      if (now - (double)until > (double)panelday::FRESH_SEC || log->told.has(from, until)) {
+        continue;
+      }
+      char text[chargerlog::GAP_TEXT_MAX];
+      if (chargerlog::describeGap(log->copy, from, until, panelOffsetMinutes(), text, sizeof(text))) {
+        addPanelLine(doc, held.clientUid, text);
+        log->told.add(from, until);
+      }
+    }
+  }
+}
+
+// The daily email went out with the lines that addChargerLogsToDailyEmail() put into it.
+static void chargerLogLinesTold() {
+  for (ChargerLog *log : gChargerLogs) {
+    if (log) {
+      log->told.sent();
+    }
+  }
 }
 
 static void sendPinResponse(EthernetClient &client, const __FlashStringHelper *message) {
@@ -16616,6 +16874,12 @@ static void handleDaily(JsonDocument &doc, double epoch) {
   // Track client firmware version and reconcile against any expected OTA target.
   noteClientFirmwareAndReconcile(clientUid, doc["fv"] | "", epoch);
 
+  // A note with the log of the client's solar charger comes in this file too, and is no daily report.
+  if (strcmp(doc["y"] | "", chargerlog::NOTE_TYPE) == 0) {
+    handleChargerLogNote(doc, epoch);
+    return;
+  }
+
   // Extract VIN voltage from daily report if present
   // S-D08: in a report that carries a schema version, only part 0 is the first part (the one
   // with the voltage, signal and alarm list). A report without one keeps the old rule (part 0
@@ -18234,7 +18498,6 @@ static void addChargersToClientList(JsonDocument &doc, JsonArray clientsArr) {
 // most of the email's MAX_EMAIL_BUFFER: the email goes out without them where they do not fit
 // (sendDailyEmail()).
 static void addPanelsToDailyEmail(JsonDocument &doc, double now) {
-  JsonArray panels;
   const int offsetMin = panelOffsetMinutes();
   for (uint8_t i = 0; i < gPanelClientCount; ++i) {
     const PanelClient &held = gPanelClients[i];
@@ -18245,17 +18508,23 @@ static void addPanelsToDailyEmail(JsonDocument &doc, double now) {
     if (!panelday::describeAttention(held.panel, text, sizeof(text), offsetMin)) {
       continue;
     }
-    if (panels.isNull()) {
-      panels = doc["panels"].to<JsonArray>();
-    }
-    JsonObject obj = panels.add<JsonObject>();
-    obj["client"] = held.clientUid;
-    const char *site = panelSiteName(held.clientUid);
-    if (site[0] != '\0') {
-      obj["site"] = site;
-    }
-    obj["text"] = text;
+    addPanelLine(doc, held.clientUid, text);
   }
+}
+
+// One of the daily email's lines under "Solar panels:".
+static void addPanelLine(JsonDocument &doc, const char *clientUid, const char *text) {
+  JsonArray panels = doc["panels"];
+  if (panels.isNull()) {
+    panels = doc["panels"].to<JsonArray>();
+  }
+  JsonObject obj = panels.add<JsonObject>();
+  obj["client"] = clientUid;
+  const char *site = panelSiteName(clientUid);
+  if (site[0] != '\0') {
+    obj["site"] = site;
+  }
+  obj["text"] = text;
 }
 
 // The file of panel days: a line for each client that has any (panelday::writeClientLine()).
@@ -20847,8 +21116,9 @@ static void sendDailyEmail() {
   // The solar panels that need a look: {client, site, text} for each (the bridge prints them
   // under "Solar panels:"). They must not cost the levels: without the memory for them the email
   // goes out without them, as it does below when they do not fit. Each site's page shows its
-  // panel too.
+  // panel too. Among them is what a solar charger's own log says of days without a daily report.
   addPanelsToDailyEmail(doc, now);
+  addChargerLogsToDailyEmail(doc, now);
   if (doc.overflowed()) {
     Serial.println(F("Daily email: no memory for its solar panel lines - sending it without them"));
     doc.remove("panels");
@@ -20955,6 +21225,9 @@ static void sendDailyEmail() {
 
   if (emailSent) {
     gLastDailyEmailSentEpoch = now;
+    if (doc["panels"].is<JsonArray>()) {
+      chargerLogLinesTold();  // left out of an email without the room for them, they come with the next one
+    }
     Serial.println(F("Daily email queued"));
     logTransmission("", "", "email", "outbox", "Daily sensor summary email");
   }
@@ -22803,6 +23076,10 @@ static bool removeClientData(const char *clientUid) {
     removedAny = true;
   }
   savePanelDaysIfDirty(true);
+  // And what came of its charger's log.
+  if (removeChargerLog(clientUid)) {
+    removedAny = true;
+  }
   // And its panel estimate, from the file at once, whatever the file's daily time, or, while the
   // file is still to be taken up, soon after it is: its read drops the line of a client removed
   // meanwhile (gPanelEstimatesGone, readPanelEstimates()).

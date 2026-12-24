@@ -253,10 +253,35 @@ function answersAt(now) {
              useColors: true, useDividers: true };
   }
 
+  // The log of South Lease's solar charger: 30 days, two of them dark, with the words that the figures
+  // are made of (chargerlog::Copy::writePage() of the Common library's TankAlarm_ChargerLog.h).
+  function chargerLog(query) {
+    if (query.get('client') !== SOUTH) return { open: false, whole: false, days: [] };
+    const read = now - 9 * HOUR;
+    const hours = 20345;
+    const volts = (raw) => (raw * 96.667) / 32768;
+    const word = (v) => Math.round((v * 32768) / 96.667);
+    const days = [];
+    for (let n = 0; n < 30; ++n) {
+      const dark = n === 11 || n === 12;
+      const h = hours - 6 - 24 * n;
+      const w = [h >> 8, (h & 0xff) << 8, 0, word(dark ? 11.94 : 12.52 + (n % 3) * 0.04), word(dark ? 12.61 : 14.38),
+                 dark ? 31 : 176 + (n * 7) % 40, 171 + (n * 5) % 9, 0, 0, word(dark ? 16.2 : 20.4 + (n % 4) * 0.2),
+                 dark ? 0 : 92 + (n * 11) % 50, 0, dark ? 0 : 140 + (n * 13) % 80, 0, 0, 0];
+      const round = (v, by) => Math.round(v * by) / by;
+      days.push({ h, end: read - (hours - h) * HOUR, bMin: round(volts(w[3]), 100), bMax: round(volts(w[4]), 100),
+                  in: w[5] / 10, out: w[6] / 10, pMax: round(volts(w[9]), 10), ab: w[10], eq: w[11], fl: w[12],
+                  place: (29 - n + 7) % 32,
+                  raw: w.map((v) => v.toString(16).toUpperCase().padStart(4, '0')).join(' ') });
+    }
+    return { open: false, read, hours, whole: true, days };
+  }
+
   const SERVER_READS = {
     '/api/session/check': () => ({ valid: true }),
     '/api/clients': clients,
     '/api/client': clientConfig,
+    '/api/charger-log': chargerLog,
     '/api/sensors': () => ({ sensors: SENSORS.map(({ ct, ...s }) => ({ ...s, cn: ct, ...(s.ma ? { mt: s.u } : {}) })) }),
     '/api/history': history,
     '/api/history/archived': () => ({ archives: [], ftpEnabled: true, manifestStatus: 'ok' }),

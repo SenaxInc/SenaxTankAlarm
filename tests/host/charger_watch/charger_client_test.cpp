@@ -4,8 +4,10 @@
 // updatePowerState(), lifted out of the sketch (../tools/lift_from_sketch.py). What is asked of the
 // charger, and when; that nothing is written to it; that a reply which comes late is never taken for
 // another register's; the alarm notes, LOAD's ahead of every read that can wait, and each kept, with
-// its time, until it is safe with the Notecard or in the note buffer, and has the client's UID; and
-// that a poll goes on soon after a lost reply, however long the client sleeps.
+// its time, until it is safe with the Notecard or in the note buffer, and has the client's UID;
+// that a poll goes on soon after a lost reply, however long the client sleeps; and when the charger's
+// own log is read, and its notes go out: after a start, with the daily report and as the server asks
+// (tests/host/charger_log has the reading itself).
 //
 //   make -C tests/host/charger_watch test ARDUINOJSON_DIR=/path/to/ArduinoJson/src    # v7.4.3
 
@@ -86,7 +88,9 @@ class Watchdog {
 #include "TankAlarm_Solar.cpp"
 
 #include "TankAlarm_Battery.h"
+#include "TankAlarm_ChargerLog.h"
 #include "TankAlarm_ChargerWatch.h"
+#include "TankAlarm_PanelDay.h"  // panelday::isTime()
 
 // ---------------------------------------------------------------------------------------------
 // The sketch's functions, and stand-ins for what they use of it
@@ -94,6 +98,8 @@ class Watchdog {
 
 #define JsonDocument TestJsonDocument
 #define ALARM_FILE "alarm.qo"
+#define DAILY_FILE "daily.qo"
+#define TELEMETRY_REQUEST_FILE "telemetry_request.qi"
 
 static const double T0 = 1798000042.0;  // December 2026, 42 seconds into a minute
 
@@ -116,12 +122,23 @@ struct LookingWatch : charger::Watch {
   }
 };
 static LookingWatch gChargerWatch;
+// The sketch's reader of the charger's own log, which asks for nothing until a test switches it on: the
+// tests of all else go by what is asked for at each poll.
+struct SwitchedLog : chargerlog::Reader {
+  bool on = false;
+  template <class Bus>
+  bool read(Bus &bus, uint32_t nowSec) {
+    return on && chargerlog::Reader::read(bus, nowSec);
+  }
+};
+static SwitchedLog gChargerLog;
 static const char *const UID = "dev:860000000000001";
 static char gDeviceUID[48];
 static bool gConfigDirty = false;
 struct MonitorConfig {
   char name[4], relayTargetClient[4];
   uint8_t relayMask, relayMode;
+  bool enableServerUpload;
 };
 struct {
   char siteName[32], deviceUid[32];
@@ -210,9 +227,9 @@ static void keepNote(const std::string &file, std::string json, bool sync, bool 
 
 struct J {
   std::string name, file;       // a request's
-  std::string text;             // a body's
+  std::string text, request;    // a body's
   std::string err, device;      // an answer's
-  bool sync = false;
+  bool sync = false, del = false;
   J *body = nullptr;
   ~J() { delete body; }
 };
@@ -230,9 +247,17 @@ struct FakeNotecard {
   enum UidAnswer { GIVES_UID, HAS_NONE, NO_UID_ANSWER, NO_UID_REQUEST } uidAnswer = GIVES_UID;
   std::string uid = UID;
   unsigned lookUps = 0;
+  // The server's requests that wait in TELEMETRY_REQUEST_FILE, and whether the Notecard answers a look at
+  // them, or takes one out of the file; and how many looks there were, and requests for a sync.
+  std::vector<std::string> waiting;
+  bool givesThem = true, takesThemOut = true;
+  unsigned looks = 0, syncs = 0;
   J *newRequest(const char *name) {
     J *request = new J;
     request->name = name;
+    if (request->name == "note.get" || request->name == "hub.sync") {
+      return request;
+    }
     const bool forUid = request->name == "hub.get";
     CHECK(forUid || request->name == "note.add");
     ++(forUid ? lookUps : tries);
@@ -242,7 +267,35 @@ struct FakeNotecard {
     }
     return request;
   }
+  bool sendRequest(J *request) {
+    CHECK_TEXT(request->name, "hub.sync");
+    delete request;
+    ++syncs;
+    return true;
+  }
   J *requestAndResponse(J *request) {
+    if (request->name == "note.get") {
+      CHECK_TEXT(request->file, TELEMETRY_REQUEST_FILE);
+      const bool out = request->del;
+      delete request;
+      hostMillis += takesMs;
+      gKickOwed = true;
+      looks += out ? 0 : 1;
+      if (!givesThem) {
+        return nullptr;
+      }
+      J *response = new J;
+      if (waiting.empty()) {
+        response->err = "no notes available in queue {note-noexist}";
+        return response;
+      }
+      response->body = new J;
+      response->body->request = waiting.front();
+      if (out && takesThemOut) {
+        waiting.erase(waiting.begin());
+      }
+      return response;
+    }
     if (request->name == "hub.get") {
       delete request;
       J *response = uidAnswer == NO_UID_ANSWER ? nullptr : new J;
@@ -279,6 +332,11 @@ static J *JAddStringToObject(J *j, const char *key, const char *value) {
   return j;
 }
 static J *JAddBoolToObject(J *j, const char *key, bool value) {
+  if (strcmp(key, "delete") == 0) {
+    CHECK_TEXT(j->name, "note.get");
+    j->del = value;
+    return j;
+  }
   CHECK_TEXT(key, "sync");
   if (notecard.answer == FakeNotecard::NO_SYNC) {
     return nullptr;
@@ -307,7 +365,11 @@ static J *JGetObjectItem(J *j, const char *key) {
   CHECK_TEXT(key, "body");
   return j->body;
 }
+static J *JGetObject(J *j, const char *key) { return JGetObjectItem(j, key); }
 static const char *JGetString(J *j, const char *key) {
+  if (strcmp(key, "request") == 0) {
+    return j->request.c_str();
+  }
   CHECK(strcmp(key, "err") == 0 || strcmp(key, "device") == 0);
   return strcmp(key, "err") == 0 ? j->err.c_str() : j->device.c_str();
 }
@@ -334,8 +396,17 @@ static void dfuKickWatchdog() {
 enum PowerState : uint8_t { POWER_STATE_NORMAL = 0, POWER_STATE_ECO = 1, POWER_STATE_LOW_POWER = 2, POWER_STATE_CRITICAL_HIBERNATE = 3 };
 enum { MAX_RELAYS = 4, RELAY_MODE_MOMENTARY = 0, RELAY_SRC_ALARM = 1 };
 struct {
-  bool highAlarmLatched, lowAlarmLatched;
+  bool highAlarmLatched, lowAlarmLatched, sensorFailed;
+  float currentValue, lastReportedValue;
 } static gMonitorState[1];
+// The answers to the Update button, which this suite only counts.
+static unsigned gSamples = 0, gReadingsSent = 0;
+static void sampleMonitors() { ++gSamples; }
+static void sendTelemetry(uint8_t, const char *reason, bool syncNow) {
+  CHECK_TEXT(reason, "ondemand");
+  CHECK(syncNow);
+  ++gReadingsSent;
+}
 static void setRelayState(uint8_t, bool on) { CHECK(!on); }
 static bool isMonitorRelayActive(uint8_t) { return false; }
 static void triggerRemoteRelays(const char *, uint8_t, bool) {}
@@ -436,6 +507,13 @@ static void startClient(uint32_t timeoutMs = 1000) {
   gSolarManager.resetModbusErrorStats();
   gChargerRounds = charger::Rounds();
   gChargerWatch = LookingWatch();
+  gChargerLog = SwitchedLog();
+  gChargerLogNoteTime = 0;
+  gChargerLogAsked = false;
+  gChargerLogAskedMillis = 0;
+  gLastTelemetryRequestHandledMillis = 0;
+  gSamples = gReadingsSent = 0;
+  gPowerState = POWER_STATE_NORMAL;
   gChargerReadMillis = 0;
   gConfig.solarCharger = gSolarManager.getConfig();
   gConfig.solarCharger.enabled = true;
@@ -2965,6 +3043,771 @@ static void testShortPassesAreNotCounted() {
   }
 }
 
+// ---------------------------------------------------------------------------------------------
+// The charger's own log of its days (TankAlarm_ChargerLog.h)
+// ---------------------------------------------------------------------------------------------
+
+// A record of the log, with words of its own beside its hours.
+static void writeRecord(uint8_t place, uint32_t hours, uint16_t seed = 0) {
+  const uint16_t first = (uint16_t)(0x8000 + place * 16);
+  for (uint16_t i = 0; i < 16; ++i) {
+    gWire.registers[(uint16_t)(first + i)] = (uint16_t)(0x0101 * (i + 1) + seed + place);
+  }
+  gWire.registers[first] = (uint16_t)(hours >> 8);
+  gWire.registers[(uint16_t)(first + 1)] = (uint16_t)(hours << 8 | 0x01);
+}
+static void setHours(uint32_t hours) {
+  gWire.registers[0x21] = (uint16_t)(hours >> 16);
+  gWire.registers[0x22] = (uint16_t)hours;
+}
+// A client whose charger has a log of so many days, the newest of 5 hours ago.
+static void startClientWithLog(uint8_t days, uint32_t timeoutMs = 1000) {
+  startClient(timeoutMs);
+  gChargerLog.on = true;
+  for (uint16_t address = 0x8000; address < 0x8200; ++address) {
+    gWire.registers[address] = 0;
+  }
+  for (uint8_t place = 0; place < days; ++place) {
+    writeRecord(place, 20000u + 24u * place);
+  }
+  setHours(20000u + 24u * days - 19u);
+}
+static uint32_t runSeconds() { return hostMillis / 1000; }
+// The note of the log that the client has just made, of some of the records that it holds. `before`: the time of
+// the note that it names as the one before it, 0: it names none. `later`: by how many seconds its own time is later
+// than the clock's, as others were made in the same second.
+static std::string logNote(uint32_t places, uint32_t before = 0, uint32_t later = 0) {
+  JsonDocument log;
+  const uint32_t at = (uint32_t)currentEpoch() + later;
+  gChargerLog.write(log.to<JsonObject>(), places, runSeconds());
+  if (before != 0) {
+    CHECK(log["prev"] == at);  // the next one would name this one
+    log["prev"] = before;
+  } else {
+    log.remove("prev");
+  }
+  return "{\"c\":\"" + std::string(UID) + "\",\"s\":\"Silas\",\"y\":\"chglog\",\"t\":" + std::to_string(at) +
+         ",\"p\":8,\"m\":true,\"log\":" + jsonOf(log) + "}";
+}
+static uint32_t timeOf(const Note &note) {
+  JsonDocument doc;
+  CHECK(deserializeJson(doc, note.json) == DeserializationError::Ok);
+  return doc["t"].as<uint32_t>();
+}
+// The polls until the pass through the log that is on, or that comes next, has ended.
+static int pollsToTheEnd() {
+  int polls = 0;
+  for (bool begun = false; polls < 1000; ++polls) {
+    asked();
+    nextPoll();
+    bool any = false;
+    for (const SunSaverWire::Request &r : gWire.requests) {
+      any = any || r.address >= 0x8000;
+    }
+    begun = begun || any;
+    if (begun && !gWire.requests.empty() && gWire.requests.back().address == 0x21) {
+      ++polls;
+      break;
+    }
+  }
+  asked();
+  return polls;
+}
+
+// Sixteen registers of the log at the most, after all else that follows a poll, and only then.
+static void testLogIsReadLast() {
+  startClientWithLog(32);
+  const auto ofLog = [](int first, int count) {
+    std::string text;
+    for (int i = 0; i < count; ++i) {
+      char one[8];
+      snprintf(one, sizeof(one), " %04X", 0x8000 + first + i);
+      text += one;
+    }
+    return text;
+  };
+  CHECK(gSolarManager.begin(gConfig.solarCharger));
+  noteChargerStartRead();
+  CHECK_TEXT(asked(), POLL + " " + after(0) + ofLog(0, 16));
+  nextPoll();  // two words of the record again, and the next record
+  CHECK_TEXT(asked(), POLL + " " + after(1) + ofLog(0, 2) + ofLog(16, 14));
+  // Not after a poll that failed, ...
+  gWire.replyMsOf[1] = gWire.replyMsOf[3] = gWire.replyMsOf[5] = SunSaverWire::NEVER;
+  nextPoll();
+  CHECK(!gSolarManager.getData().lastPollOk);
+  CHECK_TEXT(asked(), "08 09 04:08 08 08 09");
+  // ... nor after a request beside the poll that got no answer.
+  for (size_t lost = 4; lost < 9; ++lost) {
+    gWire.replyMsOf[lost] = SunSaverWire::NEVER;
+    nextPoll();
+    CHECK_NUM(gWire.requests.size(), lost + 1);
+    CHECK(asked().find(" 80") == std::string::npos);
+  }
+  nextPoll();
+  CHECK(asked().find(ofLog(30, 2) + ofLog(16, 2) + ofLog(32, 12)) != std::string::npos);
+
+  // A charger that takes long for each answer has the log's reads end with the others', once they have
+  // taken two seconds together. It gets there all the same.
+  startClientWithLog(2);
+  beginCharger();
+  gWire.replyMs = 230;
+  nextPoll();
+  const std::string slow = asked();
+  CHECK(slow.find(ofLog(0, 2) + ofLog(16, 1)) != std::string::npos && slow.find("8011") == std::string::npos);
+  CHECK(pollsToTheEnd() < 60);
+  CHECK(gChargerLog.whole());
+
+  // An alarm that comes of the reads before them goes out first.
+  startClientWithLog(32);
+  beginCharger();
+  nextPolls(5);
+  asked();
+  notecard.takesMs = 29000;
+  gWire.registers[0x12] = SS_ARRAY_FAULT_OVERCURRENT;
+  nextPoll();
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK_TEXT(gNotes[0].file, ALARM_FILE);
+  CHECK_NUM(gNotes[0].requests, 4 + 2 + 4);
+  CHECK_NUM(gWire.requests.size(), 4 + 2 + 4 + 16);
+  CHECK_NUM(gWire.requests[10].address & 0xFE00, 0x8000);
+}
+
+// All of the log once after a start, when the first pass through it is over, without a sync. Then what
+// is new goes with the daily report, and nothing where there is nothing new.
+static void testLogAfterAStartAndWithTheReport() {
+  startClientWithLog(32);
+  beginCharger();
+  int polls = 0;
+  for (; polls < 100 && gNotes.empty(); ++polls) {
+    CHECK(!gChargerLog.whole());
+    sendChargerLogNews(true);  // a report before that has none of it
+    CHECK(gNotes.empty());
+    nextPoll();
+  }
+  CHECK_NUM(polls, 36);  // and the start's own reading: 37 times
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK_TEXT(gNotes[0].file, DAILY_FILE);
+  CHECK(!gNotes[0].sync && !gNotes[0].buffered && !gNotes[0].kept);
+  CHECK_NUM(gNotes[0].atMs, hostMillis);
+  CHECK_TEXT(gNotes[0].json, logNote(0xFFFFFFFFul));
+  CHECK(gNotes[0].json.find("\"log\":{\"h\":20749,\"ago\":0,\"all\":1,\"n\":4294967295,\"b\":[\"") != std::string::npos);
+  CHECK_TEXT(gLog.back(), "Charger log: 32 of the 32 records read were sent");
+  CHECK_NUM(gChargerLog.unsent(), 0);
+  CHECK(!gKickOwed);  // the watchdog was kicked once the note had gone
+  // The passes after it bring nothing new.
+  nextPolls(60 * 7);
+  CHECK(gWire.requests.size() > 60 * 7 * 10);
+  sendChargerLogNews(true);
+  CHECK_NUM(gNotes.size(), 1);
+
+  // A new day in the place of the oldest, and the last figures of the day before.
+  writeRecord(0, 20768);
+  gWire.registers[0x8000 + 31 * 16 + 5] = 0x0777;
+  setHours(20770);
+  pollsToTheEnd();
+  CHECK_NUM(gNotes.size(), 1);  // nothing goes out by itself any more
+  CHECK_NUM(gChargerLog.unsent(), 0x80000001ul);
+  hostMillis += 125000;
+  sendChargerLogNews(true);
+  CHECK_NUM(gNotes.size(), 2);
+  CHECK_TEXT(gNotes[1].file, DAILY_FILE);
+  CHECK(!gNotes[1].sync);  // the report asks for it
+  CHECK_TEXT(gNotes[1].json, logNote(0x80000001ul, timeOf(gNotes[0])));
+  CHECK(gNotes[1].json.find("\"log\":{\"h\":20770,\"ago\":125,\"prev\":" + std::to_string(timeOf(gNotes[0])) +
+                            ",\"n\":2147483649,\"b\":[\"") != std::string::npos);
+  CHECK_TEXT(gLog.back(), "Charger log: 2 of the 32 records read were sent");
+  sendChargerLogNews(true);
+  CHECK_NUM(gNotes.size(), 2);
+  // And the next day. Each such note names the one before it, not a try that came to nothing.
+  writeRecord(1, 20792);
+  setHours(20794);
+  pollsToTheEnd();
+  notecard.answer = FakeNotecard::AN_ERROR;
+  gBufferTakesIt = false;
+  sendChargerLogNews(true);
+  CHECK_NUM(gNotes.size(), 2);
+  notecard.answer = FakeNotecard::TAKES_IT;
+  hostMillis += 60000;
+  sendChargerLogNews(true);
+  CHECK_NUM(gNotes.size(), 3);
+  CHECK(timeOf(gNotes[1]) > timeOf(gNotes[0]) && timeOf(gNotes[2]) > timeOf(gNotes[1]));
+  CHECK_TEXT(gNotes[2].json, logNote(2, timeOf(gNotes[1])));
+  // By the time that is in it, also where the Notecard takes a while to take it.
+  notecard.takesMs = 5000;
+  for (uint8_t place = 2; place < 4; ++place) {
+    writeRecord(place, 20768u + 24u * place);
+    setHours(20770u + 24u * place);
+    pollsToTheEnd();
+    const uint32_t before = timeOf(gNotes.back()), now = (uint32_t)currentEpoch();
+    sendChargerLogNews(true);
+    CHECK_NUM(gNotes.size(), place + 2);
+    CHECK(timeOf(gNotes.back()) == now && (uint32_t)currentEpoch() >= now + 5);
+    CHECK(gNotes.back().json.find(",\"prev\":" + std::to_string(before) + ",\"n\":" + std::to_string(1u << place) + ",") != std::string::npos);
+  }
+
+  // An empty log goes too, once: that there is nothing in it.
+  startClientWithLog(0);
+  beginCharger();
+  pollsToTheEnd();
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK(gNotes[0].json.find("\"all\":1,\"n\":0,\"b\":[]}") != std::string::npos);
+  sendChargerLogNews(true);
+  nextPolls(200);
+  CHECK_NUM(gNotes.size(), 1);
+
+  // A charger that gives no log has nothing to send.
+  startClient();
+  gChargerLog.on = true;
+  beginCharger();
+  nextPolls(400);
+  sendChargerLogNews(true);
+  CHECK(gChargerLog.passed() && !gChargerLog.whole() && gNotes.empty() && gLog.empty());
+}
+
+// Records that are gone, because somebody cleared the log: what is left of it goes when the pass that found it is
+// over, as all that there is, also where that is nothing.
+static void testLogThatWasCleared() {
+  for (const uint8_t left : {3, 0}) {
+    const auto clear = [left] {
+      startClientWithLog(8);
+      beginCharger();
+      pollsToTheEnd();
+      CHECK_NUM(gNotes.size(), 1);
+      CHECK_TEXT(gNotes[0].json, logNote(0xFF));
+      for (uint16_t address = 0x8000 + left * 16; address < 0x8000 + 8 * 16; ++address) {
+        gWire.registers[address] = 0;
+      }
+    };
+    const char *const text = left == 0 ? "\"all\":1,\"n\":0,\"b\":[]}" : "\"all\":1,\"n\":7,\"b\":[\"";
+    clear();
+    pollsToTheEnd();
+    CHECK_NUM(gNotes.size(), 2);
+    CHECK_TEXT(gNotes[1].file, DAILY_FILE);
+    CHECK_TEXT(gNotes[1].json, logNote((1u << left) - 1u));
+    CHECK(gNotes[1].json.find(text) != std::string::npos && !gNotes[1].sync);
+    // Once.
+    sendChargerLogNews(true);
+    pollsToTheEnd();
+    CHECK_NUM(gNotes.size(), 2);
+    // Where the client hibernates then, or the note is not safe, it goes with the next report.
+    for (const bool hibernates : {true, false}) {
+      clear();
+      gPowerState = hibernates ? POWER_STATE_CRITICAL_HIBERNATE : POWER_STATE_NORMAL;
+      notecard.answer = hibernates ? FakeNotecard::TAKES_IT : FakeNotecard::AN_ERROR;
+      gBufferTakesIt = false;
+      pollsToTheEnd();
+      CHECK_NUM(gNotes.size(), 1);
+      gPowerState = POWER_STATE_NORMAL;
+      notecard.answer = FakeNotecard::TAKES_IT;
+      sendChargerLogNews(true);
+      CHECK_NUM(gNotes.size(), 2);
+      CHECK(gNotes[1].json.find(text) != std::string::npos);
+      sendChargerLogNews(true);
+      CHECK_NUM(gNotes.size(), 2);
+    }
+  }
+}
+
+// What keeps it back: a client that leaves the solar block out of its daily report, one whose Notecard
+// is away, and one in CRITICAL_HIBERNATE, which sends its alarms alone. It is read all the same, and goes
+// with the next report.
+static void testWhatKeepsTheLogBack() {
+  for (int why = 0; why < 3; ++why) {
+    startClientWithLog(3);
+    gConfig.solarCharger.includeInDailyReport = why != 0;
+    gNotecardAvailable = why != 1;
+    gPowerState = why == 2 ? POWER_STATE_CRITICAL_HIBERNATE : POWER_STATE_NORMAL;
+    beginCharger();
+    pollsToTheEnd();
+    CHECK(gChargerLog.whole());
+    CHECK(gNotes.empty() && notecard.tries == 0);
+    if (why < 2) {
+      sendChargerLogNews(true);  // loop() makes no report in CRITICAL_HIBERNATE
+      CHECK(gNotes.empty() && notecard.tries == 0);
+    }
+    gConfig.solarCharger.includeInDailyReport = true;
+    gNotecardAvailable = true;
+    gPowerState = POWER_STATE_NORMAL;
+    sendChargerLogNews(true);
+    CHECK_NUM(gNotes.size(), 1);
+    CHECK_TEXT(gNotes[0].json, logNote(7));
+    CHECK(gNotes[0].json.find("\"all\":1") != std::string::npos);
+  }
+  // Without the report the whole log goes when the next pass is over, three hours later.
+  startClientWithLog(3);
+  gNotecardAvailable = false;
+  beginCharger();
+  pollsToTheEnd();
+  gNotecardAvailable = true;
+  const uint32_t firstMs = hostMillis;
+  while (gNotes.empty() && hostMillis - firstMs < 20000000) {
+    nextPoll();
+  }
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK(hostMillis - firstMs > 10700000 && hostMillis - firstMs < 11400000);
+}
+
+// The server's request: one answer with all of the log, and a sync, at once where the first pass is over,
+// else when it is.
+static void testLogWhenTheServerAsks() {
+  startClientWithLog(4);
+  beginCharger();
+  pollForTelemetryRequests();
+  CHECK_NUM(notecard.looks, 1);
+  CHECK(gNotes.empty() && !gChargerLogAsked);
+  nextPoll();
+  notecard.waiting = {"charger_log"};
+  pollForTelemetryRequests();
+  CHECK(notecard.waiting.empty() && gChargerLogAsked);
+  CHECK_TEXT(gLog.back(), "Server requested the charger log");
+  CHECK(gNotes.empty());
+  pollsToTheEnd();
+  CHECK_NUM(gNotes.size(), 1);  // and not a second one as after every start
+  CHECK_TEXT(gNotes[0].file, DAILY_FILE);
+  CHECK(gNotes[0].sync);
+  CHECK_TEXT(gNotes[0].json, logNote(15));
+  CHECK(!gChargerLogAsked && !gChargerLog.wholeOwed());
+  nextPolls(10);
+  notecard.waiting = {"charger_log"};
+  pollForTelemetryRequests();
+  CHECK_NUM(gNotes.size(), 2);
+  CHECK(gNotes[1].sync);
+  CHECK_TEXT(gNotes[1].json, logNote(15));
+  CHECK_NUM(gSamples, 0);  // no reading was asked for
+  pollForTelemetryRequests();
+  CHECK_NUM(gNotes.size(), 2);
+
+  // Also of a client that leaves the solar block out of its report, and with the Notecard away: the
+  // answer waits in the note buffer then.
+  gConfig.solarCharger.includeInDailyReport = false;
+  gNotecardAvailable = false;
+  gChargerLogAsked = true;
+  answerChargerLogRequest();
+  CHECK_NUM(gNotes.size(), 3);
+  CHECK(gNotes[2].buffered && gNotes[2].sync && !gNotes[2].kept);
+  CHECK(!gChargerLogAsked);
+
+  // A charger without a log: the server is told so. The first pass knows it at its second request.
+  startClient();
+  gChargerLog.on = true;
+  beginCharger();
+  notecard.waiting = {"charger_log"};
+  pollForTelemetryRequests();
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK(gNotes[0].json.find("\"log\":{\"no\":1}}") != std::string::npos);
+
+  // One that does not answer, or not to all: two hours after the first request, at the next look, with
+  // what there is. The requests in between do not put that off.
+  for (bool some : {false, true}) {
+    startClientWithLog(4);
+    if (some) {
+      beginCharger();
+      nextPolls(2);
+    }
+    gWire.replyMs = SunSaverWire::NEVER;
+    if (!some) {
+      gSolarManager.begin(gConfig.solarCharger);
+    }
+    notecard.waiting = {"charger_log"};
+    pollForTelemetryRequests();
+    const uint32_t firstMs = hostMillis;
+    CHECK(gNotes.empty() && gChargerLogAsked);
+    for (int look = 0; gNotes.empty() && look < 200; ++look) {
+      nextPoll();
+      if (look % 30 == 0) {
+        notecard.waiting = {"charger_log"};
+      }
+      pollForTelemetryRequests();
+    }
+    CHECK_NUM(gNotes.size(), 1);
+    CHECK(hostMillis - firstMs >= 7200000 && hostMillis - firstMs < 7200000 + 2 * 60000);
+    CHECK(gNotes[0].sync && !gChargerLogAsked && gChargerLog.wholeOwed());
+    if (some) {
+      CHECK(gNotes[0].json.find("\"log\":{\"n\":3,\"b\":[\"") != std::string::npos);
+    } else {
+      CHECK(gNotes[0].json.find("\"log\":{\"no\":2}}") != std::string::npos);
+    }
+  }
+
+  // One that is switched off in the settings: at once.
+  startClientWithLog(4);
+  gConfig.solarCharger.enabled = false;
+  notecard.waiting = {"charger_log"};
+  pollForTelemetryRequests();
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK(gNotes[0].json.find("\"log\":{\"no\":2}}") != std::string::npos);
+
+  // In CRITICAL_HIBERNATE nothing goes out, also where the pass ends: after it.
+  startClientWithLog(4);
+  beginCharger();
+  notecard.waiting = {"charger_log"};
+  pollForTelemetryRequests();
+  gPowerState = POWER_STATE_CRITICAL_HIBERNATE;
+  pollsToTheEnd();
+  CHECK(gNotes.empty() && gChargerLogAsked);
+  gPowerState = POWER_STATE_NORMAL;
+  pollForTelemetryRequests();
+  CHECK_NUM(gNotes.size(), 1);
+}
+
+// All the requests that wait are taken at one look, up to four of them: a reading is taken once, and
+// the log goes out once.
+static void testRequestsThatWait() {
+  const auto run = [](const std::vector<std::string> &waiting) {
+    startClientWithLog(4);
+    beginCharger();
+    pollsToTheEnd();
+    gNotes.clear();
+    gConfig.monitorCount = 1;
+    gConfig.monitors[0].enableServerUpload = true;
+    gMonitorState[0].currentValue = 47.5f;
+    notecard.waiting = waiting;
+    pollForTelemetryRequests();
+    gConfig.monitorCount = 0;
+  };
+  run({"telemetry"});
+  CHECK_NUM(gSamples, 1);
+  CHECK_NUM(gReadingsSent, 1);
+  CHECK(gMonitorState[0].lastReportedValue == 47.5f);
+  CHECK(gNotes.empty() && notecard.waiting.empty());
+  CHECK_NUM(notecard.looks, 2);
+  run({"telemetry", "charger_log"});
+  CHECK(gSamples == 1 && gReadingsSent == 1 && gNotes.size() == 1 && notecard.waiting.empty());
+  run({"charger_log", "charger_log", "telemetry", "telemetry"});
+  CHECK(gSamples == 1 && gReadingsSent == 1 && gNotes.size() == 1 && notecard.waiting.empty());
+  CHECK_TEXT(gLog.back(), "Charger log: 4 of the 4 records read were sent");
+  run({"something else", "", "charger_log", "telemetry", "telemetry", "charger_log"});
+  CHECK(gSamples == 1 && gReadingsSent == 1 && gNotes.size() == 1);
+  CHECK_NUM(notecard.waiting.size(), 2);
+  CHECK_NUM(notecard.looks, 4);
+  CHECK(!gKickOwed);
+  // A client without a monitor asks for the sync itself.
+  startClientWithLog(4);
+  notecard.waiting = {"telemetry"};
+  pollForTelemetryRequests();
+  CHECK(gSamples == 1 && gReadingsSent == 0 && notecard.syncs == 1);
+  // A request that the Notecard does not take out of its file is met again, four times at the most.
+  startClientWithLog(4);
+  notecard.waiting = {"telemetry"};
+  notecard.takesThemOut = false;
+  pollForTelemetryRequests();
+  CHECK_NUM(notecard.looks, 4);
+  CHECK_NUM(gSamples, 1);
+  // Nor does one that does not answer hold the loop.
+  startClientWithLog(4);
+  notecard.waiting = {"telemetry"};
+  notecard.givesThem = false;
+  pollForTelemetryRequests();
+  CHECK(notecard.looks == 1 && gSamples == 0);
+  // One that takes seconds for each answer does not keep the watchdog waiting: it is kicked after each
+  // request that was taken, which are two looks at the file.
+  startClientWithLog(4);
+  beginCharger();
+  pollsToTheEnd();
+  notecard.takesMs = 7000;
+  notecard.waiting = {"charger_log", "something else", "something else", "something else"};
+  Watchdog::get_instance().kick();
+  Watchdog::get_instance().longestMs = 0;
+  pollForTelemetryRequests();
+  CHECK(notecard.waiting.empty() && notecard.looks == 4);
+  CHECK(Watchdog::get_instance().longestMs >= 14000 && Watchdog::get_instance().longestMs < 15000);
+}
+
+// The records count as sent once their note is safe, with the Notecard or in the note buffer, and only
+// then: else they go with a later one.
+static void testLogUntilItIsSafe() {
+  for (int answer = 0; answer < FakeNotecard::ANSWERS; ++answer) {
+    for (bool buffer : {true, false}) {
+      for (bool ask : {false, true}) {
+        startClientWithLog(4);
+        beginCharger();
+        notecard.answer = (FakeNotecard::Answer)answer;
+        gBufferTakesIt = buffer;
+        gChargerLogAsked = ask;
+        pollsToTheEnd();
+        // (Only a request with a sync can lack the memory for it.)
+        const bool taken = answer == FakeNotecard::TAKES_IT || (answer == FakeNotecard::NO_SYNC && !ask);
+        const bool safe = taken || buffer;
+        CHECK_NUM(gNotes.size(), safe ? 1 : 0);
+        CHECK_NUM(notecard.lookUps, 0);  // the UID is known
+        CHECK_NUM(gChargerLog.unsent(), safe ? 0 : 15);
+        CHECK(gChargerLog.wholeOwed() == !safe && gChargerLogAsked == (ask && !safe));
+        if (safe) {
+          CHECK(gNotes[0].buffered == !taken && gNotes[0].sync == ask);
+          continue;
+        }
+        notecard.answer = FakeNotecard::TAKES_IT;
+        notecard.waiting.clear();
+        pollForTelemetryRequests();
+        CHECK_NUM(gNotes.size(), ask ? 1 : 0);
+        sendChargerLogNews(true);
+        CHECK_NUM(gNotes.size(), 1);
+        CHECK_TEXT(gNotes[0].json, logNote(15, 0, 1));  // the first try was in the same second
+        CHECK(!gChargerLog.wholeOwed() && !gChargerLogAsked && gChargerLog.unsent() == 0);
+      }
+    }
+  }
+
+  // A request whose answer was lost is met by the whole log that goes with the next report.
+  startClientWithLog(4);
+  beginCharger();
+  notecard.answer = FakeNotecard::AN_ERROR;
+  gBufferTakesIt = false;
+  gChargerLogAsked = true;
+  pollsToTheEnd();
+  CHECK(gNotes.empty() && gChargerLogAsked);
+  notecard.answer = FakeNotecard::TAKES_IT;
+  sendChargerLogNews(true);
+  CHECK(gNotes.size() == 1 && !gChargerLogAsked);
+  CHECK_TEXT(gNotes[0].json, logNote(15, 0, 1));
+  pollForTelemetryRequests();
+  CHECK_NUM(gNotes.size(), 1);
+  // Not by one that has only the news: the next look at the requests answers it then.
+  writeRecord(4, 20096);
+  setHours(20101);
+  pollsToTheEnd();
+  notecard.answer = FakeNotecard::AN_ERROR;
+  gChargerLogAsked = true;
+  answerChargerLogRequest();
+  notecard.answer = FakeNotecard::TAKES_IT;
+  sendChargerLogNews(true);
+  CHECK(gNotes.size() == 2 && gChargerLogAsked);
+  CHECK_TEXT(gNotes[1].json, logNote(16, timeOf(gNotes[0]), 1));
+  pollForTelemetryRequests();
+  CHECK(gNotes.size() == 3 && !gChargerLogAsked);
+  CHECK_TEXT(gNotes[2].json, logNote(31, 0, 2));
+
+  // Not under the label that stands in for the Notecard's UID: the client asks for the UID first.
+  for (bool ask : {false, true}) {
+    startClientWithLog(4);
+    gConfig.deviceUid[0] = '\0';
+    strcpy(gDeviceUID, "Tank farm");
+    notecard.uidAnswer = FakeNotecard::HAS_NONE;
+    beginCharger();
+    gChargerLogAsked = ask;
+    pollsToTheEnd();
+    CHECK(gNotes.empty() && gChargerLog.wholeOwed() && gChargerLogAsked == ask);
+    CHECK_NUM(notecard.lookUps, 1);
+    notecard.uidAnswer = FakeNotecard::GIVES_UID;
+    if (ask) {
+      answerChargerLogRequest();
+    } else {
+      sendChargerLogNews(true);
+    }
+    CHECK_NUM(gNotes.size(), 1);
+    CHECK_TEXT(gNotes[0].json, logNote(15));
+    CHECK(gNotes[0].sync == ask && !gChargerLog.wholeOwed() && !gChargerLogAsked);
+    CHECK_NUM(notecard.lookUps, 2);
+  }
+
+  // Without the memory for all of it there is no note, and never one that lacks a part.
+  startClientWithLog(32);
+  beginCharger();
+  gNotecardAvailable = false;
+  pollsToTheEnd();
+  gNotecardAvailable = true;
+  bool whole = false;
+  int lacking = 0;
+  for (; !whole && lacking < 400; ++lacking) {
+    heapLeft(lacking);
+    whole = sendChargerLog(true, false);
+    heapLeft(-1);
+    CHECK(whole == !gNotes.empty() && gChargerLog.wholeOwed() == !whole);
+  }
+  CHECK(whole && lacking > 5);
+  CHECK_TEXT(gNotes[0].json, logNote(0xFFFFFFFFul));
+}
+
+// Each note of the log has a later time than the one before it, also where both are made within a second or the
+// clock is set back in between: so the server has all that they say, whichever of the two comes first.
+static void testLogNotesInOneSecond() {
+  // What the server has of the notes that come to it in some order: how many days, and "whole" where that is all.
+  const auto serverHas = [](const std::vector<size_t> &order) {
+    chargerlog::Copy copy;
+    for (const size_t i : order) {
+      JsonDocument doc;
+      CHECK(deserializeJson(doc, gNotes[i].json) == DeserializationError::Ok);
+      CHECK(copy.take(doc["log"], doc["t"].as<uint32_t>()));
+    }
+    JsonDocument page;
+    copy.writePage(page.to<JsonObject>());
+    return std::to_string(page["days"].size()) + (page["whole"].as<bool>() ? " whole" : "");
+  };
+  // Some polls after the first note, with a day in the log that is new since.
+  const auto start = [](int polls) {
+    startClientWithLog(4);
+    gWire.replyMs = 10;
+    beginCharger();
+    pollsToTheEnd();
+    writeRecord(4, 20096);
+    setHours(20101);
+    nextPolls(polls);
+  };
+  start(0);
+  int polls = 0;
+  for (; gChargerLog.unsent() == 0; ++polls) {
+    nextPoll();
+  }
+
+  // The server's request is answered, the poll of the same pass finds the new day, and the daily report is due.
+  start(polls - 1);
+  CHECK(gNotes.size() == 1 && gChargerLog.unsent() == 0);
+  hostMillis += POLL_MS - hostMillis % POLL_MS;
+  const uint32_t second = (uint32_t)currentEpoch();
+  notecard.waiting = {"charger_log"};
+  pollForTelemetryRequests();
+  CHECK_TEXT(gNotes.back().json, logNote(15));
+  CHECK(loopPass(millis()));
+  sendChargerLogNews(true);
+  CHECK_NUM((uint32_t)currentEpoch(), second);
+  CHECK_NUM(gNotes.size(), 3);
+  CHECK_TEXT(gNotes[2].json, logNote(16, second, 1));
+  CHECK_TEXT(serverHas({0, 1, 2}), "5 whole");
+  CHECK_TEXT(serverHas({0, 2, 1}), "5");  // and it asks for all of it once more
+
+  // The clock is set back. No note has a time more than ten minutes ahead of it: the server would not go by that
+  // (panelday::noteTime()), as it did not go by the one of the note before. The right time stands then.
+  for (const uint32_t back : {1, 7, 590, 599, 600, 86400}) {
+    start(polls);
+    sendChargerLogNews(true);
+    const uint32_t last = timeOf(gNotes[1]);
+    CHECK_NUM(last, (uint32_t)currentEpoch());
+    gClockAtStart -= back;
+    for (uint32_t note = 1; note <= 3; ++note) {
+      gChargerLogAsked = true;
+      answerChargerLogRequest();
+      CHECK_NUM(gNotes.size(), 2 + note);
+      const uint32_t late = back < 599 ? 0 : back == 599 ? 2 : 1;  // from which on it is the clock's
+      CHECK_NUM(timeOf(gNotes.back()), late == 0 || note < late ? last + note : last - back + note - late);
+    }
+    hostMillis += 1000000;
+    gChargerLogAsked = true;
+    answerChargerLogRequest();
+    CHECK_NUM(timeOf(gNotes.back()), (uint32_t)currentEpoch());
+  }
+
+  // Also where the first one says that there is no log, and where the first one is lost, as it seems: the Notecard
+  // can have it all the same.
+  startClientWithLog(4);
+  gConfig.solarCharger.enabled = false;
+  notecard.waiting = {"charger_log"};
+  pollForTelemetryRequests();
+  CHECK(gNotes.size() == 1 && gNotes[0].json.find("{\"no\":2}") != std::string::npos);
+  gConfig.solarCharger.enabled = true;
+  beginCharger();
+  notecard.answer = FakeNotecard::AN_ERROR;
+  gBufferTakesIt = false;
+  pollsToTheEnd();
+  const uint32_t lost = (uint32_t)currentEpoch();
+  notecard.answer = FakeNotecard::TAKES_IT;
+  CHECK_NUM(gNotes.size(), 1);
+  gClockAtStart -= lost - timeOf(gNotes[0]);  // to the time of the first one
+  sendChargerLogNews(true);
+  CHECK_NUM(timeOf(gNotes[1]), lost + 1);
+}
+
+// The largest note that there can be: 32 records, and every name as long as it can be. It fits the buffer in
+// which publishNote() makes its text, and a line of the note buffer in flash, which is read back into
+// NOTE_REPLAY_LINE_MAX bytes.
+static void testLargestLogNote() {
+  startClientWithLog(32);
+  for (uint8_t place = 0; place < 32; ++place) {
+    writeRecord(place, 0xFFFF00u - 24u * place);
+  }
+  setHours(0xFFFFFFFEul);
+  memset(gConfig.siteName, '\"', sizeof(gConfig.siteName) - 1);  // two bytes each in the note
+  gConfig.siteName[sizeof(gConfig.siteName) - 1] = '\0';
+  memset(gDeviceUID, 'x', sizeof(gDeviceUID) - 1);
+  gDeviceUID[sizeof(gDeviceUID) - 1] = '\0';
+  gNotecardAvailable = false;
+  beginCharger();
+  pollsToTheEnd();
+  hostMillis = 4294000000u;
+  gRunLookMillis = 0;
+  gChargerLogAsked = true;
+  answerChargerLogRequest();
+  CHECK_NUM(gNotes.size(), 1);
+  const std::string line = gNotes[0].file + "\t1\t" + gNotes[0].json + STAMPS + "\n";
+  CHECK(gNotes[0].json.find("\"b\":[\"") != std::string::npos);
+  CHECK(line.size() > 1700 && line.size() + 20 < 2048);
+}
+
+// None is made before the clock is set, or while it has what the server takes for no time, also where the
+// note buffer alone would take the note: the server puts these notes in the order of their times. What is
+// owed waits, and so does the server's request; and the Notecard is not asked for its UID for nothing.
+static void testLogWaitsForTheClock() {
+  for (bool ask : {false, true}) {
+    for (int answer : {FakeNotecard::TAKES_IT, FakeNotecard::AN_ERROR}) {
+      for (double clock : {0.0, 86400.0}) {
+        startClientWithLog(4);
+        gClockAtStart = clock;
+        gConfig.deviceUid[0] = '\0';
+        strcpy(gDeviceUID, "Tank farm");
+        notecard.answer = (FakeNotecard::Answer)answer;
+        beginCharger();
+        gChargerLogAsked = ask;
+        pollsToTheEnd();
+        pollForTelemetryRequests();
+        sendChargerLogNews(true);  // a report of a client that never had the time
+        CHECK(gNotes.empty() && notecard.tries == 0 && notecard.lookUps == 0);
+        CHECK(gChargerLog.wholeOwed() && gChargerLog.unsent() == 15 && gChargerLogAsked == ask);
+        // With the time it goes: at the next look at the requests, or after the next pass through the log.
+        gClockAtStart = T0;
+        if (ask) {
+          pollForTelemetryRequests();
+        } else {
+          pollsToTheEnd();
+        }
+        CHECK_NUM(gNotes.size(), 1);
+        CHECK_TEXT(gNotes[0].json, logNote(15));
+        CHECK(gNotes[0].sync == ask && gNotes[0].buffered == (answer == FakeNotecard::AN_ERROR));
+        CHECK(!gChargerLog.wholeOwed() && gChargerLog.unsent() == 0 && !gChargerLogAsked);
+        // Nor a note with the news alone, nor an answer while the Notecard is away.
+        writeRecord(4, 20096);
+        setHours(20101);
+        pollsToTheEnd();
+        gClockAtStart = clock;
+        sendChargerLogNews(true);
+        gNotecardAvailable = false;
+        gChargerLogAsked = true;
+        answerChargerLogRequest();
+        CHECK(gNotes.size() == 1 && gChargerLogAsked && gChargerLog.unsent() == 16);
+      }
+    }
+  }
+}
+
+// How long ago the hourmeter was read goes by the client's own run, past the end of millis() too.
+static void testLogAcrossTheWrap() {
+  startClientWithLog(2);
+  beginCharger();
+  gNotecardAvailable = false;
+  pollsToTheEnd();
+  gNotecardAvailable = true;
+  hostMillis += 90500;
+  sendChargerLogNews(true);
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK(gNotes[0].json.find(",\"log\":{\"h\":20029,\"ago\":90,") != std::string::npos ||
+        gNotes[0].json.find(",\"log\":{\"h\":20029,\"ago\":91,") != std::string::npos);
+
+  // The passes go on across the time when millis() starts over.
+  startClientWithLog(2);
+  hostMillis = 0xFFFFFFFFul - 3600000ul;
+  gRunMs = hostMillis;
+  gRunLookMillis = hostMillis;
+  beginCharger();
+  pollsToTheEnd();
+  CHECK_NUM(gNotes.size(), 1);
+  asked();
+  int passes = 0;
+  for (int poll = 0; poll < 60 * 10; ++poll) {
+    nextPoll();
+    passes += asked().find(" 21 22 21") != std::string::npos ? 1 : 0;
+  }
+  CHECK(hostMillis < 0x7FFFFFFFul);
+  CHECK_NUM(passes, 3);
+}
+
 // loop() calls noteChargerPoll() once, after every poll that is over, in any power state: in
 // the block of poll(), at its first level, ahead of the solar alarms that can hold the loop and of the
 // panel's watch.
@@ -3010,6 +3853,14 @@ static void testLoop() {
   }
   CHECK_NUM(startCalls, 3);  // its declaration and these two
 
+  // What is new in the charger's log goes right before the daily report, for the report's sync, and the
+  // server's requests are looked for in one place, outside CRITICAL_HIBERNATE (testLogWhenTheServerAsks()).
+  const size_t report = sketch.find("\n    if (reportDue) {\n      sendChargerLogNews(true);\n      sendDailyReport();\n", loop);
+  CHECK(report != std::string::npos && report < end);
+  const size_t requests = sketch.find("\n      pollForTelemetryRequests();\n", loop);
+  const size_t inbound = sketch.rfind("\n  if (gPowerState != POWER_STATE_CRITICAL_HIBERNATE) {\n", requests);
+  CHECK(requests < poll && inbound > loop && inbound < requests && sketch.find("\n  }\n", inbound) > requests);
+
   // And after the poll, whatever it brought, the power state; and it ends with the sleep.
   const size_t state = sketch.find("\n  updatePowerState();\n", loop);
   CHECK(state != std::string::npos && state > at && state < end);
@@ -3037,8 +3888,9 @@ static void testWhereTheUidIsAskedFor() {
 
 int main() {
   // As the sketch starts, before startClient() stands in for a start: no mark of the run yet, and no
-  // number.
+  // number; and all of the charger's log is owed.
   CHECK(gChargerRun == 0 && gChargerRunNumber == 0);
+  CHECK(gChargerLog.wholeOwed() && !gChargerLogAsked);
   testFirstStart();
   testWhatIsAsked();
   testNoCharge();
@@ -3074,6 +3926,17 @@ int main() {
   testNoteWithoutMemory();
   testSleepWhileAPollGoesOn();
   testShortPassesAreNotCounted();
+  testLogIsReadLast();
+  testLogAfterAStartAndWithTheReport();
+  testLogThatWasCleared();
+  testWhatKeepsTheLogBack();
+  testLogWhenTheServerAsks();
+  testRequestsThatWait();
+  testLogUntilItIsSafe();
+  testLogNotesInOneSecond();
+  testLargestLogNote();
+  testLogWaitsForTheClock();
+  testLogAcrossTheWrap();
   testLoop();
   testWhereTheUidIsAskedFor();
   printf("charger_client: %lu checks, %lu failures\n", gChecks, gFailures);

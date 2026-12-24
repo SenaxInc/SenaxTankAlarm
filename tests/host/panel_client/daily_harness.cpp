@@ -265,6 +265,13 @@ static bool readWeakSignal(SignalReading &signal) {
   signal = gSignal;
   return gSignalWeak;
 }
+// What is new in the charger's own log goes out just before each daily report, for the report's sync
+// (tests/host/charger_watch runs it): here only that it was called, and after how many notes.
+static std::vector<size_t> gLogNews;
+static void sendChargerLogNews(bool beforeReport) {
+  CHECK(beforeReport);
+  gLogNews.push_back(gNotes.size());
+}
 // The schedule: the sketch's own function (lifted under another name), with its calls counted.
 static int gSchedules = 0;
 static void scheduleNextDailyReportLifted();
@@ -484,6 +491,7 @@ static void start(uint8_t monitors, bool dailyOn) {
   gWrites = 0;
   gSolarOnly = false;
   gSolarStateSaves = 0;
+  gLogNews.clear();
   gSchedules = 0;
   gModbusResets = 0;
   sErrCount = sErrTo = sErrCrc = sErrIda = sErrIfu = sErrOth = 0;
@@ -664,6 +672,8 @@ static void testNoMonitors() {
     CHECK_NUM(gPanelWatch.today().seenSec, 0);
     CHECK_NUM(gPanelWatch.today().sunSec, 0);
     CHECK_NUM(gSchedules, d);
+    CHECK_NUM(gLogNews.size(), d);
+    CHECK_NUM(gLogNews.back(), before);  // ahead of the report's first note
     CHECK_NUM(gNotes.size() - before, 1);
     CHECK_NUM(countNotes(DAILY_FILE), d);
     CHECK_NUM(gModbusResets, d);

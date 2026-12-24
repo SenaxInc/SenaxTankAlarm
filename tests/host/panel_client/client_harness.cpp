@@ -211,9 +211,10 @@ struct SolarManagerStub {
   }
 };
 static SolarManagerStub gSolarManager;
-// The watch of the charger's other registers and the rounds in which they are read
-// (TankAlarm_ChargerWatch.h; tests/host/charger_watch runs them): here only whether a config
-// update left them as they were, or made new ones (testChargerWatchStartsOver()).
+// The watch of the charger's other registers, the rounds in which they are read and the reader of the
+// charger's own log (TankAlarm_ChargerWatch.h, TankAlarm_ChargerLog.h; tests/host/charger_watch runs
+// them): here only whether a config update left them as they were, or made new ones
+// (testChargerWatchStartsOver()).
 namespace charger {
 struct Watch {
   int polls = 0;
@@ -224,6 +225,10 @@ struct Rounds {
 }  // namespace charger
 static charger::Watch gChargerWatch;
 static charger::Rounds gChargerRounds;
+struct {
+  int polls;
+  void reset() { polls = 0; }
+} static gChargerLog;
 struct ClientConfig {
   char siteName[32];
   bool solarPowered;
@@ -4387,8 +4392,9 @@ static unsigned long hibernateDayWithBursts() {
 
 // The watch of the charger's other registers starts over with a config update by which the charger
 // may be another one, or after which it is read again for the first time in a while: what it knew,
-// and which alarms it had sent, was of the other one, or of then. Else it goes on, also where the
-// reader itself is started again.
+// and which alarms it had sent, was of the other one, or of then. So does the reader of the charger's
+// own log, which owes the server all of that then. Else they go on, also where the solar reader itself
+// is started again.
 static void testChargerWatchStartsOver() {
   struct Case {
     const char *update;
@@ -4409,30 +4415,34 @@ static void testChargerWatchStartsOver() {
   };
   for (const Case &c : CASES) {
     start();
-    gChargerWatch.polls = gChargerRounds.polls = 7;
+    gChargerWatch.polls = gChargerRounds.polls = gChargerLog.polls = 7;
     configUpdate(c.update);
     CHECK_TEXT(gDfuOrder, c.reader);
     CHECK_NUM(gChargerWatch.polls, c.over ? 0 : 7);
     CHECK_NUM(gChargerRounds.polls, c.over ? 0 : 7);
+    CHECK_NUM(gChargerLog.polls, c.over ? 0 : 7);
   }
   // Switched off and, some time later, on again with the same settings.
   start();
-  gChargerWatch.polls = gChargerRounds.polls = 7;
+  gChargerWatch.polls = gChargerRounds.polls = gChargerLog.polls = 7;
   configUpdate("{\"solarCharger\":{\"enabled\":false}}");
+  CHECK_NUM(gChargerLog.polls, 7);  // the server can still ask for what was read
   configUpdate("{\"solarCharger\":{\"enabled\":true}}");
   CHECK_TEXT(gDfuOrder, "eeb");
   CHECK_NUM(gChargerWatch.polls, 0);
   CHECK_NUM(gChargerRounds.polls, 0);
+  CHECK_NUM(gChargerLog.polls, 0);
   // A firmware update that fails starts the reader again, at the same charger minutes later.
   start();
   wipeFlash();
-  gChargerWatch.polls = gChargerRounds.polls = 7;
+  gChargerWatch.polls = gChargerRounds.polls = gChargerLog.polls = 7;
   updateReady();
   gDfuResult = false;
   enableDfuMode();
   CHECK(gSolarManager.isEnabled() && gSolarManager.begins == 1);
   CHECK_NUM(gChargerWatch.polls, 7);
   CHECK_NUM(gChargerRounds.polls, 7);
+  CHECK_NUM(gChargerLog.polls, 7);
 }
 
 // The first alarm cannot be told for a day, for lack of memory, and its repeat falls due. What

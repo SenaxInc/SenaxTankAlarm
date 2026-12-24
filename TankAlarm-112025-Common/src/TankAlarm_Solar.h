@@ -73,6 +73,8 @@
 #define SS_REG_CHARGE_AH_LO         0x0018
 #define SS_REG_LOAD_AH_HI           0x001F  // Ahl_t: out of LOAD
 #define SS_REG_LOAD_AH_LO           0x0020
+#define SS_REG_HOURMETER_HI         0x0021  // hourmeter: the hours that the controller has run. (The
+#define SS_REG_HOURMETER_LO         0x0022  // specification's worked example has the low word first)
 
 // The panel at the controller's last sweep of it
 #define SS_REG_SWEEP_VMP            0x0028  // Sweep_Vmp: the voltage of its best power
@@ -88,6 +90,13 @@
 #define SS_REG_LOAD_FAULT_DAILY     0x0030  // load_fault_daily
 #define SS_REG_ALARM_DAILY_HI       0x0031  // alarm_daily
 #define SS_REG_ALARM_DAILY_LO       0x0032
+
+// The controller's log of its days, 0x8000 to 0x81FF: SS_LOG_RECORDS records of SS_LOG_RECORD_WORDS
+// registers each, one after the other (TankAlarm_ChargerLog.h has what is in them). It is the one part
+// here that OptaView's profile does not have.
+#define SS_LOG_FIRST_REGISTER       0x8000
+#define SS_LOG_RECORDS              32
+#define SS_LOG_RECORD_WORDS         16
 
 // ============================================================================
 // Scaling Factors for 12V System
@@ -324,10 +333,12 @@ struct SolarConfig {
 
 // How long the reads beside a poll may take between two polls, all of them together
 // (SolarManager::readExtra()). The loop waits for each answer in place. A SunSaver gives one within
-// some tens of milliseconds, so the most that follow a poll, eight, take under half a second. A
-// charger or a line that takes seconds for each answer would hold the loop for all of them: once
-// they have taken this long, no more is asked for until the next poll. A request that is under way
-// is not cut short, so they hold the loop for this long and one request more at the most.
+// some tens of milliseconds: the eight that follow every poll at the most take under half a second,
+// and the sixteen of the controller's log after them (TankAlarm_ChargerLog.h: for about 37 polls after a
+// start, and a few every three hours) under one more. A charger or a line that takes seconds for each
+// answer would hold the loop for all of them: once they have taken this long, no more is asked for
+// until the next poll. A request that is under way is not cut short, so they hold the loop for this
+// long and one request more at the most.
 #ifndef SOLAR_EXTRA_BUDGET_MS
 #define SOLAR_EXTRA_BUDGET_MS           2000UL
 #endif
@@ -413,7 +424,10 @@ public:
     EXTRA_READ_OK        = 2,
     EXTRA_READ_NOT_ASKED = 3   // No request was made, for one of the reasons above
   };
-  ExtraRead readExtra(uint16_t address, uint16_t *word);
+  // `otherFunction`: by the other of the two read function codes. The specification has one list of
+  // registers for both and does not say which of them gives the log, so the reader of the log asks by
+  // the one that the polls found and, where the controller refuses that, by the other.
+  ExtraRead readExtra(uint16_t address, uint16_t *word, bool otherFunction = false);
 
   // R1 / R5 (v2.0.53): per-error-type classification. getLastModbusErrorTag() returns one
   // of "to" (Timeout), "crc" (CRC error), "ida" (Illegal data address), "ifu" (Illegal

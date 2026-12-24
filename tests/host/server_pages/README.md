@@ -16,6 +16,7 @@ pictures, where a test names none of its own.
 | Page | What is held |
 |------|--------------|
 | Dashboard | The details under a status dot stay open when the page refreshes, one client at a time. A refresh that fails is told, with the time of the last good one, and the cards stay. A level of 95.96 inches is 8' 0.0", with no second unit behind it. A solar client may take an hour to answer **Update**, also one without a charge controller. The banner says that the server is updated over USB, and how many clients are older |
+| Site page | **Charger Log** stands with a client whose solar charger is heard of, and shows the charger's days as the server gives them, the newest first; a figure that is left out is "--". **Read charger log** asks once and says what the server answered. An answer that comes after another log was opened changes nothing, nor does a refresh of the cards, and of the answers for one log the newest counts, in whatever order they come |
 | Transmission Log | **Cancel** stands only beside a configuration that is still on its way. Every field of the CSV file is quoted |
 | Client configuration | What became of the configuration: on its way (the page looks again each minute), confirmed, refused, given up. An answer to an older configuration does not count. A stored configuration that is loaded and saved again is the same one: that of the client in the website pictures, and one for each kind of sensor and of power |
 | Login | The page goes on only to pages of this server, whatever stands behind `redirect=` |
