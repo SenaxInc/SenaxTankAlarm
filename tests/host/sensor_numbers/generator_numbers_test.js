@@ -294,7 +294,7 @@ let flowTests = null;
     addSensorCard: (num) => cards.push(fakeCard(num, false)),
   });
   for (const declared of ['let sensorNumberHigh=0;', "let sensorHighUid='';", 'let sensorHighAsk=null;', 'let formLoads=0;',
-    "const noConfigWords='No config found for client';"]) {
+    'let reusedNumbers=[];', "const noConfigWords='No config found for client';"]) {
     check('the page has ' + declared, page.split(declared).length === 2);
     vm.runInContext(declared, ctx);
   }
@@ -387,6 +387,7 @@ let flowTests = null;
     "if(els.clientUid)els.clientUid.value=c.deviceUid||'';" +
     'const loadedNumbers=loadSensorNumbers(c.sensors,c.snh,floor);' +
     "sensorNumberHigh=loadedNumbers.high;sensorHighUid='';formLoads++;" +
+    'reusedNumbers=loadedNumbers.repaired.filter(r=>r.reused).map(r=>r.number);' +
     '__setCards(loadedNumbers.nums);};', ctx);
   // collectConfig's number handling: each card's number, snh = max(mark, numbers in use).
   vm.runInContext('var collectConfig=function(){const ns=__nums();return {sensors:ns.map(n=>({number:n})),' +
@@ -405,6 +406,7 @@ let flowTests = null;
     postReply = null; confirmAnswer = false; confirms.length = 0;
     gets.length = 0; posts.length = 0; toasts.length = 0; dispatchLines.length = 0;
     cards = []; setHigh(0); setHighUid(''); ctx.els.clientUid.value = 'dev:A';
+    vm.runInContext('reusedNumbers=[];', ctx);
   };
   // Client dev:A once used #1, #2, #4 and #5; #3 and #5 were removed (the server's mark is 5).
   const clientA = { config: { snh: 5, sensors: [{ number: 1 }, { number: 2 }, { number: 4 }] } };
@@ -911,7 +913,9 @@ let flowTests = null;
     await submit();
     checkEq('confirmed resend fails: error toast, mark unchanged', [posts.length, lastToast(), high(), gets.length],
       [2, { msg: 'Error: Failed to queue config', kind: true }, 5, 0]);
-    // The page's own reuse fallback at 255 (loadSensorNumbers) goes through the same confirm.
+    // The page's own reuse fallback at 255 (loadSensorNumbers): the page asks by itself, as the server
+    // takes a number that another sensor of the client still has, and asks once: not again when the
+    // server refuses the number of a removed sensor.
     for (const answer of [false, true]) {
       reset();
       stored = { 'dev:A': { config: { snh: 255, sensors: [{ number: 255 }, { number: 3 }] } } };
@@ -921,7 +925,7 @@ let flowTests = null;
       checkEq('255 fallback ' + answer + ': the loader reuses #1', nums(), [3, 1]);
       await submit();
       check('255 fallback ' + answer + ': confirm names #1', confirms.length === 1 && confirms[0].includes(' 1 '), confirms[0]);
-      checkEq('255 fallback ' + answer + ': posts', posts.map((b) => b.reuseRetired === true), answer ? [false, true] : [false]);
+      checkEq('255 fallback ' + answer + ': posts', posts.map((b) => b.reuseRetired === true), answer ? [false, true] : []);
     }
     // No stored config (commissioning): the server has nothing to compare, so no confirm.
     reset();
@@ -948,7 +952,8 @@ check('config is refused with bad numbers and carries snh',
 check('alarm-contact id uses the number', page.includes("const num=cardSensorNumber(card);if(!num)return '';return uid+'_'+num;};"));
 check('loader keeps numbers',
   page.includes('window.loadConfig=function(c,floor){') &&
-  page.includes("const loadedNumbers=loadSensorNumbers(c.sensors,c.snh,floor);sensorNumberHigh=loadedNumbers.high;sensorHighUid='';formLoads++;") &&
+  page.includes("const loadedNumbers=loadSensorNumbers(c.sensors,c.snh,floor);sensorNumberHigh=loadedNumbers.high;sensorHighUid='';formLoads++;" +
+    'reusedNumbers=loadedNumbers.repaired.filter(r=>r.reused).map(r=>r.number);') &&
   page.includes('addSensorCard(loadedNumbers.nums[ti])') && !page.includes('forEach(t=>{addSensor();'));
 check('loader reports repaired numbers', page.includes('if(loadedNumbers.repaired.length){') &&
   page.includes("sensor numbers repaired (missing, duplicate, 0 or invalid): '") &&
@@ -985,7 +990,8 @@ check('import handler loads with the server\'s mark',
   const submitSrc = extractFunction(page, 'submitConfig');
   check('submitConfig confirms a retired number and resends with the override outside the config',
     submitSrc.includes("const send=async(reuseRetired)=>{const body={client:clientUid,config:cfg};if(reuseRetired)body.reuseRetired=true;") &&
-    submitSrc.includes('if(sent.res.status===409&&sent.text.startsWith(retiredPrefix)){if(!confirm(') &&
+    submitSrc.includes('if(sent.res.status===409&&sent.text.startsWith(retiredPrefix)){' +
+      "const retired=sent.text.slice(retiredPrefix.length);if(!retired.split(', ').every(n=>again.includes(Number(n)))&&!confirm(") &&
     submitSrc.includes("{showToast('Not sent: '+sent.text,true);return;}sent=await send(true);}") &&
     submitSrc.split("fetch('/api/config'").length === 2);
 }
@@ -1033,7 +1039,7 @@ checkEq('every assignment of the mark',
 check('commissioning restarts numbering at 1',
   page.includes("function startCommissioning(uid){if(els.clientUid)els.clientUid.value=uid;") &&
   page.includes('card.dataset.sensorNumber=String(i+1);') &&
-  page.includes('sensorNumberHigh=tpl.length;sensorHighUid=uid;formLoads++;if(!tpl.length)addSensor();'));
+  page.includes('sensorNumberHigh=tpl.length;sensorHighUid=uid;formLoads++;reusedNumbers=[];if(!tpl.length)addSensor();'));
 
 // The server registry takes every number the page can send (1-255). Numbers are never reused, so
 // they pass MAX_SENSOR_RECORDS (which caps the record count, not the number); a note with no "k"

@@ -2235,6 +2235,7 @@ function toastPage(status, text) {
   const sandbox = {
     els: { toast: toast, clientUid: { value: 'dev:860322068056545' } },
     collectConfig: () => ({ site: 'North Yard', sensors: [] }),
+    reusedNumbers: [],
     retryBtn: { style: {} },
     syncBtn: { style: {} },
     fetch: () => Promise.resolve({ status: status, statusText: '', text: () => Promise.resolve(text) }),
