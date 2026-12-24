@@ -40,6 +40,13 @@ class String {
   double toDouble() const { return atof(text_.c_str()); }
   bool operator==(const char *other) const { return text_ == other; }
   String &operator+=(const String &other) { text_ += other.text_; return *this; }
+  String &operator+=(char c) { text_ += c; return *this; }
+  // For serializeJson(), which writes an answer
+  size_t write(uint8_t c) { text_ += (char)c; return 1; }
+  size_t write(const uint8_t *data, size_t length) {
+    text_.append(reinterpret_cast<const char *>(data), length);
+    return length;
+  }
 
  private:
   std::string text_;

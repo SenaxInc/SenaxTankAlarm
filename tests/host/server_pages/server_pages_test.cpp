@@ -8,6 +8,10 @@
 //     server that is updated over USB says.
 //     What it does with the settings: handleServerSettingsPost(), and handleConfigPost() with its
 //     "server" part, take all of a request or none of it, and say what could not be saved.
+//   - Client configuration: handleConfigPost() takes no sensor without a number of its own, nor one
+//     with the number of a sensor that was removed, and keeps the highest number the client ever had.
+//     handleClientConfigGet() gives a client's configuration, and says that a client has none only
+//     when it has read the stored ones.
 //   - Login: handleLoginPost() keeps the first PIN that a server is given.
 //   - Phone numbers: samePhoneNumber(), by which a STOP finds its contact.
 //   - Serial Monitor: handleSerialLogsGet() and handleSerialLogsDownload() give the newest lines
@@ -28,6 +32,8 @@
 #include "Arduino.h"  // the suite's stub
 
 #include <ArduinoJson.h>
+
+#include "TankAlarm_SensorNumbers.h"
 
 static int failures = 0, checks = 0;
 #define CHECK(cond)                                                              \
@@ -157,8 +163,18 @@ static bool writeConfigFile(const ServerConfig &cfg) {
 }
 static HistorySettings gHistorySettings;
 #define STORE_HISTORY_SETTINGS 1
-static bool historyRead = true;
-static bool storeUsable(uint8_t) { return historyRead; }
+#define STORE_CLIENT_CONFIGS 2
+static bool historyRead = true, configsRead = true;  // whether these files were read
+static void (*lateConfigs)() = nullptr;  // what a load that works only when the store is asked brings
+static bool storeUsable(uint8_t store) {
+  if (store != STORE_CLIENT_CONFIGS) return historyRead;
+  if (!configsRead && lateConfigs) {
+    lateConfigs();
+    lateConfigs = nullptr;
+    configsRead = true;
+  }
+  return configsRead;
+}
 static double gNextViewerSummaryEpoch = 0.0;
 static std::string followUps;  // what the server did next, in the order it did it
 static bool historyFails = false;
@@ -174,10 +190,12 @@ static void initializeNotecard() { followUps += "notecard; "; }
 enum class ConfigDispatchStatus {
   Ok, OkWithPurge, PayloadTooLarge, NotecardFailure, StorageUnread, CachedOnly, OutOfMemory
 };
-static std::string dispatched;
+static std::string dispatched, dispatchedConfig;  // which clients', and the last one's text
 static ConfigDispatchStatus dispatchOutcome = ConfigDispatchStatus::Ok;
-static ConfigDispatchStatus dispatchClientConfig(const char *uid, JsonVariantConst) {
+static ConfigDispatchStatus dispatchClientConfig(const char *uid, JsonVariantConst config) {
   dispatched += uid;
+  dispatchedConfig.clear();
+  serializeJson(config, dispatchedConfig);
   return dispatchOutcome;
 }
 static bool setServerSettings(EthernetClient &client, JsonObjectConst settings, bool overUnread);
@@ -361,6 +379,7 @@ static void setUpServer() {
   flashFails = false;
   followUps.clear();
   dispatched.clear();
+  configsRead = true;
 }
 // The answer to a request, by its number and text, and what the server did next.
 static std::string settingsPage(const char *body) {
@@ -512,10 +531,11 @@ static void testApiConfig() {
   CHECK(memcmp(&fileConfig, &gConfig, sizeof(gConfig)) == 0);
   setUpServer();
   CHECK_TEXT(apiConfig(("{\"server\":{\"smsOnClear\":true,\"dailyEmail\":\"" + std::string(64, 'e') + "\"},"
-                        "\"client\":\"dev:1\",\"config\":{\"site\":\"North\"}}").c_str()),
+                        "\"client\":\"dev:1\",\"config\":{\"site\":\"North\",\"sensors\":[]}}").c_str()),
              "400 Daily email address is too long (max 63 characters) | ");
   CHECK(dispatched.empty() && untouched());
-  CHECK_TEXT(apiConfig("{\"server\":{\"smsOnClear\":true},\"client\":\"dev:1\",\"config\":{\"site\":\"North\"}}"), "200 OK | backup; ");
+  CHECK_TEXT(apiConfig("{\"server\":{\"smsOnClear\":true},\"client\":\"dev:1\",\"config\":{\"site\":\"North\",\"sensors\":[]}}"),
+             "200 OK | backup; ");
   CHECK_TEXT(dispatched, "dev:1");
   // Whoever sends a client's configuration is told when it was not kept.
   const struct {
@@ -530,7 +550,7 @@ static void testApiConfig() {
   };
   for (const auto &each : kNotKept) {
     dispatchOutcome = each.outcome;
-    CHECK_TEXT(apiConfig("{\"client\":\"dev:1\",\"config\":{\"site\":\"North\"}}"), each.told);
+    CHECK_TEXT(apiConfig("{\"client\":\"dev:1\",\"config\":{\"site\":\"North\",\"sensors\":[]}}"), each.told);
   }
   dispatchOutcome = ConfigDispatchStatus::Ok;
 
@@ -562,6 +582,109 @@ static void testApiConfig() {
   CHECK(!gConfigUnread && !gConfigDirty);
 }
 
+// A sensor's history, calibration and alarms are filed under its number, so no other sensor may get
+// it. The highest number that a client ever had stands in its stored configuration ("snh"), and
+// nowhere else. (Which numbers are good: ../sensor_numbers. Without memory: ../short_memory.)
+static void testSensorNumbers() {
+  setUpServer();
+  gClientConfigCount = 0;
+  const auto post = [](const char *config, const char *more = "") {
+    dispatched.clear();
+    dispatchedConfig.clear();
+    return apiConfig(("{\"client\":\"dev:1\"" + std::string(more) + ",\"config\":" + config + "}").c_str());
+  };
+  // One without its sensors, or without a number for each, is not taken: the client would take it.
+  CHECK_TEXT(post("{\"site\":\"North\"}"), "400 Invalid sensor numbers: the config must include its sensors list | ");
+  CHECK_TEXT(post("{\"sensors\":[{\"number\":1},{\"name\":\"Oil\"}]}"), "400 Invalid sensor numbers: sensor 2 has no number | ");
+  CHECK_TEXT(post("{\"sensors\":[{\"number\":4},{\"number\":4}]}"), "400 Invalid sensor numbers: sensor number 4 is used twice | ");
+  CHECK(dispatched.empty());
+
+  // A client's first configuration has nothing before it to be held against.
+  CHECK_TEXT(post("{\"sensors\":[{\"number\":1},{\"number\":3}]}"), "200 OK | ");
+  CHECK_TEXT(dispatchedConfig, "{\"sensors\":[{\"number\":1},{\"number\":3}],\"snh\":3}");
+
+  // This one had sensors 1 to 5, and has three of them left.
+  gClientConfigCount = 1;
+  memset(&gClientConfigs[0], 0, sizeof(gClientConfigs[0]));
+  hostStrlcpy(gClientConfigs[0].uid, "dev:1", sizeof(gClientConfigs[0].uid));
+  hostStrlcpy(gClientConfigs[0].payload, "{\"sensors\":[{\"number\":1},{\"number\":2},{\"number\":4}],\"snh\":5}",
+              sizeof(gClientConfigs[0].payload));
+  // The mark outlasts an old file, which has none or a lower one, and goes up with a new sensor.
+  CHECK_TEXT(post("{\"sensors\":[{\"number\":1},{\"number\":2}]}"), "200 OK | ");
+  CHECK_TEXT(dispatchedConfig, "{\"sensors\":[{\"number\":1},{\"number\":2}],\"snh\":5}");
+  CHECK_TEXT(post("{\"snh\":2,\"sensors\":[{\"number\":2}]}"), "200 OK | ");
+  CHECK_TEXT(dispatchedConfig, "{\"snh\":5,\"sensors\":[{\"number\":2}]}");
+  CHECK_TEXT(post("{\"snh\":5,\"sensors\":[{\"number\":4},{\"number\":6}]}"), "200 OK | ");
+  CHECK_TEXT(dispatchedConfig, "{\"snh\":6,\"sensors\":[{\"number\":4},{\"number\":6}]}");
+  // The number of one that is gone: only when the person says so, and the client is not told that.
+  CHECK_TEXT(post("{\"sensors\":[{\"number\":5},{\"number\":1},{\"number\":3}]}"), "409 Sensor numbers already used: 3, 5 | ");
+  CHECK_TEXT(post("{\"sensors\":[{\"number\":3}],\"reuseRetired\":true}"), "409 Sensor numbers already used: 3 | ");
+  CHECK(dispatched.empty());
+  CHECK_TEXT(post("{\"sensors\":[{\"number\":3}]}", ",\"reuseRetired\":true"), "200 OK | ");
+  CHECK_TEXT(dispatched + " " + dispatchedConfig, "dev:1 {\"sensors\":[{\"number\":3}],\"snh\":5}");
+  // The number that the page gave to a new sensor, when the client has a sensor with it by now, which
+  // was added from another tab. It is refused in the same way, and "newNumbers" goes no further.
+  CHECK_TEXT(post("{\"sensors\":[{\"number\":4},{\"number\":1},{\"number\":2}]}"), "200 OK | ");
+  CHECK_TEXT(post("{\"sensors\":[{\"number\":4},{\"number\":1},{\"number\":2}]}", ",\"newNumbers\":[4]"),
+             "409 Sensor numbers already used: 4 | ");
+  CHECK_TEXT(post("{\"sensors\":[{\"number\":4},{\"number\":3},{\"number\":2}]}", ",\"newNumbers\":[4,3]"),
+             "409 Sensor numbers already used: 3, 4 | ");
+  CHECK(dispatched.empty());
+  CHECK_TEXT(post("{\"sensors\":[{\"number\":4},{\"number\":6}]}", ",\"newNumbers\":[6]"), "200 OK | ");
+  CHECK_TEXT(dispatchedConfig, "{\"sensors\":[{\"number\":4},{\"number\":6}],\"snh\":6}");
+  CHECK_TEXT(post("{\"sensors\":[{\"number\":4}]}", ",\"newNumbers\":[4],\"reuseRetired\":true"), "200 OK | ");
+  CHECK_TEXT(dispatchedConfig, "{\"sensors\":[{\"number\":4}],\"snh\":5}");
+
+  // While the stored configurations are not read, nobody knows the mark, and the load that is tried
+  // again when this one is taken would bring it back too late.
+  configsRead = false;
+  gClientConfigCount = 0;
+  CHECK_TEXT(post("{\"sensors\":[{\"number\":3}]}"),
+             "503 The stored client configurations or calibrations could not be read just now, so this configuration was "
+             "not saved or sent. Try again in a minute. | ");
+  CHECK(dispatched.empty());
+  configsRead = true;
+}
+
+// What the Configuration page is told when it asks for one client. It starts a new configuration for
+// a client that has none, and numbers a new sensor past the ones that a client has used, so "none" has
+// to be the truth: not so while the file with the stored configurations was not read.
+static std::string clientAnswer(const char *query) {
+  EthernetClient client;
+  handleClientConfigGet(client, String(query));
+  return std::to_string(status) + " " + statusText;
+}
+
+static void testClientAnswer() {
+  static const char kUnread[] = "503 The stored client configurations could not be read just now. Try again in a minute.";
+  static const char kNorth[] = "{\"sensors\":[{\"number\":1}],\"snh\":4}";
+  const std::string dispatch = "\"dispatch\":{\"pending\":false,\"attempts\":0,\"lastDispatchEpoch\":0,\"lastAckEpoch\":0,"
+                               "\"lastAckStatus\":\"\",\"answered\":false,\"configVersion\":\"\"}}";
+  setUpServer();
+  gClientConfigCount = 0;
+  CHECK_TEXT(clientAnswer("summary=1"), "400 Missing uid parameter");
+  CHECK_TEXT(clientAnswer("uid=dev:1"), "404 No config found for client");
+  storeConfig("dev:1", "North", kNorth);
+  storeConfig("dev:2", "South", "");  // sent and refused before it was kept
+  CHECK_TEXT(clientAnswer("uid=dev:1"), std::string("200 {\"config\":") + kNorth + "," + dispatch);
+  CHECK_TEXT(clientAnswer("uid=dev:2"), "404 No config found for client");
+  CHECK_TEXT(clientAnswer("uid=dev:3"), "404 No config found for client");
+  // The file was not read: what memory holds since then is given, and of others nothing is known.
+  configsRead = false;
+  CHECK_TEXT(clientAnswer("uid=dev:1"), std::string("200 {\"config\":") + kNorth + "," + dispatch);
+  CHECK_TEXT(clientAnswer("uid=dev:2"), kUnread);
+  CHECK_TEXT(clientAnswer("uid=dev:3"), kUnread);
+  // It is read when this one asks: the answer is what it holds.
+  gClientConfigCount = 0;
+  lateConfigs = []() { storeConfig("dev:3", "West", kNorth); };
+  CHECK_TEXT(clientAnswer("uid=dev:3"), std::string("200 {\"config\":") + kNorth + "," + dispatch);
+  gClientConfigCount = 0;
+  configsRead = false;
+  lateConfigs = []() { storeConfig("dev:3", "West", kNorth); };
+  CHECK_TEXT(clientAnswer("uid=dev:4"), "404 No config found for client");
+  gClientConfigCount = 0;
+}
+
 // The archive switch is kept with the history settings, in a file of its own. One that could not be
 // saved there is in use, and the page says so. It is saved again by the next request, whatever that
 // one changes: the same form once more used to be answered with "saved", and nothing was written.
@@ -576,7 +699,7 @@ static void testArchiveSwitch() {
   CHECK(!gHistorySettings.ftpArchiveEnabled && fileConfig.dailyHour == 9 && !gConfigDirty);
   CHECK_TEXT(settingsPage(kForm), kNotSaved + "backup; history not saved; ");
   CHECK_TEXT(settingsPage("{\"dailyHour\":10}"), kNotSaved + "backup; daily email; history not saved; ");
-  CHECK_TEXT(apiConfig("{\"server\":{\"smsOnClear\":true},\"client\":\"dev:1\",\"config\":{\"site\":\"North\"}}"),
+  CHECK_TEXT(apiConfig("{\"server\":{\"smsOnClear\":true},\"client\":\"dev:1\",\"config\":{\"site\":\"North\",\"sensors\":[]}}"),
              kNotSaved + "backup; history not saved; ");
   CHECK(dispatched.empty() && fileConfig.smsOnClear);
   historyFails = false;
@@ -794,6 +917,8 @@ int main() {
   testSettingsRefused();
   testSettingKinds();
   testApiConfig();
+  testSensorNumbers();
+  testClientAnswer();
   testArchiveSwitch();
   testFirstPin();
   testPhoneNumbers();

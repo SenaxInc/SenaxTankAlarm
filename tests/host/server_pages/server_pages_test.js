@@ -704,11 +704,17 @@ async function loadedAndSaved(config) {
 const inOrder = (value) => JSON.parse(JSON.stringify(value, (k, v) => (
   v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort()) : v)));
 
+// The page adds the highest sensor number that the client ever had ("snh"), which a configuration
+// that was stored by firmware up to v2.5.0 does not have.
+const withMark = (config) => ({ snh: Math.max(...config.sensors.map((sensor) => sensor.number)), ...config });
+
 test('configuration page: the client of the website pictures', async () => {
   const { config } = sample.answersAt(NOW).server.reads['/api/client']();
   const { status, sent } = await loadedAndSaved(config);
   checkHas('it has confirmed its configuration', status, 'The client confirmed this configuration on Jun 9, 10:11');
-  checkEq('which the page saves as it was', inOrder(sent), inOrder([config]));
+  checkEq('which the page saves as it was', inOrder(sent), inOrder([withMark(config)]));
+  const marked = { ...config, snh: 7 };  // it had seven sensors, one after the other
+  checkEq('with the mark that it has', inOrder((await loadedAndSaved(marked)).sent), inOrder([marked]));
 });
 
 test('configuration page: each kind of sensor is saved as it was stored', async () => {
@@ -784,7 +790,7 @@ test('configuration page: each kind of power is saved as it was stored', async (
   };
   for (const [name, power] of Object.entries(kinds)) {
     const { sent } = await loadedAndSaved({ ...config, ...power });
-    checkEq(name, inOrder(sent), inOrder([{ ...config, ...power }]));
+    checkEq(name, inOrder(sent), inOrder([withMark({ ...config, ...power })]));
   }
 });
 
@@ -811,6 +817,224 @@ test('configuration page: a relay control without a target is not dropped withou
   await page.click('#sendConfigBtn');
   const sent = page.sent('POST', '/api/config');
   checkEq('saved with the target', sent.map((r) => [r.body.config.sensors[0].relayTargetClient, r.body.config.sensors[0].relayMask]), [[SOUTH, 2]]);
+  checkEq('no script errors', page.errors, []);
+  page.close();
+});
+
+// The sensors' numbers are what their history, calibration and alarms are filed under. (How the page
+// gives them out, and to which client a late answer belongs: ../sensor_numbers.)
+test('configuration page: a sensor keeps its number when another one is removed', async () => {
+  const { config } = sample.answersAt(NOW).server.reads['/api/client']();
+  const sensors = [1, 2, 3].map((number, i) => ({ ...config.sensors[0], id: 'ABC'[i], number, name: 'Tank ' + number, loopChannel: i }));
+  const page = await openPage('CONFIG_GENERATOR_HTML', '/config-generator?uid=' + encodeURIComponent(NORTH), {
+    'GET /api/client': () => ({ config: { ...config, sensors } }),
+  });
+  const headings = () => page.$$('.sensor-title').map((e) => e.textContent);
+  const saved = async () => {
+    await page.click('#sendConfigBtn');
+    const { config: sent } = page.sent('POST', '/api/config').pop().body;
+    return [sent.sensors.map((sensor) => [sensor.number, sensor.name]), sent.snh];
+  };
+  checkEq('the stored ones', headings(), ['Sensor #1', 'Sensor #2', 'Sensor #3']);
+  await page.click(page.$$('#sensorsContainer .sensor-header .remove-btn')[1]);
+  checkEq('without the second', headings(), ['Sensor #1', 'Sensor #3']);
+  checkEq('it is saved so', await saved(), [[[1, 'Tank 1'], [3, 'Tank 3']], 3]);
+  await page.click(page.$$('#sensorsContainer .sensor-header .remove-btn')[1]);
+  await page.click('#addSensorBtn');
+  checkEq('a new one gets a number that none had', headings(), ['Sensor #1', 'Sensor #4']);
+  await page.type(page.$$('.tank-name')[1], 'Tank 4');
+  checkEq('and is saved with it', await saved(), [[[1, 'Tank 1'], [4, 'Tank 4']], 4]);
+  // What the page says of one sensor names it as its heading does.
+  await page.click(page.$$('.add-relay-btn')[1]);
+  await page.tick(page.$$('.relay-1')[1], true);
+  await page.click('#sendConfigBtn');
+  checkHas('told of', page.$('#toast').textContent, 'Sensor #4: its relay control needs a Target Client UID');
+  checkEq('no script errors', page.errors, []);
+  page.close();
+});
+
+test('configuration page: the number of a removed sensor is used again only when that is confirmed', async () => {
+  const { config } = sample.answersAt(NOW).server.reads['/api/client']();
+  let yes = false;
+  const page = await openPage('CONFIG_GENERATOR_HTML', '/config-generator?uid=' + encodeURIComponent(NORTH), {
+    // An old file was loaded: in it the client still has the sensor that the server knows as removed.
+    'GET /api/client': () => ({ config }),
+    'POST /api/config': (request) => (request.body.reuseRetired ? { status: 200, text: 'OK' }
+      : { status: 409, text: 'Sensor numbers already used: 2' }),
+  }, { confirm: () => yes });
+  await page.click('#sendConfigBtn');
+  checkHas('it asks', page.dialogs[0] || '', 'Sensor number(s) 2 are already used on this client: by sensors that were removed');
+  checkEq('no: it is not sent again', page.sent('POST', '/api/config').length, 1);
+  checkEq('and says so', page.$('#toast').textContent, 'Not sent: Sensor numbers already used: 2');
+  yes = true;
+  await page.click('#sendConfigBtn');
+  const sent = page.sent('POST', '/api/config');
+  checkEq('yes: sent once more, with the answer beside the configuration',
+    sent.map((r) => [r.body.reuseRetired === true, 'reuseRetired' in r.body.config]), [[false, false], [false, false], [true, false]]);
+  checkHas('saved', page.$('#toast').textContent, 'Configuration saved');
+  checkEq('no script errors', page.errors, []);
+  page.close();
+});
+
+test('configuration page: with every number up to 255 used, a sensor gets one of another only when that is confirmed', async () => {
+  const { config } = sample.answersAt(NOW).server.reads['/api/client']();
+  const sensors = [255, 255].map((number, i) => ({ ...config.sensors[0], id: 'AB'[i], number, name: 'Tank ' + i, loopChannel: i }));
+  let yes = false;
+  let answer = { status: 200, text: 'OK' };
+  const page = await openPage('CONFIG_GENERATOR_HTML', '/config-generator?uid=' + encodeURIComponent(NORTH), {
+    'GET /api/client': () => ({ config: { ...config, sensors, snh: 255 } }),
+    'POST /api/config': (request) => (request.body.reuseRetired ? { status: 200, text: 'OK' } : answer),
+  }, { confirm: () => yes });
+  const posts = () => page.sent('POST', '/api/config').map((r) => [r.body.config.sensors.map((t) => t.number), r.body.reuseRetired === true]);
+  checkHas('the second one is told of', page.$('#toast').textContent, 'sensor 2 is now #1 (an old number');
+  await page.click('#sendConfigBtn');
+  checkHas('it asks, whatever the server knows', page.dialogs[0] || '', 'so sensor number(s) 1 went to sensors');
+  checkEq('no: nothing is sent', posts(), []);
+  checkEq('and it says so', page.$('#toast').textContent, 'Not sent: sensor number(s) 1 may have been used before');
+  yes = true;
+  await page.click('#sendConfigBtn');
+  checkEq('yes: the server takes it, as this client still has a sensor #1', posts(), [[[255, 1], false]]);
+  checkHas('saved', page.$('#toast').textContent, 'Configuration saved');
+  answer = { status: 409, text: 'Sensor numbers already used: 1' };
+  await page.click('#sendConfigBtn');
+  checkEq('the number of a removed one: confirmed already', [posts().slice(1), page.dialogs.length], [[[[255, 1], false], [[255, 1], true]], 3]);
+  answer = { status: 409, text: 'Sensor numbers already used: 1, 7' };
+  await page.click('#sendConfigBtn');
+  checkHas('the server names another one, too: asked for', page.dialogs[4] || '', 'Sensor number(s) 1, 7 are already used on this client');
+  checkEq('five questions in all', page.dialogs.length, 5);
+  await page.click(page.$$('#sensorsContainer .sensor-card')[1].querySelector('.remove-btn'));
+  answer = { status: 200, text: 'OK' };
+  await page.click('#sendConfigBtn');
+  checkEq('without that sensor there is nothing to ask', [posts().pop(), page.dialogs.length], [[[255], false], 5]);
+  checkEq('no script errors', page.errors, []);
+  page.close();
+});
+
+test('configuration page: two tabs give their new sensors the same number, and the second one asks', async () => {
+  const { config } = sample.answersAt(NOW).server.reads['/api/client']();
+  const sensors = [1, 2, 3].map((number, i) => ({ ...config.sensors[0], id: 'ABC'[i], number, name: 'Tank ' + number, loopChannel: i }));
+  let stored = { ...config, sensors, snh: 3 };
+  const server = {  // it keeps what it is sent, and refuses numbers as handleConfigPost() does
+    'GET /api/client': () => ({ config: stored }),
+    'POST /api/config': ({ body }) => {
+      const inUse = stored.sensors.map((t) => t.number).filter((number) => !(body.newNumbers || []).includes(number));
+      const used = body.config.sensors.map((t) => t.number).filter((number) => number <= stored.snh && !inUse.includes(number));
+      if (used.length && !body.reuseRetired) return { status: 409, text: 'Sensor numbers already used: ' + used.join(', ') };
+      stored = body.config;
+      return { status: 200, text: 'OK' };
+    },
+  };
+  let yes = false;
+  const tab = async (name) => {
+    const page = await openPage('CONFIG_GENERATOR_HTML', '/config-generator?uid=' + encodeURIComponent(NORTH), server, { confirm: () => yes });
+    await page.click('#addSensorBtn');
+    await page.type(page.$$('.tank-name').pop(), name);
+    return page;
+  };
+  const known = () => stored.sensors.map((sensor) => sensor.number + ' ' + sensor.name);
+  const east = await tab('East');
+  const west = await tab('West');
+  await east.click('#sendConfigBtn');
+  checkEq('the first one is stored', known(), ['1 Tank 1', '2 Tank 2', '3 Tank 3', '4 East']);
+  checkEq('unasked', east.dialogs, []);
+  await west.click('#sendConfigBtn');
+  checkHas('the second one asks', west.dialogs[0] || '', 'Sensor number(s) 4 are already used on this client');
+  checkEq('no: the first one\'s sensor is as it was', known(), ['1 Tank 1', '2 Tank 2', '3 Tank 3', '4 East']);
+  const again = await tab('West');  // the client loaded again
+  await again.click('#sendConfigBtn');
+  checkEq('there it gets a number of its own', known(), ['1 Tank 1', '2 Tank 2', '3 Tank 3', '4 East', '5 West']);
+  await again.type(again.$$('.tank-name').pop(), 'West 2');
+  await again.click('#sendConfigBtn');
+  checkEq('which is its own at the next send', [known().pop(), again.dialogs], ['5 West 2', []]);
+  yes = true;
+  await west.click('#sendConfigBtn');
+  checkEq('yes: the form is stored as it is', known(), ['1 Tank 1', '2 Tank 2', '3 Tank 3', '4 West']);
+  for (const page of [east, west, again]) {
+    checkEq('no script errors', page.errors, []);
+    page.close();
+  }
+});
+
+test('configuration page: two tabs that repair the same configuration give out the same number, and the second one asks', async () => {
+  const { config } = sample.answersAt(NOW).server.reads['/api/client']();
+  const sensors = [1, 1].map((number, i) => ({ ...config.sensors[0], id: 'AB'[i], number, name: 'Tank ' + i, loopChannel: i }));
+  const opened = () => openPage('CONFIG_GENERATOR_HTML', '/config-generator?uid=' + encodeURIComponent(NORTH), {
+    'GET /api/client': () => ({ config: { ...config, sensors, snh: 2 } }),
+    'POST /api/config': ({ body }) => ((body.newNumbers || []).includes(taken)
+      ? { status: 409, text: 'Sensor numbers already used: ' + taken } : { status: 200, text: 'OK' }),
+  }, { confirm: () => false });
+  let taken = 0;
+  const east = await opened();
+  const west = await opened();
+  await east.click('#sendConfigBtn');
+  const [first] = east.sent('POST', '/api/config');
+  checkEq('the first one is sent with its new number', [first.body.config.sensors.map((t) => t.number), first.body.newNumbers], [[1, 3], [3]]);
+  taken = 3;
+  await east.click('#sendConfigBtn');
+  checkEq('which is its own from then on', [east.sent('POST', '/api/config').length, east.dialogs], [2, []]);
+  await west.click('#sendConfigBtn');
+  checkHas('the second one asks', west.dialogs[0] || '', 'Sensor number(s) 3 are already used on this client');
+  checkEq('no script errors', [...east.errors, ...west.errors], []);
+  east.close();
+  west.close();
+});
+
+test('configuration page: a form that was filled in before its client was typed asks for the numbers that client has', async () => {
+  const { config } = sample.answersAt(NOW).server.reads['/api/client']();
+  const page = await openPage('CONFIG_GENERATOR_HTML', '/config-generator', {
+    'GET /api/client': () => ({ config }),
+    'POST /api/config': ({ body }) => ({ status: 409, text: 'Sensor numbers already used: ' + (body.newNumbers || ['none']).join(', ') }),
+  }, { confirm: () => false });
+  await page.type('#clientUid', NORTH);
+  await page.click('#sendConfigBtn');
+  checkHas('its first sensor is not the client\'s #1', page.dialogs[0] || page.$('#toast').textContent, 'Sensor number(s) 1 are already used');
+  checkEq('no script errors', page.errors, []);
+  page.close();
+});
+
+test('configuration page: a sensor added right after a client was typed waits for what the server knows of it', async () => {
+  const { config } = sample.answersAt(NOW).server.reads['/api/client']();
+  const sensors = [1, 2, 3].map((number, i) => ({ ...config.sensors[0], id: 'ABC'[i], number, name: 'Tank ' + number, loopChannel: i }));
+  let answer;
+  const page = await openPage('CONFIG_GENERATOR_HTML', '/config-generator', {
+    'GET /api/client': () => new Promise((done) => { answer = done; }),
+  });
+  const headings = () => page.$$('.sensor-title').map((e) => e.textContent);
+  const button = page.$('#addSensorBtn');
+  checkEq('a new page has one', headings(), ['Sensor #1']);
+  await page.click(button);
+  checkEq('without a client, another one at once', headings(), ['Sensor #1', 'Sensor #2']);
+  await page.type('#clientUid', NORTH);
+  await page.click(button);  // the click that takes the focus from the box
+  checkEq('not yet', headings(), ['Sensor #1', 'Sensor #2']);
+  checkEq('the button says why', [button.disabled, button.textContent], [true, 'Asking the server...']);
+  await page.click(button);
+  answer({ config: { ...config, sensors, snh: 5 } });
+  await page.run(0);
+  checkEq('one, with a number that no sensor of the client had', headings(), ['Sensor #1', 'Sensor #2', 'Sensor #6']);
+  checkEq('the button is back', [button.disabled, button.textContent], [false, '+ Add Sensor']);
+  checkEq('asked once', page.sent('GET', '/api/client').length, 1);
+  await page.type('#clientUid', SOUTH);
+  await page.click(button);
+  answer({ status: 404, text: 'Not Found' });
+  await page.run(0);
+  checkEq('none while the server does not say', headings(), ['Sensor #1', 'Sensor #2', 'Sensor #6']);
+  checkHas('told', page.$('#toast').textContent, 'Sensor not added: the server has not said');
+  checkEq('no script errors', page.errors, []);
+  page.close();
+});
+
+test('configuration page: a configuration that does not come is not taken for a client without one', async () => {
+  let answer = { status: 503, text: 'The stored client configurations could not be read just now. Try again in a minute.' };
+  const url = '/config-generator?uid=' + encodeURIComponent(NORTH);
+  let page = await openPage('CONFIG_GENERATOR_HTML', url, { 'GET /api/client': () => answer });
+  checkEq('the server\'s words', page.$('#toast').textContent, 'Error loading config: ' + answer.text);
+  checkEq('no sensor is made up', page.$$('.sensor-title').length, 0);
+  page.close();
+  answer = { status: 404, text: 'No config found for client' };
+  page = await openPage('CONFIG_GENERATOR_HTML', url, { 'GET /api/client': () => answer });
+  checkHas('a client without one', page.$('#toast').textContent, 'No stored configuration for ' + NORTH + ' yet.');
+  checkEq('starts with a first sensor', page.$$('.sensor-title').map((e) => e.textContent), ['Sensor #1']);
   checkEq('no script errors', page.errors, []);
   page.close();
 });
