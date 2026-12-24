@@ -665,7 +665,7 @@ struct SensorRecord {
   // Reminder snooze (v2.2.13): >0 = reminder engine muted for this sensor since this epoch.
   // Set/cleared via /api/alarm/snooze or SMS SNOOZE/UNSNOOZE; auto-reset when the alarm clears.
   double reminderSnoozeEpoch;
-  // Flash wear: lastUpdateEpoch as sensor_registry.json holds it, set at every save of the
+  // Flash wear: sensorHeardEpoch() by what sensor_registry.json holds, set at every save of the
   // registry (flashNoteRamImageSaved). RAM only, and read only once the file has been saved
   // since the start (sensorRegistryBehind). 0: the file has no time for this record.
   double fileUpdateEpoch;
@@ -1830,15 +1830,24 @@ static uint32_t sensorRegistryKeyHash() {
   return h.value;
 }
 
+// When the server last heard of a sensor: its last note, or the last daily report that listed an alarm
+// of it, whichever is later. The prune of orphaned sensors and the registry's eviction count a sensor's
+// silence from here, and the text about a silent client counts the client's. They drop the record of a
+// stale alarm too, so that the alarm of a sensor that is gone does not stand for ever: its client no
+// longer lists it. A record whose alarm is over stays as long, as it says when its client was heard.
+static double sensorHeardEpoch(const SensorRecord &rec) {
+  return fmax(rec.lastUpdateEpoch, rec.alarmSeenEpoch);
+}
+
 // For the registry's gate: true while the file is more than FLASH_REGISTRY_BEHIND_MAX_SECONDS
-// behind a sensor's last report. The reading that made it so may not wait an hour. The
-// gate asks only once the file has been saved since the start, which is when every
-// record's fileUpdateEpoch was set.
+// behind a sensor's last report, or the last one that listed its alarm. The reading, or the word of
+// the alarm, that made it so may not wait an hour. The gate asks only once the file has been saved
+// since the start, which is when every record's fileUpdateEpoch was set.
 static bool sensorRegistryBehind() {
   for (uint8_t i = 0; i < gSensorRecordCount; ++i) {
     const SensorRecord &rec = gSensorRecords[i];
     if (rec.clientUid[0] == '\0') continue;  // not saved either
-    if (flashsave::behindBy(rec.lastUpdateEpoch, rec.fileUpdateEpoch, FLASH_REGISTRY_BEHIND_MAX_SECONDS)) {
+    if (flashsave::behindBy(sensorHeardEpoch(rec), rec.fileUpdateEpoch, FLASH_REGISTRY_BEHIND_MAX_SECONDS)) {
       return true;
     }
   }
@@ -1993,7 +2002,7 @@ static void flashNoteRamImageSaved(const char *path) {
   const uint32_t nowMs = (uint32_t)millis();
   if (strcmp(path, "/fs" SENSOR_REGISTRY_PATH) == 0) {
     for (uint8_t i = 0; i < gSensorRecordCount; ++i) {
-      gSensorRecords[i].fileUpdateEpoch = gSensorRecords[i].lastUpdateEpoch;
+      gSensorRecords[i].fileUpdateEpoch = sensorHeardEpoch(gSensorRecords[i]);
     }
     flashsave::gateSaved(gRegistrySaveGate, sensorRegistryKeyHash(), nowMs);
     gSensorRegistryDirty = false;
@@ -3792,6 +3801,7 @@ static void checkGitHubForUpdate();
 static uint8_t purgePendingConfigNotes(const char *clientUid);
 static void pruneOrphanedSensorRecords(const char *clientUid);
 static bool clientHasTakenConfig(const char *clientUid);
+static bool clientHasSensorNoMore(const char *clientUid, uint8_t sensorIndex);
 static void nameFloatAlarm(SensorRecord &rec);
 static void dispatchPendingConfigs();
 static void handleConfigRetryPost(EthernetClient &client, const String &body);
@@ -17212,10 +17222,11 @@ static void handleDaily(JsonDocument &doc, double epoch) {
   // listedAt: when the client wrote the list. A report that comes again days later (sent on again by
   // hand, or by Notehub's reroute) says no more of its alarms than it did the first time. A list from
   // as long ago as a silent sensor's record is kept says nothing of the alarms of today: it would
-  // bring one back in a record that the next sweep drops again, and end one that began since.
+  // bring one back in a record that the next sweep drops again, and end one that began since. (A server
+  // whose clock is not set yet counts from when Notehub passed the report on.)
   const double listedAt = noteWrittenAt(doc, epoch);
   bool runAlarmReconcile = isFirstPart && (dailyAlarms || dailySchema >= 2) &&
-                           currentEpoch() - listedAt < ORPHAN_SENSOR_PRUNE_SECONDS;
+                           fmax(currentEpoch(), epoch) - listedAt < ORPHAN_SENSOR_PRUNE_SECONDS;
   if (runAlarmReconcile) {
     // Twice over the list: the alarms of the sensors that have a record, then the others. In a full
     // registry a new record takes the place of the stalest one, and that must not be the record of
@@ -17227,6 +17238,8 @@ static void handleDaily(JsonDocument &doc, double epoch) {
       if ((findSensorByHash(clientUid, sensorIdx) != nullptr) != (i < listed)) continue;
       bool hiAlarm = a["hi"] | false;
       bool loAlarm = a["lo"] | false;
+      // A report that comes late can list the alarm of a sensor that the client has no more
+      if (i >= listed && (hiAlarm || loAlarm) && clientHasSensorNoMore(clientUid, sensorIdx)) continue;
       if (hiAlarm || loAlarm) {
         // Check if server already knows about this alarm. R10: a latched alarm for a sensor the
         // server has no record of yet (never reached the server, or a lost registry) creates the
@@ -17263,13 +17276,15 @@ static void handleDaily(JsonDocument &doc, double epoch) {
             }
           }
           if (strcmp(reportSt, "rpm") == 0) reportSt = "pulse";  // as the sensors[] loop stores it
-          // The snapshot is the last pushed config and can be ahead of the client until its ACK. A
-          // wrong float label heals when the client applies the config (it clears its latches and
-          // sends clear notes); CL-5's "y" is the real fix.
+          // The snapshot is the last pushed config and can be ahead of the client until its ACK. So its
+          // type counts only once the client has taken it, or where no note has named one. A wrong
+          // float label heals when the client applies the config (it clears its latches and sends
+          // clear notes); CL-5's "y" is the real fix.
           char cfgSensor[16] = "";
           char cfgTrigger[16] = "";
           configSensorAndTriggerFor(clientUid, sensorIdx, cfgSensor, sizeof(cfgSensor), cfgTrigger,
                                     sizeof(cfgTrigger));
+          if (rec->sensorType[0] != '\0' && !clientHasTakenConfig(clientUid)) cfgSensor[0] = '\0';
           const char *effType = dailyReconcileSensorType(reportSt, cfgSensor, rec->sensorType);
           strlcpy(rec->alarmType, dailyReconcileAlarmType(a["y"] | "", effType, hiAlarm, cfgTrigger),
                   sizeof(rec->alarmType));
@@ -20161,15 +20176,6 @@ static void sendUnloadEmail(const UnloadLogEntry &entry) {
   char alarmId[64];
   snprintf(alarmId, sizeof(alarmId), "%s_%d", entry.clientUid, (int)entry.sensorIndex);
   sendEmailAlert("TankAlarm Unload Report", message, alarmId);
-}
-
-// When the server last heard of a sensor: its last note or, while its alarm stands, the last daily
-// report that listed the alarm, whichever is later. The prune of orphaned sensors and the registry's
-// eviction count a sensor's silence from here. They drop the record of a stale alarm too, so that
-// the alarm of a sensor that is gone does not stand for ever: its client no longer lists it.
-static double sensorHeardEpoch(const SensorRecord &rec) {
-  return (rec.alarmActive && rec.alarmSeenEpoch > rec.lastUpdateEpoch) ? rec.alarmSeenEpoch
-                                                                      : rec.lastUpdateEpoch;
 }
 
 static SensorRecord *upsertSensorRecord(const char *clientUid, uint8_t sensorIndex, bool *created) {
@@ -23245,14 +23251,12 @@ static void checkStaleClients() {
     for (uint8_t t = 0; t < gSensorRecordCount; ++t) {
       if (strcmp(gSensorRecords[t].clientUid, meta.clientUid) == 0) {
         totalSensors++;
-        // The client was heard of with every report that listed an alarm, too, also where that alarm
-        // is over by now
-        const double contact = fmax(gSensorRecords[t].lastUpdateEpoch, gSensorRecords[t].alarmSeenEpoch);
-        if (contact > latestUpdate) {
-          latestUpdate = contact;
+        // The client was heard of with every report that listed an alarm, too
+        const double heard = sensorHeardEpoch(gSensorRecords[t]);
+        if (heard > latestUpdate) {
+          latestUpdate = heard;
           strlcpy(siteName, gSensorRecords[t].site, sizeof(siteName));
         }
-        const double heard = sensorHeardEpoch(gSensorRecords[t]);
         double age = (heard > 0.0) ? (now - heard) : now;
         if (age >= ORPHAN_SENSOR_PRUNE_SECONDS) {
           staleSensors++;
@@ -26951,6 +26955,22 @@ static bool clientConfigHasCalibration(const char *clientUid, uint8_t sensorInde
 static bool clientHasTakenConfig(const char *clientUid) {
   const ClientConfigSnapshot *snap = findClientConfigSnapshot(clientUid);
   return snap && clientConfigAnswered(*snap) && strcmp(snap->lastAckStatus, "applied") == 0;
+}
+
+// Whether the client uses the configuration that this server holds for it, and that one has no
+// sensor of this number: what pruneOrphanedSensorRecords() drops a record for. One without any
+// number, or that cannot be read now, says nothing.
+static bool clientHasSensorNoMore(const char *clientUid, uint8_t sensorIndex) {
+  if (!clientHasTakenConfig(clientUid)) return false;
+  JsonDocument doc;
+  if (deserializeJson(doc, findClientConfigSnapshot(clientUid)->payload) != DeserializationError::Ok) return false;
+  bool numbered = false;
+  for (JsonObjectConst sensor : doc["sensors"].as<JsonArrayConst>()) {
+    const uint8_t number = sensor["number"] | 0;
+    if (number == sensorIndex) return false;
+    if (number > 0) numbered = true;
+  }
+  return numbered;
 }
 
 // Re-push the client's cached configuration so freshly learned calibration coefficients reach

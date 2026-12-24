@@ -34,18 +34,20 @@ HEADERS := $(SERVER_DIR)/TankAlarm_DigitalDisplay.h
 
 # What daily_alarms_test.cpp lifts, by name. When one of these is renamed, split or moved into a
 # header, the lifting stops the build and names it: these lists then follow the sketch.
-LIFTED_DEFINES   := SENSOR_REGISTRY_PATH SENSOR_HASH_TABLE_SIZE SENSOR_HASH_EMPTY MAX_CLIENT_METADATA \
+LIFTED_DEFINES   := SENSOR_REGISTRY_PATH CLIENT_METADATA_CACHE_PATH FLASH_REGISTRY_BEHIND_MAX_SECONDS \
+                    SENSOR_HASH_TABLE_SIZE SENSOR_HASH_EMPTY MAX_CLIENT_METADATA \
                     STALE_CLIENT_THRESHOLD_SECONDS ORPHAN_SENSOR_PRUNE_SECONDS STALE_CLIENT_PRUNE_SECONDS
 LIFTED_VARIABLES := gSensorRecords gSensorRecordCount gSensorHashTable gSensorRegistryDirty \
-                    gClientMetadata gClientMetadataCount gClientMetadataDirty
+                    gClientMetadata gClientMetadataCount gClientMetadataDirty gRegistrySaveGate gMetadataSaveGate
 LIFTED_STRUCTS   := SensorRecord ConfiguredSensorDisplay
 LIFTED_FUNCTIONS := isValidClientUid isValidMeasurementUnit readingUnit dailyReadingEndsFault \
                     configSensorAndTriggerFor getConfiguredSensorDisplay nameFloatAlarm noteWrittenAt \
-                    clientConfigAnswered clientHasTakenConfig \
+                    clientConfigAnswered clientHasTakenConfig clientHasSensorNoMore \
                     loopCurrentIsReading \
                     hashSensorKey initSensorHashTable insertSensorIntoHash rebuildSensorHashTable \
                     findSensorByHash sensorHeardEpoch upsertSensorRecord \
                     saveSensorRegistry fillSensorRegistry \
+                    sensorRegistryKeyHash sensorRegistryBehind flashNoteRamImageSaved \
                     deduplicateSensorRecordsLinear pruneStaleOrphanSensors checkStaleClients
 # ... and out of the Common library's headers. TankAlarm_PanelDay.h is included as it stands.
 COMMON_DEFINES   := MAX_SENSOR_RECORDS
@@ -56,7 +58,8 @@ LIFT_DAILY  := lift_daily.py
 STUB        := ../day_change/stub
 ALARMS_SRC  := daily_alarms_test.cpp
 ALARMS_INC  := $(BUILD)/daily_alarms_blocks.inc $(BUILD)/daily_alarms_lifted.inc $(BUILD)/daily_alarms_parts.inc
-ALARMS_DEPS := $(ALARMS_SRC) $(ALARMS_INC) $(HEADERS) $(SERVER_DIR)/WarmTierStore.h $(STUB)/Arduino.h \
+ALARMS_DEPS := $(ALARMS_SRC) $(ALARMS_INC) $(HEADERS) $(SERVER_DIR)/WarmTierStore.h \
+               $(SERVER_DIR)/TankAlarm_FlashSave.h $(STUB)/Arduino.h \
                $(COMMON_DIR)/TankAlarm_PanelDay.h $(COMMON_DIR)/TankAlarm_Battery.h
 
 # (handleDaily() asks containsKey(), which ArduinoJson 7 still has and calls deprecated. The texts
