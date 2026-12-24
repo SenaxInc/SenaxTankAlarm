@@ -38,7 +38,8 @@ SANITIZE := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-o
 OPTIMIZE := -O2 -Werror
 
 HEADERS := $(SERVER_DIR)/TankAlarm_PanelWeather.h $(SERVER_DIR)/NwsHttp.h \
-           $(COMMON_DIR)/TankAlarm_PanelDay.h $(COMMON_DIR)/TankAlarm_Battery.h
+           $(COMMON_DIR)/TankAlarm_PanelDay.h $(COMMON_DIR)/TankAlarm_Battery.h \
+           $(COMMON_DIR)/TankAlarm_ChargerWatch.h $(COMMON_DIR)/TankAlarm_Solar.h
 
 # What is lifted out of the sketch, by name. When one of these is renamed, split or moved into a
 # header, the lifting stops the build and names it: these lists then follow the sketch.

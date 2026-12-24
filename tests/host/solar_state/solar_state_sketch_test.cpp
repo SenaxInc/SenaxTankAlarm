@@ -367,6 +367,8 @@ static void performStartupDebounce();
 // suite's subject.
 static int gReportsSent = 0;
 static void sendDailyReport() { ++gReportsSent; }
+// What is new in the solar charger's own log, which loop() sends just before the report. Nor is this.
+static void sendChargerLogNews(bool) {}
 // The end of the solar panel's day, which loop() calls after the report. Not this suite's subject.
 static void finishPanelDay() {}
 

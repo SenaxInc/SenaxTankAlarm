@@ -22,7 +22,9 @@ REPO_ROOT := $(abspath $(SUITE_DIR)/../../..)
 SERVER    ?= $(REPO_ROOT)/TankAlarm-112025-Server-BluesOpta/TankAlarm-112025-Server-BluesOpta.ino
 # The folder of WarmTierStore.h, whose rows and readings the archives are made of.
 WARM_DIR  ?= $(REPO_ROOT)/TankAlarm-112025-Server-BluesOpta
-COMMON_DIR ?= $(REPO_ROOT)/TankAlarm-112025-Common/src
+# TankAlarm_ChargerWatch.h: a client's record has what is known of its solar charger.
+# TankAlarm_PanelDay.h: TankAlarm_PanelWeather.h, whose record a client's entry holds too, includes it.
+COMMON_DIR := $(REPO_ROOT)/TankAlarm-112025-Common/src
 UTILS_H   ?= $(COMMON_DIR)/TankAlarm_Utils.h
 BUILD_DIR ?= $(SUITE_DIR)/build
 
@@ -116,8 +118,8 @@ LIFTED  := $(BUILD_DIR)/ftp_transfer_lifted.inc
 UTILS   := $(BUILD_DIR)/ftp_transfer_utils.inc
 SRC     := $(SUITE_DIR)/ftp_transfer_test.cpp
 DEPS    := $(SRC) $(DEFINED) $(BLOCKS) $(LIFTED) $(UTILS) $(SUITE_DIR)/stub/Arduino.h $(SUITE_DIR)/stub/FtpsErrors.h \
-           $(WARM_DIR)/WarmTierStore.h $(WARM_DIR)/TankAlarm_PanelWeather.h $(WARM_DIR)/NwsHttp.h \
-           $(COMMON_DIR)/TankAlarm_PanelDay.h
+           $(WARM_DIR)/WarmTierStore.h $(COMMON_DIR)/TankAlarm_ChargerWatch.h $(COMMON_DIR)/TankAlarm_Solar.h \
+           $(WARM_DIR)/TankAlarm_PanelWeather.h $(WARM_DIR)/NwsHttp.h $(COMMON_DIR)/TankAlarm_PanelDay.h
 
 TEST_SAN := $(BUILD_DIR)/ftp_transfer_test_san
 TEST_O2  := $(BUILD_DIR)/ftp_transfer_test_o2

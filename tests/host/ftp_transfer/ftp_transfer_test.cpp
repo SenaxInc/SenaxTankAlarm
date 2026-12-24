@@ -73,6 +73,7 @@ static void *hostRealloc(void *held, size_t size) {
 #include "Arduino.h"     // the suite's stub: F(), a Serial that keeps what is printed, String, IPAddress
 #include "FtpsErrors.h"  // the suite's stand-in for the FTPS library's error codes
 #include <WarmTierStore.h>  // the server's own: the readings kept in memory, and the daily summaries' rows
+#include <TankAlarm_ChargerWatch.h>  // and what a client's record has of its solar charger
 #include <TankAlarm_PanelWeather.h>  // the server's own: the forecasts that a client's entry holds
 
 static int failures = 0, checks = 0;

@@ -98,6 +98,7 @@ static std::vector<PowerState> gPowerStatesSent;
 static void sendPowerStateChange(PowerState, PowerState to, float) { gPowerStatesSent.push_back(to); }
 static const char *getPowerStateDescription(PowerState) { return ""; }
 static unsigned long getPowerStateSleepMs(PowerState) { return 0; }
+static unsigned long loopSleepMs() { return 0; }  // no pass is a short one, as while the charger is polled
 static void addSerialLog(const char *) {}
 // Its battery-failure fallback has the solar_state suite to itself.
 static bool gSolarOnlyBatteryFailed, gSolarOnlyStartupComplete, gSolarOnlySensorsReady;

@@ -35,52 +35,68 @@
 #include <stddef.h>
 
 // ============================================================================
-// SunSaver MPPT Modbus Register Addresses (Holding Registers, Function Code 03)
-// Note: ArduinoModbus uses 0-based addresses, so address = register - 1
-// Register addresses verified by direct bench capture against a SunSaver MPPT
-// charger via MRC-1 on 2026-04-22. The legacy choice of 0x0010..0x0013 was
-// reading min/max derived registers that hold zero on this firmware revision.
-// The live filtered ADC values are at 0x0008..0x000C (adc_*_f).
+// SunSaver MPPT registers in RAM (function code 3; the addresses as they go out on the wire)
+//
+// The addresses, bits and states are those of Morningstar's "SunSaver MPPT MODBUS Specification"
+// v11 (3 April 2017), as in OptaView's profile of the controller, which
+// tests/host/charger_watch holds them against. The five live values at 0x0008..0x000C were read
+// on the bench on 2026-04-22. The first list of the others here had been guessed, and was wrong:
+// what it read as the faults, 0x002C, is the day's highest battery voltage. A poll reads four of
+// the live values (SolarManager::readRegisters()); the others are read by TankAlarm_ChargerWatch.h.
 // ============================================================================
 
-// Voltage and Current Registers (Real-time, filtered)
+// Live values, filtered
 #define SS_REG_BATTERY_VOLTAGE      0x0008  // adc_vb_f: filtered battery voltage
 #define SS_REG_ARRAY_VOLTAGE        0x0009  // adc_va_f: filtered array (panel) voltage
 #define SS_REG_LOAD_VOLTAGE         0x000A  // adc_vl_f: filtered load voltage
 #define SS_REG_CHARGE_CURRENT       0x000B  // adc_ic_f: filtered charge current
 #define SS_REG_LOAD_CURRENT         0x000C  // adc_il_f: filtered load current
 
-// Temperature
-#define SS_REG_HEATSINK_TEMP        0x001B  // Register 28: Heatsink Temperature (°C, signed)
-#define SS_REG_BATTERY_TEMP         0x001C  // Register 29: Battery Temperature (°C, signed, if RTS connected)
+// Temperatures: °C, signed, in the word's low byte
+#define SS_REG_HEATSINK_TEMP        0x000D  // T_hs
+#define SS_REG_BATTERY_TEMP         0x000E  // T_batt: the remote sensor's, else the ambient one's
+#define SS_REG_AMBIENT_TEMP         0x000F  // T_amb: the sensor inside the controller
+#define SS_REG_REMOTE_TEMP          0x0010  // T_rts: the remote sensor (RTS)
+#define SS_REMOTE_TEMP_NONE         0x80    // ... its low byte when none is connected
 
-// Status Registers
-#define SS_REG_CHARGE_STATE         0x002B  // Register 44: Charge State
-#define SS_REG_FAULTS               0x002C  // Register 45: Faults (bitfield)
-#define SS_REG_ALARMS               0x002E  // Register 47: Alarms (bitfield)
-#define SS_REG_LOAD_STATE           0x002F  // Register 48: Load State
+// State
+#define SS_REG_CHARGE_STATE         0x0011  // charge_state (SolarChargeState)
+#define SS_REG_ARRAY_FAULT          0x0012  // array_fault (SS_ARRAY_FAULT_...)
+#define SS_REG_LOAD_STATE           0x001A  // load_state (SolarLoadState)
+#define SS_REG_LOAD_FAULT           0x001B  // load_fault (SS_LOAD_FAULT_...)
+#define SS_REG_LOAD_CUTOFF          0x001C  // V_lvd: the battery voltage at which LOAD is switched off
+#define SS_REG_ALARM_HI             0x0023  // alarm (SS_ALARM_...), bits 16 and up
+#define SS_REG_ALARM_LO             0x0024  // ... and bits 0 to 15
 
-// Daily Statistics
-#define SS_REG_BATTERY_V_MIN_DAILY  0x003D  // Register 62: Minimum Battery Voltage Today
-#define SS_REG_BATTERY_V_MAX_DAILY  0x003E  // Register 63: Maximum Battery Voltage Today
-#define SS_REG_AH_DAILY             0x0034  // Register 53: Amp-hours charged today
-#define SS_REG_WH_DAILY             0x0038  // Register 57: Watt-hours charged today (if available)
+// Totals, 0.1 Ah in 32 bits. They run on through a restart of the client.
+#define SS_REG_CHARGE_AH_HI         0x0017  // Ahc_t: into the battery
+#define SS_REG_CHARGE_AH_LO         0x0018
+#define SS_REG_LOAD_AH_HI           0x001F  // Ahl_t: out of LOAD
+#define SS_REG_LOAD_AH_LO           0x0020
+#define SS_REG_HOURMETER_HI         0x0021  // hourmeter: the hours that the controller has run. (The
+#define SS_REG_HOURMETER_LO         0x0022  // specification's worked example has the low word first)
 
-// ============================================================================
-// Charge Setpoint Registers (used for chemistry verification vs. UI selection)
-// ============================================================================
-// SunSaver MPPT chemistry is selected via a 4-position DIP switch on the unit
-// (Sealed/Gel/Flooded/L16) and CANNOT be set over Modbus. However the active
-// setpoints derived from that DIP selection are exposed in RAM and reflect
-// whatever chemistry the controller booted with. We read them back to verify
-// the installer flipped the right switches against what was selected in the
-// web UI. Addresses per SunSaver MPPT MODBUS Specification:
-//   V_reg   = absorption / regulation voltage
-//   V_float = float voltage
-//   V_eq    = equalization voltage (zero for chemistries that don't equalize)
-#define SS_REG_V_REG                0x0033  // Regulation (absorption) setpoint
-#define SS_REG_V_FLOAT              0x0035  // Float setpoint
-#define SS_REG_V_EQ                 0x0036  // Equalization setpoint (0 = disabled)
+// The panel at the controller's last sweep of it
+#define SS_REG_SWEEP_VMP            0x0028  // Sweep_Vmp: the voltage of its best power
+#define SS_REG_SWEEP_PMAX           0x0029  // Sweep_Pmax: that power
+#define SS_REG_SWEEP_VOC            0x002A  // Sweep_Voc: the voltage without load
+
+// The controller's day, which starts over after dark
+#define SS_REG_BATTERY_V_MIN_DAILY  0x002B  // Vb_min_daily
+#define SS_REG_BATTERY_V_MAX_DAILY  0x002C  // Vb_max_daily
+#define SS_REG_AHC_DAILY            0x002D  // Ahc_daily: 0.1 Ah into the battery
+#define SS_REG_AHL_DAILY            0x002E  // Ahl_daily: 0.1 Ah out of LOAD
+#define SS_REG_ARRAY_FAULT_DAILY    0x002F  // array_fault_daily: every fault of the day
+#define SS_REG_LOAD_FAULT_DAILY     0x0030  // load_fault_daily
+#define SS_REG_ALARM_DAILY_HI       0x0031  // alarm_daily
+#define SS_REG_ALARM_DAILY_LO       0x0032
+
+// The controller's log of its days, 0x8000 to 0x81FF: SS_LOG_RECORDS records of SS_LOG_RECORD_WORDS
+// registers each, one after the other (TankAlarm_ChargerLog.h has what is in them). It is the one part
+// here that OptaView's profile does not have.
+#define SS_LOG_FIRST_REGISTER       0x8000
+#define SS_LOG_RECORDS              32
+#define SS_LOG_RECORD_WORDS         16
 
 // ============================================================================
 // Scaling Factors for 12V System
@@ -89,6 +105,7 @@
 // Per Morningstar SunSaver MPPT PDU: V_PU (12V controller) = 96.667 V, I_PU = 79.16 A.
 #define SS_SCALE_VOLTAGE_12V        96.667f   // Voltage scaling: Raw * 96.667 / 32768
 #define SS_SCALE_CURRENT_12V        79.16f    // Current scaling: Raw * 79.16  / 32768
+#define SS_SCALE_POWER_12V          494.75f   // Power scaling:   Raw * 494.75 / 32768 (989.5 / 65536)
 #define SS_SCALE_DIVISOR            32768.0f  // Common divisor
 
 // ============================================================================
@@ -107,35 +124,64 @@ enum SolarChargeState : uint8_t {
 };
 
 // ============================================================================
-// Fault Bitfield Definitions (Register 45)
+// States of the LOAD output (load_state)
 // ============================================================================
-#define SS_FAULT_OVERCURRENT        (1 << 0)  // Bit 0: Overcurrent
-#define SS_FAULT_FET_SHORT          (1 << 1)  // Bit 1: FET short
-#define SS_FAULT_SOFTWARE           (1 << 2)  // Bit 2: Software fault
-#define SS_FAULT_BATT_HVD           (1 << 3)  // Bit 3: Battery high voltage disconnect
-#define SS_FAULT_ARRAY_HVD          (1 << 4)  // Bit 4: Array high voltage disconnect
-#define SS_FAULT_DIP_SW_FAULT       (1 << 5)  // Bit 5: DIP switch changed
-#define SS_FAULT_RESET_FAULT        (1 << 6)  // Bit 6: Settings reset (EEPROM corrupt)
-#define SS_FAULT_RTS_DISCONN        (1 << 7)  // Bit 7: RTS (temp sensor) disconnected
-#define SS_FAULT_RTS_SHORT          (1 << 8)  // Bit 8: RTS shorted
-#define SS_FAULT_HEATSINK_LIMIT     (1 << 9)  // Bit 9: Heatsink temperature limit
+enum SolarLoadState : uint8_t {
+  LOAD_STATE_START       = 0,  // Controller starting up
+  LOAD_STATE_ON          = 1,  // LOAD is on
+  LOAD_STATE_LVD_WARNING = 2,  // The battery is down to the cut-off: LOAD goes off soon
+  LOAD_STATE_LVD         = 3,  // LOAD is off: the battery fell to the cut-off
+  LOAD_STATE_FAULT       = 4,  // LOAD is off: a fault (load_fault)
+  LOAD_STATE_DISCONNECT  = 5   // LOAD is off: switched off by a command
+};
 
 // ============================================================================
-// Alarm Bitfield Definitions (Register 47)
+// Faults of the charging side (array_fault, array_fault_daily)
 // ============================================================================
-#define SS_ALARM_RTS_OPEN           (1 << 0)  // Bit 0: RTS open
-#define SS_ALARM_RTS_SHORT          (1 << 1)  // Bit 1: RTS shorted
-#define SS_ALARM_RTS_DISCONN        (1 << 2)  // Bit 2: RTS disconnected
-#define SS_ALARM_HEATSINK_LIMIT     (1 << 3)  // Bit 3: Heatsink temperature limit
-#define SS_ALARM_CURRENT_LIMIT      (1 << 4)  // Bit 4: Current limit reached
-#define SS_ALARM_CURRENT_OFFSET     (1 << 5)  // Bit 5: Current offset error
-#define SS_ALARM_BATT_SENSE         (1 << 6)  // Bit 6: Battery sense out of range
-#define SS_ALARM_BATT_SENSE_DISC    (1 << 7)  // Bit 7: Battery sense disconnected
-#define SS_ALARM_UNCALIBRATED       (1 << 8)  // Bit 8: Controller uncalibrated
-#define SS_ALARM_RTS_MISWIRE        (1 << 9)  // Bit 9: RTS miswired
-#define SS_ALARM_HVD                (1 << 10) // Bit 10: High voltage disconnect
-#define SS_ALARM_LOG_TIMEOUT        (1 << 11) // Bit 11: Log timeout
-#define SS_ALARM_EEPROM             (1 << 12) // Bit 12: EEPROM access error
+#define SS_ARRAY_FAULT_OVERCURRENT      (1u << 0)
+#define SS_ARRAY_FAULT_FETS_SHORTED     (1u << 1)
+#define SS_ARRAY_FAULT_SOFTWARE         (1u << 2)
+#define SS_ARRAY_FAULT_BATTERY_HVD      (1u << 3)  // Battery voltage too high: charging is off
+#define SS_ARRAY_FAULT_ARRAY_HVD        (1u << 4)  // Array voltage too high: charging is off
+#define SS_ARRAY_FAULT_EEPROM_EDIT      (1u << 5)  // A stored setting was written: a reset is due
+#define SS_ARRAY_FAULT_RTS_SHORTED      (1u << 6)
+#define SS_ARRAY_FAULT_RTS_DISCONNECTED (1u << 7)  // The remote sensor was there, and is not now
+#define SS_ARRAY_FAULT_LOCAL_TEMP       (1u << 8)  // The controller's own sensor failed
+#define SS_ARRAY_FAULT_KNOWN            0x01FFu    // every bit that has a meaning
+
+// ============================================================================
+// Faults of the LOAD output (load_fault, load_fault_daily)
+// ============================================================================
+#define SS_LOAD_FAULT_SHORT_CIRCUIT     (1u << 0)
+#define SS_LOAD_FAULT_OVERCURRENT       (1u << 1)
+#define SS_LOAD_FAULT_FETS_SHORTED      (1u << 2)
+#define SS_LOAD_FAULT_SOFTWARE          (1u << 3)
+#define SS_LOAD_FAULT_HVD               (1u << 4)  // Battery voltage too high: LOAD is off
+#define SS_LOAD_FAULT_HEATSINK_HOT      (1u << 5)  // Heatsink too hot: LOAD is off
+#define SS_LOAD_FAULT_EEPROM_EDIT       (1u << 6)  // A stored setting was written: a reset is due
+#define SS_LOAD_FAULT_KNOWN             0x007Fu    // every bit that has a meaning
+
+// ============================================================================
+// Alarms (alarm, alarm_daily)
+//
+// The specification numbers the bits over both words and does not say how they are split. Here
+// the HI word holds bits 16 and up, as in its other 32-bit values; a bench look is still owed.
+// ============================================================================
+#define SS_ALARM_RTS_OPEN               (1ul << 0)   // No remote sensor (none is needed)
+#define SS_ALARM_RTS_SHORTED            (1ul << 1)
+#define SS_ALARM_RTS_DISCONNECTED       (1ul << 2)
+#define SS_ALARM_THS_OPEN               (1ul << 3)   // Heatsink sensor
+#define SS_ALARM_THS_SHORTED            (1ul << 4)
+#define SS_ALARM_HOT                    (1ul << 5)   // The controller is hot
+#define SS_ALARM_CURRENT_LIMIT          (1ul << 6)
+#define SS_ALARM_CURRENT_OFFSET         (1ul << 7)
+#define SS_ALARM_UNCALIBRATED           (1ul << 10)
+#define SS_ALARM_RTS_MISWIRE            (1ul << 11)
+#define SS_ALARM_MISWIRE                (1ul << 14)
+#define SS_ALARM_FET_OPEN               (1ul << 15)
+#define SS_ALARM_P12                    (1ul << 16)
+#define SS_ALARM_HIGH_VA_CURRENT_LIMIT  (1ul << 17)
+#define SS_ALARM_KNOWN                  0x0003CCFFul // every bit that has a meaning
 
 // ============================================================================
 // Battery Health Thresholds (12V AGM System)
@@ -155,26 +201,17 @@ struct SolarData {
   float arrayVoltage;         // Solar panel voltage (V)
   float chargeCurrent;        // Charging current (A)
   float loadCurrent;          // Load current (A)
-  int8_t heatsinkTemp;        // Heatsink temperature (°C)
-  int8_t batteryTemp;         // Battery temperature (°C, if RTS connected)
   
   // Status
-  SolarChargeState chargeState; // Current charge state
-  uint16_t faults;            // Fault bitfield
-  uint16_t alarms;            // Alarm bitfield
-  bool loadOn;                // Load output state
+  SolarChargeState chargeState; // Charge state, derived from the readings (updateHealthStatus())
   
   // Daily statistics
   float batteryVoltageMinDaily; // Minimum battery voltage today
   float batteryVoltageMaxDaily; // Maximum battery voltage today
-  float ampHoursDaily;        // Amp-hours charged today
-  float wattHoursDaily;       // Watt-hours charged today
   
   // Derived health indicators
   bool batteryHealthy;        // Overall battery health status
   bool solarHealthy;          // Overall solar system health status
-  bool hasFault;              // Any fault condition present
-  bool hasAlarm;              // Any alarm condition present
   bool isCharging;            // Currently charging (bulk, absorption, or equalize)
   bool isFullyCharged;        // Battery fully charged (float mode)
   bool noChargeAlertActive;   // Solar panel daylight but zero charge alert active
@@ -199,13 +236,6 @@ struct SolarData {
   bool lastPollOk;            // R6: most recent poll succeeded (NO smoothing); for realtime indicator
   uint32_t firstReadMillis;   // R2: millis() of the FIRST successful read since boot (0 = never)
 
-  // Charge setpoints read from controller (reflects DIP-switch chemistry).
-  // setpointsValid is false until we successfully read them at least once.
-  bool setpointsValid;
-  float vRegSetpoint;         // Absorption / regulation voltage (V)
-  float vFloatSetpoint;       // Float voltage (V)
-  float vEqSetpoint;          // Equalization voltage (V); 0 = disabled
-
   // v2.1.3: 12V vs 24V bank classification (LOCAL-ONLY — not transmitted; see header note
   // above the OPTA_SUPPLY_* constants). 0 = unknown (no successful poll yet), else 12 or 24.
   uint8_t systemNominalV;
@@ -219,11 +249,9 @@ enum SolarAlertType : uint8_t {
   SOLAR_ALERT_BATTERY_LOW       = 1,  // Battery below low threshold
   SOLAR_ALERT_BATTERY_CRITICAL  = 2,  // Battery below critical threshold
   SOLAR_ALERT_BATTERY_HIGH      = 3,  // Battery overvoltage
-  SOLAR_ALERT_FAULT             = 4,  // SunSaver fault condition
-  SOLAR_ALERT_ALARM             = 5,  // SunSaver alarm condition
   SOLAR_ALERT_COMM_FAILURE      = 6,  // Modbus communication failure
-  SOLAR_ALERT_HEATSINK_TEMP     = 7,  // Heatsink overtemperature
   SOLAR_ALERT_NO_CHARGE         = 8   // No charging during daylight (potential panel issue)
+  // The controller's own faults and alarms are told by TankAlarm_ChargerWatch.h.
 };
 
 // ============================================================================
@@ -241,9 +269,9 @@ enum SolarAlertType : uint8_t {
 // (`v`/`vs`, plus the solar block's `bv`), all emitted only when a voltage
 // source has data. No alert/SMS fires on this today (user decision
 // 2026-07-02), and firmware does not write charger setpoints over Modbus
-// (RAM setpoint regs are read-only copies; the EEPROM custom block is
-// unverified, wears, needs a controller reset, and temp compensation would
-// defeat a cap anyway). The constants below are retained for future logic.
+// (the EEPROM custom block is unverified, wears, needs a controller reset,
+// and temp compensation would defeat a cap anyway). The constants below are
+// retained for future logic.
 #ifndef OPTA_SUPPLY_ABS_MAX_V
 #define OPTA_SUPPLY_ABS_MAX_V  28.8f  // Opta datasheet: 12-24 VDC +/-20%
 #endif
@@ -271,7 +299,7 @@ struct SolarConfig {
   
   // Alert configuration
   bool alertOnLowBattery;     // Send alert on low battery (default: true)
-  bool alertOnFault;          // Send alert on SunSaver fault (default: true)
+  bool alertOnFault;          // Text and email for the controller's faults and alarms (default: true)
   bool alertOnCommFailure;    // Send alert on communication failure (default: false)
   bool includeInDailyReport;  // Include solar data in daily report (default: true)
 };
@@ -286,17 +314,33 @@ struct SolarConfig {
 #define SOLAR_COMM_FAILURE_THRESHOLD    5
 
 // Bounded retry for the VERIFIED realtime register block (0x0008..0x000C) only, for RS-485
-// noise immunity. Total Modbus attempts per poll = SOLAR_REALTIME_MAX_ATTEMPTS (1 initial +
-// retries). Worst-case added blocking on a dead bus is roughly (attempts-1) * (2 * timeout)
-// because each attempt may try both function codes; the watchdog is kicked before each attempt.
-// The setpoint and status/fault/daily blocks are intentionally NOT retried. Note the interaction
-// with SOLAR_COMM_FAILURE_THRESHOLD: up to (attempts * threshold) low-level reads can occur
-// before a comm failure is declared, which is the intended trade for transient-noise tolerance.
+// noise immunity: a poll is tried up to SOLAR_REALTIME_MAX_ATTEMPTS times in all. After a poll that
+// failed it is tried once, until one succeeds (twice while it is not known which function code the
+// charger answers). A try ends at its first request without an answer, and the next one waits
+// SOLAR_LATE_REPLY_MS, so on a dead bus a poll holds the loop for one time-out at a time
+// (SolarManager::poll()).
 #ifndef SOLAR_REALTIME_MAX_ATTEMPTS
 #define SOLAR_REALTIME_MAX_ATTEMPTS     3
 #endif
-#ifndef SOLAR_RETRY_DELAY_MS
-#define SOLAR_RETRY_DELAY_MS            100
+
+// How long the charger is left alone after a request that got no answer: the reply may still come,
+// and would answer the next request (SolarManager::lastPollClean()). How late one can be is in no
+// specification; this is the shortest poll interval, and above the longest time-out that the
+// settings allow.
+#ifndef SOLAR_LATE_REPLY_MS
+#define SOLAR_LATE_REPLY_MS             5000UL
+#endif
+
+// How long the reads beside a poll may take between two polls, all of them together
+// (SolarManager::readExtra()). The loop waits for each answer in place. A SunSaver gives one within
+// some tens of milliseconds: the eight that follow every poll at the most take under half a second,
+// and the sixteen of the controller's log after them (TankAlarm_ChargerLog.h: for about 37 polls after a
+// start, and a few every three hours) under one more. A charger or a line that takes seconds for each
+// answer would hold the loop for all of them: once they have taken this long, no more is asked for
+// until the next poll. A request that is under way is not cut short, so they hold the loop for this
+// long and one request more at the most.
+#ifndef SOLAR_EXTRA_BUDGET_MS
+#define SOLAR_EXTRA_BUDGET_MS           2000UL
 #endif
 
 // ============================================================================
@@ -317,8 +361,13 @@ public:
   const SolarConfig& getConfig() const { return _config; }
   
   // Polling (call periodically from main loop)
-  // Returns true when a poll attempt was performed, regardless of read success.
+  // Returns true when a poll is over, whether it succeeded or failed. One whose try got no answer
+  // goes on in a later call: every try waits until SOLAR_LATE_REPLY_MS have passed since the last
+  // request without an answer. Until the poll is over, the data stay those of the one before.
   bool poll(unsigned long nowMillis);
+  // Whether one goes on: its next try is made by the first call after that time. (The client's
+  // loop() sleeps no longer than that then.)
+  bool pollUnderWay() const { return isEnabled() && _pollTries > 0; }
   
   // Data access
   const SolarData& getData() const { return _data; }
@@ -327,8 +376,6 @@ public:
   SolarAlertType checkAlerts() const;
   const char* getAlertDescription(SolarAlertType alert) const;
   const char* getChargeStateDescription() const;
-  const char* getFaultDescription() const;
-  const char* getAlarmDescription() const;
   
   // Status helpers
   bool isEnabled() const { return _config.enabled && _initialized; }
@@ -351,6 +398,37 @@ public:
   bool wasLastReadImplausible() const;
   void resetModbusErrorStats();
 
+  // Whether the last poll succeeded, and no reply can still be under way. A Modbus reply does not
+  // say which register it is of: one that comes after its request was given up answers the next
+  // request of its kind, and every read after it is off by one. So nothing more is asked after a
+  // request without an answer until SOLAR_LATE_REPLY_MS have passed: neither by the poll, which
+  // goes on then, nor beside it (readExtra()), which is for after such a poll alone. Once they have,
+  // this says yes again. A poll that succeeds leaves nothing under way, so that what matters most can
+  // be read right after it. While a poll is under way (pollUnderWay()) this says no: a try of it
+  // failed, and the data are still those of the poll before it, which may have been a good one.
+  bool lastPollClean() const;
+
+  // Reads one register beside the poll's own, by the function code that the polls found. It
+  // leaves the poll's figures alone: the error counts, the last error and the response time.
+  // It asks for nothing after a poll that failed (one whose battery voltage cannot be one failed
+  // too, though all of it was answered), nor while a poll is under way: it sees to that itself, also
+  // for a caller that did not ask lastPollClean().
+  // After a request without an answer it asks for nothing until the next poll, or until
+  // lastPollClean() has said yes again. Nor once its requests since the last poll have taken
+  // SOLAR_EXTRA_BUDGET_MS together, until the next poll.
+  // Where it asks for nothing it says so, apart from a request that got no answer: the one says
+  // nothing of the register, and the other counts against it (charger::Rounds).
+  enum ExtraRead : uint8_t {
+    EXTRA_READ_MISSED    = 0,  // No answer to the request, or none that could be read
+    EXTRA_READ_REFUSED   = 1,  // The controller answered that it does not give this register
+    EXTRA_READ_OK        = 2,
+    EXTRA_READ_NOT_ASKED = 3   // No request was made, for one of the reasons above
+  };
+  // `otherFunction`: by the other of the two read function codes. The specification has one list of
+  // registers for both and does not say which of them gives the log, so the reader of the log asks by
+  // the one that the polls found and, where the controller refuses that, by the other.
+  ExtraRead readExtra(uint16_t address, uint16_t *word, bool otherFunction = false);
+
   // R1 / R5 (v2.0.53): per-error-type classification. getLastModbusErrorTag() returns one
   // of "to" (Timeout), "crc" (CRC error), "ida" (Illegal data address), "ifu" (Illegal
   // function), "?" (other). Per-bucket lifetime counts mirror sSolarModbusErrorCount; the
@@ -368,31 +446,6 @@ public:
   // Force a poll execution on the next opportunity
   void forcePollSoon() { _lastPollMillis = 0; }
 
-  // Chemistry verification result vs. user-selected battery type.
-  enum ChemistryCheck : uint8_t {
-    CHEMISTRY_CHECK_OK             = 0,  // Setpoints match expected chemistry
-    CHEMISTRY_CHECK_PENDING        = 1,  // Setpoints not yet read
-    CHEMISTRY_CHECK_MISMATCH       = 2,  // Setpoints out of range for selected chemistry
-    CHEMISTRY_CHECK_VOLTAGE_MISMATCH = 3 // Setpoints suggest a different pack voltage
-  };
-
-  /**
-   * Compare the controller's read-back setpoints against the chemistry/voltage
-   * the user selected in the web UI. Returns CHEMISTRY_CHECK_PENDING until
-   * setpointsValid is true. The check is intentionally lenient: it only flags
-   * clear mismatches (e.g. AGM selected but V_eq is non-zero, or pack voltage
-   * is half of expected).
-   *
-   * @param expectedType    Chemistry the user picked in the web UI
-   * @param nominalVoltage  Pack voltage the user picked (12 or 24)
-   * @param outDescription  Optional buffer (>= 96 chars) for human-readable explanation
-   * @param descriptionLen  Length of outDescription buffer
-   */
-  ChemistryCheck verifyChemistry(uint8_t expectedType,
-                                 uint8_t nominalVoltage,
-                                 char* outDescription = nullptr,
-                                 size_t descriptionLen = 0) const;
-  
 private:
   SolarConfig _config;
   SolarData _data;
@@ -400,9 +453,10 @@ private:
   unsigned long _lastPollMillis;
   uint8_t _noChargeConsecutivePolls;
   uint8_t _cachedHoldingFC; // Caches whether FC03 (holding) or FC04 (inputs) works: 3 = holding, 4 = inputs, 0 = unknown
+  uint8_t _pollTries;       // tries that the poll under way has had; 0: none is under way
   
   // Modbus communication
-  bool readRegisters();
+  bool readRegisters();     // one try at a poll; true when the poll is over with it
   float scaleVoltage(uint16_t raw) const;
   float scaleCurrent(uint16_t raw) const;
   

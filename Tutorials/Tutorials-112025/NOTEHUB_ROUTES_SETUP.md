@@ -486,8 +486,12 @@ A panel that the server has not heard of for more than two days is left out, and
 about a panel's last day, its dropping out or what its days say once that day ended more than
 two days ago, also when the client's alarm notes came since (its daily reports then bring no
 day of the panel).
-`panels` is left out when no panel does, and `site` is left out when the server knows none
-for the client. The Apps Script bridge (Option B) prints these lines under **Solar panels:**.
+After v2.4.0 `panels` can also have a line about days without a daily report: "no daily report
+told of the solar charger between Dec 18 and Dec 21. By the charger's own log (3 days) the
+battery was between 10.91 and 12.87 V in that time, 12.3 Ah went into it and 31.0 Ah out of
+LOAD". It comes with the first email after a client with a SunSaver MPPT is back, once.
+`panels` is left out when there is none of these lines, and `site` is left out when the server
+knows none for the client. The Apps Script bridge (Option B) prints these lines under **Solar panels:**.
 A bridge script installed before they came in (one with no `Solar panels:` line) prints none
 of them, and emails a report that has panel lines and no `sensors` as its raw JSON: paste the
 current version from the server's `/email-setup` page and deploy it as a new version, as

@@ -31,6 +31,8 @@ typedef ArduinoJson::JsonDocument PlainJsonDocument;
 // The documents of the lifted code, and of TankAlarm_PanelDay.h, take their memory from gAlloc.
 #define JsonDocument TestJsonDocument
 #include <TankAlarm_PanelDay.h>
+#include <TankAlarm_ChargerWatch.h>
+#include <TankAlarm_ChargerLog.h>
 // What was forecast for a client's site, as handleAlarm() reads it (tested in ../panel_weather).
 #include "../../../TankAlarm-112025-Server-BluesOpta/TankAlarm_PanelWeather.h"
 
@@ -128,9 +130,26 @@ struct Email {
   bool idInBody = false;  // whether the body has an "id" at all (null or not)
 };
 static std::vector<Email> gEmails;
-static uint8_t sendSmsAlert(const char *message, const char *alarmId = nullptr, const char *listKey = "smsAlertRecipients") {
-  (void)alarmId;
-  (void)listKey;
+// A text goes to one number, unless it is refused, as by a Notecard that does not take it, or goes
+// through the sketch's own function (gSmsSketch): then to those of the contacts, one note for each.
+static bool gSmsRefused = false;
+static bool gSmsSketch = false;
+static int gSmsTries = 0;
+static std::vector<std::string> gSmsTo;  // of the sketch's own notes
+static uint8_t sketchSendSmsAlert(const char *message, const char *alarmId, const char *listKey, bool *failed,
+                                  charger::Texted *texted);
+static uint8_t sendSmsAlert(const char *message, const char *alarmId = nullptr, const char *listKey = "smsAlertRecipients",
+                            bool *failed = nullptr, charger::Texted *texted = nullptr) {
+  ++gSmsTries;
+  if (gSmsSketch) {
+    return sketchSendSmsAlert(message, alarmId, listKey, failed, texted);
+  }
+  if (failed != nullptr) {
+    *failed = gSmsRefused;
+  }
+  if (gSmsRefused) {
+    return 0;
+  }
   gSms.push_back(message);
   return 1;
 }
@@ -146,6 +165,13 @@ static const char *const kContactsOne =
 static std::string gContactsCache;
 static bool gContactsCacheValid = false;
 static bool isRealEmailAddress(const char *email) { return email != nullptr && strchr(email, '@') != nullptr; }
+static bool isRealPhoneNumber(const char *number) { return number != nullptr && number[0] == '+'; }
+static bool isSmsOptedOut(JsonDocument &doc, const char *number) {
+  for (JsonVariant v : doc["smsOptOut"].as<JsonArray>()) {
+    if (strcmp(v | "", number) == 0) return true;
+  }
+  return false;
+}
 static bool isEmailOptedOut(JsonDocument &doc, const char *email) {
   for (JsonVariant v : doc["optedOut"].as<JsonArray>()) {
     if (strcmp(v | "", email) == 0) return true;
@@ -193,19 +219,23 @@ static void stringsWork() {
   gStrFailed = 0;
 }
 // The Notecard: a note.add of an email is taken (and the email counted as sent), refused with an
-// error, not answered at all, or taken with its answer lost on the way back (CARD_LOST: the email
-// goes out, and the sketch hears nothing of it). hub.get and card.version, which the server asks
+// error, not answered, or taken with its answer lost on the way back (CARD_LOST: the email goes
+// out, and the sketch hears nothing of it). Of a request that the Notecard does not answer its
+// library (note-c 1.8.5, n_request.c) gives the sketch an answer of its own, after tries of its
+// own: an error that has "{io}" in it. It gives none at all (CARD_NULL) only where it has no
+// memory, for the request's text or for that answer. hub.get and card.version, which the server asks
 // for its own device UID (learnServerUid()), give gHubDevice and gVersionDevice, where they answer
 // without an error: an empty one is a Notecard that gives none.
 struct J {
   std::string text;
   std::string file;
+  bool sync = false;
   std::string err;
   std::string name;    // a request's: "note.add", "hub.get", ...
   std::string device;  // a response's "device"
   J *body = nullptr;
 };
-enum CardReply { CARD_OK, CARD_ERR, CARD_SILENT, CARD_LOST };
+enum CardReply { CARD_OK, CARD_ERR, CARD_SILENT, CARD_LOST, CARD_NULL };
 static std::vector<CardReply> gCardReplies;  // for the next requests, in order; CARD_OK after them
 static std::string gCardRefusing;  // a note whose body has this text is refused (CARD_ERR), always
 // The message of each email note that the Notecard was asked to add, whether it took it or not:
@@ -213,10 +243,12 @@ static std::string gCardRefusing;  // a note whose body has this text is refused
 static std::vector<std::string> gEmailTries;
 static int gCardRequests = 0;
 static int gNewRequestsToFail = 0;
+static int gNewRequestsFirst = 0;  // so many requests are made before those fail
 static int gParsesToFail = 0;
 static int gFileAddsToFail = 0;  // the next so many JAddStringToObject() have no memory for what they add
+static int gSyncAddsToFail = 0;  // the same of JAddBoolToObject()
 static int gBodyAddsToFail = 0;  // the next so many JAddItemToObject() have none for the item's name
-static int gNotesMisfiled = 0;   // requests the Notecard took without an error that are no email: no file, or no body
+static int gNotesMisfiled = 0;   // requests the Notecard took without an error that send nothing now: no file, no sync, or no body
 static std::string gHubDevice, gVersionDevice;  // what hub.get and card.version give as "device"
 static int gUidLookups = 0;                      // hub.get and card.version requests
 static int gLiveJ = 0;  // requests, bodies and responses that were made and not freed
@@ -245,7 +277,14 @@ static J *JAddStringToObject(J *j, const char *key, const char *value) {
   if (strcmp(key, "file") == 0) j->file = value;
   return j;  // note-c gives the item it added: anything but null here
 }
-static void JAddBoolToObject(J *, const char *, bool) {}
+static J *JAddBoolToObject(J *j, const char *key, bool value) {
+  if (gSyncAddsToFail > 0) {
+    --gSyncAddsToFail;
+    return nullptr;
+  }
+  if (strcmp(key, "sync") == 0) j->sync = value;
+  return j;
+}
 // ... and here the item is freed, and nothing says so: the request is then without it.
 static void JAddItemToObject(J *j, const char *, J *item) {
   if (gBodyAddsToFail > 0) {
@@ -264,7 +303,9 @@ static const char *JGetString(J *j, const char *key) {
 static void stampSchemaVersion(J *) {}
 struct NotecardStub {
   J *newRequest(const char *name) {
-    if (gNewRequestsToFail > 0) {
+    if (gNewRequestsToFail > 0 && gNewRequestsFirst > 0) {
+      --gNewRequestsFirst;
+    } else if (gNewRequestsToFail > 0) {
       --gNewRequestsToFail;
       return nullptr;
     }
@@ -296,7 +337,13 @@ struct NotecardStub {
     gUidLookups += lookup;
     if (lookup) {
       // Asked, not a note: nothing is added to the Notecard.
-    } else if (taken && req->file == "email.qo" && req->body != nullptr) {
+    } else if (taken && req->file == "sms.qo" && req->sync && req->body != nullptr) {
+      PlainJsonDocument note;
+      if (deserializeJson(note, req->body->text) == DeserializationError::Ok) {
+        gSms.push_back(note["message"] | "");
+        gSmsTo.push_back(note["to"] | "");
+      }
+    } else if (taken && req->file == "email.qo" && req->sync && req->body != nullptr) {
       PlainJsonDocument note;  // the harness's own memory, not the lifted code's
       if (deserializeJson(note, req->body->text) == DeserializationError::Ok) {
         Email email;
@@ -311,17 +358,20 @@ struct NotecardStub {
       }
     } else if (taken) {
       // A note without a file goes into the Notecard's default file, where the email route does
-      // not look. One without a body is taken here as well: the worse of what the Notecard may do.
+      // not look, and one without a sync waits for the next one. One without a body is taken here as
+      // well: the worse of what the Notecard may do.
       ++gNotesMisfiled;
     }
     JDelete(req);
-    if (reply == CARD_SILENT || reply == CARD_LOST) {
+    if (reply == CARD_NULL) {
       return nullptr;
     }
     ++gLiveJ;
     J *rsp = new J;
-    if (reply == CARD_ERR) {
-      rsp->err = "card is busy {io}";
+    if (reply == CARD_SILENT || reply == CARD_LOST) {
+      rsp->err = "timeout: no response from Notecard {io}";  // the library's words (n_i2c.c)
+    } else if (reply == CARD_ERR) {
+      rsp->err = "the Notecard refuses the note: over its limitation {too-big}";  // an error of its own, with no "{io}"
     } else if (name == "hub.get") {
       rsp->device = gHubDevice;
     } else if (name == "card.version") {
@@ -360,6 +410,8 @@ static ClientConfigSnapshot *findClientConfigSnapshot(const char *clientUid) {
 struct ServerConfigStandIn {
   int16_t dailyTzOffsetMinutes;
   bool dailyDstEnabled;
+  char smsPrimary[20] = "";
+  char smsSecondary[20] = "";
 };
 static ServerConfigStandIn gConfig = {0, false};
 struct SensorRecord {
@@ -610,6 +662,8 @@ static bool posix_write_file(const char *path, const char *data, size_t len) {
   fclose(fp);
   return ok && rename(tmp.c_str(), target.c_str()) == 0;
 }
+// As the sketch's for a file that is not too long to be read back: the clients' metadata here.
+static bool storeFits(uint8_t, size_t) { return true; }
 // What loop() knows of the server and its Notecard.
 static bool gPaused = false;
 static bool gNotecardAvailable = true;
@@ -669,6 +723,16 @@ static int harnessRename(const char *from, const char *to) {
 #define POSIX_FILE_IO_AVAILABLE
 // handleDaily() asks the sketch's own header which part of a daily report is its first (#328).
 #include "../../../TankAlarm-112025-Server-BluesOpta/TankAlarm_DailyParts.h"
+// What the server asked its clients for: "<client>: <request>" for each. (The sketch's own function runs
+// in tests/host/charger_log.)
+static std::vector<std::string> gRequests;
+static bool gRequestRefused = false;
+static bool sendTelemetryRequestCommand(const char *clientUid, const char *request) {
+  if (gRequestRefused) return false;
+  gRequests.push_back(std::string(clientUid) + ": " + request);
+  return true;
+}
+using std::max;
 // The Opta's long is 32 bits: the lifted code's clock arithmetic is the Opta's only when its
 // longs are 32 bits here as well. (The lifted code includes nothing.)
 #define long int
@@ -753,8 +817,19 @@ static void removeEstimatesFiles() {
   }
 }
 
+// What came of the solar chargers' logs is in RAM only.
+static void chargerLogsAtStart() {
+  for (ChargerLog *&log : gChargerLogs) {
+    delete log;
+    log = nullptr;
+  }
+}
+
 // The server as it is after a start with empty flash.
 static void freshServer() {
+  chargerLogsAtStart();
+  gRequests.clear();
+  gRequestRefused = false;
   removeEstimatesFiles();
   estimatesAtStart();
   remove(hostPath(kDaysFile).c_str());
@@ -766,6 +841,9 @@ static void freshServer() {
   gPanelClientCount = 0;
   memset((void *)&gPanelWaiting, 0, sizeof(gPanelWaiting));  // nothing waits: as the sketch starts
   memset((void *)&gPanelReportsTaken, 0, sizeof(gPanelReportsTaken));  // no report taken yet
+  memset((void *)&gChargerReportsTaken, 0, sizeof(gChargerReportsTaken));
+  memset(&gChargerAlarmsUndated, 0, sizeof(gChargerAlarmsUndated));
+  memset((void *)&gChargerAlarmsTaken, 0, sizeof(gChargerAlarmsTaken));
   gPanelDaysTaken = false;
   gPanelDaysLoadTries = 0;
   gPanelDaysLoadMillis = 0;
@@ -775,6 +853,10 @@ static void freshServer() {
   gClientConfigCount = 0;
   gSensorRecordCount = 0;
   gSms.clear();
+  gSmsRefused = false;
+  gSmsSketch = false;
+  gSmsTries = 0;
+  gSmsTo.clear();
   gEmails.clear();
   gLog.clear();
   gSerial.clear();
@@ -793,9 +875,10 @@ static void freshServer() {
   gVersionDevice = kServerUid;
   gUidLookups = 0;
   gCardTrace.clear();
-  gNewRequestsToFail = 0;
+  gNewRequestsToFail = gNewRequestsFirst = 0;
   gParsesToFail = 0;
   gFileAddsToFail = 0;
+  gSyncAddsToFail = 0;
   gBodyAddsToFail = 0;
   gNotesMisfiled = 0;
   gExistsToFail = 0;
@@ -836,12 +919,16 @@ static void freshServer() {
 // harness, is stood in for by the ids it would hold. The table of panels takes nothing from it.
 static void loseRam(const std::vector<std::string> &cachedClients) {
   estimatesAtStart();
+  chargerLogsAtStart();
   memset(gClientMetadata, 0, sizeof(gClientMetadata));
   gClientMetadataCount = 0;
   memset(gPanelClients, 0, sizeof(gPanelClients));
   gPanelClientCount = 0;
   memset((void *)&gPanelWaiting, 0, sizeof(gPanelWaiting));  // nothing waits: as the sketch starts
   memset((void *)&gPanelReportsTaken, 0, sizeof(gPanelReportsTaken));  // no report taken yet
+  memset((void *)&gChargerReportsTaken, 0, sizeof(gChargerReportsTaken));
+  memset(&gChargerAlarmsUndated, 0, sizeof(gChargerAlarmsUndated));
+  memset((void *)&gChargerAlarmsTaken, 0, sizeof(gChargerAlarmsTaken));
   gPanelDaysTaken = false;
   gPanelDaysLoadTries = 0;
   gPanelDaysLoadMillis = 0;
@@ -4467,14 +4554,14 @@ static void testEmailRecipients() {
           gEmails.back().to.find("p12@example.com") != npos && gEmails.back().to.find("p13@example.com") == npos);
   }
 
-  // The note's request (the same round): note-c adds the file's name and the body to it, and
-  // without memory for one of them the request goes without it, and nothing says so. Without
+  // The note's request (the same round): note-c adds the file's name, the sync and the body to it,
+  // and without memory for one of them the request goes without it, and nothing says so. Without
   // its file the Notecard takes the note into its default file, where no email route looks,
   // and answers without an error: the email counted as sent. Now such a request is not handed
   // over. The second try makes it anew.
   freshServer();
-  for (int what = 0; what < 2; ++what) {
-    int &toFail = what == 0 ? gFileAddsToFail : gBodyAddsToFail;
+  for (int *part : {&gFileAddsToFail, &gSyncAddsToFail, &gBodyAddsToFail}) {
+    int &toFail = *part;
     gEmails.clear();
     gCardRequests = 0;
     gNotesMisfiled = 0;
@@ -4497,8 +4584,6 @@ static void testEmailRecipients() {
     toFail = 0;
     gNewRequestsToFail = 0;
     failed = false;
-    gFileAddsToFail = 0;
-    gBodyAddsToFail = 0;
     CHECK(sendEmailAlert("Subject", "Message", nullptr, &failed) == 1 && !failed && gCardRequests == 2);
     gEmails.clear();
     gCardRequests = 0;
@@ -13052,6 +13137,4433 @@ static void testHeldOverDayAfterCountChange() {
   CHECK(next.vocTenths[1] == 0 && next.fillDays[1] == 0 && next.harvestDays[0] == 0 && next.count == 1);
 }
 
+// ---------------------------------------------------------------------------------------------
+// The solar charger (TankAlarm_ChargerWatch.h; its rules are tested in tests/host/charger_watch):
+// when handleAlarm() sends a text and an email for its alarms, and what handleDaily(), a restart
+// and the client list make of its readings
+// ---------------------------------------------------------------------------------------------
+static const char *const kMetadataFile = "/fs/client_metadata.json";
+
+// A note of the charger's, `at` seconds after kDay0, as the client writes it.
+static std::string chargerNote(uint32_t at, const char *alert, const char *more = "", bool se = true) {
+  char json[320];
+  snprintf(json, sizeof(json), "{\"c\":\"%s\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":%lu,\"alert\":\"%s\"%s,\"bv\":11.68%s}", kSilas,
+           (unsigned long)(kDay0 + at), alert, more, se ? ",\"se\":true" : "");
+  return json;
+}
+// That note as it reaches the server, `later` seconds after its time.
+static void chargerAlarm(uint32_t at, const char *alert, const char *more = "", bool se = true, uint32_t later = 30) {
+  gNow = (double)kDay0 + at + later;
+  alarmNote(chargerNote(at, alert, more, se).c_str(), gNow - 10.0);
+}
+// The client's entry in the client list: its charger, "" for none. The list's last pass adds it
+// (addChargersToClientList()), and the fields of the client's metadata have none of it.
+static std::string chargerJson(const char *uid = kSilas) {
+  JsonDocument doc;
+  JsonArray clients = doc.to<JsonArray>();
+  JsonObject entry = clients.add<JsonObject>();
+  addClientMetadataFields(entry, findClientMetadata(uid));
+  CHECK(entry["chg"].isNull());
+  entry["c"] = uid;
+  addChargersToClientList(doc, clients);
+  CHECK(!doc.overflowed());
+  std::string text;
+  if (!entry["chg"].isNull()) {
+    serializeJson(entry["chg"], text);
+  }
+  return text;
+}
+// The texts sent since the last call, each held against the email that went out beside it.
+static std::string newTexts() {
+  std::string all;
+  CHECK(gSms.size() == gEmails.size());
+  for (size_t i = 0; i < gSms.size(); ++i) {
+    all += gSms[i] + "\n";
+    if (i < gEmails.size()) {
+      CHECK_TEXT(gEmails[i].message, gSms[i]);
+      CHECK_TEXT(gEmails[i].subject, "TankAlarm Alert");
+    }
+  }
+  gSms.clear();
+  gEmails.clear();
+  return all;
+}
+static const char *const kNearText =
+    "Silas: battery 11.7V; at 11.5V the solar charger switches its LOAD output off, and this TankAlarm with it if LOAD feeds it.\n";
+static const char *const kNotToldLine = "Solar charger alarm text and email not sent: told lately, or a newer note came before it";
+
+static void testChargerAlarms() {
+  freshServer();
+  chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
+  CHECK_TEXT(newTexts(), kNearText);
+  CHECK_TEXT(chargerJson(), "{\"at\":1796371200,\"ls\":1,\"cut\":1,\"lvd\":11.5}");
+  const ClientMetadata *meta = findClientMetadata(kSilas);
+  CHECK(meta != nullptr);
+  if (!meta) return;
+  // A system alarm like the others, and none of the panel's or of a sensor.
+  CHECK_TEXT(meta->lastSystemAlarmType, "solar");
+  CHECK(meta->lastHeardEpoch > 0.0 && gClientMetadataDirty);
+  CHECK(gPanelClientCount == 0 && sensorAlarms == 0);
+  CHECK(meta->lastPanelSmsEpoch == 0.0 && meta->lastSystemSmsEpoch == 0.0);
+
+  // What follows it is told at once, each its own way.
+  chargerAlarm(60, "load_cut", ",\"lvd\":11.5");
+  CHECK_TEXT(newTexts(), "Silas: the solar charger switched its LOAD output off (battery 11.7V, cut-off 11.5V).\n");
+  CHECK_TEXT(chargerJson(), "{\"at\":1796371260,\"ls\":3,\"cut\":2,\"lvd\":11.5}");
+  chargerAlarm(7200, "load_on", ",\"lvd\":11.5");
+  CHECK_TEXT(newTexts(), "Silas: the solar charger's LOAD output is on again (battery 11.7V).\n");
+  chargerAlarm(7260, "load_cut_near", ",\"lvd\":11.5");
+  chargerAlarm(9300, "load_cut_clear", ",\"lvd\":11.5");
+  CHECK_TEXT(newTexts(), std::string(kNearText) + "Silas: battery 11.7V, clear of the solar charger's LOAD cut-off at 11.5V again.\n");
+  chargerAlarm(9360, "charger_fault", ",\"flt\":[0,2,33]");
+  CHECK_TEXT(newTexts(), "Silas: the solar charger reports: overload on LOAD (battery 11.7V).\n");
+  // The page has it with the mark that there may be others, until a report has read all of them.
+  CHECK_TEXT(chargerJson(), "{\"at\":1796380560,\"ls\":1,\"lvd\":11.5,\"flt\":\"overload on LOAD, charger hot\",\"al\":1,\"fltp\":1}");
+  CHECK(gSerial.find(kNotToldLine) == std::string::npos);
+
+  // A note without the site's name: by the client's id.
+  freshServer();
+  gNow = (double)kDay0 + 30.0;
+  alarmNote("{\"c\":\"dev:860000000000001\",\"y\":\"solar\",\"t\":1796371200,\"alert\":\"load_on\",\"se\":true}", gNow - 10.0);
+  CHECK_TEXT(newTexts(), "dev:860000000000001: the solar charger's LOAD output is on again.\n");
+  // The charger's older alarms are told as they were.
+  gNow += 600.0;
+  alarmNote("{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":1796371800,\"alert\":\"battery_critical\",\"bv\":11.4,\"se\":true}",
+            gNow - 10.0);
+  CHECK_TEXT(newTexts(), "Silas Solar: battery_critical (11.4V)\n");
+  CHECK(findClientMetadata(kSilas) != nullptr && findClientMetadata(kSilas)->lastSystemSmsEpoch == gNow);
+  // One of no client says nothing.
+  freshServer();
+  gNow = (double)kDay0 + 30.0;
+  alarmNote("{\"c\":\"nobody\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":1796371200,\"alert\":\"load_cut\",\"se\":true}", gNow);
+  CHECK_TEXT(newTexts(), "");
+  CHECK(gClientMetadataCount == 0);
+}
+
+// The charger's alarms and the five minutes that the client's other system alarms share: neither
+// holds the other back.
+static void testChargerAlarmOwnLimit() {
+  freshServer();
+  gNow = (double)kDay0 + 30.0;
+  alarmNote(kBatteryNote, gNow - 10.0);
+  CHECK_TEXT(newTexts(), "Silas Battery: critical (11.4V)\n");
+  chargerAlarm(20, "load_cut_near", ",\"lvd\":11.5");
+  chargerAlarm(40, "charger_fault", ",\"flt\":[0,1,0]");
+  CHECK_TEXT(newTexts(), std::string(kNearText) + "Silas: the solar charger reports: short circuit on LOAD (battery 11.7V).\n");
+  const ClientMetadata *meta = findClientMetadata(kSilas);
+  CHECK(meta != nullptr && meta->lastSystemSmsEpoch == (double)kDay0 + 30.0);
+  gNow = (double)kDay0 + 100.0;
+  alarmNote(kPowerNote, gNow - 10.0);
+  CHECK_TEXT(newTexts(), "");  // within the battery's five minutes, as before
+  gNow = (double)kDay0 + 331.0;
+  chargerAlarm(310, "load_cut", ",\"lvd\":11.5", true, 21);
+  alarmNote(kBatteryNote, gNow - 10.0);
+  CHECK_TEXT(newTexts(), "Silas: the solar charger switched its LOAD output off (battery 11.7V, cut-off 11.5V).\nSilas Battery: critical (11.4V)\n");
+}
+
+static void testChargerAlarmsTwice() {
+  freshServer();
+  chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
+  CHECK_TEXT(newTexts(), kNearText);
+  // The same note again, and the note of a client that restarted an hour later.
+  chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5", true, 35);
+  chargerAlarm(3600, "load_cut_near", ",\"lvd\":11.6");
+  CHECK_TEXT(newTexts(), "");
+  CHECK(gSerial.find(kNotToldLine) != std::string::npos);
+  CHECK_TEXT(chargerJson(), "{\"at\":1796374800,\"ls\":1,\"cut\":1,\"lvd\":11.6}");  // kept all the same
+  chargerAlarm(12 * 3600 - 1, "load_cut_near", ",\"lvd\":11.5");
+  CHECK_TEXT(newTexts(), "");
+  chargerAlarm(12 * 3600, "load_cut_near", ",\"lvd\":11.5");
+  CHECK_TEXT(newTexts(), kNearText);
+
+  // Out of order: the warning arrives after the cut that it was of. The site page says off, and no
+  // text says that it is about to be.
+  freshServer();
+  chargerAlarm(600, "load_cut", ",\"lvd\":11.5");
+  newTexts();
+  chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5", true, 640);
+  CHECK_TEXT(newTexts(), "");
+  CHECK_TEXT(chargerJson(), "{\"at\":1796371800,\"ls\":3,\"cut\":2,\"lvd\":11.5}");
+
+  // Without "se", which is a setting of the client's, the page has it and nobody is told; nor
+  // does it count as told.
+  freshServer();
+  chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5", false);
+  CHECK_TEXT(newTexts(), "");
+  CHECK_TEXT(chargerJson(), "{\"at\":1796371200,\"ls\":1,\"cut\":1,\"lvd\":11.5}");
+  chargerAlarm(60, "load_cut_near", ",\"lvd\":11.5");
+  CHECK_TEXT(newTexts(), kNearText);
+
+  // A server whose clock is not set tells of no system alarm, and does not take this one as told.
+  freshServer();
+  gNow = 0.0;
+  alarmNote(chargerNote(0, "load_cut_near", ",\"lvd\":11.5").c_str(), 0.0);
+  CHECK_TEXT(newTexts(), "");
+  chargerAlarm(60, "load_cut_near", ",\"lvd\":11.5");
+  CHECK_TEXT(newTexts(), kNearText);
+
+  // Two clients: each its own.
+  freshServer();
+  chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
+  gNow += 1.0;
+  alarmNote("{\"c\":\"dev:860000000000002\",\"s\":\"Farm\",\"y\":\"solar\",\"t\":1796371200,\"alert\":\"load_cut_near\",\"lvd\":11.5,"
+            "\"bv\":11.68,\"se\":true}",
+            gNow - 10.0);
+  CHECK(gSms.size() == 2 && gSms[1].rfind("Farm: battery 11.7V;", 0) == 0);
+}
+
+// A daily report with the charger's block, of the client `uid` with the time `t`, that reaches
+// Notehub `at` seconds after kDay0, and the server 10 seconds later.
+static void chargerReport(uint32_t t, uint32_t at, const std::string &chg, const char *solar = "\"bv\":12.9,\"av\":0.3",
+                          const char *uid = kSilas) {
+  gNow = (double)kDay0 + at + 10.0;
+  const std::string json = std::string("{\"c\":\"") + uid + "\",\"s\":\"Silas\",\"t\":" + std::to_string(t) +
+                           ",\"p\":0,\"v\":12.9,\"vs\":\"mppt\",\"solar\":{" + solar + (chg.empty() ? "" : ",\"chg\":" + chg) +
+                           "},\"sensors\":[],\"m\":false}";
+  dailyHandled(json.c_str(), gNow - 10.0);
+}
+// That of Silas for the day that ends `day` days after kDay0.
+static void chargerDay(uint32_t day, const std::string &chg, const char *solar = "\"bv\":12.9,\"av\":0.3") {
+  chargerReport(kDay0 + day * kDaySec, day * kDaySec + 30, chg, solar);
+}
+
+// A pass of loop(), `ms` after the last one or the last note.
+static void passAfter(unsigned long ms) {
+  gMillis += ms;
+  gNow += (double)ms / 1000.0;
+  loopPanels();
+}
+// ... and those that follow it, as long as each of them tries something: a pass tries one text or email.
+static void passesAfter(unsigned long ms) {
+  for (size_t before = (size_t)-1, tries = gSmsTries + gEmailTries.size(); tries != before; tries = gSmsTries + gEmailTries.size()) {
+    before = tries;
+    passAfter(ms);
+    ms = 100;
+  }
+}
+static const char *const kChargerFault = "Silas: the solar charger reports: short circuit on LOAD (battery 11.7V).\n";
+static const char *const kPanelTooHigh = "panel voltage too high (battery 11.7V).\n";
+static const char *const kSecondClient = "dev:860000000000002";
+// The server knows a site of the client by itself, by one of its sensors: the one that a text names
+// where no note of the client's charger gave any (testChargerAlarmNamesItsNotesSite()).
+static void siteKnown(const char *uid, const char *site) {
+  SensorRecord &record = gSensorRecords[gSensorRecordCount++];
+  strcpy(record.clientUid, uid);
+  strcpy(record.site, site);
+}
+// What is owed of a client's charger: each alarm with ":t" for the text, ":e" for the email, ":te" for both.
+static std::string chargerOwed(const char *uid = kSilas) {
+  const ClientMetadata *meta = findClientMetadata(uid);
+  std::string all;
+  const auto add = [&all](const charger::Owed &owed, const char *ways) {
+    if (owed.alert.event != charger::EVENT_NONE) {
+      all += std::string(all.empty() ? "" : " ") + charger::EVENT_NAMES[owed.alert.event] + ways;
+    }
+  };
+  if (meta != nullptr) {
+    for (const auto &owed : meta->solarCharger.owed) {
+      const bool same = owed[charger::BY_TEXT].alert.event == owed[charger::BY_EMAIL].alert.event;
+      add(owed[charger::BY_TEXT], same ? ":te" : ":t");
+      if (!same) add(owed[charger::BY_EMAIL], ":e");
+    }
+  }
+  return all;
+}
+
+// The note of an alarm with a time of its own is that alarm whenever it comes again: the Notecard of
+// a client can send one a second time much later. So also after the twelve hours, when the same from
+// a client that found it anew is told once more: that one has another time. Of LOAD, and of a fault
+// that still stands.
+static void testChargerAlarmsWithATimeAgain() {
+  static const char *const kAgainLine = "Solar charger alarm of dev:860000000000001 came a second time and is left out\n";
+  for (const bool fault : {false, true}) {
+    const char *const alert = fault ? "charger_fault" : "load_cut_near";
+    const char *const more = fault ? ",\"flt\":[0,1,0]" : ",\"lvd\":11.5";
+    const std::string text = fault ? "Silas: the solar charger reports: short circuit on LOAD (battery 11.7V).\n" : kNearText;
+    for (const uint32_t later : {35UL, 3600UL, 12UL * 3600 - 31, 12UL * 3600, 13UL * 3600, 30UL * 3600}) {
+      freshServer();
+      chargerAlarm(0, alert, more);
+      CHECK_TEXT(newTexts(), text);
+      gNow = (double)kDay0 + later;
+      const std::string page = chargerJson();
+      gSerial.clear();
+      chargerAlarm(0, alert, more, true, later);
+      CHECK_TEXT(newTexts(), "");
+      CHECK_TEXT(chargerJson(), page);
+      CHECK_TEXT(chargerOwed(), "");
+      CHECK(gSerial.find(kAgainLine) != std::string::npos);
+      CHECK(gSerial.find(kNotToldLine) == std::string::npos);
+      // The client's own word again, half a minute after that: told where the twelve hours are over.
+      gSerial.clear();
+      chargerAlarm(later + 30, alert, more);
+      CHECK_TEXT(newTexts(), later + 30 >= 12UL * 3600 ? text : "");
+      CHECK(gSerial.find(kAgainLine) == std::string::npos);
+    }
+  }
+  // It is known among the last 32 such alarms (panelday::REPORTS_TAKEN_MAX): after as many others it
+  // is taken as the client's word, which is told again once the twelve hours are over.
+  for (const int others : {(int)panelday::REPORTS_TAKEN_MAX - 1, (int)panelday::REPORTS_TAKEN_MAX}) {
+    freshServer();
+    chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
+    for (int i = 0; i < others; ++i) {
+      chargerAlarm(60 + (uint32_t)i, "load_cut_near", ",\"lvd\":11.5", false);
+    }
+    newTexts();
+    gSerial.clear();
+    chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5", true, 13UL * 3600);
+    const bool known = others < (int)panelday::REPORTS_TAKEN_MAX;
+    CHECK_TEXT(newTexts(), known ? "" : kNearText);
+    CHECK((gSerial.find(kAgainLine) != std::string::npos) == known);
+  }
+}
+
+// An alarm of a client whose clock is not set has no time of its own, and goes by its note's. When
+// Notehub brings that note a second time (its route can), it is no newer alarm: what came between the
+// two stands on the site page, and nobody is told again. A note with the same body half a day later
+// is the client's own word again.
+static void testChargerAlarmsWithoutATimeTwice() {
+  static const char *const kOffText = "Silas: the solar charger switched its LOAD output off (battery 11.7V, cut-off 11.5V).\n";
+  static const char *const kAgainLine = "Solar charger alarm of dev:860000000000001 came a second time and is left out";
+  const std::string warning = chargerNote(0U - kDay0, "load_cut_near", ",\"lvd\":11.5");
+  CHECK(warning.find("\"t\":0,") != std::string::npos);
+  const auto comes = [](const std::string &note, uint32_t at) {
+    gNow = (double)kDay0 + at + 10.0;
+    alarmNote(note.c_str(), gNow - 10.0);
+  };
+  for (const bool cutHasATime : {true, false}) {
+    freshServer();
+    comes(warning, 100);
+    CHECK_TEXT(newTexts(), kNearText);
+    CHECK_TEXT(chargerJson(), "{\"at\":1796371300,\"ls\":1,\"cut\":1,\"lvd\":11.5}");
+    // LOAD goes off an hour later, ...
+    if (cutHasATime) {
+      chargerAlarm(3600, "load_cut", ",\"lvd\":11.5");
+    } else {
+      comes(chargerNote(0U - kDay0, "load_cut", ",\"lvd\":11.5"), 3630);
+    }
+    const std::string off =
+        std::string("{\"at\":") + (cutHasATime ? "1796374800" : "1796374830") + ",\"ls\":3,\"cut\":2,\"lvd\":11.5}";
+    CHECK_TEXT(newTexts(), kOffText);
+    CHECK_TEXT(chargerJson(), off);
+    // ... and after it the warning's note comes again: LOAD is still off, and no text says that it
+    // is about to be.
+    gSerial.clear();
+    comes(warning, 7300);
+    CHECK_TEXT(newTexts(), "");
+    CHECK_TEXT(chargerJson(), off);
+    CHECK_TEXT(chargerOwed(), "");
+    CHECK(gSerial.find(std::string(kAgainLine) + ": it went by its note's time, not by one of its own\n") != std::string::npos);
+    // So up to twelve hours after the first, by the notes' times. From then on it is a warning that
+    // the client gives again, and its own second note is known in turn.
+    comes(warning, 100 + 12 * 3600 - 1);
+    CHECK_TEXT(newTexts(), "");
+    CHECK_TEXT(chargerJson(), off);
+    gSerial.clear();
+    comes(warning, 100 + 12 * 3600);
+    CHECK_TEXT(newTexts(), kNearText);
+    CHECK_TEXT(chargerJson(), "{\"at\":1796414500,\"ls\":1,\"cut\":1,\"lvd\":11.5}");
+    CHECK(gSerial.find(kAgainLine) == std::string::npos);
+    comes(warning, 100 + 12 * 3600 + 300);
+    CHECK_TEXT(newTexts(), "");
+    CHECK_TEXT(chargerJson(), "{\"at\":1796414500,\"ls\":1,\"cut\":1,\"lvd\":11.5}");
+    CHECK(gSerial.find(kAgainLine) != std::string::npos);
+  }
+
+  // A fault that a daily report has as over is not back by the second note of its alarm: of one without
+  // a time, and of one with a time that the server did not take, as it was more than ten minutes ahead
+  // of its note's. That one is the first again also where its second note comes so much later that
+  // its own time is within the ten minutes, and would be taken. The twelve hours are between the two
+  // notes, whatever the alarm's own time is.
+  struct Again { uint32_t t, at; };
+  for (const Again again : {Again{0U - kDay0, 7 * 3600}, Again{10 * 3600, 7 * 3600}, Again{7 * 3600 + 500, 7 * 3600},
+                            Again{12 * 3600 + 400, 12 * 3600}}) {
+    freshServer();
+    const std::string fault = chargerNote(again.t, "charger_fault", ",\"flt\":[0,1,0]");
+    comes(fault, 100);
+    CHECK_TEXT(newTexts(), "Silas: the solar charger reports: short circuit on LOAD (battery 11.7V).\n");
+    CHECK_TEXT(chargerJson(), "{\"at\":1796371300,\"flt\":\"short circuit on LOAD\",\"al\":1,\"fltp\":1}");
+    chargerReport(kDay0 + 6 * 3600, 6 * 3600, "{\"ls\":1,\"flt\":[0,0,0]}");
+    const std::string over = "{\"at\":1796392800,\"ls\":1,\"flt\":\"\"}";
+    CHECK_TEXT(chargerJson(), over);
+    gSerial.clear();
+    comes(fault, again.at);
+    CHECK_TEXT(newTexts(), "");
+    CHECK_TEXT(chargerJson(), over);
+    CHECK(gSerial.find(kAgainLine) != std::string::npos);
+  }
+
+  // What the client says again a day later is its word of that day, and is taken. The note of the
+  // first can still come a second time after that, and then the second one's, from after LOAD went
+  // off: each is known by its own note's time, and neither puts the warning back.
+  freshServer();
+  const uint32_t kDay = 24 * 3600;
+  comes(warning, 100);
+  CHECK_TEXT(newTexts(), kNearText);
+  comes(warning, kDay + 100);
+  CHECK_TEXT(newTexts(), kNearText);
+  chargerAlarm(kDay + 3700, "load_cut", ",\"lvd\":11.5");
+  CHECK_TEXT(newTexts(), kOffText);
+  const std::string offAgain = "{\"at\":" + std::to_string(kDay0 + kDay + 3700) + ",\"ls\":3,\"cut\":2,\"lvd\":11.5}";
+  CHECK_TEXT(chargerJson(), offAgain);
+  for (const uint32_t reached : {(uint32_t)160, kDay + 100 + 7200}) {
+    gSerial.clear();
+    gNow = (double)kDay0 + kDay + 100 + 7200 + 10.0;
+    alarmNote(warning.c_str(), (double)kDay0 + reached);
+    CHECK_TEXT(newTexts(), "");
+    CHECK_TEXT(chargerJson(), offAgain);
+    CHECK_TEXT(chargerOwed(), "");
+    CHECK(gSerial.find(kAgainLine) != std::string::npos);
+  }
+
+  // A client without a clock says in its alarm how long it had run when its poll showed it ("up", in
+  // seconds). So what it finds a second time is another note than the first, also at the same voltages
+  // and within the twelve hours: a warning, the all-clear, and the warning again. (The review's
+  // nineteenth round: without it the third was the first one's body, and the server left it out as that
+  // note come a second time, with the page at "clear" and no text.) Each note a second time is still
+  // known, and so is the old client's, which says nothing of its running time.
+  static const char *const kClearText = "Silas: battery 11.7V, clear of the solar charger's LOAD cut-off at 11.5V again.\n";
+  for (const bool saysUp : {true, false}) {
+    const auto undated = [saysUp](const char *alert, uint32_t up) {
+      std::string note = chargerNote(0U - kDay0, alert, ",\"lvd\":11.5");
+      if (saysUp) {
+        note.insert(note.find(",\"alert\""), ",\"up\":" + std::to_string(up));
+      }
+      return note;
+    };
+    const std::string first = undated("load_cut_near", 2160), clear = undated("load_cut_clear", 5820);
+    const std::string again = undated("load_cut_near", 9480);
+    CHECK((first == again) == !saysUp);
+    CHECK(!saysUp || first.find("\"t\":0,\"up\":2160,\"alert\":\"load_cut_near\"") != std::string::npos);
+    freshServer();
+    comes(first, 100);
+    CHECK_TEXT(newTexts(), kNearText);
+    comes(clear, 3760);
+    CHECK_TEXT(newTexts(), kClearText);
+    const std::string cleared = "{\"at\":1796374960,\"ls\":1,\"lvd\":11.5}";
+    CHECK_TEXT(chargerJson(), cleared);
+    gSerial.clear();
+    comes(again, 7420);
+    CHECK_TEXT(newTexts(), saysUp ? kNearText : "");
+    const std::string warned = "{\"at\":1796378620,\"ls\":1,\"cut\":1,\"lvd\":11.5}";
+    CHECK_TEXT(chargerJson(), saysUp ? warned : cleared);
+    CHECK((gSerial.find(kAgainLine) == std::string::npos) == saysUp);
+    // Each of the three a second time, in any order.
+    uint32_t at = 7500;
+    for (const std::string *note : {&again, &first, &clear, &first, &again, &clear}) {
+      gSerial.clear();
+      comes(*note, at += 60);
+      CHECK_TEXT(newTexts(), "");
+      CHECK_TEXT(chargerJson(), saysUp ? warned : cleared);
+      CHECK_TEXT(chargerOwed(), "");
+      CHECK(gSerial.find(std::string(kAgainLine) + ": it went by its note's time, not by one of its own\n") != std::string::npos);
+    }
+    // LOAD goes off at last: the one alarm of the kind that this client sent.
+    comes(undated("load_cut", 13140), 11080);
+    CHECK_TEXT(newTexts(), kOffText);
+  }
+
+  // The running time starts over with the client, and one that runs from LOAD starts again after a
+  // cut-off. Still without a clock, it can find the warning again at the same second of its run and
+  // at the same voltages. Its note has the mark of its run ("run"), which is another than the first
+  // run's: another note, and told as the warning that it is. (The review's twentieth round: with the
+  // running time alone it was the first run's note, word for word, and left out.) Two runs with the
+  // same mark still are one note. A note of either run that comes a second time is known.
+  for (const bool otherMark : {true, false}) {
+    const auto ofRun = [](const char *alert, uint32_t up, uint32_t run) {
+      std::string note = chargerNote(0U - kDay0, alert, ",\"lvd\":11.5");
+      note.insert(note.find(",\"alert\""), ",\"up\":" + std::to_string(up) + ",\"run\":" + std::to_string(run));
+      return note;
+    };
+    const std::string first = ofRun("load_cut_near", 5, 5300251), clear = ofRun("load_cut_clear", 3665, 5300251);
+    const std::string again = ofRun("load_cut_near", 5, otherMark ? 5300253 : 5300251);
+    CHECK(first.find("\"t\":0,\"up\":5,\"run\":5300251,\"alert\":\"load_cut_near\"") != std::string::npos);
+    CHECK((first == again) == !otherMark);
+    freshServer();
+    comes(first, 100);
+    CHECK_TEXT(newTexts(), kNearText);
+    comes(clear, 3760);
+    CHECK_TEXT(newTexts(), kClearText);
+    const std::string cleared = "{\"at\":1796374960,\"ls\":1,\"lvd\":11.5}";
+    const std::string warned = "{\"at\":1796378620,\"ls\":1,\"cut\":1,\"lvd\":11.5}";
+    gSerial.clear();
+    comes(again, 7420);
+    CHECK_TEXT(newTexts(), otherMark ? kNearText : "");
+    CHECK_TEXT(chargerJson(), otherMark ? warned : cleared);
+    CHECK((gSerial.find(kAgainLine) == std::string::npos) == otherMark);
+    uint32_t at = 7500;
+    for (const std::string *note : {&again, &first, &clear, &first, &again, &clear}) {
+      gSerial.clear();
+      comes(*note, at += 60);
+      CHECK_TEXT(newTexts(), "");
+      CHECK_TEXT(chargerJson(), otherMark ? warned : cleared);
+      CHECK_TEXT(chargerOwed(), "");
+      CHECK(gSerial.find(std::string(kAgainLine) + ": it went by its note's time, not by one of its own\n") != std::string::npos);
+    }
+  }
+
+  // An alarm with a time of its own is not held against these: it is another note, and so is another
+  // client's. (Its own note a second time is known by its body alone: testChargerAlarmsTwice().)
+  freshServer();
+  comes(warning, 100);
+  newTexts();
+  gSerial.clear();
+  chargerAlarm(200, "load_cut_near", ",\"lvd\":11.5");
+  std::string other = warning;
+  other.replace(other.find(kSilas), strlen(kSilas), kSecondClient);
+  comes(other, 500);
+  CHECK(gSerial.find("came a second time") == std::string::npos);
+  CHECK(gSms.size() == 1 && gSms[0].rfind("Silas: battery 11.7V;", 0) == 0);
+  CHECK_TEXT(chargerJson(kSecondClient), "{\"at\":1796371700,\"ls\":1,\"cut\":1,\"lvd\":11.5}");
+  chargerAlarm(200, "load_cut_near", ",\"lvd\":11.5", true, 400);
+  CHECK(gSerial.find(std::string(kAgainLine) + "\n") != std::string::npos);
+  CHECK(gSerial.find(std::string(kAgainLine) + ": it went by its note's time") == std::string::npos);
+}
+
+// The alarms of one run of a client: the server takes them in the order in which the client found
+// them, by how long its run had gone ("up"), whichever note reached Notehub last and whichever of them
+// has a time of its own (charger::runTime()). A note that the client could not hand to its Notecard
+// waits in its flash, and goes out after a newer one that the Notecard took at once. (The review's
+// twenty-first round: the warning that came after the all-clear was the newer word of the two, with a
+// text and on the site page. Its twenty-second: so it was after an all-clear with a time of its own,
+// and where an alarm of another run came in between.) For a client that names no run, the alarms'
+// times are the order, as before.
+static void testChargerAlarmsOfOneRun() {
+  static const char *const kClearText = "Silas: battery 11.7V, clear of the solar charger's LOAD cut-off at 11.5V again.\n";
+  static const char *const kOffText = "Silas: the solar charger switched its LOAD output off (battery 11.7V, cut-off 11.5V).\n";
+  static const char *const kAgainLine = "Solar charger alarm of dev:860000000000001 came a second time and is left out";
+  static const uint32_t kRun = 5300251;
+  // An alarm without a time: with how long the run had gone and its mark, with the first alone (a
+  // client of before the mark; run 0), or with neither (up -1).
+  const auto ofRun = [](const char *alert, long up, uint32_t run, const char *more = ",\"lvd\":11.5") {
+    std::string note = chargerNote(0U - kDay0, alert, more);
+    if (up >= 0) {
+      note.insert(note.find(",\"alert\""), ",\"up\":" + std::to_string(up) + (run != 0 ? ",\"run\":" + std::to_string(run) : ""));
+    }
+    return note;
+  };
+  // One with a time of its own, `t` seconds after kDay0.
+  const auto ofRunAt = [](const char *alert, uint32_t t, uint32_t up, uint32_t run, const char *more = ",\"lvd\":11.5") {
+    std::string note = chargerNote(t, alert, more);
+    note.insert(note.find(",\"alert\""), ",\"up\":" + std::to_string(up) + ",\"run\":" + std::to_string(run));
+    return note;
+  };
+  // Its note reaches Notehub `at` seconds after kDay0, and the server at `seen` (10 seconds later).
+  const auto comes = [](const std::string &note, uint32_t at, uint32_t seen = 0) {
+    gNow = (double)kDay0 + (seen != 0 ? seen : at + 10);
+    alarmNote(note.c_str(), (double)kDay0 + at);
+  };
+  const auto pageAt = [](uint32_t at, const char *rest) { return "{\"at\":" + std::to_string(kDay0 + at) + rest; };
+
+  // The all-clear, which the Notecard took at once, and two seconds after it the warning of an hour
+  // before, out of the client's flash: it is the older of the two. No text says that LOAD is about
+  // to be switched off, and the page stays at clear.
+  const std::string clear = ofRun("load_cut_clear", 3665, kRun), warning = ofRun("load_cut_near", 5, kRun);
+  CHECK(warning.find("\"t\":0,\"up\":5,\"run\":5300251,\"alert\":\"load_cut_near\"") != std::string::npos);
+  freshServer();
+  comes(clear, 3760);
+  CHECK_TEXT(newTexts(), kClearText);
+  CHECK_TEXT(chargerJson(), pageAt(3760, ",\"ls\":1,\"lvd\":11.5}"));
+  gSerial.clear();
+  comes(warning, 3762);
+  CHECK_TEXT(newTexts(), "");
+  CHECK_TEXT(chargerJson(), pageAt(3760, ",\"ls\":1,\"lvd\":11.5}"));
+  CHECK_TEXT(chargerOwed(), "");
+  CHECK(gSerial.find(kNotToldLine) != std::string::npos && gSerial.find(kAgainLine) == std::string::npos);
+  // It went by the time of an hour and a minute before the all-clear's: 3660 seconds, as their polls
+  // were apart.
+  const ClientMetadata *silas = findClientMetadata(kSilas);
+  CHECK(silas != nullptr && silas->solarCharger.cutAt[charger::CUT_NEAR] == kDay0 + 100 &&
+        silas->solarCharger.cutAt[charger::CUT_NONE] == kDay0 + 3760);
+  // Its note a second time is known as that, by the time at which it reached Notehub.
+  gSerial.clear();
+  comes(warning, 3900);
+  CHECK_TEXT(newTexts(), "");
+  CHECK(gSerial.find(kAgainLine) != std::string::npos);
+  CHECK_TEXT(chargerJson(), pageAt(3760, ",\"ls\":1,\"lvd\":11.5}"));
+  // The run goes on: a warning that the client finds later is the news that it is. It goes by the time
+  // of its poll: the run began 95 seconds after kDay0 at the latest, by the all-clear's note.
+  comes(ofRun("load_cut_near", 7300, kRun), 7400);
+  CHECK_TEXT(newTexts(), kNearText);
+  CHECK_TEXT(chargerJson(), pageAt(7395, ",\"ls\":1,\"cut\":1,\"lvd\":11.5}"));
+
+  // The same with LOAD switched off: the warning from before it comes after it, and LOAD stays off
+  // on the page. Several that waited come in the order in which they were kept.
+  freshServer();
+  comes(ofRun("load_cut", 900, kRun), 1000);
+  CHECK_TEXT(newTexts(), kOffText);
+  comes(ofRun("load_cut_near", 120, kRun), 1001);
+  comes(ofRun("load_cut_clear", 480, kRun), 1002);
+  comes(ofRun("load_cut_near", 840, kRun), 1003);
+  CHECK_TEXT(newTexts(), "");
+  CHECK_TEXT(chargerJson(), pageAt(1000, ",\"ls\":3,\"cut\":2,\"lvd\":11.5}"));
+  CHECK_TEXT(chargerOwed(), "");
+  silas = findClientMetadata(kSilas);
+  CHECK(silas != nullptr && silas->solarCharger.cutAt[charger::CUT_NEAR] == kDay0 + 940 &&
+        silas->solarCharger.cutAt[charger::CUT_NONE] == kDay0 + 580 && silas->solarCharger.cutAt[charger::CUT_OFF] == kDay0 + 1000);
+
+  // The other way about: the warning's note reached Notehub last and the server first. The all-clear
+  // that the client found after it is the newer word, by a second.
+  freshServer();
+  comes(warning, 5000);
+  CHECK_TEXT(newTexts(), kNearText);
+  comes(clear, 4500, 5100);
+  CHECK_TEXT(newTexts(), kClearText);
+  CHECK_TEXT(chargerJson(), pageAt(5001, ",\"ls\":1,\"lvd\":11.5}"));
+
+  // In the order in which the client found them, the notes' times stand.
+  freshServer();
+  comes(warning, 100);
+  CHECK_TEXT(newTexts(), kNearText);
+  CHECK_TEXT(chargerJson(), pageAt(100, ",\"ls\":1,\"cut\":1,\"lvd\":11.5}"));
+  comes(clear, 3760);
+  CHECK_TEXT(newTexts(), kClearText);
+  CHECK_TEXT(chargerJson(), pageAt(3760, ",\"ls\":1,\"lvd\":11.5}"));
+
+  // The all-clear has a time of its own, 3700 seconds after kDay0, as the client's clock was set before
+  // it: the warning from before that, out of the client's flash, is the older of the two as well. It
+  // goes by the time of its poll, 3660 seconds before the all-clear's.
+  const std::string clearAt = ofRunAt("load_cut_clear", 3700, 3665, kRun);
+  CHECK(clearAt.find("\"t\":" + std::to_string(kDay0 + 3700) + ",\"up\":3665,\"run\":5300251,\"alert\":\"load_cut_clear\"") != std::string::npos);
+  freshServer();
+  comes(clearAt, 3760);
+  CHECK_TEXT(newTexts(), kClearText);
+  CHECK_TEXT(chargerJson(), pageAt(3700, ",\"ls\":1,\"lvd\":11.5}"));
+  gSerial.clear();
+  comes(warning, 3762);
+  CHECK_TEXT(newTexts(), "");
+  CHECK_TEXT(chargerJson(), pageAt(3700, ",\"ls\":1,\"lvd\":11.5}"));
+  CHECK_TEXT(chargerOwed(), "");
+  CHECK(gSerial.find(kNotToldLine) != std::string::npos);
+  silas = findClientMetadata(kSilas);
+  CHECK(silas != nullptr && silas->solarCharger.cutAt[charger::CUT_NEAR] == kDay0 + 40 &&
+        silas->solarCharger.cutAt[charger::CUT_NONE] == kDay0 + 3700);
+  // Both waited, and the warning's note comes first, at a time after the all-clear's own: the
+  // all-clear is the newer word all the same, by a second.
+  freshServer();
+  comes(warning, 5000);
+  CHECK_TEXT(newTexts(), kNearText);
+  comes(clearAt, 5001);
+  CHECK_TEXT(newTexts(), kClearText);
+  CHECK_TEXT(chargerJson(), pageAt(5001, ",\"ls\":1,\"lvd\":11.5}"));
+  // Its note a second time is known by its body, whatever time it went by.
+  gSerial.clear();
+  comes(clearAt, 5200);
+  CHECK_TEXT(newTexts(), "");
+  CHECK(gSerial.find(kAgainLine) != std::string::npos);
+  // Two with times of their own, the older one out of the flash: by those times, as before.
+  freshServer();
+  comes(clearAt, 3760);
+  CHECK_TEXT(newTexts(), kClearText);
+  comes(ofRunAt("load_cut_near", 40, 5, kRun), 3762);
+  CHECK_TEXT(newTexts(), "");
+  CHECK_TEXT(chargerJson(), pageAt(3700, ",\"ls\":1,\"lvd\":11.5}"));
+  // An alarm's own time stands also where the run's beginning, by a note that came at once, would have
+  // its poll 40 seconds earlier: the client's clock and Notehub's need not agree.
+  freshServer();
+  comes(warning, 100);
+  CHECK_TEXT(newTexts(), kNearText);
+  comes(ofRunAt("load_cut_clear", 3800, 3665, kRun), 3810);
+  CHECK_TEXT(newTexts(), kClearText);
+  CHECK_TEXT(chargerJson(), pageAt(3800, ",\"ls\":1,\"lvd\":11.5}"));
+  // A client whose clock is two hours ahead: the server does not take its time, and its alarm goes as
+  // one without a time does, by the run's beginning and its own running time, though its note waited.
+  // That note a second time is known as one that went by its note's time.
+  freshServer();
+  comes(warning, 100);
+  CHECK_TEXT(newTexts(), kNearText);
+  const std::string ahead = ofRunAt("load_cut_clear", 5000 + 7200, 3665, kRun);
+  comes(ahead, 5000);
+  CHECK_TEXT(newTexts(), kClearText);
+  CHECK_TEXT(chargerJson(), pageAt(3760, ",\"ls\":1,\"lvd\":11.5}"));
+  gSerial.clear();
+  comes(ahead, 5100);
+  CHECK_TEXT(newTexts(), "");
+  CHECK(gSerial.find(std::string(kAgainLine) + ": it went by its note's time, not by one of its own") != std::string::npos);
+
+  // An alarm of another run in between, a fault that the client found after it started again: the
+  // warning of the run before, out of the flash, is still the older word of its own run.
+  static const char *const kFaultText = "Silas: the solar charger reports: short circuit on LOAD (battery 11.7V).\n";
+  freshServer();
+  comes(clear, 3760);
+  CHECK_TEXT(newTexts(), kClearText);
+  comes(ofRun("charger_fault", 40, kRun + 2, ",\"flt\":[0,1,0]"), 7300);
+  CHECK_TEXT(newTexts(), kFaultText);
+  const std::string faultPage = chargerJson();
+  CHECK(faultPage.find("\"ls\":1,\"lvd\":11.5,\"flt\":\"short circuit on LOAD\"") != std::string::npos);
+  gSerial.clear();
+  comes(warning, 7302);
+  CHECK_TEXT(newTexts(), "");
+  CHECK_TEXT(chargerJson(), faultPage);
+  CHECK_TEXT(chargerOwed(), "");
+  CHECK(gSerial.find(kNotToldLine) != std::string::npos);
+  silas = findClientMetadata(kSilas);
+  CHECK(silas != nullptr && silas->solarCharger.cutAt[charger::CUT_NEAR] == kDay0 + 100 &&
+        silas->solarCharger.cutAt[charger::CUT_NONE] == kDay0 + 3760);
+  // The all-clear of the run before, which comes after the next run's warning, does not end that one:
+  // it goes by the time of its poll, an hour after its own run's warning. No text says that the
+  // battery is clear, and the page stays at the warning. What it does show is that the next run's
+  // warning was news, which was not told as one told two and a half hours before: that is told now.
+  freshServer();
+  comes(warning, 100);
+  CHECK_TEXT(newTexts(), kNearText);
+  comes(ofRun("load_cut_near", 30, kRun + 2), 9000);
+  CHECK_TEXT(newTexts(), "");
+  CHECK_TEXT(chargerJson(), pageAt(9000, ",\"ls\":1,\"cut\":1,\"lvd\":11.5}"));
+  comes(clear, 9002);
+  CHECK_TEXT(newTexts(), kNearText);
+  CHECK_TEXT(chargerJson(), pageAt(9000, ",\"ls\":1,\"cut\":1,\"lvd\":11.5}"));
+  silas = findClientMetadata(kSilas);
+  CHECK(silas != nullptr && silas->solarCharger.cutAt[charger::CUT_NONE] == kDay0 + 3760);
+  // The order of three runs is kept: after alarms of two later runs the warning is still the older
+  // word of its own, and after those of three it goes by its note's time, as one of a run that the
+  // server knows nothing of.
+  for (const uint32_t later : {(uint32_t)2, (uint32_t)3}) {
+    freshServer();
+    comes(clear, 3760);
+    for (uint32_t run = 1; run <= later; ++run) {
+      comes(ofRun("charger_fault", 40, kRun + 2 * run, ",\"flt\":[0,1,0]"), 7300 + run);
+    }
+    newTexts();
+    comes(warning, 7400);
+    CHECK_TEXT(newTexts(), later == 2 ? "" : kNearText);
+    silas = findClientMetadata(kSilas);
+    CHECK(silas != nullptr && silas->solarCharger.cutAt[charger::CUT_NEAR] == kDay0 + (later == 2 ? 100 : 7400));
+  }
+
+  // No order is told, and the warning that comes last is the newer word as it was before: of a client
+  // that names no run, with or without its running time, of the all-clear's run where either of the
+  // two names none, and after an all-clear with a time of its own that names none. So it is for one of
+  // another run than the all-clear's, which the server has heard nothing of before.
+  struct Unordered {
+    std::string first, second;
+  };
+  for (const Unordered &notes :
+       {Unordered{clear, ofRun("load_cut_near", 5, kRun + 2)}, Unordered{clear, ofRun("load_cut_near", 5, 0)},
+        Unordered{clear, ofRun("load_cut_near", -1, 0)}, Unordered{ofRun("load_cut_clear", 3665, 0), warning},
+        Unordered{ofRun("load_cut_clear", 3665, 0), ofRun("load_cut_near", 5, 0)},
+        Unordered{ofRun("load_cut_clear", -1, 0), ofRun("load_cut_near", -1, 0)},
+        Unordered{chargerNote(3700, "load_cut_clear", ",\"lvd\":11.5"), warning}}) {
+    freshServer();
+    comes(notes.first, 3760);
+    CHECK_TEXT(newTexts(), kClearText);
+    comes(notes.second, 3762);
+    CHECK_TEXT(newTexts(), kNearText);
+    CHECK_TEXT(chargerJson(), pageAt(3762, ",\"ls\":1,\"cut\":1,\"lvd\":11.5}"));
+  }
+  // A run or a running time that is no whole number says nothing either.
+  for (const char *odd : {",\"up\":5,\"run\":\"5300251\"", ",\"up\":5.5,\"run\":5300251", ",\"up\":-5,\"run\":5300251",
+                          ",\"up\":5,\"run\":-1", ",\"up\":\"5\",\"run\":5300251", ",\"up\":5,\"run\":4294967296"}) {
+    std::string note = chargerNote(0U - kDay0, "load_cut_near", ",\"lvd\":11.5");
+    note.insert(note.find(",\"alert\""), odd);
+    freshServer();
+    comes(clear, 3760);
+    newTexts();
+    comes(note, 3762);
+    CHECK_TEXT(newTexts(), kNearText);
+    CHECK_TEXT(chargerJson(), pageAt(3762, ",\"ls\":1,\"cut\":1,\"lvd\":11.5}"));
+  }
+  // What the server keeps of the run: when it began at the latest, and its newest alarms with the times
+  // by which they went.
+  freshServer();
+  comes(clear, 3760);
+  comes(warning, 3762);
+  comes(ofRunAt("load_cut_near", 7400, 7300, kRun), 7450);
+  newTexts();
+  silas = findClientMetadata(kSilas);
+  CHECK(silas != nullptr && silas->solarCharger.runs.runs[0].run == kRun && silas->solarCharger.runs.runs[0].began == kDay0 + 95 &&
+        silas->solarCharger.runs.runs[0].count == 3 && silas->solarCharger.runs.runs[1].run == 0);
+  CHECK(silas != nullptr && silas->solarCharger.runs.runs[0].ups[0] == 5 && silas->solarCharger.runs.runs[0].ats[0] == kDay0 + 100 &&
+        silas->solarCharger.runs.runs[0].ups[1] == 3665 && silas->solarCharger.runs.runs[0].ats[1] == kDay0 + 3760 &&
+        silas->solarCharger.runs.runs[0].ups[2] == 7300 && silas->solarCharger.runs.runs[0].ats[2] == kDay0 + 7400);
+
+  // One client's run is not another's: the same mark from a second client orders nothing of the first.
+  freshServer();
+  comes(clear, 3760);
+  newTexts();
+  std::string other = warning;
+  other.replace(other.find(kSilas), strlen(kSilas), kSecondClient);
+  comes(other, 3762);
+  CHECK(gSms.size() == 1 && gSms[0].rfind("Silas: battery 11.7V;", 0) == 0);
+  newTexts();
+  CHECK_TEXT(chargerJson(kSecondClient), pageAt(3762, ",\"ls\":1,\"cut\":1,\"lvd\":11.5}"));
+  CHECK_TEXT(chargerJson(), pageAt(3760, ",\"ls\":1,\"lvd\":11.5}"));
+
+  // A week back at the most: a warning from six days before the all-clear, whose note comes a day
+  // after it, is the older one; a second later it goes by its note's time, and is the news of that day.
+  for (const uint32_t late : {(uint32_t)86400, (uint32_t)86401}) {
+    freshServer();
+    comes(ofRun("load_cut_clear", 10 * 86400, kRun), 3760);
+    CHECK_TEXT(newTexts(), kClearText);
+    comes(ofRun("load_cut_near", 4 * 86400, kRun), 3760 + late);
+    CHECK_TEXT(newTexts(), late == 86400 ? "" : kNearText);
+    CHECK_TEXT(chargerJson(), late == 86400 ? pageAt(3760, ",\"ls\":1,\"lvd\":11.5}")
+                                            : pageAt(3760 + late, ",\"ls\":1,\"cut\":1,\"lvd\":11.5}"));
+  }
+
+  // A fault goes by its run's order as well: one that a daily report has as over is not back by the
+  // alarm of before that report, whose note comes after it.
+  freshServer();
+  comes(clear, 3760);
+  newTexts();
+  chargerReport(kDay0 + 3800, 3830, "{\"ls\":1,\"flt\":[0,0,0]}");
+  const std::string over = chargerJson();
+  CHECK(over.find("\"flt\":\"\"") != std::string::npos);
+  gSerial.clear();
+  comes(ofRun("charger_fault", 5, kRun, ",\"flt\":[0,1,0]"), 3900);
+  CHECK_TEXT(newTexts(), "");
+  CHECK_TEXT(chargerJson(), over);
+  CHECK(gSerial.find(kNotToldLine) != std::string::npos);
+  // (Of another run it is a fault of after the report: told, and on the page.)
+  comes(ofRun("charger_fault", 5, kRun + 2, ",\"flt\":[0,1,0]"), 3910);
+  CHECK_TEXT(newTexts(), "Silas: the solar charger reports: short circuit on LOAD (battery 11.7V).\n");
+  CHECK(chargerJson().find("\"flt\":\"short circuit on LOAD\"") != std::string::npos);
+}
+
+// A daily report's part on the charger in the order of its run. The report says of which run of its
+// client it is and how long that run had gone, as the charger's alarms do, and has its place among them
+// by that (charger::runTime()), whichever note reached Notehub last. (The review's twenty-third round:
+// a warning without a time, out of the client's flash, went by its note's time and was the newer word
+// after a daily report that the client had made later and that showed LOAD clear of its cut-off, with
+// a text and on the site page. And an all-clear that was put after such a warning stood against a
+// report of later that had LOAD switched off, because that report went by its own, earlier time.)
+static void testChargerReportsInTheRunsOrder() {
+  static const char *const kClearText = "Silas: battery 11.7V, clear of the solar charger's LOAD cut-off at 11.5V again.\n";
+  static const char *const kOffText = "Silas: the solar charger switched its LOAD output off (battery 11.7V, cut-off 11.5V).\n";
+  static const uint32_t kRun = 5300251;
+  static const char *const kOn = "{\"ls\":1,\"lvd\":11.5,\"flt\":[0,0,0]}";
+  static const char *const kOff = "{\"ls\":3,\"cut\":2,\"lvd\":11.5,\"flt\":[0,0,0]}";
+  // An alarm of the run, without a time or with one, `t` seconds after kDay0.
+  const auto alarmOfRun = [](const char *alert, long t, uint32_t up, uint32_t run) {
+    std::string note = chargerNote(t >= 0 ? (uint32_t)t : 0U - kDay0, alert, ",\"lvd\":11.5");
+    note.insert(note.find(",\"alert\""), ",\"up\":" + std::to_string(up) + ",\"run\":" + std::to_string(run));
+    return note;
+  };
+  const auto alarmOf = [&alarmOfRun](const char *alert, long t, uint32_t up) { return alarmOfRun(alert, t, up, kRun); };
+  const auto comes = [](const std::string &note, uint32_t at) {
+    gNow = (double)kDay0 + at + 10;
+    alarmNote(note.c_str(), (double)kDay0 + at);
+  };
+  // A daily report whose solar block has the charger's part `chg`, its time `t` seconds after kDay0 (none:
+  // the client's clock is not set) and what `ran` says of its run. Its note reaches Notehub `at` seconds
+  // after kDay0, and the server 10 seconds later. It is Silas's, or the client's that is named.
+  const auto reportComes = [](long t, const std::string &ran, const char *chg, uint32_t at, const char *uid = kSilas) {
+    gNow = (double)kDay0 + at + 10;
+    const std::string json = std::string("{\"c\":\"") + uid + "\",\"s\":\"Silas\",\"t\":" +
+                             std::to_string(t >= 0 ? (kDay0 + (uint32_t)t) / 60 * 60 : 0) +
+                             ",\"p\":0,\"v\":12.9,\"vs\":\"mppt\",\"solar\":{\"bv\":12.9,\"av\":0.3,\"chg\":" + chg +
+                             (t >= 0 ? ",\"at\":" + std::to_string(kDay0 + (uint32_t)t) : "") + ran + "},\"sensors\":[],\"m\":false}";
+    dailyHandled(json.c_str(), (double)kDay0 + at);
+  };
+  const auto ranOf = [](uint32_t up, uint32_t run) { return ",\"up\":" + std::to_string(up) + ",\"run\":" + std::to_string(run); };
+  const auto ranFor = [&ranOf](uint32_t up) { return ranOf(up, kRun); };
+  const auto pageAt = [](uint32_t at, const char *rest) { return "{\"at\":" + std::to_string(kDay0 + at) + rest; };
+  const auto cutAt = [](charger::Cut cut) {
+    const ClientMetadata *silas = findClientMetadata(kSilas);
+    return silas != nullptr ? (long)silas->solarCharger.cutAt[cut] - (long)kDay0 : -1L;
+  };
+  static const char *const kOnPage = ",\"ls\":1,\"lvd\":11.5,\"flt\":\"\"}";
+  static const char *const kOffPage = ",\"ls\":3,\"cut\":2,\"lvd\":11.5,\"flt\":\"\"}";
+
+  // The client started 100 seconds after kDay0. An hour into its run the battery was close to the
+  // cut-off: its clock was not set, the Notecard did not take the note, and the note waited. Two hours
+  // into the run the clock is set and the daily report goes out, with LOAD on and clear; the Notecard
+  // takes it, and the warning's note follows it out of the flash. The warning is the older word: no
+  // text, and the page stays as the report has it. It went by the time of its poll.
+  const std::string warning = alarmOf("load_cut_near", -1, 3600);
+  freshServer();
+  reportComes(7300, ranFor(7200), kOn, 7310);
+  CHECK_TEXT(chargerJson(), pageAt(7300, kOnPage));
+  gSerial.clear();
+  comes(warning, 7312);
+  CHECK_TEXT(newTexts(), "");
+  CHECK_TEXT(chargerJson(), pageAt(7300, kOnPage));
+  CHECK_TEXT(chargerOwed(), "");
+  CHECK(gSerial.find(kNotToldLine) != std::string::npos);
+  CHECK(cutAt(charger::CUT_NEAR) == 3700);
+  // What the server keeps of the run: its beginning by the report, and the two with their times.
+  const ClientMetadata *silas = findClientMetadata(kSilas);
+  CHECK(silas != nullptr && silas->solarCharger.runs.runs[0].run == kRun && silas->solarCharger.runs.runs[0].began == kDay0 + 100 &&
+        silas->solarCharger.runs.runs[0].count == 2 && silas->solarCharger.runs.runs[0].ups[0] == 3600 &&
+        silas->solarCharger.runs.runs[0].ats[0] == kDay0 + 3700 && silas->solarCharger.runs.runs[0].ups[1] == 7200 &&
+        silas->solarCharger.runs.runs[0].ats[1] == kDay0 + 7300);
+  // A warning that the client finds after the report is the news that it is.
+  comes(alarmOf("load_cut_near", 9000, 8900), 9010);
+  CHECK_TEXT(newTexts(), kNearText);
+  CHECK(cutAt(charger::CUT_NEAR) == 9000);
+  // All of that with a mark in the upper half of its 32 bits, which half of all runs have: the warning
+  // from before the report is the older word.
+  freshServer();
+  reportComes(7300, ranOf(7200, 4294967281UL), kOn, 7310);
+  comes(alarmOfRun("load_cut_near", -1, 3600, 4294967281UL), 7312);
+  CHECK_TEXT(newTexts(), "");
+  CHECK_TEXT(chargerJson(), pageAt(7300, kOnPage));
+  CHECK(cutAt(charger::CUT_NEAR) == 3700);
+
+  // A report that names no run puts nothing in order, as before: the warning goes by its note's time,
+  // and is the newer word. So it is where the report is of another run, or where what it says of its
+  // run is no whole number.
+  for (const std::string &ran : {std::string(), ranOf(7200, kRun + 2), std::string(",\"up\":7200"), std::string(",\"run\":5300251"),
+                                 std::string(",\"up\":\"7200\",\"run\":5300251"), std::string(",\"up\":7200,\"run\":5300251.5"),
+                                 std::string(",\"up\":-7200,\"run\":5300251"), std::string(",\"up\":7200,\"run\":0")}) {
+    freshServer();
+    reportComes(7300, ran, kOn, 7310);
+    comes(warning, 7312);
+    CHECK_TEXT(newTexts(), kNearText);
+    CHECK_TEXT(chargerJson(), pageAt(7312, ",\"ls\":1,\"cut\":1,\"lvd\":11.5,\"flt\":\"\"}"));
+  }
+
+  // A report without a time of its own, of a client whose clock is not set yet: it goes by its note's,
+  // and the warning from before it by where the two stand in the run.
+  freshServer();
+  reportComes(-1, ranFor(7200), kOn, 7310);
+  CHECK_TEXT(chargerJson(), pageAt(7310, kOnPage));
+  comes(warning, 7312);
+  CHECK_TEXT(newTexts(), "");
+  CHECK_TEXT(chargerJson(), pageAt(7310, kOnPage));
+  CHECK(cutAt(charger::CUT_NEAR) == 3710);
+
+  // The other way about. The warning's note came out of the flash late, three hours and a half after
+  // kDay0, and went by that time: the first that the server heard of the run. The all-clear that the
+  // client found after it, with a time of its own two hours after kDay0, is the newer word, by a second.
+  // The daily report of half an hour after that all-clear has LOAD switched off at the low battery, and
+  // is the newest word of the three: the page has LOAD off. (By its own time it was older than the
+  // all-clear as that was put, and the page stayed at clear.)
+  const std::string clearAt = alarmOf("load_cut_clear", 7300, 7200);
+  freshServer();
+  comes(warning, 12600);
+  CHECK_TEXT(newTexts(), kNearText);
+  comes(clearAt, 12601);
+  CHECK_TEXT(newTexts(), kClearText);
+  CHECK_TEXT(chargerJson(), pageAt(12601, ",\"ls\":1,\"lvd\":11.5}"));
+  reportComes(9100, ranFor(9000), kOff, 12602);
+  CHECK_TEXT(newTexts(), "");
+  CHECK_TEXT(chargerJson(), pageAt(12602, kOffPage));
+  CHECK(cutAt(charger::CUT_OFF) == 12602);
+  // What the client finds next goes on from there: LOAD is on again an hour later.
+  comes(alarmOf("load_on", 12800, 12700), 12810);
+  CHECK(newTexts().find("LOAD") != std::string::npos);
+  CHECK(chargerJson().find(pageAt(12800, ",\"ls\":1,")) == 0);
+  // With the report first, the two alarms from before it are older words: no text, and LOAD stays off.
+  freshServer();
+  reportComes(9100, ranFor(9000), kOff, 9110);
+  CHECK_TEXT(chargerJson(), pageAt(9100, kOffPage));
+  comes(warning, 12600);
+  comes(clearAt, 12601);
+  CHECK_TEXT(newTexts(), "");
+  CHECK_TEXT(chargerJson(), pageAt(9100, kOffPage));
+  CHECK(cutAt(charger::CUT_NEAR) == 3700);
+  CHECK(cutAt(charger::CUT_NONE) == 7300);
+
+  // A report's own time stands where the run's beginning, as a warning before it told it, would have
+  // it earlier: the client's clock was set on by 100 seconds between the two.
+  const std::string early = alarmOf("load_cut_near", 1000, 900);
+  freshServer();
+  comes(early, 1010);
+  reportComes(7400, ranFor(7200), kOn, 7410);
+  CHECK_TEXT(chargerJson(), pageAt(7400, kOnPage));
+  // A report whose time the server does not take, of a clock that is two hours ahead, goes as one
+  // without a time does: by that beginning and its own running time.
+  freshServer();
+  comes(early, 1010);
+  reportComes(7300 + 7200, ranFor(7200), kOn, 7310);
+  CHECK_TEXT(chargerJson(), pageAt(7300, kOnPage));
+  // And one without a time that the client made before its clock was set, with LOAD still on, and
+  // that comes out of the flash an hour after the cut-off's alarm: it is the older word of the two, of
+  // the tenth minute of the run and not of the second before the alarm.
+  freshServer();
+  comes(alarmOf("load_cut", 1000, 900), 1010);
+  CHECK_TEXT(newTexts(), kOffText);
+  reportComes(-1, ranFor(600), kOn, 4600);
+  CHECK(chargerJson().find(pageAt(1000, ",\"ls\":3,\"cut\":2,")) == 0);
+  silas = findClientMetadata(kSilas);
+  CHECK(silas != nullptr && silas->solarCharger.runs.runs[0].count == 2 && silas->solarCharger.runs.runs[0].ups[0] == 600 &&
+        silas->solarCharger.runs.runs[0].ats[0] == kDay0 + 700 && silas->solarCharger.runs.runs[0].ats[1] == kDay0 + 1000);
+
+  // Each client has its runs to itself: where two came to the same mark, a report of the one from an
+  // hour into its run is not put before the other's of two hours into its own.
+  for (const bool silasFirst : {true, false}) {
+    freshServer();
+    reportComes(7300, ranFor(7200), kOn, 7310, silasFirst ? kSilas : kSecondClient);
+    reportComes(9000, ranFor(3600), kOn, 9010, silasFirst ? kSecondClient : kSilas);
+    CHECK_TEXT(chargerJson(silasFirst ? kSecondClient : kSilas), pageAt(9000, kOnPage));
+    CHECK_TEXT(chargerJson(silasFirst ? kSilas : kSecondClient), pageAt(7300, kOnPage));
+  }
+
+  // A report and an alarm of one second of the run go by one time, and the one that comes later says
+  // how it is: LOAD went off at the poll after which the report was made.
+  freshServer();
+  reportComes(7300, ranFor(7200), kOn, 7310);
+  comes(alarmOf("load_cut", 7300, 7200), 7312);
+  CHECK_TEXT(newTexts(), kOffText);
+  CHECK_TEXT(chargerJson(), pageAt(7300, ",\"ls\":3,\"cut\":2,\"lvd\":11.5,\"flt\":\"\"}"));
+
+  // A report that comes a second time is taken once, in the run's order too.
+  freshServer();
+  reportComes(7300, ranFor(7200), kOn, 7310);
+  reportComes(7300, ranFor(7200), kOn, 7400);
+  silas = findClientMetadata(kSilas);
+  CHECK(silas != nullptr && silas->solarCharger.runs.runs[0].count == 1 && silas->solarCharger.runs.runs[0].ats[0] == kDay0 + 7300);
+
+  // A client that runs for longer than 49.7 days, after which its millis() starts over: how long it had
+  // run counts on, and LOAD that goes off right after that, with a time of its own, is the newer word
+  // beside the warning from right before it, whichever of the two notes comes first. (With a figure
+  // that started over, the cut went by the second before the warning's time, and got no text.)
+  for (const bool cutFirst : {false, true}) {
+    const uint32_t t0 = 4300000;  // the client started at kDay0
+    const std::string warned = alarmOf("load_cut_near", t0 + 4294900 - 4300000, 4294900), cut = alarmOf("load_cut", t0 + 4295000 - 4300000, 4295000);
+    freshServer();
+    comes(cutFirst ? cut : warned, t0 + 5);
+    CHECK_TEXT(newTexts(), cutFirst ? kOffText : kNearText);
+    comes(cutFirst ? warned : cut, t0 + 6);
+    CHECK_TEXT(newTexts(), cutFirst ? "" : kOffText);
+    CHECK_TEXT(chargerJson(), pageAt(t0 + 4295000 - 4300000, ",\"ls\":3,\"cut\":2,\"lvd\":11.5}"));
+  }
+}
+
+// A client's runs in their order (the review's thirtieth round). A client that starts again leaves what
+// its Notecard did not take in its flash, and the new run's first note goes out before those. A warning
+// of the run before, from before the clock was set, came after the new run's daily report, and the
+// server, which had never heard of that run, took it by its note's time: the newer word, with its text,
+// and on the site page until the next report. Each alarm and each report's part on the charger says its
+// run's number in the client's count of its runs ("rn"), and all that a run said is older than what a
+// later run says (charger::runTime(), charger::ranBefore()).
+static void testChargerRunsInTheirOrder() {
+  static const uint32_t kOld = 5300251, kNew = 2654435761UL;
+  static const char *const kOldNumber = "727449640", *const kNewNumber = "727449641";  // 0x2B5C0028 and the next
+  static const char *const kOn = "{\"ls\":1,\"lvd\":11.5,\"flt\":[0,0,0]}";
+  static const char *const kOff = "{\"ls\":3,\"cut\":2,\"lvd\":11.5,\"flt\":[0,0,0]}";
+  static const char *const kOnPage = ",\"ls\":1,\"lvd\":11.5,\"flt\":\"\"}";
+  static const char *const kNearPage = ",\"ls\":1,\"cut\":1,\"lvd\":11.5,\"flt\":\"\"}";
+  static const char *const kOffPage = ",\"ls\":3,\"cut\":2,\"lvd\":11.5,\"flt\":\"\"}";
+  // What a note says of its run: how long it had gone, its mark and, but for "", its number as written.
+  const auto ranOf = [](uint32_t up, uint32_t run, const std::string &number) {
+    return ",\"up\":" + std::to_string(up) + ",\"run\":" + std::to_string(run) + (number.empty() ? "" : ",\"rn\":" + number);
+  };
+  // An alarm, without a time or with one, `t` seconds after kDay0, as it reaches Notehub `at` seconds
+  // after kDay0 and the server 10 seconds later.
+  const auto alarmComes = [](const char *alert, long t, const std::string &ran, uint32_t at) {
+    std::string note = chargerNote(t >= 0 ? (uint32_t)t : 0U - kDay0, alert, ",\"lvd\":11.5");
+    note.insert(note.find(",\"alert\""), ran);
+    gNow = (double)kDay0 + at + 10;
+    alarmNote(note.c_str(), (double)kDay0 + at);
+  };
+  // A daily report with the charger's part `chg`, likewise.
+  const auto reportComes = [](long t, const std::string &ran, const char *chg, uint32_t at) {
+    gNow = (double)kDay0 + at + 10;
+    const std::string json = std::string("{\"c\":\"") + kSilas + "\",\"s\":\"Silas\",\"t\":" +
+                             std::to_string(t >= 0 ? (kDay0 + (uint32_t)t) / 60 * 60 : 0) +
+                             ",\"p\":0,\"v\":12.9,\"vs\":\"mppt\",\"solar\":{\"bv\":12.9,\"av\":0.3,\"chg\":" + chg +
+                             (t >= 0 ? ",\"at\":" + std::to_string(kDay0 + (uint32_t)t) : "") + ran + "},\"sensors\":[],\"m\":false}";
+    dailyHandled(json.c_str(), (double)kDay0 + at);
+  };
+  const auto pageAt = [](uint32_t at, const char *rest) { return "{\"at\":" + std::to_string(kDay0 + at) + rest; };
+  const auto cutAt = [](charger::Cut cut) {
+    const ClientMetadata *silas = findClientMetadata(kSilas);
+    return silas != nullptr ? (long)silas->solarCharger.cutAt[cut] - (long)kDay0 : -1L;
+  };
+
+  // The client started 100 seconds after kDay0. An hour into that run the battery was close to the
+  // cut-off: the clock was not set, the Notecard did not take the note, and the note waited. The client
+  // started again, 7000 seconds after kDay0. Five minutes into the new run its clock is set and its
+  // daily report goes out, with LOAD on and clear; the Notecard takes it, and the warning's note
+  // follows it out of the flash. The warning is the older word: no text, and the page stays as the
+  // report has it. It goes by the second before the new run began.
+  freshServer();
+  reportComes(7300, ranOf(300, kNew, kNewNumber), kOn, 7310);
+  CHECK_TEXT(chargerJson(), pageAt(7300, kOnPage));
+  gSerial.clear();
+  alarmComes("load_cut_near", -1, ranOf(3600, kOld, kOldNumber), 7312);
+  CHECK_TEXT(newTexts(), "");
+  CHECK_TEXT(chargerJson(), pageAt(7300, kOnPage));
+  CHECK_TEXT(chargerOwed(), "");
+  CHECK(gSerial.find(kNotToldLine) != std::string::npos);
+  CHECK(cutAt(charger::CUT_NEAR) == 6999);
+  // What the server keeps of the two runs: each with its number, the new one's beginning by its
+  // report, and the old one's no later than its warning allows.
+  const ClientMetadata *silas = findClientMetadata(kSilas);
+  CHECK(silas != nullptr);
+  if (silas != nullptr) {
+    const charger::RunClock &older = silas->solarCharger.runs.runs[0], &newer = silas->solarCharger.runs.runs[1];
+    CHECK(older.run == kOld && older.number == 0x2B5C0028UL && older.began == kDay0 + 3399 && older.count == 1 && older.ups[0] == 3600 &&
+          older.ats[0] == kDay0 + 6999);
+    CHECK(newer.run == kNew && newer.number == 0x2B5C0029UL && newer.began == kDay0 + 7000 && newer.count == 1 && newer.ups[0] == 300 &&
+          newer.ats[0] == kDay0 + 7300);
+    CHECK(silas->solarCharger.runs.runs[2].run == 0);
+  }
+  // A warning that the new run finds after its report is the news that it is.
+  alarmComes("load_cut_near", 9000, ranOf(2000, kNew, kNewNumber), 9010);
+  CHECK_TEXT(newTexts(), kNearText);
+  CHECK(cutAt(charger::CUT_NEAR) == 9000);
+
+  // Without the numbers, as it was, nothing says which run came first: the warning goes by its note's
+  // time and is the newer word, with its text and on the page. So it is where one of the two notes has
+  // no number, as with a client whose firmware is older or a board that keeps no count; where the
+  // numbers are of two countings; where a number is none (no whole number of 32 bits, 0, or a count
+  // without the tag of its counting); and where the warning's run is the later one by the numbers.
+  struct Pair {
+    const char *reports, *warnings;
+  };
+  for (const Pair &pair : {Pair{"", ""}, Pair{kNewNumber, ""}, Pair{"", kOldNumber}, Pair{kNewNumber, "2004287528"},
+                           Pair{kNewNumber, "\"727449640\""}, Pair{kNewNumber, "727449640.5"}, Pair{kNewNumber, "-727449640"},
+                           Pair{kNewNumber, "4294967296"}, Pair{kNewNumber, "0"}, Pair{kNewNumber, "40"}, Pair{kNewNumber, "true"},
+                           Pair{"\"727449641\"", kOldNumber}, Pair{"727449641.5", kOldNumber}, Pair{"41", kOldNumber}, Pair{"41", "40"},
+                           Pair{kOldNumber, kNewNumber}, Pair{kNewNumber, kNewNumber}}) {
+    freshServer();
+    reportComes(7300, ranOf(300, kNew, pair.reports), kOn, 7310);
+    alarmComes("load_cut_near", -1, ranOf(3600, kOld, pair.warnings), 7312);
+    CHECK_TEXT(newTexts(), kNearText);
+    CHECK_TEXT(chargerJson(), pageAt(7312, kNearPage));
+  }
+
+  // The other way about: the warning's note is read first, as the server reads alarms before the reports
+  // that came with them. It is all that the server knows by then, and has its text. The report of the
+  // run after it, with its own time from twelve seconds before the warning's note, is the newer word, by
+  // a second: the page has LOAD on and clear. (By its own time, as it was, the report was the older
+  // word, and the warning stood on the page until the next report.)
+  for (const bool numbered : {true, false}) {
+    freshServer();
+    alarmComes("load_cut_near", -1, ranOf(3600, kOld, numbered ? kOldNumber : ""), 7312);
+    CHECK_TEXT(newTexts(), kNearText);
+    CHECK_TEXT(chargerJson(), pageAt(7312, ",\"ls\":1,\"cut\":1,\"lvd\":11.5}"));
+    reportComes(7300, ranOf(300, kNew, numbered ? kNewNumber : ""), kOn, 7314);
+    CHECK_TEXT(newTexts(), "");
+    CHECK_TEXT(chargerJson(), numbered ? pageAt(7313, kOnPage) : pageAt(7312, kNearPage));
+  }
+
+  // A report is put in its run's place as an alarm is. The old run's last report, from before the clock
+  // was set, had LOAD switched off and waited in the flash; the new run found LOAD on, with a time, and
+  // said so; then the report's note comes. LOAD stays on.
+  for (const bool numbered : {true, false}) {
+    freshServer();
+    alarmComes("load_on", 7300, ranOf(300, kNew, numbered ? kNewNumber : ""), 7310);
+    CHECK(newTexts().find("LOAD") != std::string::npos);
+    CHECK(chargerJson().find(pageAt(7300, ",\"ls\":1,")) == 0);
+    reportComes(-1, ranOf(3600, kOld, numbered ? kOldNumber : ""), kOff, 7312);
+    CHECK_TEXT(newTexts(), "");
+    if (numbered) {
+      // (The faults are the report's, the only note that has them.)
+      CHECK_TEXT(chargerJson(), pageAt(7300, kOnPage));
+      CHECK(cutAt(charger::CUT_OFF) == 6999);
+    } else {
+      CHECK_TEXT(chargerJson(), pageAt(7312, kOffPage));
+    }
+  }
+
+  // A client that started again five times, each time with the controller's warning in the reading of
+  // its start, five seconds into the run, without a clock and without a Notecard that took the note.
+  // The sixth run's report goes out, and the five warnings after it. None has a text, and the page
+  // stays as the report has it: the run that goes on keeps its place among the three whose order the
+  // server keeps. (As it was, the first of the five had its text and all were on the page in turn.
+  // With the numbers and a place that goes to whichever run was heard of longest ago, the third
+  // took the place of the run that goes on, and was the newer word.)
+  for (const bool numbered : {true, false}) {
+    freshServer();
+    reportComes(7300, ranOf(300, kNew, numbered ? "727449645" : ""), kOn, 7310);
+    std::string texts;
+    for (uint32_t run = 0; run < 5; ++run) {
+      alarmComes("load_cut_near", -1, ranOf(5, kOld + 2 * run, numbered ? std::to_string(727449640UL + run) : ""), 7312 + run);
+      texts += newTexts();
+      CHECK_TEXT(chargerJson(), numbered ? pageAt(7300, kOnPage) : pageAt(7312 + run, kNearPage));
+      CHECK(cutAt(charger::CUT_NEAR) == (numbered ? 6999 : 7312 + (long)run));
+    }
+    CHECK_TEXT(texts, numbered ? "" : kNearText);
+    silas = findClientMetadata(kSilas);
+    CHECK(silas != nullptr);
+    if (silas != nullptr && numbered) {
+      const charger::RunClocks &runs = silas->solarCharger.runs;
+      CHECK(runs.runs[0].run == kOld + 8 && runs.runs[1].run == kOld + 6 && runs.runs[2].run == kNew && runs.runs[2].began == kDay0 + 7000);
+    }
+  }
+}
+
+// The cut-off of a warning and of a daily report that are of one second of the client's run (the review's
+// twenty-ninth round). The charger's own warning goes out before its cut-off is read, and names none
+// where the client had none that stands; a report that the client makes in the same second, after that
+// read, names it. The two go by one time (charger::runTime()), and the site page has the cut-off
+// whichever of the notes comes last: the warning's, coming after the report's, took it off the page
+// until the next report.
+static void testChargerCutoffOfOneSecond() {
+  static const uint32_t kRun = 5300251, kUp = 7200;
+  static const char *const kNear = "{\"ls\":2,\"cut\":1,\"lvd\":11.5,\"flt\":[0,0,0]}";
+  static const char *const kNoCutoffText =
+      "Silas: battery 11.7V; the solar charger is about to switch its LOAD output off, and this TankAlarm with it if LOAD feeds it.\n";
+  const std::string ran = ",\"up\":" + std::to_string(kUp) + ",\"run\":" + std::to_string(kRun);
+  // The warning, with its time `t` seconds after kDay0 or without one, as it reaches Notehub `at` seconds
+  // after kDay0 and the server 10 seconds later.
+  const auto warningComes = [&ran](long t, uint32_t at) {
+    std::string note = chargerNote(t >= 0 ? (uint32_t)t : 0U - kDay0, "load_cut_near");
+    note.insert(note.find(",\"alert\""), ran);
+    gNow = (double)kDay0 + at + 10;
+    alarmNote(note.c_str(), (double)kDay0 + at);
+  };
+  const auto reportComes = [&ran](long t, uint32_t at) {
+    gNow = (double)kDay0 + at + 10;
+    const std::string json = std::string("{\"c\":\"") + kSilas + "\",\"s\":\"Silas\",\"t\":" +
+                             std::to_string(t >= 0 ? (kDay0 + (uint32_t)t) / 60 * 60 : 0) +
+                             ",\"p\":0,\"v\":11.7,\"vs\":\"mppt\",\"solar\":{\"bv\":11.7,\"av\":0.3,\"chg\":" + kNear +
+                             (t >= 0 ? ",\"at\":" + std::to_string(kDay0 + (uint32_t)t) : "") + ran + "},\"sensors\":[],\"m\":false}";
+    dailyHandled(json.c_str(), (double)kDay0 + at);
+  };
+  for (bool reportLast : {false, true}) {
+    for (bool own : {true, false}) {       // whether the client's clock was set
+      for (long second : {7300L, 7301L}) {  // the report's, by the client's clock: the warning's, or the next
+        freshServer();
+        for (bool report : {!reportLast, reportLast}) {
+          const uint32_t at = report == reportLast ? 7312 : 7310;
+          if (report) {
+            reportComes(own ? second : -1, at);
+          } else {
+            warningComes(own ? 7300 : -1, at);
+          }
+        }
+        // The warning is told, once. The page has LOAD near its cut-off by both, and the cut-off.
+        CHECK_TEXT(newTexts(), kNoCutoffText);
+        const uint32_t time = own ? (uint32_t)second : 7310;
+        CHECK_TEXT(chargerJson(), "{\"at\":" + std::to_string(kDay0 + time) + (reportLast ? ",\"ls\":2" : ",\"ls\":1") +
+                                      ",\"cut\":1,\"lvd\":11.5,\"flt\":\"\"}");
+        const ClientMetadata *silas = findClientMetadata(kSilas);
+        CHECK(silas != nullptr && silas->solarCharger.cutoffVolts == 11.5f && silas->solarCharger.cutoffAt == kDay0 + time);
+        CHECK_TEXT(chargerOwed(), "");
+        CHECK(gLiveJ == 0 && gOpenFiles == 0);
+      }
+    }
+  }
+  // A warning of a later poll that names none is the newer word, and the page has none then.
+  freshServer();
+  reportComes(7300, 7310);
+  warningComes(7300, 7312);
+  CHECK_TEXT(newTexts(), kNoCutoffText);
+  std::string later = chargerNote(7360, "load_cut_near");
+  later.insert(later.find(",\"alert\""), ",\"up\":" + std::to_string(kUp + 60) + ",\"run\":" + std::to_string(kRun));
+  gNow = (double)kDay0 + 7380;
+  alarmNote(later.c_str(), gNow - 10.0);
+  CHECK_TEXT(chargerJson(), "{\"at\":" + std::to_string(kDay0 + 7360) + ",\"ls\":1,\"cut\":1,\"flt\":\"\"}");
+}
+
+// The same at random: 500 runs of a client, each with two to four things said of LOAD, an alarm or a
+// daily report, the first of them from before the client's clock was set or all with a time. Their
+// notes reach the server in every order, each some seconds to ten minutes after the one before, and
+// after the last of them the site page has LOAD as the client found it last.
+static void testChargerRunsAtRandom() {
+  uint32_t seed = 23;
+  const auto random = [&seed](uint32_t below) {
+    seed = seed * 1664525UL + 1013904223UL;
+    return (seed >> 8) % below;
+  };
+  struct Said {
+    bool report;
+    int load;     // 0: on and clear of the cut-off, 1: close to it, 2: switched off at it
+    uint32_t up;  // how long the run had gone
+    long t;       // its time in seconds after kDay0, or -1: the clock was not set yet
+  };
+  static const char *const kAlerts[] = {"load_cut_clear", "load_cut_near", "load_cut"};
+  static const char *const kDays[] = {"{\"ls\":1,\"lvd\":11.5}", "{\"ls\":1,\"cut\":1,\"lvd\":11.5}", "{\"ls\":3,\"cut\":2,\"lvd\":11.5}"};
+  static const char *const kPages[] = {",\"ls\":1,\"lvd\":11.5", ",\"ls\":1,\"cut\":1,\"lvd\":11.5", ",\"ls\":3,\"cut\":2,\"lvd\":11.5"};
+  unsigned long orders = 0, reports = 0, undated = 0, lastIsReport = 0, upperMarks = 0;
+  for (int run = 0; run < 500; ++run) {
+    // The mark is any odd number of 32 bits.
+    const uint32_t mark = (uint32_t)(random(0x7FFFFFFFUL) * 2654435761ULL) | 1UL, began = 100 + random(3000);
+    const size_t count = 2 + random(3);
+    upperMarks += mark >= 0x80000000UL ? 1 : 0;
+    // The clock is set before the first of them, or before a later one, or not at all.
+    const size_t clockFrom = random(3) == 0 ? 0 : random((uint32_t)count + 1);
+    std::vector<Said> said;
+    uint32_t up = 30 + random(600);
+    for (size_t i = 0; i < count; ++i) {
+      said.push_back({random(3) == 0, (int)random(3), up, i >= clockFrom ? (long)(began + up) : -1L});
+      up += 60 + random(7200);
+      reports += said.back().report ? 1 : 0;
+      undated += said.back().t < 0 ? 1 : 0;
+    }
+    lastIsReport += said.back().report ? 1 : 0;
+    std::vector<size_t> order;
+    for (size_t i = 0; i < count; ++i) {
+      order.push_back(i);
+    }
+    do {
+      ++orders;
+      freshServer();
+      // The first note comes when the client has found them all, the others after it.
+      uint32_t at = began + said.back().up + 5 + random(4000);
+      for (const size_t i : order) {
+        const Said &one = said[i];
+        const std::string ran = ",\"up\":" + std::to_string(one.up) + ",\"run\":" + std::to_string(mark);
+        gNow = (double)kDay0 + at + 10;
+        if (one.report) {
+          const std::string json = std::string("{\"c\":\"") + kSilas + "\",\"s\":\"Silas\",\"t\":" +
+                                   std::to_string(one.t >= 0 ? (kDay0 + (uint32_t)one.t) / 60 * 60 : 0) +
+                                   ",\"p\":0,\"v\":12.9,\"vs\":\"mppt\",\"solar\":{\"bv\":12.9,\"av\":0.3,\"chg\":" + kDays[one.load] +
+                                   (one.t >= 0 ? ",\"at\":" + std::to_string(kDay0 + (uint32_t)one.t) : "") + ran +
+                                   "},\"sensors\":[],\"m\":false}";
+          dailyHandled(json.c_str(), (double)kDay0 + at);
+        } else {
+          std::string note = chargerNote(one.t >= 0 ? (uint32_t)one.t : 0U - kDay0, kAlerts[one.load], ",\"lvd\":11.5");
+          note.insert(note.find(",\"alert\""), ran);
+          alarmNote(note.c_str(), (double)kDay0 + at);
+        }
+        at += 1 + random(600);
+      }
+      const std::string page = chargerJson();
+      const bool right = page.find(kPages[said.back().load]) != std::string::npos &&
+                         (said.back().load != 0 || page.find("\"cut\"") == std::string::npos);
+      CHECK(right);
+      if (!right) {
+        printf("  run %d: the page is %s, and the last of %u was %s\n", run, page.c_str(), (unsigned)count, kDays[said.back().load]);
+      }
+    } while (std::next_permutation(order.begin(), order.end()));
+  }
+  printf("  (%lu orders of arrival; of the 500 runs' alarms and reports %lu were reports and %lu had no time; %lu runs ended with a report; %lu had a mark in the upper half)\n",
+         orders, reports, undated, lastIsReport, upperMarks);
+  CHECK(orders > 5000 && reports > 300 && undated > 300 && lastIsReport > 100 && upperMarks > 150);
+}
+
+// The same in 300 random histories of a client's alarms and daily reports. Where some of the alarms
+// reach the server a second or a third time, the site page and the texts are at every note those of a
+// server that each note reaches once: those that go by their notes' times less than twelve hours
+// after the first, and those with a time of their own whenever they come, up to a day and a half
+// later.
+static void testChargerAlarmsWithoutATimeTwiceAtRandom() {
+  static const char *const kAlerts[] = {"load_cut_near", "load_cut", "load_cut_clear", "load_on", "charger_fault"};
+  static const char *const kFaults[] = {"[0,1,0]", "[16,0,0]", "[16,1,0]", "[0,2,0]", "[0,0,0]"};
+  uint32_t seed = 367;
+  const auto random = [&seed](uint32_t below) {
+    seed = seed * 1664525UL + 1013904223UL;
+    return (seed >> 8) % below;
+  };
+  struct Arrival {
+    std::string note;  // an alarm's note, or the charger's block of a daily report
+    uint32_t at;       // when it reaches Notehub, in seconds after kDay0
+    bool report;
+    bool byItsNote;    // an alarm that goes by that time, for want of one of its own that the server takes
+    bool again;
+  };
+  // The note reaches the server. What the site page and the texts are after it.
+  const auto comes = [](const Arrival &arrival) {
+    if (arrival.report) {
+      chargerReport(kDay0 + arrival.at - 20, arrival.at, arrival.note);
+    } else {
+      gNow = (double)kDay0 + arrival.at + 10.0;
+      alarmNote(arrival.note.c_str(), gNow - 10.0);
+    }
+    return chargerJson() + "\n" + newTexts() + chargerOwed();
+  };
+  unsigned long agains = 0, texts = 0, ownTimeTaken = 0, lateAgains = 0;
+  for (int history = 0; history < 300; ++history) {
+    std::vector<Arrival> once;
+    uint32_t at = 100;
+    const uint32_t count = 4 + random(9);
+    for (uint32_t i = 0; i < count; ++i) {
+      at += 60 + random(3 * 3600);
+      const uint32_t kind = random(20);
+      if (kind < 5) {
+        const char *load = random(3) == 0 ? "3" : "1";
+        const std::string block = std::string("{\"ls\":") + load + ",\"lvd\":11.5,\"flt\":" + kFaults[random(5)] + "}";
+        once.push_back({block, at, true, false, false});
+        continue;
+      }
+      // An alarm's own time: none, one that is more than ten minutes ahead of its note's, which the
+      // server does not take, or that of its poll. No two alarms of a history have the same body.
+      const uint32_t t = kind < 10 ? 0 : kind < 13 ? kDay0 + at + 601 + random(2 * 3600) : kDay0 + at - 20;
+      const char *alert = kAlerts[random(5)];
+      const bool fault = strcmp(alert, "charger_fault") == 0;
+      char json[320];
+      snprintf(json, sizeof(json),
+               "{\"c\":\"%s\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":%lu,\"alert\":\"%s\",\"%s\":%s,\"bv\":11.%u,\"se\":true}", kSilas,
+               (unsigned long)t, alert, fault ? "flt" : "lvd", fault ? kFaults[random(4)] : "11.5", (unsigned)(40 + i));
+      once.push_back({json, at, false, kind < 13, false});
+    }
+    // Every second of the alarms comes again, and a third of these a third time.
+    std::vector<Arrival> twice = once;
+    for (const Arrival &arrival : once) {
+      uint32_t more = arrival.report ? 0 : random(2);
+      if (more != 0 && random(3) == 0) {
+        ++more;
+      }
+      for (; more > 0; --more) {
+        const uint32_t later = 1 + random(arrival.byItsNote ? 12 * 3600 - 1 : 36 * 3600);
+        twice.push_back({arrival.note, arrival.at + later, false, arrival.byItsNote, true});
+        lateAgains += !arrival.byItsNote && later >= 12 * 3600;
+      }
+    }
+    std::stable_sort(twice.begin(), twice.end(), [](const Arrival &a, const Arrival &b) { return a.at < b.at; });
+
+    freshServer();
+    std::vector<std::string> want;
+    for (const Arrival &arrival : once) {
+      want.push_back(comes(arrival));
+      texts += want.back().find("\nSilas: ") != std::string::npos;
+    }
+    freshServer();
+    size_t taken = 0;
+    for (const Arrival &arrival : twice) {
+      if (!arrival.again) {
+        CHECK(taken < want.size());
+        if (taken < want.size()) {
+          CHECK_TEXT(comes(arrival), want[taken]);
+        }
+        ++taken;
+        continue;
+      }
+      ++agains;
+      JsonDocument doc;
+      deserializeJson(doc, arrival.note);
+      ownTimeTaken += arrival.byItsNote && (doc["t"] | 0.0) > 0.0 && (doc["t"] | 0.0) <= (double)kDay0 + arrival.at + 600.0;
+      gNow = (double)kDay0 + arrival.at + 10.0;
+      const std::string before = chargerJson() + "\n";
+      gSerial.clear();
+      CHECK_TEXT(comes(arrival), before);
+      CHECK(gSerial.find(" came a second time and is left out") != std::string::npos);
+    }
+    CHECK(taken == want.size());
+  }
+  // The histories have what they are about: notes that come again, some of those that went by their
+  // notes' times late enough for the server to take the time of their own, some of those with a time
+  // of their own after the twelve hours, and texts.
+  CHECK(agains > 600 && ownTimeTaken > 100 && lateAgains > 200 && texts > 600);
+  if (agains <= 600 || ownTimeTaken <= 100 || lateAgains <= 200 || texts <= 600) {
+    printf("histories: %lu again, %lu with their own time taken, %lu late, %lu texts\n", agains, ownTimeTaken, lateAgains, texts);
+  }
+}
+
+// What the Notecard refuses of the charger's alarms is owed, and loop() tries it again
+// (retryOwedChargerAlarms()): the text, the email, or both; of LOAD's alarms and of the faults.
+static void testChargerAlarmsRefused() {
+  for (int way = 1; way <= 3; ++way) {
+    for (bool fault : {false, true}) {
+      const bool noText = (way & 1) != 0, noEmail = (way & 2) != 0;
+      const char *const name = fault ? "charger_fault" : "load_cut_near";
+      const char *const more = fault ? ",\"flt\":[0,1,0]" : ",\"lvd\":11.5";
+      const std::string text = fault ? kChargerFault : kNearText;
+      const std::string owes = std::string(name) + ":" + (noText ? "t" : "") + (noEmail ? "e" : "");
+      const auto linesAreTrue = [noText, noEmail]() {
+        const std::string head = "Solar charger alarm of dev:860000000000001: ", tail = " not sent, trying again in 5 minutes\n";
+        CHECK((gSerial.find(head + "text" + tail) != std::string::npos) == noText);
+        CHECK((gSerial.find(head + "email" + tail) != std::string::npos) == noEmail);
+        gSerial.clear();
+      };
+      // Every try at the text is one, and of the email two notes in a row, unless the first is taken.
+      const auto tries = [noText, noEmail](int texts, size_t emails) {
+        CHECK(gSmsTries == (noText ? texts : 1) && gEmailTries.size() == (noEmail ? emails : 1U));
+      };
+      freshServer();
+      gSmsRefused = noText;
+      gCardRefusing = noEmail ? "Silas" : "";
+      gCardTrace.clear();
+      chargerAlarm(0, name, more);
+      CHECK(gSms.size() == (noText ? 0U : 1U) && gEmails.size() == (noEmail ? 0U : 1U));
+      tries(1, 2);
+      CHECK_TEXT(chargerOwed(), owes);
+      linesAreTrue();
+      // The watchdog is kicked after the last answer of the Notecard's, to the text and to the email.
+      CHECK_TEXT(gCardTrace, noEmail ? "kick kick note.add kick note.add kick " : "kick kick note.add kick ");
+
+      // Not before five minutes are over; then what is owed alone, one of the two in a pass, and as long
+      // again after a try that was refused.
+      passAfter(299999);
+      tries(1, 2);
+      passAfter(1);
+      tries(2, noText ? 2 : 4);
+      passAfter(0);
+      tries(2, 4);
+      passAfter(0);
+      tries(2, 4);
+      CHECK_TEXT(chargerOwed(), owes);
+      linesAreTrue();
+      gSmsRefused = false;
+      gCardRefusing.clear();
+      passAfter(299999);
+      CHECK_TEXT(chargerOwed(), owes);
+      passAfter(1);
+      CHECK_TEXT(chargerOwed(), noText && noEmail ? std::string(name) + ":e" : "");
+      passAfter(0);
+      CHECK_TEXT(chargerOwed(), "");
+      CHECK(gSerial.find("not sent") == std::string::npos);
+      tries(3, 5);
+      // Every try at the email had the same id: the bridge sends one that went out unanswered once.
+      CHECK_TEXT(gEmails.empty() ? "" : gEmails[0].id,
+                 std::string("dev:860000000099999-") + name + "-dev:860000000000001-1796371200-" + (fault ? "1" : "0"));
+      CHECK_TEXT(newTexts(), text);
+      // Told once, and nothing more is owed.
+      passesAfter(600000);
+      CHECK_TEXT(newTexts(), "");
+      // Told now: a client that restarted and found the same gets no other for twelve hours.
+      chargerAlarm(1800, name, more);
+      CHECK_TEXT(newTexts(), "");
+      CHECK_TEXT(chargerOwed(), "");
+      CHECK(gLiveJ == 0 && gOpenFiles == 0);
+    }
+  }
+
+  // The Notecard took the email, and its answer was lost: a second note with the first one's id.
+  freshServer();
+  gCardReplies = {CARD_LOST, CARD_SILENT};
+  chargerAlarm(0, "load_cut", ",\"lvd\":11.5");
+  CHECK_TEXT(chargerOwed(), "load_cut:e");
+  passAfter(300000);
+  CHECK_TEXT(chargerOwed(), "");
+  CHECK(gEmails.size() == 2 && gEmails[0].id == gEmails[1].id && gEmails[0].message == gEmails[1].message);
+}
+
+// The note of an alarm comes a second time while its text and its email are still to go out: it changes
+// nothing, and the next try comes when it would have come.
+static void testChargerAlarmTwiceWhileOwed() {
+  for (bool fault : {false, true}) {
+    const char *const name = fault ? "charger_fault" : "load_cut_near";
+    const char *const more = fault ? ",\"flt\":[0,1,0]" : ",\"lvd\":11.5";
+    freshServer();
+    gSmsRefused = true;
+    gCardRefusing = "Silas";
+    chargerAlarm(0, name, more);
+    CHECK(gSmsTries == 1 && gEmailTries.size() == 2);
+    gMillis += 240000;
+    chargerAlarm(0, name, more, true, 270);
+    CHECK(gSmsTries == 1 && gEmailTries.size() == 2);
+    CHECK_TEXT(chargerOwed(), std::string(name) + ":te");
+    passAfter(59999);
+    CHECK(gSmsTries == 1 && gEmailTries.size() == 2);
+    passAfter(1);
+    passAfter(0);
+    CHECK(gSmsTries == 2 && gEmailTries.size() == 4);
+    // Another alarm is tried at once.
+    chargerAlarm(600, name, more);
+    CHECK(gSmsTries == 3 && gEmailTries.size() == 6);
+    gSmsRefused = false;
+    gCardRefusing.clear();
+    passesAfter(300000);
+    CHECK_TEXT(newTexts(), fault ? kChargerFault : kNearText);
+    CHECK_TEXT(chargerOwed(), "");
+  }
+}
+
+// A new client, where the table of clients is full, takes the place of the one whose voltage is the
+// oldest. One that has a text or an email of its charger's still to go out keeps its place, unless all have.
+static void testChargerAlarmsInAFullTable() {
+  const auto uidOf = [](unsigned i) { return "dev:" + std::to_string(860000000001000ULL + i); };
+  const auto fill = [&uidOf](const std::function<double(unsigned)> &voltageAt) {
+    freshServer();
+    gClientMetadataCount = 0;
+    for (unsigned i = 0; i < MAX_CLIENT_METADATA; ++i) {
+      ClientMetadata *meta = findOrCreateClientMetadata(uidOf(i).c_str());
+      CHECK(meta != nullptr);
+      meta->vinVoltageEpoch = voltageAt(i);
+    }
+    CHECK(gClientMetadataCount == MAX_CLIENT_METADATA);
+  };
+  // The warning of a client that never told of a voltage is refused, and another new client is heard of.
+  fill([](unsigned i) { return i == 7 ? 0.0 : (double)kDay0 + i; });
+  gSmsRefused = true;
+  gNow = (double)kDay0 + 30.0;
+  const auto warns = [&uidOf](unsigned i) {
+    alarmNote(("{\"c\":\"" + uidOf(i) + "\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":" + std::to_string(kDay0) +
+               ",\"alert\":\"load_cut_near\",\"lvd\":11.5,\"bv\":11.68,\"se\":true}").c_str(),
+              gNow - 10.0);
+  };
+  warns(7);
+  CHECK_TEXT(chargerOwed(uidOf(7).c_str()), "load_cut_near:t");
+  ClientMetadata *added = findOrCreateClientMetadata(uidOf(20).c_str());
+  CHECK(added != nullptr);
+  added->vinVoltageEpoch = gNow;
+  CHECK_TEXT(chargerOwed(uidOf(7).c_str()), "load_cut_near:t");
+  CHECK(findClientMetadata(uidOf(0).c_str()) == nullptr && gClientMetadataCount == MAX_CLIENT_METADATA);
+  gSmsRefused = false;
+  passesAfter(300000);
+  CHECK_TEXT(newTexts(), kNearText);
+  // Told, it is the one that goes.
+  CHECK(findOrCreateClientMetadata(uidOf(21).c_str()) != nullptr);
+  CHECK(findClientMetadata(uidOf(7).c_str()) == nullptr && findClientMetadata(uidOf(20).c_str()) == added);
+
+  // Voltages of any times, and any of the clients with something owed: in either way, of each kind.
+  uint32_t random = 12345;
+  const auto next = [&random](uint32_t n) {
+    random = random * 1103515245UL + 12345UL;
+    return (random >> 16) % n;
+  };
+  for (int round = 0; round < 400; ++round) {
+    fill([&next](unsigned) { return (double)kDay0 + next(1000); });
+    const uint32_t oneIn = next(4);  // 0: all of them
+    for (ClientMetadata &meta : gClientMetadata) {
+      if (oneIn == 0 || next(oneIn + 1) == 0) {
+        meta.solarCharger.owed[next(charger::KINDS)][next(charger::WAYS)].alert.event = charger::EVENT_FAULT;
+      }
+    }
+    const ClientMetadata *goes = nullptr;
+    for (bool owes : {false, true}) {
+      for (const ClientMetadata &meta : gClientMetadata) {
+        if (charger::owesAny(meta.solarCharger) == owes && (goes == nullptr || meta.vinVoltageEpoch < goes->vinVoltageEpoch)) {
+          goes = &meta;
+        }
+      }
+      if (goes != nullptr) {
+        break;
+      }
+    }
+    const std::string gone = goes->clientUid;
+    CHECK(findOrCreateClientMetadata(uidOf(20).c_str()) == goes);
+    CHECK(findClientMetadata(gone.c_str()) == nullptr && !charger::owesAny(goes->solarCharger));
+  }
+}
+
+// An alarm that nobody was told of is not taken as told: the same from a client that restarted is told
+// at once, and takes its place.
+static void testChargerAlarmsOwedAndNewer() {
+  freshServer();
+  gSmsRefused = true;
+  gCardRefusing = "Silas";
+  chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
+  chargerAlarm(20, "charger_fault", ",\"flt\":[0,1,0]");
+  CHECK_TEXT(chargerOwed(), "load_cut_near:te charger_fault:te");
+  gSmsRefused = false;
+  gCardRefusing.clear();
+  chargerAlarm(60, "load_cut_near", ",\"lvd\":11.6");
+  CHECK_TEXT(newTexts(), "Silas: battery 11.7V; at 11.6V the solar charger switches its LOAD output off, and this TankAlarm with it if LOAD feeds it.\n");
+  CHECK_TEXT(chargerOwed(), "charger_fault:te");
+  passesAfter(300000);
+  CHECK_TEXT(newTexts(), kChargerFault);
+  CHECK_TEXT(chargerOwed(), "");
+
+  // The text is owed and the email went out: that is told, and the text still follows.
+  freshServer();
+  gSmsRefused = true;
+  chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
+  gSmsRefused = false;
+  chargerAlarm(60, "load_cut_near", ",\"lvd\":11.5");
+  CHECK(gSms.empty() && gEmails.size() == 1 && gSerial.find(kNotToldLine) != std::string::npos);
+  CHECK_TEXT(chargerOwed(), "load_cut_near:t");
+  passAfter(300000);
+  CHECK_TEXT(newTexts(), kNearText);
+
+  // What came to pass meanwhile is told, and the warning of it no more. The same where the newer alarm
+  // asks for no text, and where a daily report says otherwise (a pass of loop() follows the report).
+  for (int way = 0; way < 3; ++way) {
+    freshServer();
+    gSmsRefused = true;
+    gCardRefusing = "Silas";
+    chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
+    CHECK_TEXT(chargerOwed(), "load_cut_near:te");
+    gSmsRefused = false;
+    gCardRefusing.clear();
+    if (way < 2) {
+      chargerAlarm(60, "load_cut", ",\"lvd\":11.5", way == 0);
+    } else {
+      gNow = (double)kDay0 + 100.0;
+      dailyNote("{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"t\":1796371290,\"p\":0,\"m\":false,"
+                "\"solar\":{\"bv\":12.9,\"av\":0.3,\"chg\":{\"ls\":1,\"lvd\":11.5,\"flt\":[0,0,0]}},\"sensors\":[]}",
+                gNow - 10.0);
+    }
+    CHECK_TEXT(newTexts(), way == 0 ? "Silas: the solar charger switched its LOAD output off (battery 11.7V, cut-off 11.5V).\n" : "");
+    CHECK_TEXT(chargerOwed(), way == 1 ? "load_cut_near:te" : "");
+    passesAfter(300000);
+    CHECK_TEXT(newTexts(), "");
+    CHECK_TEXT(chargerOwed(), "");
+    CHECK(gSmsTries == (way == 0 ? 2 : 1) && gEmailTries.size() == (way == 0 ? 3U : 2U));
+  }
+  // A report says nothing of the battery where the controller is starting up, or has LOAD off after a
+  // fault or by a command: the warning is told all the same.
+  for (const char *load : {"0", "4", "5"}) {
+    freshServer();
+    gSmsRefused = true;
+    gCardRefusing = "Silas";
+    chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
+    gSmsRefused = false;
+    gCardRefusing.clear();
+    chargerReport(kDay0 + 120, 130, std::string("{\"ls\":") + load + ",\"lvd\":11.5,\"flt\":[0,0,0]}");
+    CHECK_TEXT(newTexts(), "");
+    CHECK_TEXT(chargerOwed(), "load_cut_near:te");
+    passesAfter(300000);
+    CHECK_TEXT(newTexts(), kNearText);
+    CHECK_TEXT(chargerOwed(), "");
+  }
+
+  // The text of one fault is owed, and its email went out: the text of the next one names both, and its
+  // email the new one alone. A report between the two that had read that the first is over takes it out
+  // of the text.
+  for (bool over : {false, true}) {
+    freshServer();
+    gSmsRefused = true;
+    chargerAlarm(0, "charger_fault", ",\"flt\":[0,1,0]");
+    CHECK_TEXT(chargerOwed(), "charger_fault:t");
+    gSmsRefused = false;
+    if (over) {
+      chargerReport(kDay0 + 100, 130, "{\"ls\":1,\"flt\":[0,0,0]}");
+    }
+    chargerAlarm(200, "charger_fault", ",\"flt\":[16,0,0]");
+    CHECK(gSms.size() == 1 && gEmails.size() == 2);
+    CHECK_TEXT(gSms[0] + "\n", std::string("Silas: the solar charger reports: ") + (over ? "" : "short circuit on LOAD, ") + kPanelTooHigh);
+    CHECK_TEXT(gEmails[1].message + "\n", std::string("Silas: the solar charger reports: ") + kPanelTooHigh);
+    CHECK_TEXT(chargerOwed(), "");
+  }
+  // Both are owed, and a report dated between the two had read all the faults and found none: the older
+  // one is over, and the newer one is told alone. In whatever order the three arrive.
+  int arrival[3] = {0, 1, 2};
+  do {
+    freshServer();
+    gSmsRefused = true;
+    gCardRefusing = "Silas";
+    for (int i = 0; i < 3; ++i) {
+      const uint32_t arrives = 300 + 20 * (uint32_t)i;
+      if (arrival[i] == 0) {
+        chargerAlarm(0, "charger_fault", ",\"flt\":[0,1,0]", true, arrives);
+      } else if (arrival[i] == 1) {
+        chargerReport(kDay0 + 100, arrives, "{\"ls\":1,\"flt\":[0,0,0]}");
+      } else {
+        chargerAlarm(200, "charger_fault", ",\"flt\":[16,0,0]", true, arrives - 200);
+      }
+    }
+    gSmsRefused = false;
+    gCardRefusing.clear();
+    CHECK(gSms.empty() && gEmails.empty());
+    CHECK_TEXT(chargerOwed(), "charger_fault:te");
+    passesAfter(300000);
+    CHECK_TEXT(newTexts(), std::string("Silas: the solar charger reports: ") + kPanelTooHigh);
+    CHECK_TEXT(chargerOwed(), "");
+  } while (std::next_permutation(arrival, arrival + 3));
+
+  // Two faults of one alarm are owed. By the next report one of them is over, and by the one after that it
+  // is back, which is another alarm's: this one's text has the other fault alone.
+  freshServer();
+  gSmsRefused = true;
+  gCardRefusing = "Silas";
+  chargerAlarm(0, "charger_fault", ",\"flt\":[16,1,0]");
+  chargerReport(kDay0 + 100, 100, "{\"ls\":1,\"flt\":[16,0,0]}");
+  chargerReport(kDay0 + 200, 200, "{\"ls\":1,\"flt\":[16,1,0]}");
+  gSmsRefused = false;
+  gCardRefusing.clear();
+  passesAfter(300000);
+  CHECK_TEXT(newTexts(), std::string("Silas: the solar charger reports: ") + kPanelTooHigh);
+  chargerAlarm(190, "charger_fault", ",\"flt\":[0,1,0]", true, 600);
+  CHECK_TEXT(newTexts(), kChargerFault);
+
+  // Two alarms, each of a fault, go out by one text, and then the report of between them comes: the first
+  // fault was over by that, and is news when it is back. The other one is not.
+  freshServer();
+  gSmsRefused = true;
+  gCardRefusing = "Silas";
+  chargerAlarm(0, "charger_fault", ",\"flt\":[0,1,0]");
+  chargerAlarm(200, "charger_fault", ",\"flt\":[16,0,0]");
+  gSmsRefused = false;
+  gCardRefusing.clear();
+  passesAfter(300000);
+  CHECK_TEXT(newTexts(), std::string("Silas: the solar charger reports: short circuit on LOAD, ") + kPanelTooHigh);
+  chargerReport(kDay0 + 100, 700, "{\"ls\":1,\"flt\":[0,0,0]}");
+  chargerAlarm(800, "charger_fault", ",\"flt\":[16,1,0]");
+  CHECK_TEXT(newTexts(), kChargerFault);
+
+  // The Notecard took a fault's email, and its answer was lost; an older fault, whose note is late, joins
+  // it. The next email names both and has the newer one's time: by an id of its own, as the bridge would
+  // take one with the first one's id for the same email, and drop it.
+  freshServer();
+  gCardReplies = {CARD_LOST, CARD_SILENT};
+  chargerAlarm(200, "charger_fault", ",\"flt\":[16,0,0]");
+  CHECK_TEXT(chargerOwed(), "charger_fault:e");
+  chargerAlarm(100, "charger_fault", ",\"flt\":[0,1,0]", true, 160);
+  CHECK_TEXT(chargerOwed(), "");
+  CHECK(gSms.size() == 2 && gEmails.size() == 2);
+  CHECK_TEXT(gSms[1] + "\n", kChargerFault);
+  CHECK_TEXT(gEmails[0].id, "dev:860000000099999-charger_fault-dev:860000000000001-1796371400-10");
+  CHECK_TEXT(gEmails[1].id, "dev:860000000099999-charger_fault-dev:860000000000001-1796371400-11");
+  CHECK_TEXT(gEmails[1].message + "\n", std::string("Silas: the solar charger reports: short circuit on LOAD, ") + kPanelTooHigh);
+
+  // The same fault again, by a newer alarm, while that email waits and no text went out either: the
+  // email says what the first try said, and has its id, by which the bridge sends one of the two. With
+  // another fault beside it, it is another email, by the newer alarm's time.
+  for (bool other : {false, true}) {
+    freshServer();
+    gSmsRefused = true;
+    gCardReplies = {CARD_LOST, CARD_SILENT};
+    chargerAlarm(0, "charger_fault", ",\"flt\":[16,0,0]");
+    CHECK_TEXT(chargerOwed(), "charger_fault:te");
+    CHECK(gEmails.size() == 1);
+    chargerAlarm(200, "charger_fault", other ? ",\"flt\":[16,1,0]" : ",\"flt\":[16,0,0]");
+    CHECK_TEXT(chargerOwed(), "charger_fault:t");
+    CHECK(gSms.empty() && gEmails.size() == 2);
+    if (gEmails.size() == 2) {
+      CHECK_TEXT(gEmails[0].id, "dev:860000000099999-charger_fault-dev:860000000000001-1796371200-10");
+      CHECK_TEXT(gEmails[1].id, other ? "dev:860000000099999-charger_fault-dev:860000000000001-1796371400-11"
+                                      : "dev:860000000099999-charger_fault-dev:860000000000001-1796371200-10");
+      CHECK_TEXT(gEmails[1].message + "\n", std::string("Silas: the solar charger reports: ") + (other ? "short circuit on LOAD, " : "") + kPanelTooHigh);
+    }
+    // And once more after it went out: that is told, and an alarm of the same fault is no news.
+    chargerAlarm(400, "charger_fault", other ? ",\"flt\":[16,1,0]" : ",\"flt\":[16,0,0]");
+    CHECK(gEmails.size() == 2);
+  }
+  // So with an alarm of LOAD's that says the same again, and not with one that says something else.
+  for (bool other : {false, true}) {
+    freshServer();
+    gSmsRefused = true;
+    gCardReplies = {CARD_LOST, CARD_SILENT};
+    chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
+    CHECK_TEXT(chargerOwed(), "load_cut_near:te");
+    CHECK(gEmails.size() == 1);
+    chargerAlarm(200, other ? "load_cut" : "load_cut_near", ",\"lvd\":11.5");
+    CHECK_TEXT(chargerOwed(), other ? "load_cut:t" : "load_cut_near:t");
+    CHECK(gSms.empty() && gEmails.size() == 2);
+    if (gEmails.size() == 2) {
+      CHECK_TEXT(gEmails[0].id, "dev:860000000099999-load_cut_near-dev:860000000000001-1796371200-0");
+      CHECK_TEXT(gEmails[1].id, other ? "dev:860000000099999-load_cut-dev:860000000000001-1796371400-0"
+                                      : "dev:860000000099999-load_cut_near-dev:860000000000001-1796371200-0");
+    }
+  }
+
+  // An email of two faults waits like that, and a daily report of after it has one of them over. Then an
+  // alarm says that it is back, before the email's next try: the email names both again, and is another
+  // one, by the report's time. (The review's eighteenth round: with the first one's id the bridge dropped
+  // it where the Notecard had taken the first, and nobody heard that the fault came back, as they do where
+  // the first email went out.) Not where the report has both on still, or there is none.
+  for (int report = 0; report < 3; ++report) {  // none, one that has both on, one that has the panel's over
+    freshServer();
+    gSmsRefused = true;
+    gCardReplies = {CARD_LOST, CARD_SILENT};
+    chargerAlarm(0, "charger_fault", ",\"flt\":[16,1,0]");
+    CHECK_TEXT(chargerOwed(), "charger_fault:te");
+    if (report != 0) {
+      chargerReport(kDay0 + 100, 100, report == 2 ? "{\"ls\":1,\"flt\":[0,1,0]}" : "{\"ls\":1,\"flt\":[16,1,0]}");
+    }
+    CHECK(gEmails.size() == 1);
+    chargerAlarm(200, "charger_fault", ",\"flt\":[16,0,0]");
+    CHECK_TEXT(chargerOwed(), "charger_fault:t");
+    CHECK(gSms.empty() && gEmails.size() == 2);
+    if (gEmails.size() == 2) {
+      CHECK_TEXT(gEmails[0].id, "dev:860000000099999-charger_fault-dev:860000000000001-1796371200-11");
+      CHECK_TEXT(gEmails[1].id, report == 2 ? "dev:860000000099999-charger_fault-dev:860000000000001-1796371300-11"
+                                            : "dev:860000000099999-charger_fault-dev:860000000000001-1796371200-11");
+      CHECK_TEXT(gEmails[1].message + "\n", std::string("Silas: the solar charger reports: short circuit on LOAD, ") + kPanelTooHigh);
+    }
+  }
+  // The same where the report comes after the alarm that has the fault again, late, while the email still
+  // waits: its next tries have the id of the email that it is by then, each of them the same one.
+  for (bool late : {true, false}) {
+    freshServer();
+    gSmsRefused = true;
+    gCardReplies = {CARD_LOST, CARD_SILENT, CARD_ERR, CARD_ERR};
+    chargerAlarm(0, "charger_fault", ",\"flt\":[16,1,0]");
+    chargerAlarm(200, "charger_fault", ",\"flt\":[16,0,0]");
+    CHECK_TEXT(chargerOwed(), "charger_fault:te");
+    CHECK(gEmails.size() == 1 && gCardReplies.empty());
+    if (late) {
+      chargerReport(kDay0 + 100, 260, "{\"ls\":1,\"flt\":[0,1,0]}");
+    }
+    gCardReplies = {CARD_LOST, CARD_SILENT};
+    passesAfter(300000);
+    passesAfter(300000);
+    CHECK_TEXT(chargerOwed(), "charger_fault:t");
+    CHECK(gSms.empty() && gEmails.size() == 3);
+    if (gEmails.size() == 3) {
+      const char *const id = late ? "dev:860000000099999-charger_fault-dev:860000000000001-1796371300-11"
+                                  : "dev:860000000099999-charger_fault-dev:860000000000001-1796371200-11";
+      CHECK_TEXT(gEmails[0].id, "dev:860000000099999-charger_fault-dev:860000000000001-1796371200-11");
+      CHECK_TEXT(gEmails[1].id, id);
+      CHECK_TEXT(gEmails[2].id, id);
+      CHECK_TEXT(gEmails[2].message + "\n", std::string("Silas: the solar charger reports: short circuit on LOAD, ") + kPanelTooHigh);
+    }
+  }
+  // And a warning: a report of after it has LOAD on without one, and then the client warns again. That
+  // is another warning. Where the report has the warning still, it is the one of before.
+  for (bool over : {true, false}) {
+    freshServer();
+    gSmsRefused = true;
+    gCardReplies = {CARD_LOST, CARD_SILENT};
+    chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
+    CHECK_TEXT(chargerOwed(), "load_cut_near:te");
+    chargerReport(kDay0 + 100, 100, over ? "{\"ls\":1,\"lvd\":11.5}" : "{\"ls\":1,\"cut\":1,\"lvd\":11.5}");
+    CHECK(gEmails.size() == 1);
+    chargerAlarm(200, "load_cut_near", ",\"lvd\":11.5");
+    CHECK_TEXT(chargerOwed(), "load_cut_near:t");
+    CHECK(gSms.empty() && gEmails.size() == 2);
+    if (gEmails.size() == 2) {
+      CHECK_TEXT(gEmails[0].id, "dev:860000000099999-load_cut_near-dev:860000000000001-1796371200-0");
+      CHECK_TEXT(gEmails[1].id, over ? "dev:860000000099999-load_cut_near-dev:860000000000001-1796371300-0"
+                                     : "dev:860000000099999-load_cut_near-dev:860000000000001-1796371200-0");
+    }
+  }
+
+  // An alarm of LOAD's that is owed in one way only: the next one is told in both, and replaces it.
+  for (bool byText : {true, false}) {
+    freshServer();
+    gSmsRefused = byText;
+    gCardRefusing = byText ? "" : "Silas";
+    chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
+    CHECK_TEXT(chargerOwed(), byText ? "load_cut_near:t" : "load_cut_near:e");
+    chargerAlarm(60, "load_cut", ",\"lvd\":11.5");
+    CHECK_TEXT(chargerOwed(), byText ? "load_cut:t" : "load_cut:e");
+    // One that is older than it, and late, is not told: what it says is over.
+    gSmsRefused = false;
+    gCardRefusing.clear();
+    gSms.clear();
+    gEmails.clear();
+    chargerAlarm(30, "load_cut_near", ",\"lvd\":11.5", true, 60);
+    CHECK(gSms.empty() && gEmails.empty());
+    passesAfter(300000);
+    CHECK(gSms.size() == (byText ? 1U : 0U) && gEmails.size() == (byText ? 0U : 1U));
+    CHECK_TEXT(byText ? gSms[0] : gEmails[0].message, "Silas: the solar charger switched its LOAD output off (battery 11.7V, cut-off 11.5V).");
+    CHECK_TEXT(chargerOwed(), "");
+  }
+
+  // A client that asks for no text has none owed.
+  freshServer();
+  gSmsRefused = true;
+  gCardRefusing = "Silas";
+  chargerAlarm(0, "load_cut", ",\"lvd\":11.5", false);
+  CHECK(gSmsTries == 0 && gEmailTries.empty());
+  CHECK_TEXT(chargerOwed(), "");
+}
+
+// Each fault is told once in twelve hours, whatever others are told meanwhile. A client that restarted
+// names all that it finds: the text and the email have those of them that are news, and the page all.
+static void testChargerFaultsEachByItself() {
+  const std::string head = "Silas: the solar charger reports: ";
+  freshServer();
+  chargerAlarm(0, "charger_fault", ",\"flt\":[0,1,0]");
+  CHECK_TEXT(newTexts(), kChargerFault);
+  chargerAlarm(11 * 3600, "charger_fault", ",\"flt\":[16,1,0]");
+  CHECK_TEXT(newTexts(), head + kPanelTooHigh);
+  CHECK_TEXT(chargerJson(), "{\"at\":1796410800,\"flt\":\"short circuit on LOAD, panel voltage too high\",\"al\":1,\"fltp\":1}");
+  chargerReport(kDay0 + 12 * 3600, 12 * 3600 + 30, "{\"ls\":1,\"flt\":[16,1,0]}");
+  CHECK_TEXT(chargerJson(), "{\"at\":1796414400,\"ls\":1,\"flt\":\"short circuit on LOAD, panel voltage too high\",\"al\":1}");
+  chargerAlarm(13 * 3600, "charger_fault", ",\"flt\":[16,1,0]");
+  CHECK_TEXT(newTexts(), kChargerFault);
+  chargerAlarm(22 * 3600, "charger_fault", ",\"flt\":[16,1,0]");
+  CHECK_TEXT(newTexts(), "");
+  CHECK(gSerial.find(kNotToldLine) != std::string::npos);
+  chargerAlarm(23 * 3600 + 60, "charger_fault", ",\"flt\":[16,1,0]");
+  CHECK_TEXT(newTexts(), head + kPanelTooHigh);
+  chargerAlarm(48 * 3600, "charger_fault", ",\"flt\":[16,1,0]");
+  CHECK_TEXT(newTexts(), head + "short circuit on LOAD, " + kPanelTooHigh);
+
+  // The text of a fault went out and its email did not: the restarted client's note names it again,
+  // with another one. The text has the other one alone, and the email that is still owed both.
+  freshServer();
+  gCardRefusing = "Silas";
+  chargerAlarm(0, "charger_fault", ",\"flt\":[0,1,0]");
+  CHECK_TEXT(chargerOwed(), "charger_fault:e");
+  gCardRefusing.clear();
+  chargerAlarm(200, "charger_fault", ",\"flt\":[16,1,0]");
+  CHECK_TEXT(chargerOwed(), "");
+  CHECK(gSms.size() == 2 && gEmails.size() == 1);
+  CHECK_TEXT(gSms[1] + "\n", head + kPanelTooHigh);
+  CHECK_TEXT(gEmails[0].message + "\n", head + "short circuit on LOAD, " + kPanelTooHigh);
+}
+
+// Within the twelve hours, what was told is news again where a newer note said otherwise in between,
+// whether or not anybody was told of that. So one who gets emails alone, or texts, does not go without a
+// warning because the first one reached the others.
+static void testChargerAlarmsAreNewsAgain() {
+  const char *const kLvd = ",\"lvd\":11.5", *const kShort = ",\"flt\":[0,1,0]";
+  const std::string allIsWell = "{\"ls\":1,\"lvd\":11.5,\"flt\":[0,0,0]}";
+  // A daily report between the two warnings, and between two alarms of a fault: one by which all is well,
+  // one by which it is as before, one that could not read it, and one that has nothing of the charger.
+  struct Case {
+    const char *alert, *more;
+    std::string text, chg;
+    bool news;
+  };
+  const Case cases[] = {
+      {"load_cut_near", kLvd, kNearText, allIsWell, true},
+      {"load_cut_near", kLvd, kNearText, "{\"ls\":1,\"cut\":1,\"lvd\":11.5,\"flt\":[0,0,0]}", false},
+      {"load_cut_near", kLvd, kNearText, "{\"lvd\":11.5,\"flt\":[0,0,0]}", false},
+      {"load_cut_near", kLvd, kNearText, "{}", false},
+      {"load_cut_near", kLvd, kNearText, "", false},
+      {"charger_fault", kShort, kChargerFault, allIsWell, true},
+      {"charger_fault", kShort, kChargerFault, "{\"ls\":1,\"flt\":[0,1,0]}", false},
+      {"charger_fault", kShort, kChargerFault, "{\"ls\":1}", false},
+      {"charger_fault", kShort, kChargerFault, "{}", false},
+      {"charger_fault", kShort, kChargerFault, "", false},
+  };
+  for (const Case &c : cases) {
+    freshServer();
+    chargerAlarm(0, c.alert, c.more);
+    CHECK_TEXT(newTexts(), c.text);
+    chargerReport(kDay0 + 3600, 3630, c.chg);
+    chargerAlarm(7200, c.alert, c.more);
+    CHECK_TEXT(newTexts(), c.news ? c.text : "");
+    chargerAlarm(10800, c.alert, c.more);
+    CHECK_TEXT(newTexts(), "");
+  }
+
+  // The text of the first alarm goes out and its email is refused, or the other way round. What ends it
+  // is refused in both ways, or comes by a report. The second alarm goes out in both.
+  for (bool byText : {true, false}) {
+    for (bool fault : {false, true}) {
+      const char *const alert = fault ? "charger_fault" : "load_cut_near", *const more = fault ? kShort : kLvd;
+      freshServer();
+      gSmsRefused = !byText;
+      gCardRefusing = byText ? "Silas" : "";
+      chargerAlarm(0, alert, more);
+      CHECK_TEXT(chargerOwed(), std::string(alert) + (byText ? ":e" : ":t"));
+      gSmsRefused = true;
+      gCardRefusing = "Silas";
+      if (fault) {
+        chargerReport(kDay0 + 3600, 3630, allIsWell);
+      } else {
+        chargerAlarm(3600, "load_cut_clear", kLvd);
+        CHECK_TEXT(chargerOwed(), "load_cut_clear:te");
+      }
+      gSmsRefused = false;
+      gCardRefusing.clear();
+      gSms.clear();
+      gEmails.clear();
+      chargerAlarm(7200, alert, more);
+      CHECK_TEXT(newTexts(), fault ? kChargerFault : kNearText);
+      CHECK_TEXT(chargerOwed(), "");
+      passesAfter(300000);
+      CHECK_TEXT(newTexts(), "");
+    }
+  }
+}
+
+// A warning that says what the last text said is held back, and told after all once a note of between the
+// two comes, late: a daily report or an alarm, also one that asks for no text.
+static void testChargerWarningHeldBack() {
+  const char *const kLvd = ",\"lvd\":11.5";
+  const uint32_t HOUR = 3600;
+  for (int way = 0; way < 3; ++way) {
+    const bool byReport = way == 0;
+    const auto comesLate = [&](uint32_t later) {
+      if (byReport) {
+        chargerReport(kDay0 + 3 * HOUR, 3 * HOUR + later, "{\"ls\":1,\"lvd\":11.5}");
+      } else {
+        chargerAlarm(3 * HOUR, "load_cut_clear", kLvd, way == 1, later);
+      }
+    };
+    for (bool asked : {true, false}) {  // whether the second warning asks for a text and an email
+      freshServer();
+      chargerAlarm(0, "load_cut_near", kLvd);
+      CHECK_TEXT(newTexts(), kNearText);
+      chargerAlarm(6 * HOUR, "load_cut_near", ",\"lvd\":11.6", asked);
+      CHECK_TEXT(newTexts(), "");
+      CHECK((gSerial.find(kNotToldLine) != std::string::npos) == asked);
+      gSmsRefused = true;
+      comesLate(4 * HOUR);
+      // As any other: what is not taken is tried again. The email's id has the warning's own time.
+      CHECK_TEXT(chargerOwed(), asked ? "load_cut_near:t" : "");
+      CHECK_TEXT(gEmails.empty() ? "" : gEmails[0].id, asked ? "dev:860000000099999-load_cut_near-dev:860000000000001-1796392800-0" : "");
+      CHECK_TEXT(chargerJson(), "{\"at\":1796392800,\"ls\":1,\"cut\":1,\"lvd\":11.6}");
+      gSmsRefused = false;
+      passesAfter(300000);
+      std::string second = kNearText;
+      second.replace(second.find("11.5V"), 5, "11.6V");
+      CHECK_TEXT(newTexts(), asked ? second : "");
+      // Once: the note a second time brings nothing.
+      comesLate(4 * HOUR + 600);
+      chargerAlarm(8 * HOUR, "load_cut_near", kLvd);
+      CHECK_TEXT(newTexts(), asked ? "" : kNearText);
+      CHECK(gLiveJ == 0 && gOpenFiles == 0);
+    }
+  }
+
+  // The first warning's text and email go out at the second try. By a note of before that, and of after
+  // the warning, it was over: the next warning is news.
+  freshServer();
+  gSmsRefused = true;
+  gCardRefusing = "Silas";
+  chargerAlarm(0, "load_cut_near", kLvd);
+  gSmsRefused = false;
+  gCardRefusing.clear();
+  passesAfter(300000);
+  CHECK_TEXT(newTexts(), kNearText);
+  chargerAlarm(60, "load_cut_clear", kLvd, false, 600);
+  chargerAlarm(1200, "load_cut_near", kLvd);
+  CHECK_TEXT(newTexts(), kNearText);
+}
+
+// The same of a fault: the notes of two days come together, the report of the second last. By that the
+// fault was over between its two alarms.
+static void testChargerFaultHeldBack() {
+  const uint32_t HOUR = 3600, comes = 40 * HOUR;
+  const std::string none = "{\"ls\":1,\"flt\":[0,0,0]}", shortToo = "{\"ls\":1,\"flt\":[0,1,0]}";
+  // An alarm, or a report, of `at` seconds after kDay0, that comes `later` seconds after `comes`.
+  const auto alarm = [&](uint32_t at, uint32_t later, const char *alert, const char *more, bool se = true) {
+    chargerAlarm(at, alert, more, se, comes + later - at);
+  };
+  const auto report = [&](uint32_t at, uint32_t later, const std::string &chg) { chargerReport(kDay0 + at, comes + later, chg); };
+  for (bool asked : {true, false}) {  // whether the second alarm asks for a text and an email
+    freshServer();
+    alarm(0, 0, "charger_fault", ",\"flt\":[0,1,0]");
+    report(HOUR, 20, shortToo);
+    CHECK_TEXT(newTexts(), kChargerFault);
+    alarm(30 * HOUR, 40, "charger_fault", ",\"flt\":[0,1,0]", asked);
+    CHECK_TEXT(newTexts(), "");
+    CHECK((gSerial.find(kNotToldLine) != std::string::npos) == asked);
+    gSmsRefused = true;
+    report(25 * HOUR, 60, none);
+    // As any other: what is not taken is tried again. The email's id has the second alarm's time.
+    CHECK_TEXT(chargerOwed(), asked ? "charger_fault:t" : "");
+    CHECK_TEXT(gEmails.empty() ? "" : gEmails[0].id, asked ? "dev:860000000099999-charger_fault-dev:860000000000001-1796479200-1" : "");
+    gSmsRefused = false;
+    passesAfter(300000);
+    CHECK_TEXT(newTexts(), asked ? kChargerFault : "");
+    // Once: the report a second time brings nothing, nor does a report of the hour after it.
+    report(25 * HOUR, 500, none);
+    report(26 * HOUR, 520, none);
+    CHECK_TEXT(newTexts(), "");
+    CHECK_TEXT(chargerJson(), "{\"at\":1796479200,\"ls\":1,\"flt\":\"short circuit on LOAD\",\"al\":1}");
+    CHECK(gLiveJ == 0 && gOpenFiles == 0);
+  }
+
+  // Two alarms that are held back, each of another fault, from the client under two names and at two
+  // voltages, in whichever order they come. A late report shows only one of the two faults to have been
+  // over in between: its text has the site and the voltage of that fault's own alarm, also where that is
+  // the older of the two. (The review's twenty-ninth round: one voltage and one site were kept for all
+  // the held alarms of the faults, the newest one's.)
+  const auto alarmAs = [&](uint32_t at, uint32_t later, const char *flt, const char *site, const char *volts) {
+    std::string note = chargerNote(at, "charger_fault", flt);
+    note.replace(note.find("\"s\":\"Silas\""), strlen("\"s\":\"Silas\""), std::string("\"s\":\"") + site + "\"");
+    note.replace(note.find("\"bv\":11.68"), strlen("\"bv\":11.68"), std::string("\"bv\":") + volts);
+    gNow = (double)kDay0 + comes + later;
+    alarmNote(note.c_str(), gNow - 10.0);
+  };
+  for (bool newerFirst : {false, true}) {
+    for (bool olderIsNews : {true, false}) {
+      freshServer();
+      alarm(0, 0, "charger_fault", ",\"flt\":[16,1,0]");
+      CHECK_TEXT(newTexts(), "Silas: the solar charger reports: short circuit on LOAD, panel voltage too high (battery 11.7V).\n");
+      for (bool newer : {newerFirst, !newerFirst}) {
+        if (newer) {
+          alarmAs(30 * HOUR, 40, ",\"flt\":[16,0,0]", "Silas north", "12.94");
+        } else {
+          alarmAs(27 * HOUR, 30, ",\"flt\":[0,1,0]", "Silas west", "12.31");
+        }
+      }
+      CHECK_TEXT(newTexts(), "");
+      const std::string older = "Silas west: the solar charger reports: short circuit on LOAD (battery 12.3V).\n";
+      const std::string newer = "Silas north: the solar charger reports: panel voltage too high (battery 12.9V).\n";
+      report(25 * HOUR, 60, olderIsNews ? "{\"ls\":1,\"flt\":[16,0,0]}" : shortToo);
+      CHECK_TEXT(newTexts(), olderIsNews ? older : newer);
+      report(26 * HOUR, 80, none);
+      CHECK_TEXT(newTexts(), olderIsNews ? newer : older);
+      CHECK_TEXT(chargerOwed(), "");
+      CHECK(gLiveJ == 0 && gOpenFiles == 0);
+    }
+  }
+
+  // An alarm that is news in one fault and not in the other, and one of LOAD's: the one report brings a
+  // text of either kind.
+  freshServer();
+  alarm(0, 0, "charger_fault", ",\"flt\":[0,1,0]");
+  alarm(60, 20, "load_cut_near", ",\"lvd\":11.5");
+  CHECK_TEXT(newTexts(), std::string(kChargerFault) + kNearText);
+  alarm(30 * HOUR, 40, "charger_fault", ",\"flt\":[16,1,0]");
+  CHECK_TEXT(newTexts(), std::string("Silas: the solar charger reports: ") + kPanelTooHigh);
+  alarm(31 * HOUR, 60, "load_cut_near", ",\"lvd\":11.5");
+  CHECK_TEXT(newTexts(), "");
+  report(25 * HOUR, 80, none);
+  CHECK_TEXT(newTexts(), std::string(kNearText) + kChargerFault);
+  CHECK_TEXT(chargerOwed(), "");
+  // Neither is told in a try that is refused, and each is owed.
+  freshServer();
+  alarm(0, 0, "charger_fault", ",\"flt\":[0,1,0]");
+  alarm(60, 20, "load_cut_near", ",\"lvd\":11.5");
+  alarm(30 * HOUR, 40, "charger_fault", ",\"flt\":[0,1,0]");
+  alarm(31 * HOUR, 60, "load_cut_near", ",\"lvd\":11.5");
+  CHECK_TEXT(newTexts(), std::string(kChargerFault) + kNearText);
+  gSmsRefused = true;
+  gCardRefusing = "Silas";
+  report(25 * HOUR, 80, none);
+  CHECK_TEXT(chargerOwed(), "load_cut_near:te charger_fault:te");
+  gSmsRefused = false;
+  gCardRefusing.clear();
+  passesAfter(300000);
+  CHECK_TEXT(chargerOwed(), "");
+  CHECK(gSms.size() == 2 && gEmails.size() == 2);
+}
+
+// The email's id begins with the server's own device UID, which its Notecard may not have given yet. The
+// email waits for that, as the panel's do: the bridge drops a second one with the same id, and could not
+// know one that was tried before by another. The text has no id, and does not wait.
+static void testChargerEmailWaitsForServerUid() {
+  const std::string waits =
+      "Solar charger alarm of dev:860000000000001: email waits for this server's device UID, trying again in 5 minutes\n";
+  const std::string id = "dev:860000000099999-load_cut_near-dev:860000000000001-1796371200-0";
+  freshServer();
+  gServerUid[0] = '\0';
+  gHubDevice.clear();
+  gVersionDevice.clear();
+  gCardTrace.clear();
+  chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
+  CHECK(gSms.size() == 1 && gEmailTries.empty() && gUidLookups == 2);
+  CHECK_TEXT(chargerOwed(), "load_cut_near:e");
+  // The watchdog is kicked after the text, before each of the two requests and after the last.
+  CHECK_TEXT(gCardTrace, "kick kick hub.get kick card.version kick ");
+  CHECK(gSerial.find(waits) != std::string::npos && gSerial.find("not sent") == std::string::npos);
+  // As after a refusal, not again for five minutes.
+  passAfter(299999);
+  CHECK(gUidLookups == 2);
+  gSerial.clear();
+  passAfter(1);
+  CHECK(gUidLookups == 4 && gEmailTries.empty() && gSerial.find(waits) != std::string::npos);
+  CHECK_TEXT(chargerOwed(), "load_cut_near:e");
+  // The Notecard gives it now, takes the email, and its answers are lost: the next try has the same id.
+  gHubDevice = kServerUid;
+  gCardReplies = {CARD_OK, CARD_LOST, CARD_SILENT};
+  gCardTrace.clear();
+  passAfter(300000);
+  CHECK_TEXT(gCardTrace, "kick hub.get kick kick note.add kick note.add kick ");
+  CHECK(strcmp(gServerUid, kServerUid) == 0 && gUidLookups == 5 && gEmails.size() == 1);
+  CHECK_TEXT(chargerOwed(), "load_cut_near:e");
+  passAfter(300000);
+  CHECK_TEXT(chargerOwed(), "");
+  CHECK(gUidLookups == 5 && gEmails.size() == 2 && gEmails[0].id == id && gEmails[1].id == id);
+  CHECK(gSms.size() == 1 && gLiveJ == 0);
+
+  // Without the clock nothing is asked for. An alarm without a time of its own, as of a client whose
+  // clock is not set either, then has the time of its first try in the id, and keeps that one: the
+  // Notecard's answers to the first are lost here.
+  for (bool dated : {true, false}) {
+    freshServer();
+    gServerUid[0] = '\0';
+    gNow = 0.0;
+    alarmNote(chargerNote(dated ? 0 : 0U - kDay0, "load_cut_near", ",\"lvd\":11.5").c_str(), 0.0);
+    CHECK_TEXT(chargerOwed(), "load_cut_near:te");
+    CHECK(gUidLookups == 0);
+    gNow = (double)kDay0 + 400.0;
+    gCardReplies = {CARD_OK, CARD_LOST, CARD_SILENT};
+    passesAfter(300000);
+    CHECK_TEXT(chargerOwed(), "load_cut_near:e");
+    CHECK(gUidLookups == 1 && gEmails.size() == 1);
+    passAfter(300000);
+    CHECK_TEXT(chargerOwed(), "");
+    const std::string its = dated ? id : "dev:860000000099999-load_cut_near-dev:860000000000001-1796371900-0";
+    CHECK(gUidLookups == 1 && gEmails.size() == 2);
+    for (const Email &email : gEmails) {
+      CHECK_TEXT(email.id, its);
+    }
+  }
+}
+
+// When a pass tries what is owed, and in which order.
+static void testChargerAlarmPasses() {
+  // Not while the server is paused, without its Notecard, or without its clock.
+  for (int way = 0; way < 3; ++way) {
+    freshServer();
+    gSmsRefused = true;
+    chargerAlarm(0, "load_cut", ",\"lvd\":11.5");
+    gSmsRefused = false;
+    const double was = gNow;
+    gPaused = way == 0;
+    gNotecardAvailable = way != 1;
+    gMillis += 300000;
+    if (way == 2) gNow = 0.0;
+    loopPanels();
+    CHECK(gSmsTries == 1);
+    CHECK_TEXT(chargerOwed(), "load_cut:t");
+    gPaused = false;
+    gNotecardAvailable = true;
+    gNow = was + 300.0;
+    loopPanels();
+    CHECK_TEXT(newTexts(), "Silas: the solar charger switched its LOAD output off (battery 11.7V, cut-off 11.5V).\n");
+  }
+
+  // An alarm that comes while the clock is not set goes out once it is: with its own time in the
+  // email's id, or, of a client whose clock was not set either, with the time of this try.
+  for (bool dated : {true, false}) {
+    freshServer();
+    gNow = 0.0;
+    alarmNote(chargerNote(dated ? 0 : 0U - kDay0, "load_cut", ",\"lvd\":11.5").c_str(), 0.0);
+    CHECK(gSmsTries == 0 && gEmailTries.empty());
+    CHECK_TEXT(chargerOwed(), "load_cut:te");
+    gMillis += 300000;
+    loopPanels();
+    CHECK(gSmsTries == 0 && gEmailTries.empty());
+    gNow = (double)kDay0 + 400.0;
+    passesAfter(0);
+    CHECK(gEmails.size() == 1);
+    CHECK_TEXT(gEmails.empty() ? "" : gEmails[0].id,
+               std::string("dev:860000000099999-load_cut-dev:860000000000001-") + (dated ? "1796371200-0" : "1796371600-0"));
+    CHECK_TEXT(newTexts(), "Silas: the solar charger switched its LOAD output off (battery 11.7V, cut-off 11.5V).\n");
+    CHECK_TEXT(chargerOwed(), "");
+  }
+
+  // Each goes by its own last try: here the emails of the first client's warning, of its fault ten
+  // seconds later, and of the second client's warning ten seconds after that. Each names the site that
+  // its client's note gave: the first client's, of which the server knows no site by itself, and the
+  // second one's, which the server knows by another name.
+  const auto farmAlarm = [](uint32_t at, const char *alert) {
+    gNow = (double)kDay0 + at + 30.0;
+    alarmNote((std::string("{\"c\":\"") + kSecondClient + "\",\"s\":\"Farm\",\"y\":\"solar\",\"t\":" + std::to_string(kDay0 + at) +
+               ",\"alert\":\"" + alert + "\",\"lvd\":12.1,\"bv\":12.21,\"se\":true}").c_str(), gNow - 10.0);
+  };
+  static const char *const kOwed[] = {"Silas: battery 11.7V", "Silas: the solar charger reports", "Farm: battery 12.2V"};
+  const auto tried = [](int which) {  // nothing was, or this one, in the email's two tries
+    const bool so = which < 0 ? gEmailTries.empty()
+                              : gEmailTries.size() == 2 && gEmailTries[0].rfind(kOwed[which], 0) == 0 && gEmailTries[1] == gEmailTries[0];
+    gEmailTries.clear();
+    return so;
+  };
+  for (uint32_t start : {1000u, 0xFFFFFFFFu - 400000u}) {  // also where millis() starts over in between
+    freshServer();
+    siteKnown(kSecondClient, "North farm");
+    gMillis = start;
+    gCardRefusing = "battery";
+    chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
+    gMillis += 10000;
+    chargerAlarm(10, "charger_fault", ",\"flt\":[0,1,0]");
+    gMillis += 10000;
+    farmAlarm(20, "load_cut_near");
+    CHECK(chargerOwed() == "load_cut_near:e charger_fault:e" && chargerOwed(kSecondClient) == "load_cut_near:e");
+    CHECK(gSms.size() == 3 && gEmails.empty());
+    gEmailTries.clear();
+    passAfter(279999);
+    CHECK(tried(-1));
+    for (int round = 0; round < 3; ++round) {
+      passAfter(round == 0 ? 1 : 280000);
+      CHECK(tried(0));
+      passAfter(9999);
+      CHECK(tried(-1));
+      passAfter(1);
+      CHECK(tried(1));
+      passAfter(9999);
+      CHECK(tried(-1));
+      passAfter(1);
+      CHECK(tried(2));
+      passAfter(0);
+      CHECK(tried(-1));
+    }
+    // All of them due at once, as after a time without the Notecard: one in a pass, the one that has
+    // waited the longest first.
+    passAfter(600000);
+    CHECK(tried(0));
+    passAfter(1000);
+    CHECK(tried(1));
+    passAfter(1000);
+    CHECK(tried(2));
+    passAfter(1000);
+    CHECK(tried(-1));
+    // Taken now: each once more, and then none.
+    gCardRefusing.clear();
+    gEmails.clear();
+    passesAfter(300000);
+    CHECK(gEmails.size() == 3 && chargerOwed().empty() && chargerOwed(kSecondClient).empty());
+    for (size_t i = 0; i < gEmails.size(); ++i) {
+      CHECK(gEmails[i].message.rfind(kOwed[i], 0) == 0);
+    }
+  }
+
+  // Alarms of another client that keep failing, each less than five minutes after the last: the warning
+  // that is owed has its turn all the same.
+  freshServer();
+  gCardRefusing = "battery";
+  chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
+  gCardRefusing = "Farm";
+  static const char *const kOthers[] = {"load_cut_near", "load_cut", "load_on"};
+  for (uint32_t i = 0; i < 3; ++i) {
+    gMillis += 90000;
+    farmAlarm(90 * (i + 1), kOthers[i]);
+    CHECK(chargerOwed(kSecondClient) == std::string(kOthers[i]) + ":e" && gEmails.empty());
+  }
+  CHECK_TEXT(chargerOwed(), "load_cut_near:e");
+  passAfter(29999);
+  CHECK(gEmails.empty());
+  passAfter(1);
+  CHECK(gEmails.size() == 1 && chargerOwed().empty());
+  CHECK_TEXT(gEmails.empty() ? "" : gEmails[0].message + "\n", kNearText);
+
+  // No client at all.
+  freshServer();
+  passAfter(300000);
+  CHECK(gSmsTries == 0 && gEmailTries.empty());
+}
+
+// A text and an email of a client's charger name the site that their own note gave, as the texts of
+// the client's other system alarms do, and at every try. The first try has the note, and the later
+// ones what the server kept of it with each text and each email that is still to go out, and with an
+// alarm that it holds back: a newer note of another kind, of the client under another name, changes
+// none of them. By itself the server knows a site only of a client whose settings it holds or that
+// has a sensor: a client with neither, as one without monitors that was set up elsewhere, would be
+// named by its device UID at a later try, and one that the server knows by another name by that name.
+static void testChargerAlarmNamesItsNotesSite() {
+  const char *const kLvd = ",\"lvd\":11.5";
+  const char *const kNearTail = kNearText + strlen("Silas");
+  const char *const kFaultTail = kChargerFault + strlen("Silas");
+  static const char *const kCutTail = ": the solar charger switched its LOAD output off (battery 11.7V, cut-off 11.5V).";
+  // A note as chargerNote() writes it, of another site, or of none: no "s" at all for nullptr.
+  const auto noteOf = [](uint32_t at, const char *alert, const char *more, const char *site) {
+    std::string note = chargerNote(at, alert, more);
+    const std::string was = "\"s\":\"Silas\",";
+    note.replace(note.find(was), was.size(), site == nullptr ? std::string() : std::string("\"s\":\"") + site + "\",");
+    return note;
+  };
+  const auto comes = [](uint32_t at, const std::string &note) {
+    gNow = (double)kDay0 + at + 30.0;
+    alarmNote(note.c_str(), gNow - 10.0);
+  };
+  for (const char *known : {"", "Silas", "Yard"}) {  // the site that the server knows the client by, by itself
+    // The first try fails: the Notecard takes neither the text nor the email, or the server's clock
+    // is not set.
+    for (bool refused : {true, false}) {
+      freshServer();
+      if (known[0] != '\0') {
+        siteKnown(kSilas, known);
+      }
+      if (refused) {
+        gSmsRefused = true;
+        gCardRefusing = "battery";
+        chargerAlarm(0, "load_cut_near", kLvd);
+        // What was refused named the note's site, as what goes out later does.
+        CHECK(gSmsTries == 1 && gEmailTries.size() == 2 && gEmailTries[0] + "\n" == kNearText && gEmailTries[1] == gEmailTries[0]);
+        gSmsRefused = false;
+        gCardRefusing.clear();
+      } else {
+        gNow = 0.0;
+        alarmNote(chargerNote(0, "load_cut_near", kLvd).c_str(), 0.0);
+        CHECK(gSmsTries == 0 && gEmailTries.empty());
+        gNow = (double)kDay0 + 400.0;
+      }
+      CHECK(gSms.empty() && gEmails.empty());
+      CHECK_TEXT(chargerOwed(), "load_cut_near:te");
+      passesAfter(300000);
+      CHECK_TEXT(newTexts(), kNearText);
+      CHECK_TEXT(chargerOwed(), "");
+    }
+
+    // A note that gives no site, without the member or with an empty one: the site that the server
+    // knows by itself, at the first try as at a later one, and the client's device UID where it
+    // knows none.
+    const std::string named = std::string(known[0] != '\0' ? known : kSilas) + kNearTail;
+    for (const char *none : {(const char *)nullptr, ""}) {
+      for (bool atOnce : {true, false}) {
+        freshServer();
+        if (known[0] != '\0') {
+          siteKnown(kSilas, known);
+        }
+        gSmsRefused = !atOnce;
+        gCardRefusing = atOnce ? "" : "battery";
+        comes(0, noteOf(0, "load_cut_near", kLvd, none));
+        CHECK(atOnce || (gEmailTries.size() == 2 && gEmailTries[0] + "\n" == named));
+        gSmsRefused = false;
+        gCardRefusing.clear();
+        if (!atOnce) {
+          CHECK(gSms.empty() && gEmails.empty());
+          passesAfter(300000);
+        }
+        CHECK_TEXT(newTexts(), named);
+        CHECK_TEXT(chargerOwed(), "");
+      }
+    }
+  }
+
+  // What is still to go out keeps the site of its own note. Here LOAD's email is owed when a fault's
+  // note comes, after the client got another name: the email of LOAD names the site that its note
+  // gave, and the fault's text and email the new one.
+  freshServer();
+  siteKnown(kSilas, "Yard");
+  gCardRefusing = "battery";  // every email
+  chargerAlarm(0, "load_cut_near", kLvd);
+  comes(100, noteOf(100, "charger_fault", ",\"flt\":[0,1,0]", "Silas west"));
+  CHECK_TEXT(chargerOwed(), "load_cut_near:e charger_fault:e");
+  CHECK(gSms.size() == 2 && gEmails.empty());
+  if (gSms.size() == 2) {
+    CHECK_TEXT(gSms[0] + "\n", kNearText);
+    CHECK_TEXT(gSms[1] + "\n", std::string("Silas west") + kFaultTail);
+  }
+  gCardRefusing.clear();
+  passesAfter(300000);
+  CHECK(gEmails.size() == 2);
+  if (gEmails.size() == 2) {
+    CHECK_TEXT(gEmails[0].message + "\n", kNearText);
+    CHECK_TEXT(gEmails[1].message + "\n", std::string("Silas west") + kFaultTail);
+  }
+  CHECK_TEXT(chargerOwed(), "");
+
+  // A newer note of the same kind takes the place of what is owed, with its own site: a shorter one
+  // as any other, and where it gives none, the site that the server knows by itself, not the one of
+  // the note before. The other kind's email keeps its own through all of it.
+  freshServer();
+  siteKnown(kSilas, "Yard");
+  gCardRefusing = "battery";
+  comes(0, noteOf(0, "load_cut_near", kLvd, "Silas west"));
+  comes(100, noteOf(100, "charger_fault", ",\"flt\":[0,1,0]", "Silas north"));
+  comes(200, noteOf(200, "load_cut", kLvd, "Pit"));
+  CHECK_TEXT(chargerOwed(), "load_cut:e charger_fault:e");
+  CHECK(gSms.size() == 3 && gEmails.empty());
+  if (gSms.size() == 3) {
+    CHECK_TEXT(gSms[0] + "\n", std::string("Silas west") + kNearTail);
+    CHECK_TEXT(gSms[1] + "\n", std::string("Silas north") + kFaultTail);
+    CHECK_TEXT(gSms[2], std::string("Pit") + kCutTail);
+  }
+  // The emails that were tried and refused, each once however many addresses it has.
+  const auto triedEmails = []() {
+    std::string all;
+    for (size_t i = 0; i < gEmailTries.size(); ++i) {
+      if (i == 0 || gEmailTries[i] != gEmailTries[i - 1]) {
+        all += gEmailTries[i] + "\n";
+      }
+    }
+    gEmailTries.clear();
+    return all;
+  };
+  triedEmails();
+  passesAfter(300000);
+  CHECK_TEXT(triedEmails(), std::string("Pit") + kCutTail + "\n" + "Silas north" + kFaultTail);
+  comes(4000, noteOf(4000, "load_on", "", nullptr));
+  CHECK_TEXT(chargerOwed(), "load_on:e charger_fault:e");
+  CHECK(gSms.size() == 4 && gSms[3] == "Yard: the solar charger's LOAD output is on again (battery 11.7V).");
+  gCardRefusing.clear();
+  passesAfter(300000);
+  CHECK(gEmails.size() == 2);
+  if (gEmails.size() == 2) {
+    CHECK_TEXT(gEmails[0].message + "\n", std::string("Silas north") + kFaultTail);
+    CHECK_TEXT(gEmails[1].message, "Yard: the solar charger's LOAD output is on again (battery 11.7V).");
+  }
+  CHECK_TEXT(chargerOwed(), "");
+  // Another client's alarms name that client's own site.
+  gSms.clear();
+  gEmails.clear();
+  gSmsRefused = true;
+  std::string other = noteOf(5000, "load_cut", kLvd, "Farm");
+  other.replace(other.find(kSilas), strlen(kSilas), kSecondClient);
+  comes(5000, other);
+  gMillis += 10000;  // the one that has waited longer is tried first
+  comes(9000, noteOf(9000, "load_cut_near", kLvd, "Silas south"));
+  gSmsRefused = false;
+  passesAfter(300000);
+  CHECK(gSms.size() == 2 && gEmails.size() == 2);
+  if (gSms.size() == 2) {
+    CHECK_TEXT(gSms[0], std::string("Farm") + kCutTail);
+    CHECK_TEXT(gSms[1] + "\n", std::string("Silas south") + kNearTail);
+  }
+
+  // The site that the server knows by itself is that of the client that the alarm is of, whichever
+  // place that client has in the server's table.
+  freshServer();
+  siteKnown(kSilas, "Yard");
+  siteKnown(kSecondClient, "North farm");
+  chargerAlarm(0, "load_cut_near", kLvd);
+  CHECK_TEXT(newTexts(), kNearText);
+  std::string unnamed = noteOf(100, "load_cut", kLvd, nullptr);
+  unnamed.replace(unnamed.find(kSilas), strlen(kSilas), kSecondClient);
+  gSmsRefused = true;
+  gCardRefusing = "battery";
+  gEmailTries.clear();
+  comes(100, unnamed);
+  CHECK(findClientMetadata(kSecondClient) == &gClientMetadata[1]);
+  CHECK(gEmailTries.size() == 2 && gEmailTries[0] == std::string("North farm") + kCutTail);
+  gSmsRefused = false;
+  gCardRefusing.clear();
+  passesAfter(300000);
+  CHECK_TEXT(newTexts(), std::string("North farm") + kCutTail + "\n");
+
+  // A warning that was held back, as told lately, and that a late daily report shows to be news: the
+  // site is the one that the warning's own note gave, which is neither that of the first warning nor
+  // the one that this report gives. Where its note gave none, it is the one that the server knows.
+  for (const char *held : {"Silas north", (const char *)nullptr}) {
+    freshServer();
+    siteKnown(kSilas, "Yard");
+    chargerAlarm(0, "load_cut_near", kLvd);
+    CHECK_TEXT(newTexts(), kNearText);
+    comes(6 * 3600, noteOf(6 * 3600, "load_cut_near", ",\"lvd\":11.6", held));
+    CHECK_TEXT(newTexts(), "");
+    const std::string text = std::string(held != nullptr ? held : "Yard") +
+                             ": battery 11.7V; at 11.6V the solar charger switches its LOAD output off, and this "
+                             "TankAlarm with it if LOAD feeds it.";
+    gSmsRefused = true;
+    gNow = (double)kDay0 + 7.0 * 3600.0 + 10.0;
+    dailyHandled((std::string("{\"c\":\"") + kSilas + "\",\"s\":\"Silas east\",\"t\":" + std::to_string(kDay0 + 3 * 3600) +
+                  ",\"p\":0,\"v\":12.9,\"vs\":\"mppt\",\"solar\":{\"bv\":12.9,\"av\":0.3,\"chg\":{\"ls\":1,\"lvd\":11.5}},\"sensors\":[],\"m\":false}")
+                     .c_str(),
+                 gNow - 10.0);
+    // The email goes out with the report, and the text, which was refused, five minutes later.
+    CHECK_TEXT(chargerOwed(), "load_cut_near:t");
+    CHECK(gSms.empty() && gEmails.size() == 1 && gEmails[0].message == text);
+    gSmsRefused = false;
+    passesAfter(300000);
+    CHECK(gSms.size() == 1 && gSms[0] == text);
+    CHECK(gEmails.size() == 1);
+  }
+
+  // A site of 31 characters, the most that a client's settings hold, is named whole at every try. A
+  // longer one, which no client of ours gives, is named by its first 31 at every try, the first too.
+  for (size_t length : {(size_t)31, (size_t)32, (size_t)47}) {
+    std::string site;
+    for (size_t i = 0; i < length; ++i) {
+      site += (char)('a' + i % 26);
+    }
+    const std::string text = site.substr(0, 31) + kCutTail;
+    freshServer();
+    gCardRefusing = "battery";
+    comes(0, noteOf(0, "load_cut", kLvd, site.c_str()));
+    CHECK(gSms.size() == 1 && gSms[0] == text);
+    CHECK(gEmailTries.size() == 2 && gEmailTries[0] == text);
+    CHECK(strlen(findClientMetadata(kSilas)->solarCharger.owed[charger::OF_LOAD][charger::BY_EMAIL].site) == 31);
+    gCardRefusing.clear();
+    passesAfter(300000);
+    CHECK(gEmails.size() == 1 && gEmails[0].message == text);
+  }
+  // A client's record that takes the place of another's has nothing of that one's sites.
+  freshServer();
+  chargerAlarm(0, "load_cut_near", kLvd);
+  chargerAlarm(3600, "load_cut_near", kLvd);
+  CHECK_TEXT(findClientMetadata(kSilas)->solarCharger.owed[charger::OF_LOAD][charger::BY_TEXT].site, "Silas");
+  CHECK_TEXT(findClientMetadata(kSilas)->solarCharger.owed[charger::OF_LOAD][charger::BY_EMAIL].site, "Silas");
+  CHECK_TEXT(findClientMetadata(kSilas)->solarCharger.heldSite, "Silas");
+  chargerAlarm(7200, "charger_fault", ",\"flt\":[0,1,0]");
+  chargerAlarm(10800, "charger_fault", ",\"flt\":[0,1,0]");
+  const charger::HeldNote &ofFault = findClientMetadata(kSilas)->solarCharger.faultHeld[0];
+  CHECK(ofFault.at == kDay0 + 10800 && fabsf(ofFault.batteryVolts - 11.68f) < 0.001f && strcmp(ofFault.site, "Silas") == 0);
+  gClientMetadataCount = 0;
+  ClientMetadata *next = findOrCreateClientMetadata(kSecondClient);
+  CHECK(next == &gClientMetadata[0] && next->solarCharger.heldSite[0] == '\0');
+  for (const charger::HeldNote &note : next->solarCharger.faultHeld) {
+    CHECK(note.at == 0 && note.batteryVolts == 0.0f && note.site[0] == '\0');
+  }
+  for (const auto &kind : next->solarCharger.owed) {
+    for (const charger::Owed &owed : kind) {
+      CHECK(owed.site[0] == '\0');
+    }
+  }
+  CHECK(gLiveJ == 0 && gOpenFiles == 0);
+}
+
+// The sketch's own sendSmsAlert(): whether a text that not everybody got is worth another try
+// ("failed"), as sendEmailAlert() says it of an email; and an alarm of the charger's through it.
+static void testTextFailed() {
+  static const char *const kTwoNumbers =
+      "{\"contacts\":[{\"id\":\"c1\",\"phone\":\"+15550000001\"},{\"id\":\"c2\",\"phone\":\"+15550000002\"}],"
+      "\"smsAlertRecipients\":[\"c1\",\"c2\"]}";
+  freshServer();
+  gSmsSketch = true;
+  setContacts(kTwoNumbers);
+  bool failed = true;
+  CHECK(sendSmsAlert("Message", nullptr, "smsAlertRecipients", &failed) == 2 && !failed);
+  CHECK(gSmsTo == (std::vector<std::string>{"+15550000001", "+15550000002"}));
+  CHECK(sendSmsAlert("Message") == 2);
+  // Not taken by the Notecard, at two tries each: for one of the two numbers, and for both.
+  for (const char *refused : {"+15550000001", "+15550000002"}) {
+    gCardRefusing = refused;
+    failed = false;
+    CHECK(sendSmsAlert("Message", nullptr, "smsAlertRecipients", &failed) == 1 && failed);
+    CHECK(gSmsTo.back() != refused);
+  }
+  gCardRefusing.clear();
+  gCardReplies = {CARD_ERR, CARD_SILENT, CARD_SILENT, CARD_ERR};
+  failed = false;
+  CHECK(sendSmsAlert("Message", nullptr, "smsAlertRecipients", &failed) == 0 && failed);
+  gCardReplies = {CARD_ERR, CARD_ERR, CARD_ERR, CARD_ERR};
+  CHECK(sendSmsAlert("Message") == 0);  // nobody asks
+  CHECK(gCardReplies.empty());
+  // No answer for the first number: the second is asked all the same. (Only a text that keeps its
+  // numbers for a later try ends there: testChargerTextWithoutAnAnswer().)
+  for (const CardReply first : {CARD_SILENT, CARD_NULL}) {
+    for (const CardReply second : {CARD_SILENT, CARD_NULL, CARD_ERR}) {
+      gCardReplies = {first, second, CARD_OK};
+      gSmsTo.clear();
+      failed = false;
+      CHECK(sendSmsAlert("Message", nullptr, "smsAlertRecipients", &failed) == 1 && failed);
+      CHECK(gCardReplies.empty() && gSmsTo == (std::vector<std::string>{"+15550000002"}));
+    }
+  }
+  // Nothing to say, and nobody to say it to: not worth another try.
+  static const char *const kNobody[] = {"", "{}", "{\"contacts\":[{\"id\":\"c1\",\"phone\":\"+15550000001\"}],\"smsAlertRecipients\":[\"c9\"]}",
+                                        "{\"contacts\":[{\"id\":\"c1\",\"phone\":\"\"}],\"smsAlertRecipients\":[\"c1\"]}",
+                                        "{\"contacts\":[{\"id\":\"c1\",\"phone\":\"+15550000001\"}],\"smsAlertRecipients\":[\"c1\"],"
+                                        "\"smsOptOut\":[\"+15550000001\"]}"};
+  // Nor is a number that makes the note too large for its buffer, alone or beside one that gets it.
+  const std::string tooLong = "{\"contacts\":[{\"id\":\"c1\",\"phone\":\"+" + std::string(500, '1') +
+                              "\"},{\"id\":\"c2\",\"phone\":\"+15550000002\"}],\"smsAlertRecipients\":[\"c1\"";
+  for (const uint8_t others : {(uint8_t)0, (uint8_t)1}) {
+    setContacts((tooLong + (others == 1 ? ",\"c2\"]}" : "]}")).c_str());
+    gCardRequests = 0;
+    gSerial.clear();
+    failed = true;
+    CHECK(sendSmsAlert("Message", nullptr, "smsAlertRecipients", &failed) == others && !failed && gCardRequests == others);
+    CHECK(gSerial.find("SMS payload exceeds buffer") != std::string::npos);
+  }
+  gCardRequests = 0;
+  for (const char *message : {(const char *)nullptr, ""}) {
+    failed = true;
+    CHECK(sendSmsAlert(message, nullptr, "smsAlertRecipients", &failed) == 0 && !failed);
+  }
+  for (const char *contacts : kNobody) {
+    setContacts(contacts);
+    failed = true;
+    CHECK(sendSmsAlert("Message", nullptr, "smsAlertRecipients", &failed) == 0 && !failed);
+  }
+  CHECK(gCardRequests == 0);
+  // Contacts that were not read, or do not parse: who gets the text is not known. A number of the
+  // server's own settings gets it then, and once the contacts are read, so do theirs.
+  for (const char *own : {"", "+15550000003"}) {
+    strcpy(gConfig.smsPrimary, own);
+    const uint8_t atOnce = own[0] != '\0' ? 1 : 0;
+    for (int way = 0; way < 4; ++way) {
+      setContacts(kTwoNumbers);
+      if (way == 0) gOpensToFail = 1;
+      if (way == 1) gReadsToFail = 1, gReadFailAfter = 5;
+      if (way == 2) gMallocsToFail = 1;
+      if (way == 3) setContacts("{\"contacts\":[{\"id\":\"c1\",");
+      charger::Texted texted = {};
+      gSmsTo.clear();
+      gCardRequests = 0;
+      failed = false;
+      CHECK(sendSmsAlert("Message", nullptr, "smsAlertRecipients", &failed, &texted) == atOnce && failed);
+      CHECK(gCardRequests == atOnce && gOpenFiles == 0);
+      noFaults();
+      if (way == 3) {  // the same at every try, until they are saved again
+        failed = false;
+        CHECK(sendSmsAlert("Message", nullptr, "smsAlertRecipients", &failed, &texted) == 0 && failed);
+        CHECK(gCardRequests == atOnce);
+        setContacts(kTwoNumbers);
+      }
+      CHECK(sendSmsAlert("Message", nullptr, "smsAlertRecipients", &failed, &texted) == 2 && !failed);
+      std::vector<std::string> everybody = {"+15550000001", "+15550000002"};
+      if (atOnce != 0) everybody.insert(everybody.begin(), own);
+      CHECK(gSmsTo == everybody && texted.count == everybody.size() && gLiveJ == 0);
+    }
+  }
+  // No memory for a part of the note: the Notecard is not asked with what there is of it, and the second
+  // try is a whole one; without memory for that one either the text counts as not sent.
+  setContacts("{\"contacts\":[{\"id\":\"c1\",\"phone\":\"+15550000001\"}],\"smsAlertRecipients\":[\"c1\"]}");
+  for (int *toFail : {&gNewRequestsToFail, &gFileAddsToFail, &gSyncAddsToFail, &gBodyAddsToFail}) {
+    for (int times : {1, 2}) {
+      *toFail = times;
+      gCardRequests = 0;
+      gNotesMisfiled = 0;
+      gSms.clear();
+      failed = times == 1;
+      CHECK(sendSmsAlert("Message", nullptr, "smsAlertRecipients", &failed) == (times == 1 ? 1 : 0) && failed == (times == 2));
+      CHECK(*toFail == 0 && gCardRequests == (times == 1 ? 1 : 0) && gNotesMisfiled == 0 && gLiveJ == 0);
+      CHECK(gSms.size() == (times == 1 ? 1U : 0U));
+      *toFail = 0;
+    }
+  }
+  // ... nor where the memory runs out before: at each allocation in turn, the text goes out whole or not
+  // at all, and what did not go out is told as a failure.
+  gConfig.smsPrimary[0] = '\0';
+  int whole = 0, none = 0;
+  for (long left = 0; left < 100; ++left) {
+    gSms.clear();
+    gSmsTo.clear();
+    heapLeft(left);
+    failed = false;
+    const uint8_t queued = sendSmsAlert("Message of the alarm", nullptr, "smsAlertRecipients", &failed);
+    heapLeft(-1);
+    if (queued == 1) {
+      ++whole;
+      CHECK(!failed && gSms.size() == 1 && gSms[0] == "Message of the alarm" && gSmsTo[0] == "+15550000001");
+    } else {
+      ++none;
+      CHECK(failed && gSms.empty() && whole == 0);
+    }
+  }
+  CHECK(whole > 20 && none > 3 && gLiveJ == 0);
+
+  // The charger's alarm: contacts that cannot be read owe both, and those of a contact without an
+  // address the text alone; nobody at all is owed nothing.
+  freshServer();
+  gSmsSketch = true;
+  setContacts("{\"contacts\":[{\"id\":\"c1\",");
+  chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
+  CHECK_TEXT(chargerOwed(), "load_cut_near:te");
+  setContacts(kTwoNumbers);
+  gCardReplies = {CARD_ERR, CARD_ERR, CARD_ERR, CARD_ERR};
+  passesAfter(300000);
+  CHECK_TEXT(chargerOwed(), "load_cut_near:t");
+  passesAfter(300000);
+  CHECK_TEXT(chargerOwed(), "");
+  CHECK(gSms.size() == 2 && gEmails.empty() && gSms[0].rfind("Silas: battery 11.7V; at 11.5V", 0) == 0);
+  setContacts("");
+  chargerAlarm(1000, "load_cut", ",\"lvd\":11.5");
+  CHECK_TEXT(chargerOwed(), "");
+  CHECK(gSms.size() == 2 && gEmails.empty() && gLiveJ == 0 && gOpenFiles == 0);
+}
+
+// While the text is refused for one number, the contacts change from one try to the next. It goes to as many
+// numbers as are kept of those that have it, and to nobody after that, who would get it again at every try.
+static void testChargerTextWhileTheContactsChange() {
+  const auto numberOf = [](unsigned n) { return "+1555000" + std::to_string(1000 + n); };
+  const auto contacts = [&numberOf](unsigned from, unsigned count, bool refused) {
+    std::string json = "{\"contacts\":[{\"id\":\"r\",\"phone\":\"+15559999999\"}", ids = refused ? ",\"r\"" : "";
+    for (unsigned n = from; n < from + count; ++n) {
+      json += ",{\"id\":\"" + std::to_string(n) + "\",\"phone\":\"" + numberOf(n) + "\"}";
+      ids += ",\"" + std::to_string(n) + "\"";
+    }
+    setContacts((json + "],\"smsAlertRecipients\":[" + ids.substr(1) + "]}").c_str());
+  };
+  for (unsigned each : {1U, 4U, 5U, 9U}) {
+    freshServer();
+    gSmsSketch = true;
+    gCardRefusing = "+15559999999";
+    std::vector<std::string> has;
+    unsigned first = 0;
+    const auto next = [&]() {
+      contacts(first, each, true);
+      for (unsigned n = first; n < first + each && has.size() < 12; ++n) {
+        has.push_back(numberOf(n));
+      }
+      first += each;
+    };
+    next();
+    chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
+    CHECK(gSmsTo == has);
+    while (has.size() < 12) {
+      CHECK_TEXT(chargerOwed(), "load_cut_near:t");
+      next();
+      passAfter(300000);
+      CHECK(gSmsTo == has);
+    }
+    // Nobody else, also none of those that had no text of it yet, and then it is owed no more.
+    for (int more = 0; more < 3; ++more) {
+      contacts(first + 10 * (unsigned)more, each, true);
+      passAfter(300000);
+      CHECK(gSmsTo == has);
+    }
+    CHECK_TEXT(chargerOwed(), "");
+    // The next alarm goes to all of them.
+    gCardRefusing.clear();
+    gSmsTo.clear();
+    contacts(0, 10, false);
+    chargerAlarm(4000, "load_cut", ",\"lvd\":11.5");
+    CHECK(gSmsTo.size() == 10);
+    CHECK_TEXT(chargerOwed(), "");
+  }
+}
+
+// A text that the Notecard takes for some of its numbers alone: the others are owed it, and each has it
+// once in the end.
+static void testChargerTextToSomeNumbers() {
+  static const char *const kNumbers[] = {"+15550000001", "+15550000002", "+15550000003"};
+  const auto contacts = [](std::initializer_list<const char *> listed) {
+    std::string json = "{\"contacts\":[{\"id\":\"m\",\"email\":\"ops@example.com\"}", ids;
+    for (const char *number : listed) {
+      json += std::string(",{\"id\":\"") + number + "\",\"phone\":\"" + number + "\"}";
+      ids += std::string(ids.empty() ? "\"" : ",\"") + number + "\"";
+    }
+    setContacts((json + "],\"smsAlertRecipients\":[" + ids + "],\"emailAlertRecipients\":[\"m\"]}").c_str());
+  };
+  const auto threeNumbers = [&]() {
+    freshServer();
+    gSmsSketch = true;
+    contacts({kNumbers[0], kNumbers[1], kNumbers[2]});
+  };
+  // Every set of numbers that is refused at the first try, with every set of those left at the second.
+  for (unsigned first = 0; first < 8; ++first) {
+    for (unsigned second = 0; second < 8; ++second) {
+      threeNumbers();
+      unsigned missing = 7;
+      std::vector<std::string> has;
+      const auto refuse = [&](unsigned set) {
+        gCardReplies.clear();
+        for (unsigned n = 0; n < 3; ++n) {
+          if (((missing >> n) & 1u) == 0) continue;
+          if (((set >> n) & 1u) != 0) {
+            gCardReplies.insert(gCardReplies.end(), {CARD_SILENT, CARD_ERR});  // the last word is an answer: on to the next number
+          } else {
+            gCardReplies.push_back(CARD_OK);
+            has.push_back(kNumbers[n]);
+          }
+        }
+      };
+      const auto tried = [&](unsigned set) {
+        const unsigned lack = missing & set;
+        const bool some = lack != 7;
+        CHECK(gSmsTo == has && gCardReplies.empty() && gEmails.size() == 1);
+        CHECK_TEXT(chargerOwed(), lack != 0 ? "load_cut_near:t" : "");
+        CHECK((gSerial.find("text not sent to all of its numbers, trying again in 5 minutes\n") != std::string::npos) ==
+              (lack != 0 && some));
+        CHECK((gSerial.find("text not sent, trying again in 5 minutes\n") != std::string::npos) == (lack != 0 && !some));
+        gSerial.clear();
+        missing = lack;
+      };
+      refuse(first);
+      chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
+      tried(first);
+      // The same from a client that restarted: told already, by the text or by the email.
+      chargerAlarm(120, "load_cut_near", ",\"lvd\":11.5");
+      CHECK(gSmsTo == has && gEmails.size() == 1 && gSerial.find(kNotToldLine) != std::string::npos);
+      gSerial.clear();
+      passAfter(299999);
+      CHECK(gSmsTo == has);
+      if (missing != 0) {
+        refuse(second);
+        passAfter(1);
+        tried(second);
+      }
+      if (missing != 0) {
+        passAfter(299999);
+        CHECK(gSmsTo == has);
+        refuse(0);
+        passAfter(1);
+        tried(0);
+      }
+      const int requests = gCardRequests;
+      passesAfter(600000);
+      CHECK(gCardRequests == requests && has.size() == 3 && gSms.size() == 3 && gLiveJ == 0 && gOpenFiles == 0);
+      for (const std::string &text : gSms) {
+        CHECK_TEXT(text + "\n", kNearText);
+      }
+    }
+  }
+
+  // The contacts change in between: one that is new on the list gets the text too, and nobody else ...
+  threeNumbers();
+  gCardRefusing = kNumbers[0];
+  chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
+  contacts({kNumbers[2], "+15550000004", kNumbers[0]});
+  gCardRefusing.clear();
+  passesAfter(300000);
+  CHECK(gSmsTo == (std::vector<std::string>{kNumbers[1], kNumbers[2], "+15550000004", kNumbers[0]}));
+  CHECK_TEXT(chargerOwed(), "");
+  // ... and once the one that lacks it is not on it any more, nothing is owed.
+  threeNumbers();
+  gCardRefusing = kNumbers[0];
+  chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
+  contacts({kNumbers[1], kNumbers[2]});
+  gCardRequests = 0;
+  passAfter(300000);
+  CHECK(gCardRequests == 0 && gSmsTo.size() == 2 && chargerOwed().empty());
+
+  // The next alarm of LOAD's is news to everybody, and takes the place of the one that is owed.
+  threeNumbers();
+  gCardRefusing = kNumbers[1];
+  chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
+  gSmsTo.clear();
+  chargerAlarm(200, "load_cut", ",\"lvd\":11.5");
+  CHECK(gSmsTo == (std::vector<std::string>{kNumbers[0], kNumbers[2]}));
+  CHECK_TEXT(chargerOwed(), "load_cut:t");
+  gCardRefusing.clear();
+  passesAfter(300000);
+  CHECK(gSmsTo.size() == 3 && gSmsTo[2] == kNumbers[1] && gSms.size() == 5 && gEmails.size() == 2);
+  CHECK(gSms[4] == gSms[2] && gSms[4].find("switched its LOAD output off") != std::string::npos);
+
+  // Another fault is too, and the text of the one before it is still for those who lack it: each number is
+  // told once of either, by two texts or by one that joins them, whichever of two numbers are refused
+  // each of the first three times.
+  const std::string head = "Silas: the solar charger reports: ", tail = " (battery 11.7V).";
+  for (unsigned refused = 0; refused < 64; ++refused) {
+    threeNumbers();
+    contacts({kNumbers[0], kNumbers[1]});
+    const auto refuse = [refused](int time) {
+      static const char *const REFUSED[] = {"", "+15550000001", "+15550000002", "+1555000000"};
+      gCardRefusing = REFUSED[(refused >> (2 * time)) & 3u];
+    };
+    refuse(0);
+    chargerAlarm(0, "charger_fault", ",\"flt\":[0,1,0]");
+    refuse(1);
+    chargerAlarm(200, "charger_fault", ",\"flt\":[0,2,0]");
+    const unsigned first = refused & 3u, second = (refused >> 2) & 3u;
+    const std::string owed = second != 0 ? "charger_fault:t" : "";
+    CHECK_TEXT(chargerOwed(), first == 0 || first == 3 ? owed : owed + (second != 0 ? " " : "") + "charger_fault:t");
+    refuse(2);
+    passesAfter(300000);
+    gCardRefusing.clear();
+    passesAfter(300000);
+    CHECK_TEXT(chargerOwed(), "");
+    CHECK(gSms.size() == gSmsTo.size());
+    for (int n = 0; n < 2; ++n) {
+      std::string all;
+      for (size_t i = 0; i < gSms.size(); ++i) {
+        all += gSmsTo[i] == kNumbers[n] ? gSms[i].substr(head.size(), gSms[i].size() - head.size() - tail.size()) + "; " : "";
+      }
+      CHECK(first == 3 ? all == "short circuit on LOAD, overload on LOAD; "
+                       : all == "short circuit on LOAD; overload on LOAD; " || all == "overload on LOAD; short circuit on LOAD; ");
+    }
+    CHECK(gLiveJ == 0 && gOpenFiles == 0);
+  }
+
+  // Three faults, with any of the two numbers refused at each of the first four times: each number is told
+  // of each fault, by texts of which each has something new for it, and of none twice where the same
+  // numbers were refused each time.
+  for (unsigned refused = 0; refused < 256; ++refused) {
+    static const char *const FAULT_NAMES[] = {"short circuit on LOAD", "overload on LOAD", "panel voltage too high"};
+    threeNumbers();
+    contacts({kNumbers[0], kNumbers[1]});
+    const auto refuse = [refused](int time) {
+      static const char *const REFUSED[] = {"", "+15550000001", "+15550000002", "+1555000000"};
+      gCardRefusing = REFUSED[(refused >> (2 * time)) & 3u];
+    };
+    refuse(0);
+    chargerAlarm(0, "charger_fault", ",\"flt\":[0,1,0]");
+    refuse(1);
+    chargerAlarm(100, "charger_fault", ",\"flt\":[0,2,0]");
+    refuse(2);
+    chargerAlarm(200, "charger_fault", ",\"flt\":[16,0,0]");
+    refuse(3);
+    passesAfter(300000);
+    gCardRefusing.clear();
+    passesAfter(300000);
+    CHECK_TEXT(chargerOwed(), "");
+    const unsigned first = refused & 3u;
+    const bool same = ((refused >> 2) & 3u) == first && ((refused >> 4) & 3u) == first;
+    for (int n = 0; n < 2; ++n) {
+      int times[3] = {0, 0, 0};
+      for (size_t i = 0; i < gSms.size(); ++i) {
+        if (gSmsTo[i] != kNumbers[n]) continue;
+        bool news = false;
+        for (int f = 0; f < 3; ++f) {
+          if (gSms[i].find(FAULT_NAMES[f]) != std::string::npos) {
+            news = news || times[f] == 0;
+            ++times[f];
+          }
+        }
+        CHECK(news);
+      }
+      CHECK(times[0] > 0 && times[1] > 0 && times[2] > 0);
+      CHECK(!same || (times[0] == 1 && times[1] == 1 && times[2] == 1));
+    }
+    const int requests = gCardRequests;
+    passesAfter(600000);
+    CHECK(gCardRequests == requests && gLiveJ == 0 && gOpenFiles == 0);
+  }
+
+  // A fault that is news again while its first text still waits for one of the numbers: that one gets it
+  // once, with the newer alarm, and by itself what else waited and is not over.
+  const uint32_t HOUR = 3600, comes = 40 * HOUR;
+  const auto textsOf = [&](const char *number) {
+    std::string all;
+    for (size_t i = 0; i < gSms.size(); ++i) {
+      all += gSmsTo[i] == number ? gSms[i].substr(head.size(), gSms[i].size() - head.size() - tail.size()) + "; " : "";
+    }
+    return all;
+  };
+  for (bool two : {false, true}) {
+    threeNumbers();
+    contacts({kNumbers[0], kNumbers[1]});
+    gCardRefusing = kNumbers[1];
+    chargerAlarm(0, "charger_fault", two ? ",\"flt\":[16,1,0]" : ",\"flt\":[0,1,0]", true, comes);
+    chargerAlarm(30 * HOUR, "charger_fault", ",\"flt\":[0,1,0]", true, comes + 100 - 30 * HOUR);
+    CHECK(gSms.size() == 1);
+    chargerReport(kDay0 + 25 * HOUR, comes + 200, two ? "{\"ls\":1,\"flt\":[16,0,0]}" : "{\"ls\":1,\"flt\":[0,0,0]}");
+    CHECK_TEXT(chargerOwed(), two ? "charger_fault:t charger_fault:t" : "charger_fault:t");
+    gCardRefusing.clear();
+    passesAfter(300000);
+    CHECK_TEXT(chargerOwed(), "");
+    CHECK_TEXT(textsOf(kNumbers[0]), two ? "short circuit on LOAD, panel voltage too high; short circuit on LOAD; "
+                                         : "short circuit on LOAD; short circuit on LOAD; ");
+    CHECK_TEXT(textsOf(kNumbers[1]), two ? "short circuit on LOAD; panel voltage too high; " : "short circuit on LOAD; ");
+  }
+  // Not where that alarm is of a time before a report that says that the fault was over: it is no news
+  // then, and the one that waits came after that report, however long ago it was told to the others.
+  threeNumbers();
+  contacts({kNumbers[0], kNumbers[1]});
+  gCardRefusing = kNumbers[1];
+  chargerReport(kDay0 + HOUR, comes, "{\"ls\":1,\"flt\":[16,0,0]}");
+  chargerAlarm(2 * HOUR, "charger_fault", ",\"flt\":[0,1,0]", true, comes + 100 - 2 * HOUR);
+  chargerAlarm(0, "charger_fault", ",\"flt\":[16,1,0]", true, comes + 13 * HOUR);
+  CHECK_TEXT(chargerOwed(), "charger_fault:t charger_fault:t");
+  gCardRefusing.clear();
+  passesAfter(300000);
+  CHECK_TEXT(textsOf(kNumbers[0]), "short circuit on LOAD; panel voltage too high; ");
+  CHECK_TEXT(textsOf(kNumbers[1]), "panel voltage too high; short circuit on LOAD; ");
+
+  // As many as a text goes to at most, of a longer list: the one that lacks it alone.
+  threeNumbers();
+  contacts({"+15550000010", "+15550000011", "+15550000012", "+15550000013", "+15550000014", "+15550000015", "+15550000016",
+            "+15550000017", "+15550000018", "+15550000019", "+15550000020", "+15550000021"});
+  gCardRefusing = "+15550000014";
+  chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
+  CHECK(gSmsTo.size() == 9 && gSmsTo.back() == "+15550000019");
+  passAfter(300000);
+  CHECK(gSmsTo.size() == 9);
+  gCardRefusing.clear();
+  passesAfter(300000);
+  CHECK(gSmsTo.size() == 10 && gSmsTo.back() == "+15550000014" && chargerOwed().empty());
+
+  // The most that a text can go to: the server's own two numbers while the contacts cannot be read, and
+  // ten contacts once they are. The one that is refused then does not bring it to any of them twice.
+  threeNumbers();
+  strcpy(gConfig.smsPrimary, kNumbers[0]);
+  strcpy(gConfig.smsSecondary, kNumbers[1]);
+  setContacts("{\"contacts\":[{\"id\":\"m\",");
+  chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
+  CHECK(gSmsTo == (std::vector<std::string>{kNumbers[0], kNumbers[1]}));
+  CHECK_TEXT(chargerOwed(), "load_cut_near:te");
+  CHECK(gSerial.find("text not sent to all of its numbers, trying again in 5 minutes\n") != std::string::npos);
+  passesAfter(300000);  // still not
+  CHECK(gSmsTo.size() == 2 && gCardRequests == 2);
+  contacts({"+15550000010", "+15550000011", "+15550000012", "+15550000013", "+15550000014", "+15550000015", "+15550000016",
+            "+15550000017", "+15550000018", "+15550000019"});
+  gCardRefusing = "+15550000010";
+  passesAfter(300000);
+  CHECK(gSmsTo.size() == 11 && gSmsTo.back() == "+15550000019" && gEmails.size() == 1);
+  passesAfter(300000);
+  CHECK(gSmsTo.size() == 11);
+  gCardRefusing.clear();
+  passesAfter(300000);
+  CHECK(gSmsTo.size() == 12 && gSmsTo.back() == "+15550000010" && chargerOwed().empty());
+  gConfig.smsPrimary[0] = gConfig.smsSecondary[0] = '\0';
+}
+
+// A Notecard that gives no answer for a number, at both of the two requests or at the second: the
+// text's try ends with that number, and those after it get the text at the next try, five minutes
+// later. Each of them would else hold the server for as long as the Notecard's library takes to give
+// two requests up, up to twenty requests in one pass of loop(). Each number has the text once in the
+// end. No answer is what the library makes of it: an answer of its own with "{io}" in its error
+// (CARD_SILENT), or none at all where it has no memory (CARD_NULL). (What the Notecard itself refuses
+// is an answer: the next number is tried at once, see testChargerTextToSomeNumbers().)
+static void testChargerTextWithoutAnAnswer() {
+  static const char *const kNoAnswerLine = "SMS: no answer from the Notecard - the numbers that are left get the text at the next try\n";
+  const auto numberOf = [](unsigned n) { return "+1555000" + std::to_string(1000 + n); };
+  const auto listed = [&numberOf](unsigned count) {
+    std::string json = "{\"contacts\":[{\"id\":\"m\",\"email\":\"ops@example.com\"}", ids;
+    for (unsigned n = 0; n < count; ++n) {
+      json += ",{\"id\":\"" + std::to_string(n) + "\",\"phone\":\"" + numberOf(n) + "\"}";
+      ids += std::string(ids.empty() ? "\"" : ",\"") + std::to_string(n) + "\"";
+    }
+    setContacts((json + "],\"smsAlertRecipients\":[" + ids + "],\"emailAlertRecipients\":[\"m\"]}").c_str());
+  };
+  struct Way {
+    CardReply first, second;
+    bool ends;  // the try, at this number
+  };
+  static const Way kWays[] = {{CARD_SILENT, CARD_SILENT, true}, {CARD_ERR, CARD_SILENT, true}, {CARD_NULL, CARD_SILENT, true},
+                              {CARD_SILENT, CARD_NULL, true},   {CARD_ERR, CARD_NULL, true},   {CARD_NULL, CARD_NULL, true},
+                              {CARD_SILENT, CARD_ERR, false},   {CARD_NULL, CARD_ERR, false},  {CARD_ERR, CARD_ERR, false}};
+  for (const Way &way : kWays) {
+    for (unsigned silent = 0; silent < 4; ++silent) {
+      freshServer();
+      gSmsSketch = true;
+      listed(4);
+      gCardReplies.assign(silent, CARD_OK);
+      gCardReplies.insert(gCardReplies.end(), {way.first, way.second});
+      gCardRequests = 0;
+      gSerial.clear();
+      chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
+      // The numbers before it have the text. Where the try ended, nothing was asked for those after
+      // it: the next request is the email's.
+      std::vector<std::string> has;
+      for (unsigned n = 0; n < 4; ++n) {
+        if (n < silent || (n > silent && !way.ends)) has.push_back(numberOf(n));
+      }
+      CHECK(gSmsTo == has && gCardReplies.empty() && gEmails.size() == 1);
+      CHECK(gCardRequests == (int)((way.ends ? silent + 2 : 5) + 1));
+      CHECK((gSerial.find(kNoAnswerLine) != std::string::npos) == way.ends);
+      CHECK_TEXT(chargerOwed(), "load_cut_near:t");
+      // Five minutes later the Notecard answers: the numbers that lack the text get it, and nobody
+      // else.
+      passAfter(299999);
+      CHECK(gSmsTo == has);
+      gCardRequests = 0;
+      passAfter(1);
+      for (unsigned n = silent; n < 4; ++n) {
+        if (n == silent || way.ends) has.push_back(numberOf(n));
+      }
+      CHECK(gSmsTo == has && has.size() == 4 && gEmails.size() == 1);
+      CHECK(gCardRequests == (int)(way.ends ? 4 - silent : 1));
+      CHECK_TEXT(chargerOwed(), "");
+      passesAfter(600000);
+      CHECK(gSms.size() == 4 && gLiveJ == 0 && gOpenFiles == 0);
+      for (const std::string &text : gSms) {
+        CHECK_TEXT(text + "\n", kNearText);
+      }
+    }
+  }
+
+  // No answer to a number's first request, and no memory for its second: the last request that was
+  // made got no answer, and the try ends there as well.
+  for (const CardReply none : {CARD_SILENT, CARD_NULL}) {
+    freshServer();
+    gSmsSketch = true;
+    listed(3);
+    gCardReplies = {none};
+    gNewRequestsFirst = 1;
+    gNewRequestsToFail = 1;
+    gCardRequests = 0;
+    gSerial.clear();
+    chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
+    CHECK(gSmsTo.empty() && gCardRequests == 2 && gEmails.size() == 1 && gNewRequestsToFail == 0 && gCardReplies.empty());
+    CHECK(gSerial.find(kNoAnswerLine) != std::string::npos);
+    CHECK_TEXT(chargerOwed(), "load_cut_near:t");
+    passesAfter(300000);
+    CHECK(gSmsTo.size() == 3 && gSmsTo[0] == numberOf(0) && gSmsTo[2] == numberOf(2) && chargerOwed().empty() && gLiveJ == 0);
+  }
+
+  // No memory for either of a number's requests is no silence of the Notecard's: nothing was asked of
+  // it, and the next number is.
+  freshServer();
+  gSmsSketch = true;
+  listed(3);
+  gNewRequestsToFail = 2;
+  gSerial.clear();
+  chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
+  CHECK(gSmsTo == (std::vector<std::string>{numberOf(1), numberOf(2)}) && gEmails.size() == 1 && gNewRequestsToFail == 0);
+  CHECK(gSerial.find(kNoAnswerLine) == std::string::npos);
+  CHECK_TEXT(chargerOwed(), "load_cut_near:t");
+  passesAfter(300000);
+  CHECK(gSmsTo.size() == 3 && gSmsTo[2] == numberOf(0) && chargerOwed().empty() && gLiveJ == 0);
+
+  // A Notecard that answers nothing for as long as it takes: ten numbers are owed the text, and each
+  // try asks for the first of them twice and for nobody else. (Twenty requests before, at every try.)
+  for (const CardReply none : {CARD_SILENT, CARD_NULL}) {
+    freshServer();
+    gSmsSketch = true;
+    listed(10);
+    gCardReplies.assign(200, none);
+    gCardRequests = 0;
+    chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
+    CHECK(gCardRequests == (int)(4));  // the text's two, and the email's two
+    CHECK_TEXT(chargerOwed(), "load_cut_near:te");
+    for (int pass = 1; pass <= 6; ++pass) {
+      const int before = gCardRequests;
+      passAfter(pass == 1 ? 300000 : 100);
+      CHECK(gCardRequests - before <= 2);
+    }
+    CHECK(gCardRequests == (int)(8));  // both of them once more, each in a pass of its own
+    passAfter(300000);
+    passAfter(100);
+    CHECK(gCardRequests == (int)(12));
+    CHECK(gSms.empty() && gEmails.empty());
+    // It answers again: all ten get the text, in the order of the list, and the email goes out.
+    gCardReplies.clear();
+    passesAfter(300000);
+    CHECK(gSmsTo.size() == 10 && gSmsTo[0] == numberOf(0) && gSmsTo[9] == numberOf(9) && gEmails.size() == 1);
+    CHECK_TEXT(chargerOwed(), "");
+    CHECK(gLiveJ == 0 && gOpenFiles == 0);
+  }
+}
+
+// An alarm of many faults at once: the text message names those that fit into its 160 characters and
+// counts the others, and the email names them all (charger::ALERT_TEXT_MAX). The email is the only word
+// of a fault that is over before the next daily report. An email that is owed says the same when it is
+// tried again. Where all fits, the two say the same.
+static void testChargerEmailNamesEveryFault() {
+  char all[80];
+  snprintf(all, sizeof(all), ",\"flt\":[%u,%u,%lu]", (unsigned)SS_ARRAY_FAULT_KNOWN, (unsigned)SS_LOAD_FAULT_KNOWN,
+           (unsigned long)SS_ALARM_KNOWN);
+  static const char *const kEveryFault =
+      "short circuit on LOAD, overload on LOAD, charger overheated, battery voltage too high, panel voltage too high, "
+      "charge current too high, charging transistor shorted, LOAD transistor shorted, charger transistor open, charger miswired, "
+      "charger software fault, charger temperature sensor failed, battery temperature sensor lost, "
+      "battery temperature sensor miswired (battery 11.7V).";
+  for (const bool named : {true, false}) {
+    // The client's id stands for a site that has no name, and can have 47 characters.
+    const std::string id = named ? kSilas : "dev:" + std::string(43, '8');
+    const std::string site = named ? "Silas" : id;
+    const auto noteOf = [&](uint32_t at, const char *alert, const char *more) {
+      std::string note = chargerNote(at, alert, more);
+      note.replace(note.find(kSilas), strlen(kSilas), id);
+      if (!named) {
+        note.replace(note.find("\"s\":\"Silas\""), strlen("\"s\":\"Silas\""), "\"s\":\"\"");
+      }
+      return note;
+    };
+    std::string note = noteOf(0, "charger_fault", all);
+    freshServer();
+    gNow = (double)kDay0 + 30;
+    alarmNote(note.c_str(), gNow - 10.0);
+    CHECK(gSms.size() == 1 && gEmails.size() == 1);
+    if (gSms.size() != 1 || gEmails.size() != 1) {
+      return;
+    }
+    CHECK(gSms[0].size() < 160 && gSms[0].find(site + ": the solar charger reports: short circuit on LOAD") == 0);
+    CHECK(gSms[0].find(named ? ", battery voltage too high, +10 more (battery 11.7V)." : ", overload on LOAD, +12 more (battery 11.7V).") !=
+          std::string::npos);
+    CHECK_TEXT(gEmails[0].message, site + ": the solar charger reports: " + kEveryFault);
+    CHECK(gEmails[0].message.size() > 400 && gEmails[0].message.size() < charger::ALERT_TEXT_MAX);
+    CHECK_TEXT(gEmails[0].subject, "TankAlarm Alert");
+    // And so does the client list, for the site page's badge, with those that raise no alarm: all
+    // eighteen, where it named those that fit into 200 characters and counted the others.
+    const std::string every = std::string(kEveryFault).substr(0, strlen(kEveryFault) - strlen(" (battery 11.7V).")) +
+                              ", charger hot, restart due for new settings, not calibrated, current reading off";
+    CHECK(every.size() == charger::CONDITION_NAMES_MAX - 1);
+    CHECK_TEXT(chargerJson(id.c_str()), "{\"at\":" + std::to_string(kDay0) + ",\"flt\":\"" + every + "\",\"al\":1,\"fltp\":1}");
+
+    // Refused, and tried again: the same words.
+    freshServer();
+    gCardRefusing = "TankAlarm";  // in every email's subject
+    gNow = (double)kDay0 + 30;
+    alarmNote(note.c_str(), gNow - 10.0);
+    CHECK(gSms.size() == 1 && gEmails.empty());
+    CHECK_TEXT(chargerOwed(id.c_str()), "charger_fault:e");
+    CHECK(gEmailTries.size() == 2 && gEmailTries[0] == site + ": the solar charger reports: " + kEveryFault);
+    gCardRefusing.clear();
+    passesAfter(300000);
+    CHECK(gSms.size() == 1 && gEmails.size() == 1);
+    CHECK(gEmails.size() == 1 && gEmails[0].message == site + ": the solar charger reports: " + kEveryFault);
+    CHECK_TEXT(chargerOwed(id.c_str()), "");
+
+    // A warning of the cut-off has its long sentence in the email where the text message has room for
+    // the short one alone: with an id of 47 characters.
+    freshServer();
+    note = noteOf(4000, "load_cut_near", ",\"lvd\":11.5");
+    gNow = (double)kDay0 + 4030;
+    alarmNote(note.c_str(), gNow - 10.0);
+    CHECK(gSms.size() == 1 && gEmails.size() == 1);
+    const std::string sentence = site + ": battery 11.7V; at 11.5V the solar charger switches its LOAD output off, and this TankAlarm with it "
+                                        "if LOAD feeds it.";
+    CHECK(gEmails.size() == 1 && gEmails[0].message == sentence);
+    CHECK(gSms.size() == 1 && gSms[0] == (named ? sentence : site + ": the solar charger is close to switching its LOAD output off (battery 11.7V)."));
+    CHECK(gSms.size() == 1 && gSms[0].size() < 160);
+  }
+  // Two faults have room in either.
+  freshServer();
+  chargerAlarm(0, "charger_fault", ",\"flt\":[0,3,0]");
+  CHECK_TEXT(newTexts(), "Silas: the solar charger reports: short circuit on LOAD, overload on LOAD (battery 11.7V).\n");
+  CHECK(gLiveJ == 0 && gOpenFiles == 0);
+}
+
+static void testChargerInDailyReports() {
+  freshServer();
+  chargerDay(0, "");  // a client from before the charger's block
+  CHECK_TEXT(chargerJson(), "");
+  chargerDay(1, "{\"ls\":1,\"lvd\":11.12,\"flt\":[0,0,1],\"pm\":49,\"vmp\":17.1,\"voc\":21.3,\"ta\":[-10,4],\"th\":23}");
+  CHECK_TEXT(chargerJson(), "{\"at\":1796457600,\"ls\":1,\"lvd\":11.12,\"flt\":\"\",\"pm\":49,\"vmp\":17.1,\"voc\":21.3,\"ta\":[-10,4],\"th\":23}");
+  chargerDay(2, "{\"ls\":1,\"lvd\":11.12,\"flt\":[0,0,1],\"ai\":85,\"aih\":24,\"ao\":18,\"aoh\":23}");
+  const std::string second = "{\"at\":1796544000,\"ls\":1,\"lvd\":11.12,\"flt\":\"\",\"ai\":85,\"aih\":24,\"ao\":18,\"aoh\":23}";
+  CHECK_TEXT(chargerJson(), second);
+  // The report a second time, and one from before: nothing of them is taken.
+  chargerDay(2, "{\"ls\":1,\"lvd\":11.12,\"flt\":[0,0,1],\"ai\":85,\"aih\":24,\"ao\":18,\"aoh\":23}");
+  chargerDay(1, "{\"ls\":3,\"cut\":2,\"lvd\":11.12,\"flt\":[0,0,1],\"ai\":70,\"aih\":24,\"ao\":17,\"aoh\":24}");
+  CHECK_TEXT(chargerJson(), second);
+
+  // An alarm, and the reports after it: the day it was in still has it.
+  chargerAlarm(2 * kDaySec + 3600, "load_cut_near", ",\"lvd\":11.12");
+  chargerDay(3, "{\"ls\":1,\"cut\":1,\"lvd\":11.12,\"flt\":[0,0,0],\"ai\":0,\"aih\":24,\"ao\":18,\"aoh\":24}");
+  CHECK_TEXT(chargerJson(), "{\"at\":1796630400,\"ls\":1,\"cut\":1,\"lvd\":11.12,\"flt\":\"\",\"ai\":0,\"aih\":24,\"ao\":18,\"aoh\":24}");
+  // A link that is down as the report is made: what the day brought, and nothing of LOAD, nor its
+  // cut-off, which goes by LOAD's current. The fault that it brought has the client's mark that there
+  // may have been others.
+  chargerDay(4, "{\"flt\":[0,2,0],\"fltp\":1,\"ai\":12,\"aih\":5,\"th\":20}", "\"scOk\":0,\"scOkEver\":1");
+  CHECK_TEXT(chargerJson(), "{\"at\":1796716800,\"flt\":\"overload on LOAD\",\"al\":1,\"fltp\":1,\"ai\":12,\"aih\":5,\"th\":20}");
+  // Without the link all day the block is empty: nothing is known of the charger from then on.
+  chargerDay(5, "{}", "\"scOk\":0,\"scOkEver\":1");
+  CHECK_TEXT(chargerJson(), "{\"at\":1796803200}");
+  // The amp hours of the days in between, once the client reads the totals again.
+  chargerDay(6, "{\"ls\":1,\"lvd\":11.12,\"flt\":[0,0,0],\"ai\":289,\"aih\":72,\"ao\":54,\"aoh\":72}");
+  CHECK_TEXT(chargerJson(), "{\"at\":1796889600,\"ls\":1,\"lvd\":11.12,\"flt\":\"\",\"ai\":289,\"aih\":72,\"ao\":54,\"aoh\":72}");
+
+  // Beside the panel's day in the same block.
+  freshServer();
+  chargerDay(1, "{\"ls\":1,\"flt\":[0,0,0]}", "\"bv\":12.9,\"av\":0.3,\"panel\":{\"seen\":1440,\"sun\":400,\"vMax\":19.2,\"wMax\":54.9}");
+  CHECK_TEXT(chargerJson(), "{\"at\":1796457600,\"ls\":1,\"flt\":\"\"}");
+  CHECK(pageJson(kSilas).find("\"sun\":400") != std::string::npos);
+  // Something else under its name is no word on the charger, as a block without it is none
+  // (testChargerReportWithoutItsPart()).
+  chargerDay(2, "7");
+  CHECK_TEXT(chargerJson(), "{\"at\":1796457600,\"ls\":1,\"flt\":\"\"}");
+  chargerReport(kDay0 + kDaySec + 7200, kDaySec + 7230, "[1,2]");
+  CHECK_TEXT(chargerJson(), "{\"at\":1796457600,\"ls\":1,\"flt\":\"\"}");
+  // Of a client that is removed, nothing is left.
+  CHECK(removeClientMetadata(kSilas));
+  CHECK_TEXT(chargerJson(), "");
+
+  // The cut-off is the one that the client knew when it wrote the note. One that it did not know any
+  // more, as LOAD's current was another by then, is shown no more, and a late note does not bring it
+  // back. An alarm of the faults has none to tell, and leaves it.
+  freshServer();
+  chargerDay(1, "{\"ls\":1,\"lvd\":11.5,\"flt\":[0,0,0]}");
+  chargerAlarm(kDaySec + 3600, "charger_fault", ",\"flt\":[0,1,0]");
+  CHECK_TEXT(chargerJson(), "{\"at\":1796461200,\"ls\":1,\"lvd\":11.5,\"flt\":\"short circuit on LOAD\",\"al\":1}");
+  chargerAlarm(kDaySec + 7200, "load_cut_near");
+  const std::string without = "{\"at\":1796464800,\"ls\":1,\"cut\":1,\"flt\":\"short circuit on LOAD\",\"al\":1}";
+  CHECK_TEXT(chargerJson(), without);
+  chargerAlarm(kDaySec + 5400, "load_on", ",\"lvd\":11.5", true, 2400);
+  CHECK_TEXT(chargerJson(), without);
+  chargerDay(2, "{\"ls\":1,\"lvd\":11.4,\"flt\":[0,0,0]}");
+  CHECK_TEXT(chargerJson(), "{\"at\":1796544000,\"ls\":1,\"lvd\":11.4,\"flt\":\"\"}");
+  chargerDay(3, "{\"ls\":1,\"flt\":[0,0,0]}");
+  CHECK_TEXT(chargerJson(), "{\"at\":1796630400,\"ls\":1,\"flt\":\"\"}");
+
+  // Where the reports stay away, an alarm does not make how things are now of what the last one said more
+  // than two days ago.
+  chargerDay(4, "{\"ls\":1,\"lvd\":11.5,\"flt\":[0,0,0],\"ai\":85,\"aih\":24}");
+  chargerAlarm(6 * kDaySec - 60, "charger_fault", ",\"flt\":[0,1,0]");
+  CHECK_TEXT(chargerJson(), "{\"at\":1796889540,\"ls\":1,\"lvd\":11.5,\"flt\":\"short circuit on LOAD\",\"al\":1,\"ai\":85,\"aih\":24}");
+  gNow += 31.0;
+  CHECK_TEXT(chargerJson(), "{\"at\":1796889540,\"flt\":\"short circuit on LOAD\",\"al\":1,\"fltp\":1}");
+}
+
+// The client list without its chargers' readings: what the sketch sends when the memory gave out on
+// them. (Such an entry holds lists and no object of its own, so it ends at the first closing brace.)
+static std::string withoutChargers(std::string text) {
+  for (;;) {
+    const std::string::size_type at = text.find(",\"chg\":{");
+    if (at == std::string::npos) return text;
+    const std::string::size_type end = text.find('}', at);
+    if (end == std::string::npos) return text;
+    text.erase(at, end + 1 - at);
+  }
+}
+// And without the panels' estimates.
+static std::string withoutEstimates(std::string text) {
+  for (;;) {
+    const std::string::size_type at = text.find(",\"pe\":{");
+    if (at == std::string::npos) return text;
+    const std::string::size_type end = text.find('}', at);
+    if (end == std::string::npos) return text;
+    text.erase(at, end + 1 - at);
+  }
+}
+
+// The solar chargers' readings in the client list (addChargersToClientList()): they are added after
+// the panels' badges and estimates, at the list's end, and like those they do not cost the list, nor
+// the badges, nor the estimates. (The
+// review's eighteenth round: they were written with each client's other fields while the list was
+// built, before the check that the document had not run out of memory. A server whose memory gave out
+// on them answered 500 "Client data too large", where the list itself had room, and the dashboard and
+// the site page showed no client at all.) Whatever memory there is: the answer is the one that the
+// same server gives without any word of a charger, the error where that is one, and beside it the
+// readings of every charger or of none.
+static void testClientListChargers() {
+  const std::string::size_type npos = std::string::npos;
+  const char *const kNoBadges = "[ERROR] No memory for the solar panel badges - client list sent without them\n";
+  const char *const kNoEstimates = "[ERROR] No memory for the panel estimates - client list sent without them\n";
+  const char *const kNoChargers = "[ERROR] No memory for the solar chargers' readings - client list sent without them\n";
+  const char *const kWithPanel = "\"bv\":12.9,\"av\":0.3,\"panel\":{\"seen\":1440,\"sun\":600,\"vMax\":19.2,\"wMax\":54.9}";
+  freshServer();
+  // Eleven clients that the sensor records put in the list, each with a day of its panel and of its
+  // charger, every third with a fault, and one that the server heard nothing of. And four with a
+  // configuration and no sensor record, whose entries the sketch's loop fills: one with a panel and a
+  // charger, one with a charger alone, whose LOAD is off after a fault, one with a panel and a charger
+  // that has a fault, and one with neither. Each panel has its estimate, after loop()'s pass for them.
+  static const char *const kConfigured[] = {"dev:31", "dev:32", "dev:33", "dev:34"};
+  gClientConfigCount = 4;
+  memset(gClientConfigs, 0, sizeof(gClientConfigs));
+  for (int i = 0; i < 4; ++i) {
+    strcpy(gClientConfigs[i].uid, kConfigured[i]);
+    strcpy(gClientConfigs[i].site, "Site");
+    strcpy(gClientConfigs[i].payload, "{\"site\":\"Site\"}");
+  }
+  const std::string figures = ",\"ai\":212,\"aih\":24,\"ao\":17,\"aoh\":24,\"pm\":51.5,\"vmp\":17.2,\"voc\":20.9,\"ta\":[-3,14],\"th\":31,\"tb\":[-2,12]}";
+  const auto dayOf = [&figures](bool fault) { return std::string("{\"ls\":1,\"lvd\":11.5,\"flt\":") + (fault ? "[16,0,0]" : "[0,0,0]") + figures; };
+  std::vector<std::string> listed;
+  for (int c = 1; c <= 11; ++c) {
+    const std::string uid = "dev:" + std::to_string(c);
+    chargerReport(kDay0 + 10 * (uint32_t)c, 10 * (uint32_t)c, dayOf(c % 3 == 0), kWithPanel, uid.c_str());
+    listed.push_back(uid);
+  }
+  listed.push_back("dev:40");
+  chargerReport(kDay0 + 310, 310, dayOf(false), kWithPanel, "dev:31");
+  chargerReport(kDay0 + 320, 320, "{\"ls\":3,\"cut\":2,\"lvd\":11.5,\"flt\":[16,0,0]}", "\"bv\":11.4,\"av\":0.0", "dev:32");
+  chargerReport(kDay0 + 330, 330, dayOf(true), kWithPanel, "dev:33");
+  gNow = (double)kDay0 + 400.0;
+  gMillis += 300000;
+  loopEstimates();
+  CHECK(gSensorRecordCount == 0 && gClientMetadataCount == 14 && gPanelEstimatesTaken);
+
+  // The list as sendClientDataJson() makes it from its clients that have a configuration on, with
+  // `left` allocations that still work (-1: all of them) from where that begins, or from its end. Its
+  // first entry has `more` members more.
+  struct Answer {
+    int status;
+    std::string body, said;
+  };
+  static const int kMores = 128;
+  std::vector<std::string> names;
+  for (int n = 0; n < kMores; ++n) {
+    names.push_back("x" + std::to_string(n));
+  }
+  const auto answer = [&listed, &names](bool summaryOnly, long left, bool atTheEnd, int more = 0) {
+    JsonDocument doc;
+    doc["srv"]["n"] = "Server";
+    JsonArray clients = doc["cs"].to<JsonArray>();
+    for (const std::string &uid : listed) {
+      JsonObject entry = clients.add<JsonObject>();
+      entry["c"] = uid;
+      entry["tc"] = 1;
+      for (; more > 0; --more) {
+        entry[names[(size_t)more - 1]] = 1;
+      }
+    }
+    gSerial.clear();
+    gPageStatus = 0;
+    gPageBody.clear();
+    EthernetClient client;
+    if (!atTheEnd) {
+      heapLeft(left);
+    }
+    pageConfigOnlyClients(clients, String(""));
+    if (atTheEnd) {
+      heapLeft(left);
+    }
+    pageTail(client, doc, clients, String(""), summaryOnly);
+    heapLeft(-1);
+    return Answer{gPageStatus, gPageBody, gSerial};
+  };
+
+  // With all the memory: every charger's readings, the last thing in its client's entry, after its
+  // panel's badge and estimate. None for a client that told nothing of a charger.
+  const Answer summary = answer(true, -1, false), whole = answer(false, -1, false);
+  CHECK(summary.status == 200 && whole.status == 200 && summary.said.empty() && whole.said.empty());
+  const auto panelAt = [](uint32_t at) {
+    return "\"pan\":{\"st\":\"ok\",\"at\":" + std::to_string(at) + ",\"day\":" + std::to_string(at) +
+           ",\"sun\":600,\"v\":19.2,\"w\":54.9},\"pe\":{\"wp\":\"n\",\"wo\":\"n\"}";
+  };
+  // (Its readings end its client's entry.)
+  const auto chargerAt = [&figures](uint32_t at, const char *faults) {
+    return "\"chg\":{\"at\":" + std::to_string(at) + ",\"ls\":1,\"lvd\":11.5," + faults + figures + "}";
+  };
+  const std::string head = "{\"srv\":{\"n\":\"Server\"},\"cs\":[{\"c\":\"dev:1\",\"tc\":1," + panelAt(kDay0 + 10) + "," + chargerAt(kDay0 + 10, "\"flt\":\"\"") +
+                           ",{\"c\":\"dev:2\",\"tc\":1," + panelAt(kDay0 + 20) + "," + chargerAt(kDay0 + 20, "\"flt\":\"\"") +
+                           ",{\"c\":\"dev:3\",\"tc\":1," + panelAt(kDay0 + 30) + "," +
+                           chargerAt(kDay0 + 30, "\"flt\":\"panel voltage too high\",\"al\":1") + ",{\"c\":\"dev:4\",";
+  const char *const kFault = "\"flt\":\"panel voltage too high\",\"al\":1";
+  const std::string configured = "\"s\":\"Site\",\"a\":false,\"u\":0,";
+  const std::string tail = ",{\"c\":\"dev:40\",\"tc\":1},"
+                           "{\"c\":\"dev:31\"," + configured + "\"v\":12.9,\"ve\":1796371510,\"tc\":0," + panelAt(kDay0 + 310) + "," +
+                           chargerAt(kDay0 + 310, "\"flt\":\"\"") +
+                           ",{\"c\":\"dev:32\"," + configured + "\"v\":11.4,\"ve\":1796371520,\"tc\":0,"
+                           "\"chg\":{\"at\":1796371520,\"ls\":3,\"cut\":2,\"lvd\":11.5," + kFault + "}}"
+                           ",{\"c\":\"dev:33\"," + configured + "\"v\":12.9,\"ve\":1796371530,\"tc\":0," + panelAt(kDay0 + 330) + "," + chargerAt(kDay0 + 330, kFault) +
+                           ",{\"c\":\"dev:34\"," + configured + "\"tc\":0}]}";
+  CHECK_TEXT(summary.body.substr(0, head.size()), head);
+  CHECK_TEXT(summary.body.size() >= tail.size() ? summary.body.substr(summary.body.size() - tail.size()) : summary.body, tail);
+  {
+    int badges = 0, estimates = 0, chargers = 0;
+    for (std::string::size_type at = summary.body.find("\"pan\":{"); at != npos; at = summary.body.find("\"pan\":{", at + 1)) ++badges;
+    for (std::string::size_type at = summary.body.find("\"pe\":{"); at != npos; at = summary.body.find("\"pe\":{", at + 1)) ++estimates;
+    for (std::string::size_type at = summary.body.find("\"chg\":{"); at != npos; at = summary.body.find("\"chg\":{", at + 1)) ++chargers;
+    CHECK(badges == 13 && estimates == 13 && chargers == 14);
+  }
+  CHECK(whole.body.find(summary.body.substr(0, summary.body.size() - 1) + ",\"cfgs\":[{\"c\":\"dev:31\",") == 0);
+  // Without them it is the same list, with its badges and estimates.
+  CHECK(withoutChargers(summary.body).find("\"chg\"") == npos && withoutChargers(summary.body).find(",{\"c\":\"dev:3\",\"tc\":1," + panelAt(kDay0 + 30) + "},") != npos);
+  CHECK(withoutChargers(withoutEstimates(withoutBadges(summary.body))).find("{\"srv\":{\"n\":\"Server\"},\"cs\":[{\"c\":\"dev:1\",\"tc\":1},{\"c\":\"dev:2\",\"tc\":1},{\"c\":\"dev:3\",") == 0);
+  CHECK(withoutChargers(withoutEstimates(withoutBadges(summary.body)))
+            .find(",{\"c\":\"dev:40\",\"tc\":1},{\"c\":\"dev:31\"," + configured + "\"v\":12.9,\"ve\":1796371510,\"tc\":0},"
+                  "{\"c\":\"dev:32\"," + configured + "\"v\":11.4,\"ve\":1796371520,\"tc\":0},{\"c\":\"dev:33\",") != npos);
+
+  // A list whose memory gave out before the chargers' turn, on the panels' estimates, say, which are
+  // then taken out again: the chargers are not gone into, as nothing would tell whether they fitted.
+  {
+    JsonDocument doc;
+    JsonArray clients = doc["cs"].to<JsonArray>();
+    clients.add<JsonObject>()["c"] = "dev:31";
+    heapLeft(0);
+    doc["lost"] = std::string(2000, 'x');
+    heapLeft(-1);
+    CHECK(doc.overflowed());
+    gSerial.clear();
+    addChargersToClientList(doc, clients);
+    CHECK(clients[0]["chg"].isNull() && clients[0].size() == 1 && gSerial.empty());
+    // (With room it gets them.)
+    JsonDocument roomy;
+    JsonArray again = roomy["cs"].to<JsonArray>();
+    again.add<JsonObject>()["c"] = "dev:31";
+    addChargersToClientList(roomy, again);
+    CHECK(again[0]["chg"]["at"] == kDay0 + 310 && !roomy.overflowed() && gSerial.empty());
+  }
+
+  // The memory gives out at each allocation in turn, from where the list's clients are gone through, and
+  // from its end. First with the chargers, then on the same server without a word of one.
+  static const long kLefts = 120;
+  std::vector<Answer> with;
+  for (int mode = 0; mode < 4; ++mode) {
+    for (long left = 0; left < kLefts; ++left) {
+      with.push_back(answer(mode % 2 == 0, left, mode >= 2));
+    }
+  }
+  // And from its end with a first entry that is longer by 0 to 127 members, which moves the place where
+  // the document needs its next block of memory through the three passes: at some lengths that is in the
+  // estimates' pass.
+  static const long kFew = 8;
+  std::vector<Answer> longer, longerAll;
+  for (int more = 0; more < kMores; ++more) {
+    longerAll.push_back(answer(true, -1, true, more));
+    for (long left = 0; left < kFew; ++left) {
+      longer.push_back(answer(true, left, true, more));
+    }
+  }
+  for (uint8_t i = 0; i < gClientMetadataCount; ++i) {
+    memset(&gClientMetadata[i].solarCharger, 0, sizeof(gClientMetadata[i].solarCharger));
+  }
+  CHECK(answer(true, -1, false).body == withoutChargers(summary.body) && answer(false, -1, false).body == withoutChargers(whole.body));
+  // What an answer is, held against the one that the same server gives without the chargers at the same
+  // memory (`bare`), and against the answer with all the memory (`all`). 0: the error; 1: the list without
+  // badges; 2: with them and without the estimates; 3: with those and without the chargers; 4: whole.
+  const auto stageOf = [&](const Answer &got, const Answer &bare, const std::string &all) {
+    // The chargers cost nothing but themselves: not the list, not a badge and not an estimate.
+    CHECK(got.status == bare.status);
+    CHECK_TEXT(withoutChargers(got.body), bare.body);
+    const bool saidBadges = got.said.find(kNoBadges) != npos, saidEstimates = got.said.find(kNoEstimates) != npos,
+               saidChargers = got.said.find(kNoChargers) != npos;
+    CHECK(saidBadges == (bare.said.find(kNoBadges) != npos) && saidEstimates == (bare.said.find(kNoEstimates) != npos) &&
+          bare.said.find(kNoChargers) == npos);
+    if (got.status == 500) {
+      CHECK(!saidBadges && !saidEstimates && !saidChargers);
+      CHECK_TEXT(got.body, "Client data too large");
+      return 0;
+    }
+    CHECK(got.status == 200);
+    if (saidBadges) {
+      // Where the panels' badges did not fit, neither the estimates nor the chargers are gone into.
+      CHECK(!saidEstimates && !saidChargers);
+      CHECK_TEXT(got.body, withoutChargers(withoutEstimates(withoutBadges(all))));
+      return 1;
+    }
+    if (saidEstimates) {
+      // Nor the chargers where the estimates did not.
+      CHECK(!saidChargers);
+      CHECK_TEXT(got.body, withoutChargers(withoutEstimates(all)));
+      return 2;
+    }
+    if (saidChargers) {
+      // With every badge and estimate, and without any of the chargers' readings: never with some, or
+      // half of one.
+      CHECK_TEXT(got.body, withoutChargers(all));
+      return 3;
+    }
+    CHECK_TEXT(got.body, all);
+    return 4;
+  };
+  for (int mode = 0; mode < 4; ++mode) {
+    int count[5] = {0, 0, 0, 0, 0};
+    int stage = 0;
+    for (long left = 0; left < kLefts; ++left) {
+      const int now = stageOf(with[(size_t)(mode * kLefts + left)], answer(mode % 2 == 0, left, mode >= 2), mode % 2 == 0 ? summary.body : whole.body);
+      CHECK(now >= stage);  // more memory never gives less
+      stage = now;
+      ++count[now];
+    }
+    // More than one allocation of the chargers' pass was made to fail: the first one's, and a later one's
+    // with readings before it that were whole.
+    CHECK(count[3] >= 2 && count[4] >= 1 && (mode < 2 || count[1] >= 1) && (mode != 2 || count[0] == 0) && (mode % 2 == 0 || count[0] >= 1));
+    printf("  (client list with chargers, %s, memory out at allocations 0 to %ld %s: the error %d times, without badges %d "
+           "times, without estimates %d times, without the chargers' readings %d times, whole %d times)\n",
+           mode % 2 == 0 ? "summary" : "whole answer", kLefts - 1, mode >= 2 ? "of its end" : "from its clients on", count[0], count[1],
+           count[2], count[3], count[4]);
+  }
+  {
+    int count[5] = {0, 0, 0, 0, 0};
+    for (int more = 0; more < kMores; ++more) {
+      const Answer &all = longerAll[(size_t)more];
+      int members = 0;
+      for (std::string::size_type at = all.body.find(",\"x"); at != npos; at = all.body.find(",\"x", at + 1)) ++members;
+      CHECK(all.status == 200 && all.said.empty() && members == more);
+      CHECK(more == 0 || (all.body.find("{\"c\":\"dev:1\",\"tc\":1,\"x" + std::to_string(more - 1) + "\":1,") != npos &&
+                          all.body.find(",\"x0\":1,\"pan\":{") != npos));
+      CHECK(withoutChargers(all.body) == answer(true, -1, true, more).body && all.body.find("\"chg\":{") != npos);
+      int stage = 0;
+      for (long left = 0; left < kFew; ++left) {
+        const int now = stageOf(longer[(size_t)(more * kFew + left)], answer(true, left, true, more), all.body);
+        CHECK(now >= stage && now != 0);  // the list itself was whole
+        stage = now;
+        ++count[now];
+      }
+      CHECK(stage == 4);
+    }
+    // Each pass was the one in which the memory gave out, at some length.
+    CHECK(count[1] >= 1 && count[2] >= 1 && count[3] >= 1);
+    printf("  (client list with chargers and a first entry longer by 0 to %d members, memory out at allocations 0 to %ld of its end: "
+           "without badges %d times, without estimates %d times, without the chargers' readings %d times, whole %d times)\n",
+           kMores - 1, kFew - 1, count[1], count[2], count[3], count[4]);
+  }
+  CHECK(gAlloc.left == -1);
+}
+
+// A client that can read nothing of its charger sends "chg" without anything in it: from then on nothing
+// is known of LOAD, as the page says. What is owed still goes out. (A report without "chg" is no such
+// word: testChargerReportWithoutItsPart().)
+static void testChargerThatIsSilent() {
+  static const char *const kLinkIsDown = "\"commOk\":0,\"scInit\":1,\"scOkEver\":1";
+  const char *const nothing = "{}";
+  freshServer();
+  gCardRefusing = "battery";
+  chargerDay(1, "{\"ls\":1,\"lvd\":11.5,\"flt\":[0,0,0],\"ai\":85,\"aih\":24}");
+  chargerAlarm(kDaySec + 3600, "load_cut_near", ",\"lvd\":11.5");
+  CHECK_TEXT(chargerOwed(), "load_cut_near:e");
+  chargerDay(2, nothing, kLinkIsDown);
+  CHECK_TEXT(chargerJson(), "{\"at\":1796544000}");
+  chargerDay(3, nothing, "\"commOk\":0,\"scInit\":0");
+  CHECK_TEXT(chargerJson(), "{\"at\":1796630400}");
+  CHECK_TEXT(chargerOwed(), "load_cut_near:e");
+  gCardRefusing.clear();
+  passesAfter(300000);
+  CHECK_TEXT(newTexts(), kNearText);
+  // An alarm after it says how LOAD is, and that report, when it comes a second time, does not take
+  // that back: this one has no time of its own.
+  chargerReport(0, 4 * kDaySec, nothing, kLinkIsDown);
+  CHECK_TEXT(chargerJson(), "{\"at\":1796716800}");
+  chargerAlarm(4 * kDaySec + 60, "load_cut", ",\"lvd\":11.5");
+  const std::string off = "{\"at\":1796716860,\"ls\":3,\"cut\":2,\"lvd\":11.5}";
+  CHECK_TEXT(chargerJson(), off);
+  chargerReport(0, 4 * kDaySec + 120, nothing, kLinkIsDown);
+  CHECK_TEXT(chargerJson(), off);
+  // A report without a solar block is no word on the charger: the first part of the report has it.
+  dailyHandled((std::string("{\"c\":\"") + kSilas + "\",\"s\":\"Silas\",\"t\":1796803200,\"p\":1,\"sensors\":[],\"m\":false}").c_str(), gNow);
+  CHECK_TEXT(chargerJson(), off);
+
+  // The first report that tells of a charger makes it known, also with nothing read and no voltage
+  // in it.
+  freshServer();
+  const uint8_t entries = gClientMetadataCount;
+  chargerDay(1, nothing, kLinkIsDown);
+  CHECK(gClientMetadataCount == entries + 1);  // Silas, with a voltage
+  CHECK_TEXT(chargerJson(), "{\"at\":1796457600}");
+  const auto second = [](const std::string &chg) {
+    dailyHandled((std::string("{\"c\":\"") + kSecondClient + "\",\"s\":\"Farm\",\"t\":1796457600,\"p\":0,\"solar\":{" + kLinkIsDown +
+                  (chg.empty() ? "" : ",\"chg\":" + chg) + "},\"sensors\":[],\"m\":false}").c_str(), gNow);
+  };
+  second(nothing);
+  CHECK(findClientMetadata(kSecondClient) != nullptr && gClientMetadataCount == entries + 2);
+  CHECK_TEXT(chargerJson(kSecondClient), "{\"at\":1796457600}");
+  second("{\"flt\":[0,1,0],\"fltp\":1}");
+  CHECK_TEXT(chargerJson(kSecondClient), "{\"at\":1796457600,\"flt\":\"short circuit on LOAD\",\"al\":1,\"fltp\":1}");
+
+  // After a restart of the server nothing was heard of a charger, until the client tells of it again.
+  freshServer();
+  const std::string day = "{\"ls\":1,\"lvd\":11.12,\"flt\":[0,0,1],\"ai\":85,\"aih\":24,\"ao\":18,\"aoh\":24}";
+  chargerDay(1, day);
+  CHECK(!chargerJson().empty());
+  saveClientMetadataCache();
+  loseRam({});
+  loadClientMetadataCache();
+  CHECK_TEXT(chargerJson(), "");
+  chargerDay(2, nothing, kLinkIsDown);
+  CHECK_TEXT(chargerJson(), "{\"at\":1796544000}");
+  // One from before that report, which was held up on its way, shows that there is a charger, and
+  // nothing of how it is: the report that said nothing of it is the newer word.
+  chargerReport(kDay0 + kDaySec + 3600, 2 * kDaySec + 600, day);
+  CHECK_TEXT(chargerJson(), "{\"at\":1796544000}");
+  chargerDay(3, day);
+  CHECK_TEXT(chargerJson(), "{\"at\":1796630400,\"ls\":1,\"lvd\":11.12,\"flt\":\"\",\"ai\":85,\"aih\":24,\"ao\":18,\"aoh\":24}");
+  // And where an alarm of a fault is the first that it hears, there may be other faults.
+  saveClientMetadataCache();
+  loseRam({});
+  loadClientMetadataCache();
+  chargerAlarm(3 * kDaySec + 3600, "charger_fault", ",\"flt\":[0,1,0]");
+  CHECK_TEXT(chargerJson(), "{\"at\":1796634000,\"flt\":\"short circuit on LOAD\",\"al\":1,\"fltp\":1}");
+  chargerDay(4, nothing, kLinkIsDown);
+  CHECK_TEXT(chargerJson(), "{\"at\":1796716800}");
+  remove(hostPath(kMetadataFile).c_str());
+}
+
+// A daily report whose solar block has no "chg" says nothing of the charger. (The review's nineteenth
+// round: it hid what the server had of the charger from then on, as a report with an empty "chg" does,
+// by which the client could read nothing.) It comes of a client's firmware of before these readings, of
+// a client that had no memory for the charger's part and holds its day over to the next report, or of a
+// client that went by its device label where that spells another client's id. None of them says that
+// the charger could not be read: what the server has stays as it is, on the site page and in what is
+// owed, each part by its own time, and the next report with the part is taken as it would have been.
+static void testChargerReportWithoutItsPart() {
+  static const char *const kLinkIsDown = "\"commOk\":0,\"scInit\":1,\"scOkEver\":1";
+  const std::string day = "{\"ls\":1,\"lvd\":11.5,\"flt\":[0,2,0],\"ai\":85,\"aih\":24,\"ao\":18,\"aoh\":24}";
+  const std::string rest = "\"flt\":\"overload on LOAD\",\"al\":1,\"ai\":85,\"aih\":24,\"ao\":18,\"aoh\":24}";
+  const std::string next = "{\"ls\":1,\"lvd\":11.4,\"flt\":[0,0,0],\"ai\":170,\"aih\":48,\"ao\":36,\"aoh\":48}";
+
+  // The day of a report with the part, a warning an hour later whose email is refused, and then reports
+  // without the part: the next day's, one without a time, one of before, and the next day's a second
+  // time. With them and without, the page, what is owed and the texts are the same.
+  std::string pages[2], texts[2];
+  for (const bool between : {false, true}) {
+    std::string &page = pages[between ? 1 : 0], &told = texts[between ? 1 : 0];
+    freshServer();
+    chargerDay(1, day);
+    CHECK_TEXT(chargerJson(), "{\"at\":1796457600,\"ls\":1,\"lvd\":11.5," + rest);
+    gCardRefusing = "battery";
+    chargerAlarm(kDaySec + 3600, "load_cut_near", ",\"lvd\":11.5");
+    const std::string warned = "{\"at\":1796461200,\"ls\":1,\"cut\":1,\"lvd\":11.5," + rest;
+    CHECK_TEXT(chargerJson(), warned);
+    CHECK_TEXT(chargerOwed(), "load_cut_near:e");
+    if (between) {
+      const uint8_t entries = gClientMetadataCount;
+      chargerDay(2, "");
+      CHECK_TEXT(chargerJson(), warned);
+      chargerReport(0, 2 * kDaySec + 600, "", kLinkIsDown);
+      CHECK_TEXT(chargerJson(), warned);
+      chargerReport(kDay0 + 3600, 2 * kDaySec + 900, "");
+      CHECK_TEXT(chargerJson(), warned);
+      chargerDay(2, "");
+      chargerReport(kDay0 + 2 * kDaySec, 2 * kDaySec + 1200, "", "\"commOk\":0,\"scInit\":0");
+      CHECK_TEXT(chargerJson(), warned);
+      CHECK_TEXT(chargerOwed(), "load_cut_near:e");
+      CHECK(gClientMetadataCount == entries);
+    }
+    page = chargerJson() + "|" + chargerOwed();
+    gCardRefusing.clear();
+    gNow = (double)kDay0 + 2 * kDaySec + 1300.0;
+    passesAfter(300000);
+    told = newTexts();
+    CHECK_TEXT(told, kNearText);
+    page += "|" + chargerJson() + "|" + chargerOwed();
+    // The all-clear, and the warning again: news, as nothing in between said that it was not over.
+    chargerAlarm(2 * kDaySec + 7200, "load_cut_clear", ",\"lvd\":11.5");
+    if (between) {
+      chargerReport(kDay0 + 2 * kDaySec + 9000, 2 * kDaySec + 9000, "");
+    }
+    chargerAlarm(2 * kDaySec + 10800, "load_cut_near", ",\"lvd\":11.5");
+    told += newTexts();
+    page += "|" + chargerJson();
+    chargerDay(3, next);
+    page += "|" + chargerJson();
+    CHECK_TEXT(chargerJson(), "{\"at\":1796630400,\"ls\":1,\"lvd\":11.4,\"flt\":\"\",\"ai\":170,\"aih\":48,\"ao\":36,\"aoh\":48}");
+  }
+  CHECK_TEXT(pages[1], pages[0]);
+  CHECK_TEXT(texts[1], texts[0]);
+  CHECK_TEXT(texts[0], std::string(kNearText) + "Silas: battery 11.7V, clear of the solar charger's LOAD cut-off at 11.5V again.\n" + kNearText);
+
+  // A client that never got its device id sends its reports under its label. Where that spells another
+  // client's id, the server takes them for that client's. They have nothing of the charger (the client
+  // writes none under a label), and that client's charger stays as its own reports have it.
+  freshServer();
+  const char *const kOwn = "\"bv\":12.9,\"av\":0.3", *const kOther = "\"bv\":13.4,\"av\":0.1";
+  chargerReport(kDay0 + kDaySec, kDaySec + 30, day, kOwn, kSecondClient);
+  const std::string own = chargerJson(kSecondClient);
+  CHECK_TEXT(own, "{\"at\":1796457600,\"ls\":1,\"lvd\":11.5," + rest);
+  for (uint32_t hour = 1; hour <= 20; ++hour) {
+    chargerReport(kDay0 + kDaySec + hour * 3600, kDaySec + hour * 3600 + 30, "", kOther, kSecondClient);
+    CHECK_TEXT(chargerJson(kSecondClient), own);
+  }
+  chargerReport(kDay0 + 2 * kDaySec, 2 * kDaySec + 30, next, kOwn, kSecondClient);
+  const std::string ownNext = "{\"at\":1796544000,\"ls\":1,\"lvd\":11.4,\"flt\":\"\",\"ai\":170,\"aih\":48,\"ao\":36,\"aoh\":48}";
+  CHECK_TEXT(chargerJson(kSecondClient), ownNext);
+  chargerReport(kDay0 + 2 * kDaySec + 3600, 2 * kDaySec + 3630, "", kOther, kSecondClient);
+  CHECK_TEXT(chargerJson(kSecondClient), ownNext);
+  CHECK_TEXT(chargerJson(), "");  // and Silas, of which nothing was heard, has none
+
+  // Of a client that never told of a charger there is nothing to say: the entry that its daily report
+  // makes, for the time of its word on the signal (noteClientSignal()), has nothing of one, however
+  // many of its reports come.
+  freshServer();
+  const uint8_t entries = gClientMetadataCount;
+  for (uint32_t d = 1; d <= 3; ++d) {
+    chargerDay(d, "", d == 2 ? kLinkIsDown : kOwn);
+    CHECK(gClientMetadataCount == entries + 1);
+    CHECK_TEXT(chargerJson(), "");
+  }
+
+  // Such reports take no place among those that the server knows again when they come a second time
+  // (panelday::ReportsTaken, the last 32 of them). After as many, a report without a time of its own
+  // is still the one that it was when its note comes again, and no newer word; and one of them that
+  // comes again is as little a word as it was.
+  freshServer();
+  chargerReport(0, kDaySec, day);
+  const std::string once = chargerJson();
+  CHECK_TEXT(once, "{\"at\":1796457600,\"ls\":1,\"lvd\":11.5," + rest);
+  for (uint32_t i = 1; i <= panelday::REPORTS_TAKEN_MAX; ++i) {
+    chargerReport(kDay0 + kDaySec + 60 * i, kDaySec + 60 * i + 30, "");
+    chargerReport(kDay0 + kDaySec + 60 * i, kDaySec + 60 * i + 45, "");
+  }
+  chargerReport(0, kDaySec + 4000, day);
+  CHECK_TEXT(chargerJson(), once);
+
+  // The first that a server hears of a client after its restart, where the client held its charger's
+  // day over: nothing of a charger. A report from before it that comes later is then the newest word
+  // that there is. (After one with an empty part it is the older one: testChargerThatIsSilent().)
+  freshServer();
+  chargerDay(1, day);
+  CHECK(!chargerJson().empty());
+  saveClientMetadataCache();
+  loseRam({});
+  loadClientMetadataCache();
+  CHECK_TEXT(chargerJson(), "");
+  chargerDay(3, "");
+  CHECK_TEXT(chargerJson(), "");
+  chargerReport(kDay0 + 2 * kDaySec, 3 * kDaySec + 600, day);
+  CHECK_TEXT(chargerJson(), "{\"at\":1796544000,\"ls\":1,\"lvd\":11.5," + rest);
+  remove(hostPath(kMetadataFile).c_str());
+}
+
+// Notes that arrive after a newer one: whether an alarm is still told, and what the page has then.
+static void testChargerLateNotes() {
+  const uint32_t before = kDaySec - 1800;  // half an hour before the report of day 1
+
+  // The warning was held up on its way, and the report that overtook it could not read how LOAD
+  // stands: nothing says otherwise, so it is told. The page goes by the report: LOAD not known.
+  freshServer();
+  chargerDay(1, "{\"lvd\":11.4,\"flt\":[0,0,0]}");
+  chargerAlarm(before, "load_cut_near", ",\"lvd\":11.5", true, 1900);
+  CHECK_TEXT(newTexts(), kNearText);
+  CHECK_TEXT(chargerJson(), "{\"at\":1796457600,\"lvd\":11.4,\"flt\":\"\"}");
+  // The report says that LOAD is on, and nothing near: not told, and the page stays as it is.
+  freshServer();
+  chargerDay(1, "{\"ls\":1,\"lvd\":11.4,\"flt\":[0,0,0]}");
+  chargerAlarm(before, "load_cut_near", ",\"lvd\":11.5", true, 1900);
+  CHECK_TEXT(newTexts(), "");
+  CHECK_TEXT(chargerJson(), "{\"at\":1796457600,\"ls\":1,\"lvd\":11.4,\"flt\":\"\"}");
+
+  // LOAD on again after the battery's cut-off, and then off for a fault: the late alarm of the first is not
+  // told, also where a newer report has LOAD on by then.
+  for (bool on : {false, true}) {
+    freshServer();
+    chargerDay(1, "{\"ls\":4,\"lvd\":11.5,\"flt\":[0,1,0]}");
+    if (on) {
+      chargerDay(2, "{\"ls\":1,\"lvd\":11.5,\"flt\":[0,0,0]}");
+    }
+    chargerAlarm(before, "load_on", ",\"lvd\":11.5", true, on ? kDaySec + 1900 : 1900);
+    CHECK_TEXT(newTexts(), "");
+    CHECK(gSerial.find(kNotToldLine) != std::string::npos);
+    // One of after it is.
+    chargerAlarm(kDaySec + 60, "load_on", ",\"lvd\":11.5", true, on ? kDaySec + 60 : 60);
+    CHECK_TEXT(newTexts(), "Silas: the solar charger's LOAD output is on again (battery 11.7V).\n");
+  }
+
+  // A fault: the report has the faults of the time up to it. Told where that one is among them, or
+  // where the report could not read them, or not all of them; not told where the report says that
+  // there were none, or others alone.
+  freshServer();
+  chargerDay(1, "{\"ls\":1,\"flt\":[0,1,0]}");
+  chargerAlarm(before, "charger_fault", ",\"flt\":[0,1,0]", true, 1900);
+  CHECK_TEXT(newTexts(), "Silas: the solar charger reports: short circuit on LOAD (battery 11.7V).\n");
+  freshServer();
+  chargerDay(1, "{\"ls\":1}");
+  chargerAlarm(before, "charger_fault", ",\"flt\":[0,1,0]", true, 1900);
+  CHECK_TEXT(newTexts(), "Silas: the solar charger reports: short circuit on LOAD (battery 11.7V).\n");
+  CHECK_TEXT(chargerJson(), "{\"at\":1796457600,\"ls\":1}");
+  freshServer();
+  chargerDay(1, "{\"ls\":1,\"flt\":[0,2,0],\"fltp\":1}");
+  chargerAlarm(before, "charger_fault", ",\"flt\":[0,1,0]", true, 1900);
+  CHECK_TEXT(newTexts(), "Silas: the solar charger reports: short circuit on LOAD (battery 11.7V).\n");
+  CHECK_TEXT(chargerJson(), "{\"at\":1796457600,\"ls\":1,\"flt\":\"overload on LOAD\",\"al\":1,\"fltp\":1}");
+  freshServer();
+  chargerDay(1, "{\"ls\":1,\"flt\":[0,2,0]}");
+  chargerAlarm(before, "charger_fault", ",\"flt\":[0,1,0]", true, 1900);
+  CHECK_TEXT(newTexts(), "");
+  CHECK_TEXT(chargerJson(), "{\"at\":1796457600,\"ls\":1,\"flt\":\"overload on LOAD\",\"al\":1}");
+  freshServer();
+  chargerDay(1, "{\"ls\":1,\"flt\":[0,0,0]}");
+  chargerAlarm(before, "charger_fault", ",\"flt\":[0,1,0]", true, 1900);
+  CHECK_TEXT(newTexts(), "");
+  CHECK_TEXT(chargerJson(), "{\"at\":1796457600,\"ls\":1,\"flt\":\"\"}");
+
+  // The report comes after an alarm that is newer than it: LOAD, its cut-off and the alarm's fault
+  // stay the alarms', beside what only the report has.
+  freshServer();
+  chargerAlarm(kDaySec + 5, "load_cut", ",\"lvd\":11.5");
+  chargerAlarm(kDaySec + 6, "charger_fault", ",\"flt\":[0,1,0]");
+  chargerDay(1, "{\"ls\":1,\"cut\":1,\"lvd\":11.4,\"flt\":[0,2,0],\"th\":23}");
+  CHECK_TEXT(chargerJson(), "{\"at\":1796457606,\"ls\":3,\"cut\":2,\"lvd\":11.5,\"flt\":\"short circuit on LOAD, overload on LOAD\",\"al\":1,\"th\":23}");
+}
+
+// A report's `t` is cut to the minute, and "at" of its solar block has the second (after v2.4.0): so an
+// alarm of that minute is from before the report or after it.
+static void testChargerReportToTheSecond() {
+  const uint32_t minute = kDaySec, made = minute + 40;
+  const std::string on = "{\"ls\":1,\"lvd\":11.4,\"flt\":[0,0,0]}";
+  const auto report = [&](const std::string &chg, const std::string &at) {
+    chargerReport(kDay0 + minute, made + 5, chg, ("\"bv\":12.9,\"av\":0.3" + (at.empty() ? "" : ",\"at\":" + at)).c_str());
+  };
+  const std::string second = std::to_string(kDay0 + made);
+  // By the time that the report has: to the second, or (an older client's, or none that is a number) `t`.
+  for (const std::string &at : {second, std::string(), std::string("\"soon\""), std::string("null")}) {
+    const bool exact = at == second;
+    const std::string reported = "{\"at\":" + std::to_string(kDay0 + (exact ? made : minute));
+    const std::string fine = reported + ",\"ls\":1,\"lvd\":11.4,\"flt\":\"\"}";
+    for (const bool late : {false, true}) {  // which of the two notes comes first
+      // Half a minute before the report: it is what the report says that stands, and an alarm that
+      // comes after it is not told. By `t`, the alarm seems to be the newer one.
+      freshServer();
+      if (late) report(on, at);
+      chargerAlarm(minute + 10, "load_cut_near", ",\"lvd\":11.5", true, 60);
+      if (!late) report(on, at);
+      CHECK_TEXT(newTexts(), late && exact ? "" : kNearText);
+      CHECK_TEXT(chargerJson(), exact ? fine : "{\"at\":1796457610,\"ls\":1,\"cut\":1,\"lvd\":11.5,\"flt\":\"\"}");
+      freshServer();
+      if (late) report(on, at);
+      chargerAlarm(minute + 10, "charger_fault", ",\"flt\":[0,1,0]", true, 60);
+      if (!late) report(on, at);
+      CHECK_TEXT(newTexts(), late && exact ? "" : kChargerFault);
+      CHECK_TEXT(chargerJson(), exact ? fine : "{\"at\":1796457610,\"ls\":1,\"lvd\":11.4,\"flt\":\"short circuit on LOAD\",\"al\":1}");
+      // A report by which nothing could be read of the charger, too: LOAD is not known from then on.
+      freshServer();
+      if (late) report("{}", at);
+      chargerAlarm(minute + 10, "load_cut_near", ",\"lvd\":11.5", true, 60);
+      if (!late) report("{}", at);
+      CHECK_TEXT(newTexts(), kNearText);
+      CHECK_TEXT(chargerJson(), exact ? reported + "}" : "{\"at\":1796457610,\"ls\":1,\"cut\":1,\"lvd\":11.5}");
+      // One without the charger's part has no word against the alarm, by either time.
+      freshServer();
+      if (late) report("", at);
+      chargerAlarm(minute + 10, "load_cut_near", ",\"lvd\":11.5", true, 60);
+      if (!late) report("", at);
+      CHECK_TEXT(newTexts(), kNearText);
+      CHECK_TEXT(chargerJson(), "{\"at\":1796457610,\"ls\":1,\"cut\":1,\"lvd\":11.5}");
+      // Ten seconds after the report: the alarm's word stands, by either time.
+      freshServer();
+      if (late) report(on, at);
+      chargerAlarm(minute + 50, "load_cut", ",\"lvd\":11.5", true, 60);
+      if (!late) report(on, at);
+      CHECK(gSms.size() == 1 && gEmails.size() == 1);
+      CHECK_TEXT(chargerJson(), "{\"at\":1796457650,\"ls\":3,\"cut\":2,\"lvd\":11.5,\"flt\":\"\"}");
+    }
+  }
+  // That time is the charger's alone: the panel's day goes by `t`, as before.
+  freshServer();
+  chargerReport(kDay0 + minute, made + 5, on,
+                ("\"bv\":12.9,\"av\":0.3,\"at\":" + second + ",\"panel\":{\"seen\":1440,\"sun\":400,\"vMax\":19.2,\"wMax\":54.9}").c_str());
+  CHECK_TEXT(chargerJson(), "{\"at\":1796457640,\"ls\":1,\"lvd\":11.4,\"flt\":\"\"}");
+  const std::string page = pageJson(kSilas);
+  CHECK(page.find("\"at\":1796457600,\"day\":1796457600,\"sun\":400") != std::string::npos);
+}
+
+// A daily report that reaches the server a second time, in a note with another time at Notehub
+// (panelday::ReportsTaken). One from a client whose clock is not set, or runs ahead, goes by the time
+// of each note: the second is no newer word on the charger.
+static void testChargerReportTwice() {
+  const uint32_t yearsAhead = 2000000000UL;
+  for (const uint32_t t : {(uint32_t)0, yearsAhead}) {
+    const std::string first = "{\"ls\":1,\"lvd\":11.5,\"flt\":[0,0,0],\"ai\":70,\"aih\":24,\"ao\":17,\"aoh\":24}";
+    const std::string second = "{\"ls\":1,\"lvd\":11.6,\"flt\":[0,0,0],\"ai\":85,\"aih\":24,\"ao\":18,\"aoh\":24,\"th\":23}";
+    freshServer();
+    chargerReport(t, kDaySec, first);
+    chargerReport(t, 2 * kDaySec, second);
+    const std::string told = "{\"at\":1796544000,\"ls\":1,\"lvd\":11.6,\"flt\":\"\",\"ai\":85,\"aih\":24,\"ao\":18,\"aoh\":24,\"th\":23}";
+    CHECK_TEXT(chargerJson(), told);
+    // The last one again at once, and both again an hour and more later.
+    chargerReport(t, 2 * kDaySec + 25, second);
+    chargerReport(t, 2 * kDaySec + 4000, second);
+    chargerReport(t, 2 * kDaySec + 4100, first);
+    CHECK_TEXT(chargerJson(), told);
+    // LOAD went off and a fault came on since: they stay.
+    chargerAlarm(2 * kDaySec + 7200, "load_cut", ",\"lvd\":11.5");
+    chargerAlarm(2 * kDaySec + 7201, "charger_fault", ",\"flt\":[0,2,0]");
+    const std::string off = "{\"at\":1796551201,\"ls\":3,\"cut\":2,\"lvd\":11.5,\"flt\":\"overload on LOAD\",\"al\":1,"
+                            "\"ai\":85,\"aih\":24,\"ao\":18,\"aoh\":24,\"th\":23}";
+    CHECK_TEXT(chargerJson(), off);
+    chargerReport(t, 2 * kDaySec + 7300, second);
+    CHECK_TEXT(chargerJson(), off);
+    // The next day's is another one.
+    chargerReport(t, 3 * kDaySec, "{\"ls\":1,\"lvd\":11.6,\"flt\":[0,0,0],\"ai\":89,\"aih\":24,\"ao\":18,\"aoh\":24}");
+    CHECK_TEXT(chargerJson(), "{\"at\":1796630400,\"ls\":1,\"lvd\":11.6,\"flt\":\"\",\"ai\":89,\"aih\":24,\"ao\":18,\"aoh\":24}");
+    // And so is that of another client, with the same figures.
+    chargerReport(t, 3 * kDaySec + 60, second, "\"bv\":12.9,\"av\":0.3", "dev:860000000000002");
+    CHECK_TEXT(chargerJson("dev:860000000000002"), "{\"at\":1796630460,\"ls\":1,\"lvd\":11.6,\"flt\":\"\",\"ai\":85,\"aih\":24,\"ao\":18,\"aoh\":24,\"th\":23}");
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The log that a solar charger keeps of its own days (TankAlarm_ChargerLog.h)
+// ---------------------------------------------------------------------------------------------
+// Its notes come in the daily reports' file, and the daily email has a line of it after days without a
+// daily report. (The records, the table of the logs, the requests and what the site page is answered are
+// tested in tests/host/charger_log.)
+
+// The charger's hourmeter as the report of day 0 is made.
+static const uint32_t kLogHours0 = 20000;
+// The record of the day before the report of day `day`: it ends an hour before the report. Its battery was
+// between 12.0 V less a tenth for each day and 13.0 V and a tenth more for each, `day` + 10 Ah went into it
+// and 20 Ah out of LOAD.
+static std::string logRecord(int day) {
+  chargerlog::Record r;
+  memset(&r, 0, sizeof(r));
+  const uint32_t hours = kLogHours0 + (uint32_t)day * 24 - 1;
+  const auto raw = [](double v) { return (uint16_t)lround(v * 32768.0 / 96.667); };
+  r.w[0] = (uint16_t)(hours >> 8);
+  r.w[1] = (uint16_t)(hours << 8);
+  r.w[3] = raw(12.0 - 0.1 * day);
+  r.w[4] = raw(13.0 + 0.1 * day);
+  r.w[5] = (uint16_t)(100 + 10 * day);
+  r.w[6] = 200;
+  char text[chargerlog::TEXT_LENGTH + 1];
+  chargerlog::textOf(r, text);
+  return text;
+}
+// A note's "log" with the records of the days `first` to `last`, each day at the place of its number, as
+// the client sends it with the report of day `last`; `all`: as all that the log has. Where it is not that, the
+// note names the client's last one before it, which was written at `before` (seconds after the report of day 0).
+static std::string logJson(int first, int last, bool all, uint32_t before = 0) {
+  uint32_t places = 0;
+  std::string records;
+  for (int day = first; day <= last; ++day) {
+    places |= 1u << day;
+    records += (records.empty() ? "\"" : ",\"") + logRecord(day) + "\"";
+  }
+  return "{\"h\":" + std::to_string(kLogHours0 + (uint32_t)last * 24) + ",\"ago\":0" +
+         (all ? ",\"all\":1" : ",\"prev\":" + std::to_string(kDay0 + before)) + ",\"n\":" + std::to_string(places) +
+         ",\"b\":[" + records + "]}";
+}
+// The note, with `more` in it, written at `at` (seconds after the report of day 0).
+static void logNote(const std::string &log, uint32_t at, const char *uid = kSilas, const char *more = "",
+                    const char *type = "chglog") {
+  const std::string json = std::string("{\"c\":\"") + uid + "\",\"s\":\"Silas\",\"y\":\"" + type +
+                           "\",\"t\":" + std::to_string(kDay0 + at) + ",\"p\":8,\"m\":true,\"log\":" + log + more +
+                           ",\"_sv\":1,\"fv\":\"2.5.0\"}";
+  if (gNow > 0.0) gNow = (double)kDay0 + at + 40.0;
+  dailyNote(json.c_str(), (double)kDay0 + at + 30.0);
+}
+// Which days' records the server has of a client's log: "3 4 5", with "all" before them where that is all of it,
+// and "none" of a client without an entry.
+static std::string logDays(const char *uid = kSilas) {
+  const ChargerLog *log = findChargerLog(uid);
+  if (log == nullptr) return "none";
+  PlainJsonDocument page;
+  log->copy.writePage(page.to<JsonObject>());
+  std::string text = page["whole"].as<bool>() ? "all" : "";
+  JsonArrayConst days = page["days"];
+  for (size_t i = days.size(); i-- > 0;) {
+    text += (text.empty() ? "" : " ") + std::to_string((days[i]["h"].as<uint32_t>() + 1 - kLogHours0) / 24);
+  }
+  return text;
+}
+
+// A note of the log is no daily report: nothing of it is taken but the log and the firmware's version.
+static void testChargerLogIsNoReport() {
+  const char *const asReport =
+      ",\"v\":12.9,\"vs\":\"mppt\",\"sig\":{\"bars\":2},\"link\":{\"gap\":90000},"
+      "\"solar\":{\"bv\":12.9,\"av\":0.3,\"panel\":{\"seen\":1440,\"sun\":400,\"vMax\":19.2,\"wMax\":54.9},"
+      "\"chg\":{\"ls\":3,\"cut\":2,\"lvd\":11.5,\"flt\":[0,2,0]}},\"sensors\":[]";
+  for (const char *more : {"", asReport}) {
+    freshServer();
+    gNow = kDay0;
+    logNote(logJson(1, 5, true), 5 * kDaySec, kSilas, more);
+    CHECK_TEXT(logDays(), "all 1 2 3 4 5");
+    CHECK(gFirmwareNotes == 1);
+    CHECK(gClientMetadataCount == 0 && !gClientMetadataDirty && gPanelClientCount == 0 && gPanelWaiting.size() == 0);
+    CHECK(gWrites == 0 && gEstimateWrites == 0 && gSmsTries == 0 && gEmailTries.empty() && gCardRequests == 0);
+    CHECK_TEXT(pageJson(kSilas), "{}");
+    CHECK(gRequests.empty());
+    CHECK_TEXT(gSerial, std::string("Solar charger's log from ") + kSilas + ": taken\n");
+    // The daily report that comes with it is taken as ever, whichever of the two is first.
+    chargerDay(5, "{\"ls\":1,\"flt\":[0,0,0]}", "\"bv\":12.9,\"av\":0.3,\"panel\":{\"seen\":1440,\"sun\":400,\"vMax\":19.2,\"wMax\":54.9}");
+    CHECK_TEXT(chargerJson(), "{\"at\":1796803200,\"ls\":1,\"flt\":\"\"}");
+    CHECK(gPanelClientCount == 1 && panelOf(kSilas).strip.size() == 1 && gFirmwareNotes == 2);
+    const std::string page = pageJson(kSilas);
+    logNote(logJson(5, 5, false, 5 * kDaySec), 5 * kDaySec + 60, kSilas, more);
+    CHECK_TEXT(logDays(), "all 1 2 3 4 5");
+    CHECK_TEXT(pageJson(kSilas), page);
+    CHECK_TEXT(chargerJson(), "{\"at\":1796803200,\"ls\":1,\"flt\":\"\"}");
+    CHECK(gPanelClientCount == 1 && panelOf(kSilas).strip.size() == 1 && gSmsTries == 0 && gEmailTries.empty());
+  }
+  // Of an id that is no client's nothing is taken, nor of a note whose log is none.
+  freshServer();
+  gNow = kDay0;
+  for (const char *uid : {"", "Silas", "dev:<b>"}) {
+    logNote(logJson(1, 5, true), 5 * kDaySec, uid);
+    CHECK_TEXT(logDays(uid), "none");
+  }
+  CHECK(gFirmwareNotes == 0 && gSerial.find("Solar charger's log") == std::string::npos);
+  for (const char *log : {"null", "7", "[]", "{}", "{\"n\":1,\"b\":[]}", "{\"n\":1,\"b\":[\"AAAA\"]}"}) {
+    gSerial.clear();
+    logNote(log, 5 * kDaySec);
+    CHECK_TEXT(logDays(), "");
+    CHECK_TEXT(gSerial, std::string("Solar charger's log from ") + kSilas + ": not one that this server reads\n");
+  }
+  CHECK(gRequests.empty());
+
+  // A server without this code, up to v2.4.0, takes such a note for the ninth part of a daily report: it
+  // finds nothing in it. (The same code, for a note with another name.)
+  freshServer();
+  gNow = kDay0;
+  logNote(logJson(1, 5, true), 5 * kDaySec, kSilas, "", "another");
+  CHECK_TEXT(logDays(), "none");
+  CHECK(gClientMetadataCount == 0 && gPanelClientCount == 0 && gPanelWaiting.size() == 0);
+  CHECK(gWrites == 0 && gSmsTries == 0 && gEmailTries.empty() && gRequests.empty());
+  CHECK_TEXT(pageJson(kSilas), "{}");
+}
+
+// A part of a log of which the server does not have the rest: it was started since the client sent that, or a
+// note before this one did not come. It asks the client for all of it, once in 24 hours until it has it.
+static void testChargerLogAskedForWhereAPartIsMissing() {
+  const std::string asked = std::string(kSilas) + ": charger_log";
+  freshServer();
+  gNow = kDay0;
+  logNote(logJson(1, 4, true), 4 * kDaySec);
+  logNote(logJson(5, 5, false, 4 * kDaySec), 5 * kDaySec);
+  CHECK_TEXT(logDays(), "all 1 2 3 4 5");
+  CHECK(gRequests.empty());
+
+  restartServer({kSilas});
+  CHECK_TEXT(logDays(), "none");
+  logNote(logJson(6, 6, false, 5 * kDaySec), 6 * kDaySec);
+  CHECK_TEXT(logDays(), "6");
+  CHECK(gRequests == std::vector<std::string>({asked}));
+  CHECK(findChargerLog(kSilas)->open && findChargerLog(kSilas)->askedAt == kDay0 + 6 * kDaySec + 40);
+  // Not again within 24 hours, whatever comes. (The report of the next day is made 24 hours later: the
+  // moment is one of its own here.)
+  logNote(logJson(6, 6, false, 6 * kDaySec), 6 * kDaySec + 3600);
+  logNote(logJson(7, 7, false, 6 * kDaySec + 3600), 7 * kDaySec - 1);
+  CHECK(gRequests.size() == 1);
+  logNote(logJson(7, 7, false, 7 * kDaySec - 1), 7 * kDaySec);
+  CHECK(gRequests.size() == 2);
+  // What it asked for: it asks no more.
+  logNote(logJson(1, 7, true), 7 * kDaySec + 7200);
+  CHECK_TEXT(logDays(), "all 1 2 3 4 5 6 7");
+  CHECK(!findChargerLog(kSilas)->open);
+  logNote(logJson(8, 8, false, 7 * kDaySec + 7200), 8 * kDaySec + 7200);
+  logNote(logJson(9, 9, false, 8 * kDaySec + 7200), 9 * kDaySec + 7200);
+  CHECK(gRequests.size() == 2);
+  CHECK_TEXT(logDays(), "all 1 2 3 4 5 6 7 8 9");
+  // The note of day 10 is lost, and the next one shows it.
+  logNote(logJson(11, 11, false, 10 * kDaySec + 7200), 11 * kDaySec + 7200);
+  CHECK(gRequests.size() == 3);
+  CHECK_TEXT(logDays(), "1 2 3 4 5 6 7 8 9 11");
+  logNote(logJson(1, 11, true), 11 * kDaySec + 14400);
+  CHECK_TEXT(logDays(), "all 1 2 3 4 5 6 7 8 9 10 11");
+
+  // A whole log from before the server's start that comes after it: the server had days since, and has them no
+  // more. The next note shows that too.
+  restartServer({kSilas});
+  logNote(logJson(1, 7, true), 7 * kDaySec + 7200);
+  CHECK_TEXT(logDays(), "all 1 2 3 4 5 6 7");
+  CHECK(gRequests.size() == 3);
+  logNote(logJson(12, 12, false, 11 * kDaySec + 14400), 12 * kDaySec + 7200);
+  CHECK(gRequests.size() == 4 && findChargerLog(kSilas)->open);
+  CHECK_TEXT(logDays(), "1 2 3 4 5 6 7 12");
+
+  // A request that did not go out is tried again at the next note.
+  restartServer({kSilas});
+  gRequests.clear();
+  gRequestRefused = true;
+  logNote(logJson(10, 10, false, 9 * kDaySec), 10 * kDaySec);
+  CHECK(gRequests.empty() && !findChargerLog(kSilas)->open && findChargerLog(kSilas)->askedAt == 0);
+  gRequestRefused = false;
+  logNote(logJson(11, 11, false, 10 * kDaySec), 10 * kDaySec + 60);
+  CHECK(gRequests.size() == 1 && findChargerLog(kSilas)->open);
+  // The client has no log to send: that is an answer too, and the next part is asked about a day later.
+  logNote("{\"no\":2}", 10 * kDaySec + 7200);
+  CHECK(!findChargerLog(kSilas)->open && findChargerLog(kSilas)->copy.no() == chargerlog::NO_LOG_SILENT);
+  CHECK_TEXT(logDays(), "10 11");
+
+  // Without a clock the server does not ask: it could not tell when it did.
+  restartServer({kSilas});
+  gRequests.clear();
+  gNow = 0.0;
+  logNote(logJson(12, 12, false, 11 * kDaySec), 12 * kDaySec);
+  CHECK_TEXT(logDays(), "12");
+  CHECK(gRequests.empty());
+  // Each client by itself.
+  gNow = kDay0;
+  logNote(logJson(12, 12, false, 12 * kDaySec), 12 * kDaySec + 60);
+  logNote(logJson(12, 12, false, 11 * kDaySec), 12 * kDaySec + 70, "dev:860000000000002");
+  CHECK(gRequests == std::vector<std::string>({asked, "dev:860000000000002: charger_log"}));
+}
+
+// A client that is removed takes its log along, also one of which the server has nothing else.
+static void testChargerLogOfARemovedClient() {
+  const char *const other = "dev:860000000000002";
+  freshServer();
+  gNow = kDay0;
+  logNote(logJson(1, 5, true), 5 * kDaySec);
+  logNote(logJson(2, 5, true), 5 * kDaySec, other);
+  CHECK(!removeClientMetadata("dev:860000000000003"));
+  CHECK(removeClientMetadata(kSilas));
+  CHECK_TEXT(logDays(), "none");
+  CHECK_TEXT(logDays(other), "all 2 3 4 5");
+  CHECK(!removeClientMetadata(kSilas));
+  chargerDay(5, "{\"ls\":1}");
+  logNote(logJson(1, 5, true), 5 * kDaySec);
+  CHECK(removeClientMetadata(kSilas));
+  CHECK_TEXT(logDays(), "none");
+  CHECK_TEXT(chargerJson(), "");
+}
+
+// What the daily email has from the chargers' logs at `now`.
+static std::string logEmailLines(double now) {
+  JsonDocument doc;
+  addChargerLogsToDailyEmail(doc, now);
+  std::string text;
+  serializeJson(doc, text);
+  return text;
+}
+
+static void testChargerLogInDailyEmail() {
+  const char *const other = "dev:860000000000002";
+  const auto line = [](const char *uid, const std::string &text) {
+    return std::string("{\"client\":\"") + uid + "\",\"text\":\"" + text + "\"}";
+  };
+  // kDay0 is the 4th of December, 08:00 UTC.
+  const std::string fourDays =
+      "no daily report told of the solar charger between Dec 6 and Dec 10. By the charger's own log (4 days) the battery "
+      "was between 11.40 and 13.60 V in that time, 58.0 Ah went into it and 80.0 Ah out of LOAD";
+  const double sixth = (double)(kDay0 + 6 * kDaySec);
+
+  // Reports of three days, then none for three, and the next one with the log.
+  freshServer();
+  for (int day = 0; day < 3; ++day) dailyReport(kSilas, "", kDay0 + (uint32_t)day * kDaySec, 700);
+  logNote(logJson(0, 2, true), 2 * kDaySec);
+  CHECK_TEXT(logEmailLines((double)(kDay0 + 2 * kDaySec) + 3600.0), "null");
+  // While the client is away there is nothing to tell, whatever the log would say.
+  CHECK_TEXT(logEmailLines((double)(kDay0 + 3 * kDaySec) + 3600.0), "null");
+  dailyReport(kSilas, "", kDay0 + 6 * kDaySec, 700);
+  CHECK_TEXT(logEmailLines(sixth + 3600.0), "null");  // the log has not come yet
+  logNote(logJson(3, 6, false, 2 * kDaySec), 6 * kDaySec);
+  CHECK_TEXT(logEmailLines(sixth + 3600.0), "{\"panels\":[" + line(kSilas, fourDays) + "]}");
+  // On the clock of the server's settings, and without a clock.
+  gConfig.dailyTzOffsetMinutes = -9 * 60;
+  CHECK(logEmailLines(sixth + 3600.0).find("between Dec 5 and Dec 9.") != std::string::npos);
+  gConfig.dailyTzOffsetMinutes = 0;
+  CHECK_TEXT(logEmailLines(0.0), "{\"panels\":[" + line(kSilas, fourDays) + "]}");
+  // A report of two days ago is no news.
+  CHECK(logEmailLines(sixth + 48.0 * 3600.0) != "null");
+  CHECK_TEXT(logEmailLines(sixth + 48.0 * 3600.0 + 1.0), "null");
+  // The next report does not take it out of an email that comes after it.
+  dailyReport(kSilas, "", kDay0 + 7 * kDaySec, 700);
+  CHECK_TEXT(logEmailLines((double)(kDay0 + 7 * kDaySec) + 3600.0), "{\"panels\":[" + line(kSilas, fourDays) + "]}");
+  CHECK_TEXT(logEmailLines((double)(kDay0 + 8 * kDaySec) + 3600.0), "null");
+
+  // One report that did not come is a day of which nothing was told; with the site's name, by the server's
+  // records of its sensors.
+  freshServer();
+  gSensorRecordCount = 1;
+  strcpy(gSensorRecords[0].clientUid, kSilas);
+  strcpy(gSensorRecords[0].site, "Silas");
+  dailyReport(kSilas, "Silas", kDay0, 700);
+  dailyReport(kSilas, "Silas", kDay0 + 2 * kDaySec, 700);
+  logNote(logJson(1, 2, true), 2 * kDaySec);
+  CHECK_TEXT(logEmailLines((double)(kDay0 + 2 * kDaySec) + 60.0),
+             std::string("{\"panels\":[{\"client\":\"") + kSilas + "\",\"site\":\"Silas\",\"text\":\"no daily report told of "
+             "the solar charger between Dec 4 and Dec 6. By the charger's own log (2 days) the battery was between 11.80 and "
+             "13.20 V in that time, 23.0 Ah went into it and 40.0 Ah out of LOAD\"}]}");
+  // The first report of a client has none before it, and a log alone, without a report, tells no line.
+  freshServer();
+  dailyReport(kSilas, "", kDay0 + 6 * kDaySec, 700);
+  logNote(logJson(1, 6, true), 6 * kDaySec);
+  logNote(logJson(1, 6, true), 6 * kDaySec, other);
+  CHECK_TEXT(logEmailLines(sixth + 3600.0), "null");
+
+  // In the email: after the lines of the panels, and it goes with them where the email has no room.
+  freshServer();
+  for (int day = 0; day < 3; ++day) {
+    dailyReport(kSilas, "", kDay0 + (uint32_t)day * kDaySec, 700);
+    dailyReport(other, "", kDay0 + (uint32_t)(day + 4) * kDaySec, day == 2 ? 0 : 700, 1440, day == 2 ? ",\"dark\":30" : "");
+  }
+  dailyReport(kSilas, "", kDay0 + 6 * kDaySec, 700);
+  logNote(logJson(1, 6, true), 6 * kDaySec);
+  const std::string lines = "\"panels\":[" + line(other, "no steady sun on the solar panel for 30 h") + "," + line(kSilas, fourDays) + "]";
+  char body[MAX_EMAIL_BUFFER];
+  size_t full = 0;
+  {
+    JsonDocument doc;
+    fillEmail(doc, 0);
+    full = dailyEmailBody(doc, sixth + 3600.0, body, sizeof(body));
+    CHECK(full > 0 && strstr(body, lines.c_str()) != nullptr);
+  }
+  for (const size_t pad : {(size_t)MAX_EMAIL_BUFFER - 1 - full, (size_t)MAX_EMAIL_BUFFER - full + 60}) {
+    JsonDocument doc;
+    fillEmail(doc, pad);
+    CHECK(dailyEmailBody(doc, sixth + 3600.0, body, sizeof(body)) > 0);
+    const bool fits = pad == (size_t)MAX_EMAIL_BUFFER - 1 - full;
+    CHECK((strstr(body, lines.c_str()) != nullptr) == fits);
+    CHECK((strstr(body, "\"panels\"") != nullptr) == fits);
+    CHECK(strstr(body, "\"levelInches\":43.8") != nullptr);
+  }
+  // Nor does it cost the levels where the memory gives out on it: the email has all of the lines, or none.
+  int withLines = 0;
+  int withoutLines = 0;
+  for (long left = 0; left < 200 && withLines < 3; ++left) {
+    JsonDocument doc;
+    fillEmail(doc, 0);
+    heapLeft(left);
+    const size_t len = dailyEmailBody(doc, sixth + 3600.0, body, sizeof(body));
+    const long failed = gAlloc.failed;
+    heapLeft(-1);
+    CHECK(len > 0 && strstr(body, "\"levelInches\":43.8") != nullptr);
+    CHECK((strstr(body, lines.c_str()) != nullptr) == (failed == 0));
+    CHECK((strstr(body, "\"panels\"") != nullptr) == (failed == 0));
+    ++(failed == 0 ? withLines : withoutLines);
+  }
+  CHECK(withLines == 3 && withoutLines > 3);
+}
+
+// The daily email `hours` after the report of day `day`, as sendDailyEmail() makes it: the days without a report
+// that it tells of, as "Silas Dec 6 and Dec 10; ", and which other lines it has under "Solar panels:". `out`:
+// whether the Notecard takes the email; `pad`: as fillEmail() has it.
+static std::string outagesTold(int day, int hours, bool out = true, size_t pad = 0) {
+  static char body[MAX_EMAIL_BUFFER];
+  const double now = (double)(kDay0 + (uint32_t)day * kDaySec) + hours * 3600.0;
+  JsonDocument doc;
+  fillEmail(doc, pad);
+  CHECK(dailyEmailBody(doc, now, body, sizeof(body)) > 0);
+  gLastDailyEmailSentEpoch = 1.0;
+  dailyEmailSent(doc, now, out);
+  CHECK(gLastDailyEmailSentEpoch == (out ? now : 1.0));
+  PlainJsonDocument sent;
+  CHECK(!deserializeJson(sent, (const char *)body));
+  std::string told;
+  for (JsonObjectConst line : sent["panels"].as<JsonArrayConst>()) {
+    const std::string text = line["text"] | "";
+    const char *const between = "no daily report told of the solar charger between ";
+    told += strcmp(line["client"] | "", kSilas) == 0 ? "Silas " : "other ";
+    told += (text.rfind(between, 0) == 0 ? text.substr(strlen(between), text.find(". By") - strlen(between)) : text) + "; ";
+  }
+  return told;
+}
+
+// Days without a report are told of once: in the first daily email that goes out with the line.
+static void testChargerLogLineComesOnce() {
+  const char *const other = "dev:860000000000002";
+  const auto backAfterThreeDays = [] {
+    freshServer();
+    for (int day = 0; day < 3; ++day) dailyReport(kSilas, "", kDay0 + (uint32_t)day * kDaySec, 700);
+    dailyReport(kSilas, "", kDay0 + 6 * kDaySec, 700);
+    logNote(logJson(0, 6, true), 6 * kDaySec);
+  };
+  // The client is back for one report, and silent again: the day after, that report is its newest still, and no
+  // two days old.
+  backAfterThreeDays();
+  CHECK_TEXT(outagesTold(6, 1), "Silas Dec 6 and Dec 10; ");
+  CHECK_TEXT(outagesTold(6, 2), "");
+  CHECK_TEXT(outagesTold(6, 25), "");
+  // A report from in between that comes late does not make it news again, ...
+  dailyReport(kSilas, "", kDay0 + 4 * kDaySec, 700);
+  CHECK_TEXT(outagesTold(6, 26), "");
+  // ... but the next days without a report are.
+  dailyReport(kSilas, "", kDay0 + 9 * kDaySec, 700);
+  logNote(logJson(7, 9, false, 6 * kDaySec), 9 * kDaySec);
+  CHECK_TEXT(outagesTold(9, 1), "Silas Dec 10 and Dec 13; ");
+  CHECK_TEXT(outagesTold(9, 25), "");
+
+  // An email that the Notecard did not take told nobody: the next one has the line.
+  backAfterThreeDays();
+  CHECK_TEXT(outagesTold(6, 1, false), "Silas Dec 6 and Dec 10; ");
+  CHECK_TEXT(outagesTold(6, 25), "Silas Dec 6 and Dec 10; ");
+  CHECK_TEXT(outagesTold(6, 26), "");
+  // Nor did one that had no room for the panels' lines.
+  backAfterThreeDays();
+  CHECK_TEXT(outagesTold(6, 1, true, MAX_EMAIL_BUFFER - 300), "");
+  CHECK_TEXT(outagesTold(6, 25), "Silas Dec 6 and Dec 10; ");
+  CHECK_TEXT(outagesTold(6, 26), "");
+  // ... also where the client's next report is there by then, or comes before the log.
+  backAfterThreeDays();
+  CHECK_TEXT(outagesTold(6, 1, false), "Silas Dec 6 and Dec 10; ");
+  dailyReport(kSilas, "", kDay0 + 7 * kDaySec, 700);
+  CHECK_TEXT(outagesTold(7, 1), "Silas Dec 6 and Dec 10; ");
+  CHECK_TEXT(outagesTold(7, 2), "");
+  freshServer();
+  dailyReport(kSilas, "", kDay0 + 2 * kDaySec, 700);
+  dailyReport(kSilas, "", kDay0 + 6 * kDaySec, 700);
+  CHECK_TEXT(outagesTold(6, 1), "");
+  dailyReport(kSilas, "", kDay0 + 7 * kDaySec, 700);
+  logNote(logJson(0, 7, true), 7 * kDaySec);
+  CHECK_TEXT(outagesTold(7, 1), "Silas Dec 6 and Dec 10; ");
+  dailyReport(kSilas, "", kDay0 + 8 * kDaySec, 700);
+  CHECK_TEXT(outagesTold(7, 25), "");
+  // Two such times within two days, each with a day of the log in it, are told in one email, and once too.
+  freshServer();
+  for (const uint32_t hours : {24, 61, 98}) dailyReport(kSilas, "", kDay0 + hours * 3600, 700);
+  logNote(logJson(0, 4, true), 98 * 3600);
+  CHECK_TEXT(outagesTold(4, 3), "Silas Dec 5 and Dec 6; Silas Dec 6 and Dec 8; ");
+  CHECK_TEXT(outagesTold(4, 4), "");
+  // Each has its own first email where the log's days of one come later than those of the other, whichever of the
+  // two that is, and an email that did not go out told nobody of either.
+  for (const bool laterFirst : {true, false}) {
+    for (const bool out : {true, false}) {
+      const char *const later = "Silas Dec 6 and Dec 8; ", *const earlier = "Silas Dec 5 and Dec 6; ";
+      freshServer();
+      for (const uint32_t hours : {24, 61, 98}) dailyReport(kSilas, "", kDay0 + hours * 3600, 700);
+      laterFirst ? logNote(logJson(3, 4, true), 98 * 3600) : logNote(logJson(1, 2, true), 50 * 3600);
+      CHECK_TEXT(outagesTold(4, 3), laterFirst ? later : earlier);
+      CHECK_TEXT(outagesTold(4, 4), "");
+      logNote(logJson(0, 4, true), 100 * 3600 + 1800);
+      CHECK_TEXT(outagesTold(4, 5, out), laterFirst ? earlier : later);
+      CHECK_TEXT(outagesTold(4, 6), out ? "" : laterFirst ? earlier : later);
+      CHECK_TEXT(outagesTold(4, 7), "");
+      CHECK_TEXT(outagesTold(4, 25), "");
+    }
+  }
+  // So has one that shows only when a report from before it comes late.
+  freshServer();
+  for (const uint32_t hours : {61, 98}) dailyReport(kSilas, "", kDay0 + hours * 3600, 700);
+  logNote(logJson(0, 4, true), 98 * 3600);
+  CHECK_TEXT(outagesTold(4, 3), "Silas Dec 6 and Dec 8; ");
+  dailyReport(kSilas, "", kDay0 + 24 * 3600, 700);
+  CHECK_TEXT(outagesTold(4, 4), "Silas Dec 5 and Dec 6; ");
+  CHECK_TEXT(outagesTold(4, 5), "");
+  // The server has as many days of the client as it keeps.
+  freshServer();
+  for (int day = 0; day < 20; ++day) dailyReport(kSilas, "", kDay0 + (uint32_t)day * kDaySec, 700);
+  dailyReport(kSilas, "", kDay0 + 23 * kDaySec, 700);
+  logNote(logJson(0, 23, true), 23 * kDaySec);
+  CHECK(findPanelClient(kSilas)->panel.strip.size() == panelday::STRIP_DAYS);
+  CHECK_TEXT(outagesTold(23, 1), "Silas Dec 23 and Dec 27; ");
+  // What was in an email that did not go out does not count as told with the next one that does.
+  backAfterThreeDays();
+  CHECK_TEXT(outagesTold(6, 1, false), "Silas Dec 6 and Dec 10; ");
+  dailyReport(kSilas, "", kDay0 + 7 * kDaySec, 0, 1440, ",\"dark\":30");
+  logNote(logJson(0, 0, true), 7 * kDaySec);
+  CHECK_TEXT(outagesTold(7, 1), "Silas no steady sun on the solar panel for 30 h; ");
+  logNote(logJson(0, 7, true), 7 * kDaySec + 7200);
+  CHECK_TEXT(outagesTold(7, 3), "Silas no steady sun on the solar panel for 30 h; Silas Dec 6 and Dec 10; ");
+  CHECK_TEXT(outagesTold(7, 4), "Silas no steady sun on the solar panel for 30 h; ");
+
+  // Each client by itself, beside the lines of the panels.
+  backAfterThreeDays();
+  dailyReport(other, "", kDay0 + 5 * kDaySec, 700);
+  CHECK_TEXT(outagesTold(6, 1), "Silas Dec 6 and Dec 10; ");
+  dailyReport(other, "", kDay0 + 7 * kDaySec, 0, 1440, ",\"dark\":30");
+  logNote(logJson(1, 7, true), 7 * kDaySec, other);
+  CHECK_TEXT(outagesTold(7, 1), "other no steady sun on the solar panel for 30 h; other Dec 9 and Dec 11; ");
+  // An email without a line of a client's log leaves its mark as it is.
+  CHECK_TEXT(outagesTold(7, 2), "other no steady sun on the solar panel for 30 h; ");
+  CHECK_TEXT(outagesTold(7, 25), "other no steady sun on the solar panel for 30 h; ");
+}
+
 int main() {
   const char *const tmp = getenv("TMPDIR");
   snprintf(gDir, sizeof(gDir), "%s/panelharnessXXXXXX", (tmp != nullptr && tmp[0] != '\0') ? tmp : "/tmp");
@@ -13171,6 +17683,46 @@ int main() {
   testDailyEmailIdBackWithoutTheLines();
   testReportArrivesTwice();
   testReportOfADayNotTaken();
+  testChargerAlarms();
+  testChargerAlarmOwnLimit();
+  testChargerAlarmsTwice();
+  testChargerAlarmsWithATimeAgain();
+  testChargerAlarmsWithoutATimeTwice();
+  testChargerAlarmsOfOneRun();
+  testChargerReportsInTheRunsOrder();
+  testChargerRunsInTheirOrder();
+  testChargerCutoffOfOneSecond();
+  testChargerRunsAtRandom();
+  testChargerAlarmsWithoutATimeTwiceAtRandom();
+  testChargerAlarmsRefused();
+  testChargerAlarmTwiceWhileOwed();
+  testChargerAlarmsInAFullTable();
+  testChargerAlarmsOwedAndNewer();
+  testChargerFaultsEachByItself();
+  testChargerAlarmsAreNewsAgain();
+  testChargerWarningHeldBack();
+  testChargerFaultHeldBack();
+  testChargerEmailWaitsForServerUid();
+  testChargerAlarmPasses();
+  testChargerAlarmNamesItsNotesSite();
+  testTextFailed();
+  testChargerTextWhileTheContactsChange();
+  testChargerTextToSomeNumbers();
+  testChargerTextWithoutAnAnswer();
+  testChargerEmailNamesEveryFault();
+  testChargerInDailyReports();
+  testClientListChargers();
+  testChargerThatIsSilent();
+  testChargerReportWithoutItsPart();
+  testChargerLateNotes();
+  testChargerReportToTheSecond();
+  testChargerReportTwice();
+  testChargerLogIsNoReport();
+  testChargerLogAskedForWhereAPartIsMissing();
+  testChargerLogOfARemovedClient();
+  testChargerLogInDailyEmail();
+  testChargerLogLineComesOnce();
+  chargerLogsAtStart();
   CHECK(gOpenFiles == 0);
   remove(hostPath(kDaysFile).c_str());
   remove((hostPath(kDaysFile) + ".tmp").c_str());

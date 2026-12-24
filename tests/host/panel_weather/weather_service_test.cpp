@@ -26,6 +26,7 @@
 #include <ArduinoJson.h>
 
 #include <TankAlarm_PanelDay.h>
+#include <TankAlarm_ChargerWatch.h>  // charger::Record, which a client's entry holds (ClientMetadata, lifted below)
 
 #include "TankAlarm_PanelWeather.h"
 
