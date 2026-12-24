@@ -344,8 +344,10 @@ static void testSketchText() {
   // (from its upsert to the history snapshot) is the guarded one; a record the loop's own upsert
   // just made (server clock, not a reading) takes `now` outright.
   CHECK(strstr(text, "    if (trustLevel) {\n      rec->currentValue = newLevel;\n") != nullptr);
-  CHECK(strstr(text, "\n    if (dailyUpdateTimeWins(recCreated, rec->dailyTimePending, now, rec->lastUpdateEpoch)) rec->lastUpdateEpoch = now;\n"
+  CHECK(strstr(text, "\n    if (dailyUpdateTimeWins(recCreated, noTimeYet, now, rec->lastUpdateEpoch)) rec->lastUpdateEpoch = now;\n"
                      "    rec->dailyTimePending = false;\n    gSensorRegistryDirty = true;\n") != nullptr);
+  CHECK(strstr(text, "\n    const bool noTimeYet = rec->dailyTimePending || "
+                     "warmAcquisitionEpoch(rec->lastUpdateEpoch, currentEpoch()) <= 0.0;\n") != nullptr);
   CHECK(strstr(text, "if (recCreated || now > rec->lastUpdateEpoch)") == nullptr);
   CHECK(strstr(text, "\n    rec->lastUpdateEpoch = now;\n") == nullptr);
   CHECK(strstr(text, "    bool recCreated = false;\n"
@@ -358,7 +360,7 @@ static void testSketchText() {
       int writes = 0;
       int guarded = 0;
       static const char kWrite[] = "rec->lastUpdateEpoch = ";
-      static const char kGuard[] = "if (dailyUpdateTimeWins(recCreated, rec->dailyTimePending, now, rec->lastUpdateEpoch)) ";
+      static const char kGuard[] = "if (dailyUpdateTimeWins(recCreated, noTimeYet, now, rec->lastUpdateEpoch)) ";
       for (const char *p = strstr(loopBegin, kWrite); p && p < loopEnd; p = strstr(p + 1, kWrite)) {
         ++writes;
         const size_t g = sizeof(kGuard) - 1;
@@ -373,7 +375,7 @@ static void testSketchText() {
   // only lastUpdateEpoch write is for a record it just created: this part's `t` for k, else the
   // report time.
   CHECK(strstr(text, "\n          rec->lastUpdateEpoch = (epoch > 0.0) ? epoch : currentEpoch();\n") == nullptr);
-  CHECK(strstr(text, "              reportSensorEpoch = t[\"t\"] | 0.0;\n") != nullptr);
+  CHECK(strstr(text, "              reportSensorEpoch = warmAcquisitionEpoch(t[\"t\"] | 0.0, currentEpoch());\n") != nullptr);
   CHECK(strstr(text, "          if (recCreated) {\n"
                      "            rec->lastUpdateEpoch = dailyReconcileCreatedTime(reportSensorEpoch, listedAt,\n"
                      "                                                             &rec->dailyTimePending);\n") != nullptr);

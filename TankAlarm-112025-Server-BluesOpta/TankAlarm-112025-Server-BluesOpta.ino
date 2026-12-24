@@ -3800,6 +3800,8 @@ static bool sendConfigViaNotecard(const char *clientUid, const char *jsonPayload
 static void checkGitHubForUpdate();
 static uint8_t purgePendingConfigNotes(const char *clientUid);
 static void pruneOrphanedSensorRecords(const char *clientUid);
+static bool clientHasTakenConfig(const char *clientUid);
+static void nameFloatAlarm(SensorRecord &rec);
 static void dispatchPendingConfigs();
 static void handleConfigRetryPost(EthernetClient &client, const String &body);
 static void handleOtaExpectPost(EthernetClient &client, const String &body);
@@ -16258,6 +16260,7 @@ static void handleTelemetry(JsonDocument &doc, double epoch) {
     } else {
       strlcpy(rec->sensorType, sensorType, sizeof(rec->sensorType));
     }
+    nameFloatAlarm(*rec);
   }
   
   // Store measurement unit if provided
@@ -17107,8 +17110,8 @@ static void configSensorAndTriggerFor(const char *clientUid, uint8_t sensorIdx, 
 
 // A float's alarm that the server knows only from a daily report's list, which it took in before
 // anything said that the sensor is a float (no "y", no stored configuration, no "st" in that part),
-// stands in the record as "high". Once a report's entry for the sensor names the type, it gets the
-// name that a float's alarm has: the client of a float sends no "high" of its own.
+// stands in the record as "high". Once a report's entry for the sensor or its telemetry names the
+// type, it gets the name that a float's alarm has: the client of a float sends no "high" of its own.
 static void nameFloatAlarm(SensorRecord &rec) {
   if (!rec.alarmActive || !isDigitalSensorType(rec.sensorType) || strcmp(rec.alarmType, "high") != 0) {
     return;
@@ -17259,11 +17262,14 @@ static void handleDaily(JsonDocument &doc, double epoch) {
   // absent/empty array on a first part means "no active alarms" — any server-side alarm for
   // this client is therefore orphaned (its clear note was lost) and must be reconciled.
   // The schema gate avoids misreading legacy (pre-schema) daily reports that never sent it.
-  bool runAlarmReconcile = isFirstPart && (dailyAlarms || dailySchema >= 2);
+  // listedAt: when the client wrote the list. A report that comes again days later (sent on again by
+  // hand, or by Notehub's reroute) says no more of its alarms than it did the first time. A list from
+  // as long ago as a silent sensor's record is kept says nothing of the alarms of today: it would
+  // bring one back in a record that the next sweep drops again, and end one that began since.
+  const double listedAt = noteWrittenAt(doc, epoch);
+  bool runAlarmReconcile = isFirstPart && (dailyAlarms || dailySchema >= 2) &&
+                           currentEpoch() - listedAt < ORPHAN_SENSOR_PRUNE_SECONDS;
   if (runAlarmReconcile) {
-    // When the client wrote the list. A report that comes again days later (sent on again by hand,
-    // or by Notehub's reroute) says no more of its alarms than it did the first time.
-    const double listedAt = noteWrittenAt(doc, epoch);
     // Twice over the list: the alarms of the sensors that have a record, then the others. In a full
     // registry a new record takes the place of the stalest one, and that must not be the record of
     // an alarm further down the list, whose reading, snooze and reminders would be lost with it.
@@ -17309,7 +17315,7 @@ static void handleDaily(JsonDocument &doc, double epoch) {
           for (JsonObjectConst t : doc["sensors"].as<JsonArrayConst>()) {
             if (t["k"].is<int>() && t["k"].as<int>() == sensorIdx) {
               reportSt = t["st"] | "";
-              reportSensorEpoch = t["t"] | 0.0;
+              reportSensorEpoch = warmAcquisitionEpoch(t["t"] | 0.0, currentEpoch());
               break;
             }
           }
@@ -17484,11 +17490,12 @@ static void handleDaily(JsonDocument &doc, double epoch) {
     // Prefer per-sensor acquisition epoch (client v2.0.53+); fall back to top-level
     // report epoch, then server-now. Resolves the orphaned-epoch bug where a stale
     // cached reading (ru/sf flagged) used to get bumped to report-time, masking the
-    // true age of the last successful acquisition on the dashboard.
+    // true age of the last successful acquisition on the dashboard. A time that cannot be the
+    // reading's (warmAcquisitionEpoch(): of before 2020, or more than an hour ahead of the server's
+    // clock) is none: it would stand in the way of every later one until that day came.
     double sensorEpoch = t["t"] | 0.0;
-    double now = (sensorEpoch > 0.0)
-                 ? sensorEpoch
-                 : ((epoch > 0.0) ? epoch : currentEpoch());
+    double now = warmAcquisitionEpoch(sensorEpoch, currentEpoch());
+    if (now <= 0.0) now = (epoch > 0.0) ? epoch : currentEpoch();
     
     // Fix 8: a current-loop daily "lvl" that the client flagged faulted (sf) or reused (ru) with
     // no valid raw mA is stale/fabricated (e.g. a reused lvl:0 after an I2C read failure). Do not
@@ -17509,8 +17516,10 @@ static void handleDaily(JsonDocument &doc, double epoch) {
     // reply already stored here (pollNotecard runs handleTelemetry before handleDaily), so it
     // never moves the time back: that would bring back an update request's badge. A record made
     // by this loop's upsert holds only the server clock, not a reading, so it takes `now`, as
-    // does one the missed-alarm reconcile made from a part without k's reading (report time).
-    if (dailyUpdateTimeWins(recCreated, rec->dailyTimePending, now, rec->lastUpdateEpoch)) rec->lastUpdateEpoch = now;
+    // does one the missed-alarm reconcile made from a part without k's reading (report time), and
+    // one whose time is ahead of the clock (a client's wrong one, which was taken up to v2.5.0).
+    const bool noTimeYet = rec->dailyTimePending || warmAcquisitionEpoch(rec->lastUpdateEpoch, currentEpoch()) <= 0.0;
+    if (dailyUpdateTimeWins(recCreated, noTimeYet, now, rec->lastUpdateEpoch)) rec->lastUpdateEpoch = now;
     rec->dailyTimePending = false;
     gSensorRegistryDirty = true;
     
@@ -23238,12 +23247,19 @@ static void loadClientMetadataCache() {
 // reconfigured and old sensor records are orphaned. Only prunes sensors that
 // have been stale for at least ORPHAN_SENSOR_PRUNE_SECONDS (default 72h).
 static void pruneStaleOrphanSensors(const char *clientUid, double now) {
-  // First, try config-based pruning (safe, reuses existing logic)
-  pruneOrphanedSensorRecords(clientUid);
+  // First, try config-based pruning (safe, reuses existing logic), where the client uses that
+  // config. Until it does, a sensor that was taken out of it is still one of the client's, and its
+  // record can hold an alarm that the daily reports list.
+  if (clientHasTakenConfig(clientUid)) {
+    pruneOrphanedSensorRecords(clientUid);
+  }
 
   // Then, handle sensors stale beyond the orphan threshold even without
   // config data (e.g., client was reflashed externally)
-  // Safety check: ensure client still has at least one fresh sensor
+  // Safety check: ensure client still has at least one fresh sensor. By its notes, and not by a
+  // standing alarm that the daily reports list (sensorHeardEpoch()): where that is all that is heard
+  // of a client's sensors, the silent ones are as likely to be floats with "daily" off, which send
+  // nothing while nothing changes.
   bool hasFresh = false;
   for (uint8_t t = 0; t < gSensorRecordCount; ++t) {
     if (strcmp(gSensorRecords[t].clientUid, clientUid) == 0) {
@@ -23325,8 +23341,11 @@ static void checkStaleClients() {
     for (uint8_t t = 0; t < gSensorRecordCount; ++t) {
       if (strcmp(gSensorRecords[t].clientUid, meta.clientUid) == 0) {
         totalSensors++;
-        if (gSensorRecords[t].lastUpdateEpoch > latestUpdate) {
-          latestUpdate = gSensorRecords[t].lastUpdateEpoch;
+        // The client was heard of with every report that listed an alarm, too, also where that alarm
+        // is over by now
+        const double contact = fmax(gSensorRecords[t].lastUpdateEpoch, gSensorRecords[t].alarmSeenEpoch);
+        if (contact > latestUpdate) {
+          latestUpdate = contact;
           strlcpy(siteName, gSensorRecords[t].site, sizeof(siteName));
         }
         const double heard = sensorHeardEpoch(gSensorRecords[t]);

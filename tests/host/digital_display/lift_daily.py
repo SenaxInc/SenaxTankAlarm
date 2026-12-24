@@ -11,6 +11,8 @@ Of handleDaily():
   takeReadings(doc, epoch, clientUid, vinAccepted, vinVoltage, reportVinEpoch)
       what its readings do: from the line that reads the site to the end of the loop over "sensors"
 Of handleTelemetry():
+  takeTelemetryType(rec, doc)
+      what telemetry says of its sensor's type ("st")
   endStuckAlarm(rec, clientUid, sensorIndex)
       the block that ends a "sensor-stuck" alarm which the sensor's configuration has no use for
 Of handleAlarm():
@@ -42,6 +44,9 @@ PARTS = [
      "static void takeReadings(JsonDocument &doc, double epoch, const char *clientUid, bool vinAccepted,\n"
      "                         float vinVoltage, double reportVinEpoch)",
      '  const char *siteName = doc["s"] | "";\n', "  for (JsonObject t : sensors) {\n"),
+    ("handleTelemetry",
+     "static void takeTelemetryType(SensorRecord *rec, JsonDocument &doc)",
+     '  const char *sensorType = doc["st"] | "";\n', "  if (sensorType && strlen(sensorType) > 0) {\n"),
     ("handleTelemetry",
      "static void endStuckAlarm(SensorRecord *rec, const char *clientUid, uint8_t sensorIndex)",
      '  if (rec->alarmActive && strcmp(rec->alarmType, "sensor-stuck") == 0) {\n',

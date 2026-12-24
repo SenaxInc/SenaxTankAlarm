@@ -70,7 +70,8 @@ SRC            := $(SUITE_DIR)/day_change_test.cpp
 PAGES_TEST     := $(SUITE_DIR)/day_change_pages_test.js
 DEPS           := $(SRC) $(DEFINES_LIFTED) $(SERVER_LIFTED) $(STRUCTS_LIFTED) $(WRITERS_LIFTED) \
                   $(CALLS_LIFTED) $(TIMES_LIFTED) $(COMMON_LIFTED) $(UTILS_LIFTED) \
-                  $(SERVER_DIR)/WarmTierStore.h $(SUITE_DIR)/stub/Arduino.h
+                  $(SERVER_DIR)/WarmTierStore.h $(SERVER_DIR)/TankAlarm_DigitalDisplay.h \
+                  $(SUITE_DIR)/stub/Arduino.h
 
 TEST_SAN := $(BUILD_DIR)/day_change_test_san
 TEST_O2  := $(BUILD_DIR)/day_change_test_o2
