@@ -160,7 +160,7 @@ const SCRIPT = [
   labelLines('function updateBatterySizingNote(', l => l === '}', 'function updateBatterySizingNote(){}'),
   labelLines('function batterySizingText(', l => l === '}', 'function batterySizingText(){return \'\';}'),
   labelLines("['batteryCapacityAh']", l => l.startsWith('if(batteryVoltageSelect)'), ''),
-  line('const CLIENT_MAX_MONITORS='),
+  lines('const CLIENT_MAX_MONITORS=', 'return (Number.isInteger(n)&&n>=1&&n<=255)?n:0;}'),
   line('function sensorKeyFromValue('),
   lines('function collectConfig(){', 'return cfg;}'),
   lines('window.loadConfig=function(', '};'),
@@ -804,7 +804,7 @@ function startGivenBack(left, server, uid) {
 }
 
 // The server's answer to the page's list of clients.
-const SERVER_ANSWERS = 'async u=>u.startsWith("/api/client?")?{status:404,ok:false}:' +
+const SERVER_ANSWERS = 'async u=>u.startsWith("/api/client?")?{status:404,ok:false,text:async()=>noConfigWords}:' +
                        '{json:async()=>({srv:{pu:"com.example.fleet:tankalarm",cf:"fleet"},cs:[]})}';
 
 // The page's whole script (from <script> to </script>), as a browser starts it on a page that it

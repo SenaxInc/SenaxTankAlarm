@@ -6,10 +6,11 @@
 // Needs node 18 or later and no packages. Reads the CONFIG_GENERATOR_HTML raw string from the
 // server sketch, runs its numbering helpers (nextSensorNumber, sensorNumbersValid,
 // loadSensorNumbers, cardSensorNumber) in a vm context, runs addSensor and startCommissioning
-// against a small fake DOM, runs cachedSensorHigh, the import handler, submitConfig and the Device
-// UID change handler against a stub fetch (including a client switch while a request is in flight,
-// so a late mark never raises another client's), and checks that the page uses the helpers where a
-// sensor's number is created, sent, loaded and turned into an alarm-contact id.
+// against a small fake DOM, runs cachedSensorHigh, the import handler, submitConfig, the loading of a
+// client and the Device UID change handler against a stub fetch (including a client switch while a
+// request is in flight, so a late mark never raises another client's, and Add Sensor before the
+// server has answered for the client, or when it does not), and checks that the page uses the helpers
+// where a sensor's number is created, sent, loaded and turned into an alarm-contact id.
 
 const fs = require('fs');
 const path = require('path');
@@ -241,6 +242,14 @@ checkEq('card number 256', cardSensorNumber(card(256)), 0);
 checkEq('card without a number', cardSensorNumber({ dataset: {} }), 0);
 checkEq('no card', cardSensorNumber(null), 0);
 
+// The server's words for a client that it holds no configuration of (handleClientConfigGet()), and
+// answers that say nothing of the client's numbers: a 404 that is not about the client (a browser can
+// read one that the server gave to a connection without a request), a busy server, a cut-off answer.
+const NO_CONFIG = 'No config found for client';
+const NOT_SAID = [[404, 'Not Found'], [404, ''], [503, 'The stored client configurations could not be read just now. Try again in a minute.'],
+  [500, ''], [200, '{"config":']];
+const NOT_ADDED = { msg: 'Sensor not added: the server has not said which sensor numbers this client has used. Press Add Sensor again.', kind: true };
+
 // startCommissioning: a client with no stored config starts at #1, even when the page still holds
 // another client's cards as a template. Runs the page's addSensor and startCommissioning against a
 // fake DOM; addSensorCard, showToast and renderMsgContacts are stubs.
@@ -267,23 +276,32 @@ let flowTests = null;
       return cards.slice();
     },
   };
+  const addSensorBtn = { disabled: false, textContent: '+ Add Sensor' };
   Object.assign(ctx, {
     CLIENT_MAX_MONITORS: 8,
     els: { clientUid: { value: 'dev:A' } },
     document: {
-      getElementById: (id) => (id === 'sensorsContainer' ? container : null),
+      getElementById: (id) => ({ sensorsContainer: container, addSensorBtn }[id] || null),
       querySelectorAll(sel) {
         if (sel !== '#sensorsContainer .sensor-card') throw new Error('unexpected query ' + sel);
         return cards.slice();
       },
       querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
     },
+    fetch: () => { throw new Error('the page asks the server'); },
     showToast: () => {},
     renderMsgContacts: (id) => rendered.push(id),
     addSensorCard: (num) => cards.push(fakeCard(num, false)),
   });
-  vm.runInContext('let sensorNumberHigh=0;', ctx);
-  for (const n of ['addSensor', 'startCommissioning']) vm.runInContext(extractFunction(page, n), ctx);
+  for (const declared of ['let sensorNumberHigh=0;', "let sensorHighUid='';", 'let sensorHighAsk=null;', 'let formLoads=0;',
+    "const noConfigWords='No config found for client';"]) {
+    check('the page has ' + declared, page.split(declared).length === 2);
+    vm.runInContext(declared, ctx);
+  }
+  for (const n of ['startCommissioning', 'currentClientUid', 'raiseSensorHighFor', 'takeSensorHigh']) {
+    vm.runInContext(extractFunction(page, n), ctx);
+  }
+  for (const n of ['cachedSensorHigh', 'addSensor']) vm.runInContext(extractAsyncFunction(page, n), ctx);
   const high = () => vm.runInContext('sensorNumberHigh', ctx);
   const nums = () => cards.map(cardSensorNumber);
 
@@ -297,7 +315,7 @@ let flowTests = null;
   checkEq('commissioning resets the high-water mark', high(), 3);
   checkEq('commissioning sets the new client', ctx.els.clientUid.value, 'dev:B');
   checkEq('commissioning redraws the open contact list', rendered, [1]);
-  ctx.addSensor();
+  ctx.addSensor();  // at once: a client without a configuration has no numbers to ask for
   checkEq('a sensor added after commissioning is next', nums(), [1, 2, 3, 4]);
 
   // Every card removed, then a client with no stored config: its first sensor is #1.
@@ -308,11 +326,14 @@ let flowTests = null;
 
   // The page learns the server's mark (P323 review): importing a file and sending a config both
   // read GET /api/client, so Add Sensor never reuses a number the server has already used. Runs the
-  // page's cachedSensorHigh, the import handler, submitConfig and the Device UID change handler
-  // against a stub fetch. loadConfig is a stub that runs the loader's two numbering statements.
+  // page's cachedSensorHigh, the import handler, submitConfig, the loading of a client and the Device
+  // UID change handler against a stub fetch. loadConfig is a stub that runs the loader's numbering
+  // statements.
   const toasts = [];
   let stored = {};        // uid -> GET /api/client reply body; a missing uid is a 404
   let getFails = false;   // GET /api/client throws (server unreachable)
+  let getAnswer = null;   // [status, text] of every GET, in place of what is stored
+  let getHeld = null;     // what the next GET waits for before it is answered
   let postStatus = 200;
   let postText = 'OK';
   let onGet = null;       // runs while a GET is in flight
@@ -336,11 +357,18 @@ let flowTests = null;
     if (!url.startsWith(prefix)) throw new Error('unexpected fetch ' + url);
     gets.push(url);
     if (onGet) { const f = onGet; onGet = null; f(); }
-    if (getFails) throw new Error('network down');
     const uid = decodeURIComponent(url.slice(prefix.length));
-    if (!(uid in stored)) return { ok: false, status: 404, json: async () => { throw new Error('no body'); } };
-    return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(stored[uid])) };
+    const [status, text] = getAnswer || (uid in stored ? [200, JSON.stringify(stored[uid])] : [404, NO_CONFIG]);
+    const lost = getFails;
+    const held = getHeld;
+    getHeld = null;
+    if (held) await held;
+    if (lost) throw new Error('network down');
+    return { ok: status === 200, status, text: async () => text, json: async () => JSON.parse(text) };
   };
+  // Holds the answer to the next GET until the function that it gives is called.
+  const holdGet = () => { let go; getHeld = new Promise((done) => { go = done; }); return go; };
+  const pause = () => new Promise((done) => setImmediate(done));
   ctx.__nums = nums;
   ctx.__setCards = (list) => { cards = list.map((n) => fakeCard(n, false)); };
   ctx.retryBtn = { style: {} };
@@ -350,28 +378,33 @@ let flowTests = null;
   const dispatchLines = [];
   ctx.dispatchUid = '';
   ctx.refreshDispatch = () => { dispatchLines.push(ctx.dispatchUid); };
-  vm.runInContext(extractAsyncFunction(page, 'cachedSensorHigh'), ctx);
-  for (const n of ['currentClientUid', 'raiseSensorHighFor']) vm.runInContext(extractFunction(page, n), ctx);
+  ctx.closeSelectClientModal = () => {};
+  ctx.showDispatch = () => {};
   vm.runInContext(extractAsyncFunction(page, 'submitConfig'), ctx);
   // The loader's Device UID and numbering, as window.loadConfig runs them (pinned below); null
   // throws like the page.
   vm.runInContext('var loadConfig=function(c,floor){if(c===null)throw new TypeError("null config");' +
     "if(els.clientUid)els.clientUid.value=c.deviceUid||'';" +
-    'const loadedNumbers=loadSensorNumbers(c.sensors,c.snh,floor);sensorNumberHigh=loadedNumbers.high;' +
+    'const loadedNumbers=loadSensorNumbers(c.sensors,c.snh,floor);' +
+    "sensorNumberHigh=loadedNumbers.high;sensorHighUid='';formLoads++;" +
     '__setCards(loadedNumbers.nums);};', ctx);
   // collectConfig's number handling: each card's number, snh = max(mark, numbers in use).
   vm.runInContext('var collectConfig=function(){const ns=__nums();return {sensors:ns.map(n=>({number:n})),' +
     'snh:Math.max(sensorNumberHigh,...ns)};};', ctx);
   const onload = vm.runInContext('(' + extractArrow(page, 'const r=new FileReader();r.onload=') + ')', ctx);
   const onUidChange = vm.runInContext('(' + extractArrow(page, "if(els.clientUid)els.clientUid.addEventListener('change',") + ')', ctx);
+  const loadClient = vm.runInContext('(' + extractArrow(page, 'window.fetchClientConfig=') + ')', ctx);
   const setHigh = (n) => vm.runInContext('sensorNumberHigh=' + n + ';', ctx);
+  const setHighUid = (uid) => vm.runInContext('sensorHighUid=' + JSON.stringify(uid) + ';sensorHighAsk=null;', ctx);
+  const highUid = () => vm.runInContext('sensorHighUid', ctx);
   const importFile = (text) => onload({ target: { result: text } });
   const submit = () => ctx.submitConfig({ preventDefault() {} });
   const reset = () => {
-    stored = {}; getFails = false; postStatus = 200; postText = 'OK'; onGet = null; onPost = null;
+    stored = {}; getFails = false; getAnswer = null; getHeld = null;
+    postStatus = 200; postText = 'OK'; onGet = null; onPost = null;
     postReply = null; confirmAnswer = false; confirms.length = 0;
     gets.length = 0; posts.length = 0; toasts.length = 0; dispatchLines.length = 0;
-    cards = []; setHigh(0); ctx.els.clientUid.value = 'dev:A';
+    cards = []; setHigh(0); setHighUid(''); ctx.els.clientUid.value = 'dev:A';
   };
   // Client dev:A once used #1, #2, #4 and #5; #3 and #5 were removed (the server's mark is 5).
   const clientA = { config: { snh: 5, sensors: [{ number: 1 }, { number: 2 }, { number: 4 }] } };
@@ -391,9 +424,16 @@ let flowTests = null;
     stored = { 'dev:A': {} };
     checkEq('cached mark without a stored config', await ctx.cachedSensorHigh('dev:A'), 0);
     stored = {};
-    checkEq('cached mark on 404', await ctx.cachedSensorHigh('dev:A'), 0);
+    checkEq('cached mark of a client without a configuration', await ctx.cachedSensorHigh('dev:A'), 0);
+    // The server has not said: that is not "none".
+    for (const [status, text] of NOT_SAID) {
+      getAnswer = [status, text];
+      checkEq('cached mark on ' + status + ' ' + JSON.stringify(text), await ctx.cachedSensorHigh('dev:A'), -1);
+    }
+    getAnswer = null;
     getFails = true;
-    checkEq('cached mark when the server cannot be reached', await ctx.cachedSensorHigh('dev:A'), 0);
+    checkEq('cached mark when the server cannot be reached', await ctx.cachedSensorHigh('dev:A'), -1);
+    getFails = false;
     gets.length = 0;
     checkEq('cached mark without a UID', await ctx.cachedSensorHigh(''), 0);
     checkEq('no request without a UID', gets, []);
@@ -406,7 +446,7 @@ let flowTests = null;
     checkEq('import keeps the file\'s numbers', nums(), [1, 2]);
     checkEq('import raises the mark to the server\'s', high(), 5);
     ctx.addSensor();
-    checkEq('import then Add Sensor passes the server\'s mark', nums(), [1, 2, 6]);
+    checkEq('import then Add Sensor passes the server\'s mark, without another question', [nums(), gets.length], [[1, 2, 6], 1]);
 
     // A repair made while loading also lands past the server's mark.
     reset();
@@ -420,17 +460,44 @@ let flowTests = null;
     await importFile(JSON.stringify({ deviceUid: 'dev:A', snh: 7, sensors: [{ number: 1 }] }));
     checkEq('import never lowers the file\'s mark', high(), 7);
 
-    // 404, an unreachable server and a file without a UID behave as before the fix.
-    for (const [label, setup, file] of [
-      ['404', () => { stored = {}; }, { deviceUid: 'dev:A', sensors: [{ number: 1 }, { number: 2 }] }],
-      ['server unreachable', () => { stored = { 'dev:A': clientA }; getFails = true; }, { deviceUid: 'dev:A', sensors: [{ number: 1 }, { number: 2 }] }],
-      ['no UID in the file', () => { stored = { 'dev:A': clientA }; }, { sensors: [{ number: 1 }, { number: 2 }] }],
+    // A client without a configuration and a file without a UID: numbered from the file alone.
+    for (const [label, file, questions] of [
+      ['no configuration', { deviceUid: 'dev:new', sensors: [{ number: 1 }, { number: 2 }] }, 1],
+      ['no UID in the file', { sensors: [{ number: 1 }, { number: 2 }] }, 0],
     ]) {
       reset();
-      setup();
+      stored = { 'dev:A': clientA };
       await importFile(JSON.stringify(file));
       ctx.addSensor();
-      checkEq('import, ' + label + ': numbered from the file as before', [nums(), high()], [[1, 2, 3], 3]);
+      checkEq('import, ' + label + ': numbered from the file', [nums(), high(), gets.length, toasts], [[1, 2, 3], 3, questions, []]);
+    }
+    // While the server has not said, the file is shown with the numbers that it has. One whose sensors
+    // need new numbers is not: they could be some that the client has used.
+    for (const [status, text] of NOT_SAID.concat([[0, 'unreachable']])) {
+      const label = 'import, the server answers ' + status + ' ' + JSON.stringify(text);
+      reset();
+      stored = { 'dev:A': clientA };
+      setHigh(5);
+      setHighUid('dev:A');  // A was loaded before: its mark goes with the form that the file replaces
+      if (status) getAnswer = [status, text]; else getFails = true;
+      await importFile(JSON.stringify({ deviceUid: 'dev:A', sensors: [{ number: 1 }, { number: 2 }] }));
+      checkEq(label + ': the file\'s numbers', [nums(), high(), highUid(), toasts], [[1, 2], 2, '', []]);
+      await ctx.addSensor();
+      checkEq(label + ': no new one', [nums(), toasts], [[1, 2], [NOT_ADDED]]);
+      toasts.length = 0;
+      ctx.els.clientUid.value = 'dev:B';
+      ctx.__setCards([4]);
+      setHigh(4);
+      setHighUid('dev:B');
+      await importFile(JSON.stringify({ deviceUid: 'dev:A', snh: 2, sensors: [{ number: 1 }, { number: 0 }] }));
+      checkEq(label + ', which the file needs: the page stays as it is', [ctx.els.clientUid.value, nums(), high(), highUid()],
+        ['dev:B', [4], 4, 'dev:B']);
+      checkEq(label + ', which the file needs: told', toasts, [{ msg: 'Not loaded: some sensors in this file need a new number, ' +
+        'and the server has not said which numbers this client has used. Import the file again in a moment.', kind: true }]);
+      getAnswer = null;
+      getFails = false;
+      await importFile(JSON.stringify({ deviceUid: 'dev:A', snh: 2, sensors: [{ number: 1 }, { number: 0 }] }));
+      checkEq(label + ', then the mark: loaded', [ctx.els.clientUid.value, nums(), highUid()], ['dev:A', [1, 6], 'dev:A']);
     }
     reset();
     stored = { 'dev:A': clientA };
@@ -457,7 +524,8 @@ let flowTests = null;
       checkEq('submit ' + status + ' ' + text.slice(0, 7) + ': raises the mark', high(), 5);
       checkEq('submit ' + status + ' ' + text.slice(0, 7) + ': the line below the buttons is this client\'s', dispatchLines, ['dev:A']);
       ctx.addSensor();
-      checkEq('submit ' + status + ' ' + text.slice(0, 7) + ' then Add Sensor passes the server\'s mark', nums(), [1, 2, 6]);
+      checkEq('submit ' + status + ' ' + text.slice(0, 7) + ' then Add Sensor passes the server\'s mark, without another question',
+        [nums(), gets.length], [[1, 2, 6], 1]);
     }
     // A refused send leaves the mark and makes no extra request.
     reset();
@@ -468,16 +536,31 @@ let flowTests = null;
     postText = 'Sensor numbers must be unique';
     await submit();
     checkEq('refused submit leaves the mark', [high(), gets.length, dispatchLines.length], [2, 0, 0]);
-    // 404 or an unreachable server after a good send: the sent mark, as before.
-    for (const [label, setup] of [['404', () => { stored = {}; }], ['server unreachable', () => { getFails = true; }]]) {
+    // No mark after a good send: the sent one stays, and the next Add Sensor asks. A server that has
+    // just taken the configuration has one, so "none" is no answer either.
+    for (const [label, setup] of [['no configuration', () => { stored = {}; }], ['server unreachable', () => { getFails = true; }],
+      ['503', () => { getAnswer = [503, 'busy']; }]]) {
       reset();
       stored = { 'dev:A': clientA };
       ctx.__setCards([1, 2]);
       setHigh(3);
       setup();
       await submit();
-      checkEq('submit, ' + label + ': mark unchanged', high(), 3);
+      checkEq('submit, ' + label + ': mark unchanged', [high(), highUid()], [3, '']);
+      stored = { 'dev:A': clientA };
+      getFails = false;
+      getAnswer = null;
+      await ctx.addSensor();
+      checkEq('submit, ' + label + ', then Add Sensor asks', [nums(), gets.length], [[1, 2, 6], 2]);
     }
+    // The page had the mark before: it keeps it.
+    reset();
+    ctx.__setCards([1, 2]);
+    setHigh(3);
+    setHighUid('dev:A');
+    getFails = true;
+    await submit();
+    checkEq('submit for a client whose mark the page has, server unreachable after it', [high(), highUid()], [3, 'dev:A']);
     // The send never lowers the mark, even when Add Sensor runs while the GET is in flight.
     reset();
     stored = { 'dev:A': clientA };
@@ -489,6 +572,7 @@ let flowTests = null;
     stored = { 'dev:A': { config: { snh: 2, sensors: [{ number: 1 }, { number: 2 }] } } };
     ctx.__setCards([1, 2]);
     setHigh(2);
+    setHighUid('dev:A');
     onGet = () => ctx.addSensor();
     await submit();
     checkEq('Add Sensor during the send keeps its number', [nums(), high()], [[1, 2, 3], 3]);
@@ -509,7 +593,155 @@ let flowTests = null;
     setHigh(2);
     ctx.els.clientUid.value = 'dev:new';
     await onUidChange();
-    checkEq('typed UID of a new client leaves the mark', high(), 2);
+    checkEq('typed UID of a new client leaves the mark', [high(), highUid()], [2, 'dev:new']);
+    ctx.els.clientUid.value = ' ';
+    gets.length = 0;
+    await onUidChange();
+    checkEq('an emptied Device UID box asks nothing', [gets, high(), highUid()], [[], 2, 'dev:new']);
+
+    // Copilot 5048666409: a sensor is numbered only once the server has said which numbers the client
+    // in the Device UID box has used. The click on Add Sensor that ends the typing of a UID comes
+    // while the question that the typing asked is still on its way. The page's own cards do not show
+    // A's #3: a new sensor with that number would take over its history, contacts and calibration, and
+    // the server would not ask, as #3 is in use and not retired.
+    const clientA3 = { config: { deviceUid: 'dev:A', snh: 5, sensors: [{ number: 1 }, { number: 2 }, { number: 3 }] } };
+    const button = () => [addSensorBtn.disabled, addSensorBtn.textContent];
+    const typedOverTwoCards = () => {
+      reset();
+      stored = { 'dev:A': clientA3 };
+      ctx.__setCards([1, 2]);
+      setHigh(2);
+    };
+    {
+      typedOverTwoCards();
+      const answer = holdGet();
+      const typed = onUidChange();
+      const added = ctx.addSensor();
+      await pause();
+      checkEq('Add Sensor before the answer: no sensor yet', nums(), [1, 2]);
+      checkEq('Add Sensor before the answer: the button says why', button(), [true, 'Asking the server...']);
+      answer();
+      await Promise.all([typed, added]);
+      checkEq('Add Sensor before the answer: then a number that A never had', [nums(), high()], [[1, 2, 6], 6]);
+      checkEq('Add Sensor before the answer: the button is back', button(), [false, '+ Add Sensor']);
+      checkEq('Add Sensor before the answer: one question for both, and nothing told', [gets.length, toasts], [1, []]);
+      ctx.addSensor();
+      checkEq('the next Add Sensor asks nothing', [nums(), gets.length], [[1, 2, 6, 7], 1]);
+    }
+    // The server does not say: no sensor, and the next click asks again.
+    for (const [status, text] of NOT_SAID.concat([[0, 'unreachable']])) {
+      const label = 'Add Sensor, the server answers ' + status + ' ' + JSON.stringify(text);
+      typedOverTwoCards();
+      if (status) getAnswer = [status, text]; else getFails = true;
+      await onUidChange();
+      await ctx.addSensor();
+      checkEq(label + ': no sensor', [nums(), high(), highUid()], [[1, 2], 2, '']);
+      checkEq(label + ': told, and the button is back', [toasts, button()], [[NOT_ADDED], [false, '+ Add Sensor']]);
+      getAnswer = null;
+      getFails = false;
+      await ctx.addSensor();
+      checkEq(label + ', then the mark', [nums(), toasts.length], [[1, 2, 6], 1]);
+    }
+    // A client that the server holds no configuration of: numbered from the cards.
+    typedOverTwoCards();
+    stored = {};
+    await ctx.addSensor();
+    checkEq('Add Sensor for a new client', [nums(), gets.length, toasts], [[1, 2, 3], 1, []]);
+    // Without a Device UID there is nothing to ask for.
+    typedOverTwoCards();
+    ctx.els.clientUid.value = ' ';
+    ctx.addSensor();
+    checkEq('Add Sensor without a Device UID', [nums(), gets.length], [[1, 2, 3], 0]);
+    // Another UID is typed while the click waits: A's answer does not number B's sensor.
+    {
+      typedOverTwoCards();
+      stored['dev:B'] = { config: { snh: 9, sensors: [{ number: 1 }] } };
+      const answer = holdGet();
+      const added = ctx.addSensor();
+      ctx.els.clientUid.value = 'dev:B';
+      answer();
+      await added;
+      checkEq('Add Sensor, another UID typed meanwhile: no sensor', [nums(), high(), highUid(), toasts], [[1, 2], 2, '', [NOT_ADDED]]);
+      await ctx.addSensor();
+      checkEq('Add Sensor again: past that client\'s mark', [nums(), gets[1]], [[1, 2, 10], '/api/client?uid=dev%3AB']);
+    }
+    // A typed, then B, then A's answer: it ends A's question only, and B's is the one that counts.
+    {
+      typedOverTwoCards();
+      stored['dev:B'] = { config: { snh: 9, sensors: [{ number: 1 }] } };
+      const answerA = holdGet();
+      const typedA = onUidChange();
+      ctx.els.clientUid.value = 'dev:B';
+      const answerB = holdGet();
+      const typedB = onUidChange();
+      checkEq('B typed before A\'s answer: B is asked for at once', gets, ['/api/client?uid=dev%3AA', '/api/client?uid=dev%3AB']);
+      answerA();
+      await typedA;
+      const added = ctx.addSensor();
+      await pause();
+      checkEq('A\'s answer after B was typed: Add Sensor waits for B\'s', [nums(), gets.length], [[1, 2], 2]);
+      answerB();
+      await Promise.all([typedB, added]);
+      checkEq('A\'s answer after B was typed: then B\'s mark', [nums(), highUid()], [[1, 2, 10], 'dev:B']);
+    }
+    // Another form takes the page while the click waits: nothing is added to that one.
+    for (const [label, replace, want] of [
+      ['A is loaded', () => loadClient('dev:A'), ['dev:A', [1, 2, 3], 5]],
+      ['a file of A is imported', () => importFile(JSON.stringify({ deviceUid: 'dev:A', sensors: [{ number: 4 }] })), ['dev:A', [4], 5]],
+      ['a new client is started', () => ctx.startCommissioning('dev:C'), ['dev:C', [1, 2], 2]],
+    ]) {
+      typedOverTwoCards();
+      const answer = holdGet();
+      const added = ctx.addSensor();
+      await replace();
+      toasts.length = 0;
+      answer();
+      await added;
+      checkEq('Add Sensor, ' + label + ' meanwhile', [[ctx.els.clientUid.value, nums(), high()], highUid(), toasts], [want, want[0], []]);
+      checkEq('Add Sensor, ' + label + ' meanwhile: the button is back', button(), [false, '+ Add Sensor']);
+    }
+    // The limits count after the answer as they do without one.
+    typedOverTwoCards();
+    stored = { 'dev:A': { config: { snh: 255, sensors: [{ number: 1 }] } } };
+    await ctx.addSensor();
+    checkEq('Add Sensor, every number used', [nums(), toasts], [[1, 2],
+      [{ msg: 'This client has used every sensor number (1-255); a new sensor cannot be numbered', kind: true }]]);
+    typedOverTwoCards();
+    ctx.__setCards([1, 2, 3, 4, 5, 6, 7, 8]);
+    await ctx.addSensor();
+    checkEq('Add Sensor, eight sensors', [nums().length, toasts], [8, [{ msg: 'A client supports at most 8 sensors', kind: true }]]);
+
+    // A client that is loaded from the server brings its mark along.
+    reset();
+    stored = { 'dev:A': clientA3 };
+    ctx.els.clientUid.value = '';
+    await loadClient('dev:A');
+    ctx.addSensor();
+    checkEq('A loaded, then Add Sensor', [ctx.els.clientUid.value, nums(), gets.length], ['dev:A', [1, 2, 3, 6], 1]);
+    // What is stored under A names another client: the box does too, and Add Sensor asks for that one.
+    reset();
+    stored = { 'dev:A': { config: { deviceUid: 'dev:B', snh: 2, sensors: [{ number: 1 }] } }, 'dev:B': clientA3 };
+    await loadClient('dev:A');
+    await ctx.addSensor();
+    checkEq('A loaded with B\'s UID, then Add Sensor', [nums(), gets[1]], [[1, 6], '/api/client?uid=dev%3AB']);
+    // Only the server's own word that it holds no configuration starts a new one.
+    for (const [status, text] of NOT_SAID) {
+      typedOverTwoCards();
+      ctx.els.clientUid.value = 'dev:B';
+      setHighUid('dev:B');
+      getAnswer = [status, text];
+      await loadClient('dev:A');
+      checkEq('A not loaded, ' + status + ' ' + JSON.stringify(text) + ': the page stays as it is',
+        [ctx.els.clientUid.value, nums(), high(), highUid()], ['dev:B', [1, 2], 2, 'dev:B']);
+      check('A not loaded, ' + status + ' ' + JSON.stringify(text) + ': told', toasts.length === 1 && toasts[0].kind === true &&
+        toasts[0].msg.startsWith('Error loading config: ' + (status === 200 ? '' : text || 'HTTP ' + status)), JSON.stringify(toasts));
+    }
+    typedOverTwoCards();
+    stored = {};
+    ctx.els.clientUid.value = 'dev:B';
+    await loadClient('dev:A');
+    checkEq('A has no configuration: a new one', [ctx.els.clientUid.value, nums(), highUid(), toasts.length], ['dev:A', [1, 2], 'dev:A', 1]);
+    check('A has no configuration: told', toasts[0].msg.startsWith('No stored configuration for dev:A yet.'), toasts[0].msg);
 
     // C323 review (Copilot 4211390806): a mark is applied only while the Device UID box (trimmed)
     // still names the client it was read or sent for. The operator switches to client B while the
@@ -546,7 +778,7 @@ let flowTests = null;
       await submit();
       checkEq('submit for A, switched to B ' + label + ': sent to A', posts.map((b) => b.client), ['dev:A']);
       checkEq('submit for A, switched to B ' + label + ': B keeps its mark', [ctx.els.clientUid.value, high()], ['dev:B', 2]);
-      ctx.addSensor();
+      await ctx.addSensor();
       checkEq('submit for A, switched to B ' + label + ': Add Sensor on B is #3', nums(), [1, 2, 3]);
     }
     // Switched to B and back to A (with spaces) before the reply: the reply is A's, so it applies.
@@ -571,7 +803,7 @@ let flowTests = null;
     setHigh(255);
     onGet = () => ctx.startCommissioning('dev:C');
     await submit();
-    checkEq('submit for A, client C started meanwhile: C keeps its mark', [ctx.els.clientUid.value, high()], ['dev:C', 2]);
+    checkEq('submit for A, client C started meanwhile: C keeps its mark', [ctx.els.clientUid.value, high(), highUid()], ['dev:C', 2, 'dev:C']);
     ctx.addSensor();
     checkEq('submit for A, client C started meanwhile: Add Sensor on C is #3', nums(), [1, 2, 3]);
     // The Device UID change handler: A typed in, then B loaded before A's mark arrives.
@@ -707,13 +939,16 @@ check('card carries its number',
 check('addSensor allocates the next number',
   page.includes('const num=nextSensorNumber(cards.map(cardSensorNumber),sensorNumberHigh);') &&
   page.includes('sensorNumberHigh=num;addSensorCard(num);}'));
+check('the button of Add Sensor is the one that waits',
+  page.split('id="addSensorBtn" class="secondary">+ Add Sensor</button>').length === 2 &&
+  page.includes("if(addSensorBtn)addSensorBtn.addEventListener('click',addSensor);"));
 check('serializer writes the card number', page.includes('number:cardSensorNumber(card),') && !page.includes('number:index+1'));
 check('config is refused with bad numbers and carries snh',
   page.includes('if(!sensorNumbersValid(sensorNums)){') && page.includes('cfg.snh=Math.max(sensorNumberHigh,...sensorNums);'));
 check('alarm-contact id uses the number', page.includes("const num=cardSensorNumber(card);if(!num)return '';return uid+'_'+num;};"));
 check('loader keeps numbers',
   page.includes('window.loadConfig=function(c,floor){') &&
-  page.includes('const loadedNumbers=loadSensorNumbers(c.sensors,c.snh,floor);sensorNumberHigh=loadedNumbers.high;') &&
+  page.includes("const loadedNumbers=loadSensorNumbers(c.sensors,c.snh,floor);sensorNumberHigh=loadedNumbers.high;sensorHighUid='';formLoads++;") &&
   page.includes('addSensorCard(loadedNumbers.nums[ti])') && !page.includes('forEach(t=>{addSensor();'));
 check('loader reports repaired numbers', page.includes('if(loadedNumbers.repaired.length){') &&
   page.includes("sensor numbers repaired (missing, duplicate, 0 or invalid): '") &&
@@ -744,7 +979,8 @@ check('sensor name is trimmed',
 // UID is typed; loading from the server passes no floor (the stored config carries its own snh).
 check('import handler loads with the server\'s mark',
   page.includes("r.onload=async(evt)=>{let c;try{c=JSON.parse(evt.target.result);}catch(err){showToast('Invalid JSON',true);return;}" +
-    "const floor=await cachedSensorHigh(String((c&&c.deviceUid)||'').trim());try{loadConfig(c,floor);}catch(err){showToast('Invalid JSON',true);}};"));
+    "const uid=String((c&&c.deviceUid)||'').trim();const floor=await cachedSensorHigh(uid);try{if(floor<0&&") &&
+  page.includes("return;}loadConfig(c,floor);if(floor>=0)sensorHighUid=uid;}catch(err){showToast('Invalid JSON',true);}};"));
 {
   const submitSrc = extractFunction(page, 'submitConfig');
   check('submitConfig confirms a retired number and resends with the override outside the config',
@@ -769,17 +1005,22 @@ check('submitConfig captures the client before its awaits',
 check('submitConfig raises the mark after 200 or 202, for the client it sent to',
   extractFunction(page, 'submitConfig').includes(
     'if(res.status===200||res.status===202){dispatchUid=clientUid;refreshDispatch();' +
-    'const h=await cachedSensorHigh(clientUid);raiseSensorHighFor(clientUid,Math.max(cfg.snh,h));}'));
+    'const h=await cachedSensorHigh(clientUid);if(raiseSensorHighFor(clientUid,Math.max(cfg.snh,h))&&h>0)sensorHighUid=clientUid;}'));
 check('Device UID change raises the mark, for the client it read',
-  page.includes("if(els.clientUid)els.clientUid.addEventListener('change',async()=>{const uid=currentClientUid();const h=await cachedSensorHigh(uid);raiseSensorHighFor(uid,h);});"));
+  page.includes("if(els.clientUid)els.clientUid.addEventListener('change',async()=>{await takeSensorHigh(currentClientUid());});"));
 check('the loader sets the Device UID with the mark (the import reads the file UID\'s mark)',
   page.includes("window.loadConfig=function(c,floor){if(els.siteName)els.siteName.value=c.site||'';if(els.clientUid)els.clientUid.value=c.deviceUid||'';"));
 check('every read of the server\'s mark is applied through the guard or with its own UID',
-  page.split('await cachedSensorHigh(').length === 4 &&
+  page.split('cachedSensorHigh(').length === 5 &&  // itself, takeSensorHigh(), the import and the send
   page.split('raiseSensorHighFor(').length === 4);
 check('loading from the server passes no floor',
-  page.includes('if(c&&c.config){loadConfig(c.config);showDispatch(uid,c.dispatch);}else startCommissioning(uid);') &&
+  page.includes('if(c&&c.config){loadConfig(c.config);sensorHighUid=uid;showDispatch(uid,c.dispatch);}else startCommissioning(uid);') &&
   page.split('loadConfig(').length === 3);
+// Whose mark the page has: every place that says so, each beside the mark that it took in.
+checkEq('every assignment of the client that the mark is of',
+  (page.match(/sensorHighUid=(?!=)[^;]*;/g) || []).sort(),
+  ["sensorHighUid='';", "sensorHighUid='';", 'sensorHighUid=clientUid;', 'sensorHighUid=uid;', 'sensorHighUid=uid;', 'sensorHighUid=uid;',
+    'sensorHighUid=uid;'].sort());
 check('a message about one sensor names it by its number, as its heading does',
   page.includes("else if(!noRelayTarget)noRelayTarget=cardSensorNumber(card);") &&
   page.includes("showToast('Sensor #'+noRelayTarget+': ") && page.split('noRelayTarget=').length === 3);
@@ -791,7 +1032,8 @@ checkEq('every assignment of the mark',
     'sensorNumberHigh=loadedNumbers.high;', 'sensorNumberHigh=num;', 'sensorNumberHigh=tpl.length;'].sort());
 check('commissioning restarts numbering at 1',
   page.includes("function startCommissioning(uid){if(els.clientUid)els.clientUid.value=uid;") &&
-  page.includes('card.dataset.sensorNumber=String(i+1);') && page.includes('sensorNumberHigh=tpl.length;if(!tpl.length)addSensor();'));
+  page.includes('card.dataset.sensorNumber=String(i+1);') &&
+  page.includes('sensorNumberHigh=tpl.length;sensorHighUid=uid;formLoads++;if(!tpl.length)addSensor();'));
 
 // The server registry takes every number the page can send (1-255). Numbers are never reused, so
 // they pass MAX_SENSOR_RECORDS (which caps the record count, not the number); a note with no "k"
@@ -873,6 +1115,10 @@ check('commissioning restarts numbering at 1',
   const beforeCheck = uidAt >= 0 && checkAt > uidAt ? post.slice(uidAt, checkAt) : null;
   check('the number check runs for every client config post',
     beforeCheck !== null && !/\["sensors"\]\.isNull\(\)|containsKey\("sensors"\)|\["sensors"\]\.is<|cfgSensors\.isNull\(\)/.test(beforeCheck.replace('if (!cfgSensors.isNull() && cfgSensors.size() > 8) {', '')));
+  // The page starts a new client's configuration on the server's words for one that it has none of,
+  // and on no other 404 (what the server answers while it has not read its file: ../server_pages).
+  check('the server\'s words for a client without a configuration are those that the page looks for',
+    sketch.split('respondStatus(client, 404, F("' + NO_CONFIG + '"));').length === 2);
   check('409 has its reason phrase',
     sketch.includes('  } else if (status == 409) {\n    client.println(F("Conflict"));\n'));
 }

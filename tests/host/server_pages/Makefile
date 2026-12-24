@@ -55,7 +55,8 @@ SERVER_FUNCTIONS := findClientConfigSnapshot configuredAlarmText addContactSite 
                     handleSerialLog saveConfig saveConfigOverUnread parseDottedQuad \
                     takeSettingText settingSwitch settingNumber takeFingerprint takeViewerNetwork \
                     takeFtpSettings takeServerSettings useServerConfig setServerSettings \
-                    handleServerSettingsPost handleConfigPost isValidPin pinMatches \
+                    handleServerSettingsPost handleConfigPost clientConfigAnswered \
+                    handleClientConfigGet isValidPin pinMatches \
                     handleLoginPost phoneDigits samePhoneNumber sendSensorJson
 # In the shared header.
 COMMON_DEFINES   := MAX_SENSOR_RECORDS CLIENT_SERIAL_BUFFER_SIZE FIRMWARE_VERSION

@@ -10,6 +10,8 @@
 //     "server" part, take all of a request or none of it, and say what could not be saved.
 //   - Client configuration: handleConfigPost() takes no sensor without a number of its own, nor one
 //     with the number of a sensor that was removed, and keeps the highest number the client ever had.
+//     handleClientConfigGet() gives a client's configuration, and says that a client has none only
+//     when it has read the stored ones.
 //   - Login: handleLoginPost() keeps the first PIN that a server is given.
 //   - Phone numbers: samePhoneNumber(), by which a STOP finds its contact.
 //   - Serial Monitor: handleSerialLogsGet() and handleSerialLogsDownload() give the newest lines
@@ -163,7 +165,16 @@ static HistorySettings gHistorySettings;
 #define STORE_HISTORY_SETTINGS 1
 #define STORE_CLIENT_CONFIGS 2
 static bool historyRead = true, configsRead = true;  // whether these files were read
-static bool storeUsable(uint8_t store) { return store == STORE_CLIENT_CONFIGS ? configsRead : historyRead; }
+static void (*lateConfigs)() = nullptr;  // what a load that works only when the store is asked brings
+static bool storeUsable(uint8_t store) {
+  if (store != STORE_CLIENT_CONFIGS) return historyRead;
+  if (!configsRead && lateConfigs) {
+    lateConfigs();
+    lateConfigs = nullptr;
+    configsRead = true;
+  }
+  return configsRead;
+}
 static double gNextViewerSummaryEpoch = 0.0;
 static std::string followUps;  // what the server did next, in the order it did it
 static bool historyFails = false;
@@ -623,6 +634,45 @@ static void testSensorNumbers() {
   configsRead = true;
 }
 
+// What the Configuration page is told when it asks for one client. It starts a new configuration for
+// a client that has none, and numbers a new sensor past the ones that a client has used, so "none" has
+// to be the truth: not so while the file with the stored configurations was not read.
+static std::string clientAnswer(const char *query) {
+  EthernetClient client;
+  handleClientConfigGet(client, String(query));
+  return std::to_string(status) + " " + statusText;
+}
+
+static void testClientAnswer() {
+  static const char kUnread[] = "503 The stored client configurations could not be read just now. Try again in a minute.";
+  static const char kNorth[] = "{\"sensors\":[{\"number\":1}],\"snh\":4}";
+  const std::string dispatch = "\"dispatch\":{\"pending\":false,\"attempts\":0,\"lastDispatchEpoch\":0,\"lastAckEpoch\":0,"
+                               "\"lastAckStatus\":\"\",\"answered\":false,\"configVersion\":\"\"}}";
+  setUpServer();
+  gClientConfigCount = 0;
+  CHECK_TEXT(clientAnswer("summary=1"), "400 Missing uid parameter");
+  CHECK_TEXT(clientAnswer("uid=dev:1"), "404 No config found for client");
+  storeConfig("dev:1", "North", kNorth);
+  storeConfig("dev:2", "South", "");  // sent and refused before it was kept
+  CHECK_TEXT(clientAnswer("uid=dev:1"), std::string("200 {\"config\":") + kNorth + "," + dispatch);
+  CHECK_TEXT(clientAnswer("uid=dev:2"), "404 No config found for client");
+  CHECK_TEXT(clientAnswer("uid=dev:3"), "404 No config found for client");
+  // The file was not read: what memory holds since then is given, and of others nothing is known.
+  configsRead = false;
+  CHECK_TEXT(clientAnswer("uid=dev:1"), std::string("200 {\"config\":") + kNorth + "," + dispatch);
+  CHECK_TEXT(clientAnswer("uid=dev:2"), kUnread);
+  CHECK_TEXT(clientAnswer("uid=dev:3"), kUnread);
+  // It is read when this one asks: the answer is what it holds.
+  gClientConfigCount = 0;
+  lateConfigs = []() { storeConfig("dev:3", "West", kNorth); };
+  CHECK_TEXT(clientAnswer("uid=dev:3"), std::string("200 {\"config\":") + kNorth + "," + dispatch);
+  gClientConfigCount = 0;
+  configsRead = false;
+  lateConfigs = []() { storeConfig("dev:3", "West", kNorth); };
+  CHECK_TEXT(clientAnswer("uid=dev:4"), "404 No config found for client");
+  gClientConfigCount = 0;
+}
+
 // The archive switch is kept with the history settings, in a file of its own. One that could not be
 // saved there is in use, and the page says so. It is saved again by the next request, whatever that
 // one changes: the same form once more used to be answered with "saved", and nothing was written.
@@ -856,6 +906,7 @@ int main() {
   testSettingKinds();
   testApiConfig();
   testSensorNumbers();
+  testClientAnswer();
   testArchiveSwitch();
   testFirstPin();
   testPhoneNumbers();

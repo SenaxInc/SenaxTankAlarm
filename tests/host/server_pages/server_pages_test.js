@@ -876,6 +876,53 @@ test('configuration page: the number of a removed sensor is used again only when
   page.close();
 });
 
+test('configuration page: a sensor added right after a client was typed waits for what the server knows of it', async () => {
+  const { config } = sample.answersAt(NOW).server.reads['/api/client']();
+  const sensors = [1, 2, 3].map((number, i) => ({ ...config.sensors[0], id: 'ABC'[i], number, name: 'Tank ' + number, loopChannel: i }));
+  let answer;
+  const page = await openPage('CONFIG_GENERATOR_HTML', '/config-generator', {
+    'GET /api/client': () => new Promise((done) => { answer = done; }),
+  });
+  const headings = () => page.$$('.sensor-title').map((e) => e.textContent);
+  const button = page.$('#addSensorBtn');
+  checkEq('a new page has one', headings(), ['Sensor #1']);
+  await page.click(button);
+  checkEq('without a client, another one at once', headings(), ['Sensor #1', 'Sensor #2']);
+  await page.type('#clientUid', NORTH);
+  await page.click(button);  // the click that takes the focus from the box
+  checkEq('not yet', headings(), ['Sensor #1', 'Sensor #2']);
+  checkEq('the button says why', [button.disabled, button.textContent], [true, 'Asking the server...']);
+  await page.click(button);
+  answer({ config: { ...config, sensors, snh: 5 } });
+  await page.run(0);
+  checkEq('one, with a number that no sensor of the client had', headings(), ['Sensor #1', 'Sensor #2', 'Sensor #6']);
+  checkEq('the button is back', [button.disabled, button.textContent], [false, '+ Add Sensor']);
+  checkEq('asked once', page.sent('GET', '/api/client').length, 1);
+  await page.type('#clientUid', SOUTH);
+  await page.click(button);
+  answer({ status: 404, text: 'Not Found' });
+  await page.run(0);
+  checkEq('none while the server does not say', headings(), ['Sensor #1', 'Sensor #2', 'Sensor #6']);
+  checkHas('told', page.$('#toast').textContent, 'Sensor not added: the server has not said');
+  checkEq('no script errors', page.errors, []);
+  page.close();
+});
+
+test('configuration page: a configuration that does not come is not taken for a client without one', async () => {
+  let answer = { status: 503, text: 'The stored client configurations could not be read just now. Try again in a minute.' };
+  const url = '/config-generator?uid=' + encodeURIComponent(NORTH);
+  let page = await openPage('CONFIG_GENERATOR_HTML', url, { 'GET /api/client': () => answer });
+  checkEq('the server\'s words', page.$('#toast').textContent, 'Error loading config: ' + answer.text);
+  checkEq('no sensor is made up', page.$$('.sensor-title').length, 0);
+  page.close();
+  answer = { status: 404, text: 'No config found for client' };
+  page = await openPage('CONFIG_GENERATOR_HTML', url, { 'GET /api/client': () => answer });
+  checkHas('a client without one', page.$('#toast').textContent, 'No stored configuration for ' + NORTH + ' yet.');
+  checkEq('starts with a first sensor', page.$$('.sensor-title').map((e) => e.textContent), ['Sensor #1']);
+  checkEq('no script errors', page.errors, []);
+  page.close();
+});
+
 // ---------------------------------------------------------------------------
 // Login
 // ---------------------------------------------------------------------------
