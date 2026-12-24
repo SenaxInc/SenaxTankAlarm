@@ -6,7 +6,7 @@
 
 ---
 
-> ⚠️ **Read this first.** In firmware up to v2.4.0:
+> ⚠️ **Read this first.** In firmware up to v2.5.0:
 >
 > - **The relays R1-R4 do not switch.** Do not rely on them for a pump, a valve or a shutoff.
 > - **Float switches, Hall RPM sensors and a clear button on I1-I8 are not read.**
@@ -67,7 +67,7 @@ Solar panel ──► Charge controller ──► Battery (12V)
                      └── LOAD output ──► fuse ──► Opta, A0602, Blues Wireless (+ / -)
 ```
 
-A 12V battery can feed the modules directly: no 24V converter is needed. Taking the supply from the controller's LOAD output lets the controller switch the site off before the battery is damaged. A Client that reads a SunSaver MPPT over RS-485 warns before that happens (after v2.4.0).
+A 12V battery can feed the modules directly: no 24V converter is needed. Taking the supply from the controller's LOAD output lets the controller switch the site off before the battery is damaged. A Client that reads a SunSaver MPPT over RS-485 warns before that happens (from v2.5.0 on).
 
 ---
 
@@ -210,7 +210,7 @@ From v2.4.0 on the firmware counts the input's own resistance and can use this w
 
 ## 6. Switch Inputs I1-I8
 
-> ⚠️ **Not read by firmware up to v2.4.0.** The Client looks at the wrong pins for float switches, Hall RPM sensors and the clear button.
+> ⚠️ **Not read by firmware up to v2.5.0.** The Client looks at the wrong pins for float switches, Hall RPM sensors and the clear button.
 
 What to know for planning, from the Opta's datasheet:
 
@@ -224,7 +224,7 @@ The configuration page still says to connect a float switch between the input an
 
 ## 7. Relay Outputs R1-R4
 
-> ⚠️ **Not switched by firmware up to v2.4.0.** A relay command lights a status LED and leaves the contact open.
+> ⚠️ **Not switched by firmware up to v2.5.0.** A relay command lights a status LED and leaves the contact open.
 
 | Property | Value |
 |----------|-------|
@@ -252,7 +252,7 @@ The names on the left are the fields in a Client's JSON configuration, as **Down
 |-------|--------|----------|
 | `sensor` | `"current"` | A0602 |
 | | `"analog"` | Opta I1-I8 |
-| | `"digital"`, `"rpm"` | Opta I1-I8 (not read up to v2.4.0) |
+| | `"digital"`, `"rpm"` | Opta I1-I8 (not read up to v2.5.0) |
 | `loopChannel` | 0-5 | A0602 I1-I6 |
 | `loopPowerEnabled`, `loopPowerMode` | `true` / `false`, `"dac"` / `"pwm"` | How the loop is powered (section 3) |
 | `loopPowerPwmChannel` | 0-3 | A0602 P1-P4 |

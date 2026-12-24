@@ -18,7 +18,7 @@ SAN_FLAGS := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-
 OPT_FLAGS := -O2 -Werror
 
 SOURCES := nws_temp_test.cpp
-HEADERS := $(SERVER_DIR)/NwsTemperature.h
+HEADERS := $(SERVER_DIR)/NwsTemperature.h $(SERVER_DIR)/NwsHttp.h
 
 .PHONY: test clean check-arduinojson
 

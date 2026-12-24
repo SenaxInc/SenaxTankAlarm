@@ -214,15 +214,16 @@ second axis (**Show outdoor temperature**). The server looks it up from the Nati
   is tried again at boot, then the store starts empty, and the first save moves the file
   aside instead of writing over it: to `outdoor_temp.json.unread` when it could not be
   read, or `.bad` when it was read whole but is not a JSON list. Its state shows in `/api/system-status` `storedFiles`.
-- **Limits.** At most one api.weather.gov request every 30 s across all clients: finding
-  the stations (`/points`, then the station list) and asking the second station take one
-  request each, 30 s apart. A response counts only when its JSON and its HTTP framing
-  (Content-Length or last chunk) are both complete. A request blocks the server's main
-  loop while it runs (about 1-2 s; at most 3 s per socket step and 10 s for the
-  response, plus DNS once an hour), so it starts only at a quiet moment: right after a
-  Notecard poll, with no web connection for 10 s (after 10 minutes of waiting, web
-  traffic no longer holds it up). Each request is logged (source `weather`) with its
-  result and duration. Failed requests back off (5 minutes doubling to 6 hours). Up to 90 samples per client (about 14 KB of RAM for 20 clients; the file is
+- **Limits.** At most one api.weather.gov request every 30 s across all clients, and none
+  within 30 s of the solar panel's weather check asking for a forecast: finding the
+  stations (`/points`, then the station list) and asking the second station take one
+  request each, 30 s apart. Both use the server's one client for the service, and the
+  reader of its answers (`NwsHttp.h`). A response counts only when its JSON and its HTTP
+  framing (Content-Length or last chunk) are both complete. A request blocks the server's
+  main loop while it runs (about 1-2 s as a rule, and about 45 s at the most: the look-up of
+  the service's name and the connect are not cut short), so it starts only at a quiet moment: right after a Notecard poll, with no web connection for
+  10 s (after 10 minutes of waiting, web traffic no longer holds it up). Each request is
+  logged (source `weather`) with its result and duration. Failed requests back off (5 minutes doubling to 6 hours). Up to 90 samples per client (about 14 KB of RAM for 20 clients; the file is
   at most about 33 KB).
 - **API.** `/api/history` returns `temperature: [{client, status, stations, points: [[epoch, °F], ...]}]`
   for every client; `status` is `ok` (stations known), `finding`, `noLocation` or

@@ -458,12 +458,12 @@ The server publishes **two body shapes** to `email.qo`:
 }
 ```
 
-The `subject` comes from the **/email-format** page (`{date}` token supported: after v2.4.0 the
+The `subject` comes from the **/email-format** page (`{date}` token supported: from v2.5.0 on the
 date on the clock of the server's settings, before in UTC), and the page's field/summary toggles
 ride along in `fmt` so your route template can honor them.
 
-`levelInches` is the last reading that came, also of a client that has gone quiet since. After
-v2.4.0 `readAt` says when it was read, on the clock of the server's settings ("an unknown time"
+`levelInches` is the last reading that came, also of a client that has gone quiet since. From
+v2.5.0 on `readAt` says when it was read, on the clock of the server's settings ("an unknown time"
 where no note told it). A reading of 24 hours or more also has `oldFor`, for how long there has
 been no other ("26 h 45 min", "3 days"), and the subject names its site behind your own text,
 whatever script or template lays out the email: "Daily Sensor Summary - 2026-07-08 - NO NEW
@@ -482,7 +482,7 @@ entry for each such panel and a line of text that is ready to print:
               "text": "no steady sun on the solar panel for 26 h (as of 2:00 AM on Jul 8)" } ]
 ```
 
-(The time at the end, after v2.4.0, is the one that the line stands for: a client that has gone
+(The time at the end, from v2.5.0 on, is the one that the line stands for: a client that has gone
 quiet since has the same line in the emails of two days.)
 
 A panel needs a look when its client's alarm is on (no steady sun for 26 hours), when its
@@ -502,7 +502,7 @@ A panel that the server has not heard of for more than two days is left out, and
 about a panel's last day, its dropping out or what its days say once that day ended more than
 two days ago, also when the client's alarm notes came since (its daily reports then bring no
 day of the panel).
-After v2.4.0 `panels` can also have a line about days without a daily report: "no daily report
+From v2.5.0 on `panels` can also have a line about days without a daily report: "no daily report
 told of the solar charger between Dec 18 and Dec 21. By the charger's own log (3 days) the
 battery was between 10.91 and 12.87 V in that time, 12.3 Ah went into it and 31.0 Ah out of
 LOAD". It comes with the first email after a client with a SunSaver MPPT is back, once.
@@ -542,7 +542,7 @@ is set.) The Apps Script bridge (Option B) uses it to skip repeats; other templa
 ignore the field. A note that would not fit the server's buffer with `id` (2,304 bytes for an
 alert, with its recipients' addresses, and 16 KB for a daily report) is sent without it,
 unless it is a daily report that does not fit without it either: its solar panel lines (above)
-are then left out, and `id` goes back in where the report then fits with it. (After v2.4.0
+are then left out, and `id` goes back in where the report then fits with it. (From v2.5.0 on
 `readAt` of the readings of the last day goes before all of these, and `readAt` and `oldFor` of
 the old ones go last. The subject names their sites all the same.) Without `id` the
 bridge still recognises Notehub's retries by event ID, but not the server's own `note.add`

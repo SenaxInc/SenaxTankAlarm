@@ -1,6 +1,6 @@
 # Version Number Locations
 
-**Last Updated:** December 22, 2026 (checked at firmware 2.4.0)
+**Last Updated:** December 24, 2026 (checked at firmware 2.5.0)
 
 Every place that has to change for a new release, and what the repository's workflows do with it.
 
@@ -10,10 +10,10 @@ Every place that has to change for a new release, and what the repository's work
 
 | File | What | Used by |
 |------|------|---------|
-| `TankAlarm-112025-Common/src/TankAlarm_Common.h` | `#define FIRMWARE_VERSION "2.4.0"` | **The version.** Every sketch, note, page and workflow takes it from here |
-| `TankAlarm-112025-Common/src/TankAlarm_Common.h` | `#define FIRMWARE_BUILD_SEQ 306` | A running number that only goes up. The client keeps the number that it last ran with; at the first start with another number it sends its readings at once, so you see that the update has worked. (Whether an offered update is newer is decided by the version, not by this number.) |
-| `TankAlarm-112025-Common/library.properties` | `version=2.4.0` | The Arduino IDE's library list. Keep it equal to `FIRMWARE_VERSION` |
-| `release-notes/v2.4.0.md` | A new file for each release | The text of the GitHub release. Without this file the release gets a placeholder text |
+| `TankAlarm-112025-Common/src/TankAlarm_Common.h` | `#define FIRMWARE_VERSION "2.5.0"` | **The version.** Every sketch, note, page and workflow takes it from here |
+| `TankAlarm-112025-Common/src/TankAlarm_Common.h` | `#define FIRMWARE_BUILD_SEQ 307` | A running number that only goes up. The client keeps the number that it last ran with; at the first start with another number it sends its readings at once, so you see that the update has worked. (Whether an offered update is newer is decided by the version, not by this number.) |
+| `TankAlarm-112025-Common/library.properties` | `version=2.5.0` | The Arduino IDE's library list. Keep it equal to `FIRMWARE_VERSION` |
+| `release-notes/v2.5.0.md` | A new file for each release | The text of the GitHub release. Without this file the release gets a placeholder text |
 | `README.md` | Title, release date and version at the top; a line in the changelog's table for a larger release | Readers |
 
 The sketches have no version of their own: their header comments say "see FIRMWARE_VERSION". The tutorials name the firmware version that they were last checked against (last line of each file); change that line when you check a tutorial, not in bulk.

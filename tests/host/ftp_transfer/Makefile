@@ -23,6 +23,7 @@ SERVER    ?= $(REPO_ROOT)/TankAlarm-112025-Server-BluesOpta/TankAlarm-112025-Ser
 # The folder of WarmTierStore.h, whose rows and readings the archives are made of.
 WARM_DIR  ?= $(REPO_ROOT)/TankAlarm-112025-Server-BluesOpta
 # TankAlarm_ChargerWatch.h: a client's record has what is known of its solar charger.
+# TankAlarm_PanelDay.h: TankAlarm_PanelWeather.h, whose record a client's entry holds too, includes it.
 COMMON_DIR := $(REPO_ROOT)/TankAlarm-112025-Common/src
 UTILS_H   ?= $(COMMON_DIR)/TankAlarm_Utils.h
 BUILD_DIR ?= $(SUITE_DIR)/build
@@ -60,6 +61,7 @@ DEFINES   := FTP_PATH_DEFAULT FTP_TIMEOUT_MS FTP_MAX_FILE_BYTES FTP_UPLOAD_PART_
              SERVER_CONFIG_PATH CONTACTS_CONFIG_PATH CLIENT_CONFIG_CACHE_PATH CALIBRATION_LOG_PATH \
              SENSOR_REGISTRY_PATH CLIENT_METADATA_CACHE_PATH PANEL_ESTIMATES_PATH \
              MAX_CLIENT_METADATA TEMPERATURE_UNAVAILABLE SENSOR_HASH_TABLE_SIZE SENSOR_HASH_EMPTY \
+             PANEL_WEATHER_SAME_DEGREES \
              MAX_SMS_OPTOUT_ENTRIES MAX_EMAIL_OPTOUT_ENTRIES \
              CONTACTS_NOT_KEPT CONTACTS_IN_MEMORY CONTACTS_WRITTEN STORE_RETRY_INTERVAL_MS \
              MAX_ALARM_LOG_ENTRIES MAX_HOURLY_HISTORY_PER_SENSOR MAX_HISTORY_SENSORS MIN_ARCHIVE_AGE_SECONDS
@@ -76,7 +78,7 @@ FUNCTIONS := safeSleep \
              ftpReadResponse ftpSendCommand ftpConnectAndLogin ftpEnterPassive ftpSafeUid buildRemoteBaseDir \
              buildRemotePath clientConfigRemotePath ftpMakeDir ftpStoreBuffer ftpRetrieveBuffer ftpQuit \
              ftpGuardKickWatchdog ftpGuardTick serviceTransferWatchdog ftpGuardTickerRun ftpGuardStart \
-             ftpGuardStop ftpJobBegin ftpJobEnd \
+             ftpGuardStop transferGuardBegin transferGuardEnd ftpJobBegin ftpJobEnd \
              ftpsProgressKick ftpsErrorName ftpsSessionLikelyDead ftpsAppendDiagnostics \
              ftpsConnectAndLogin ftpsStoreBuffer ftpsRetrieveBuffer ftpsQuit \
              ftpRemoteSessionLost ftpRemoteStore ftpRemoteStoreNotTaken ftpRemoteRetrieve \
@@ -117,7 +119,8 @@ LIFTED  := $(BUILD_DIR)/ftp_transfer_lifted.inc
 UTILS   := $(BUILD_DIR)/ftp_transfer_utils.inc
 SRC     := $(SUITE_DIR)/ftp_transfer_test.cpp
 DEPS    := $(SRC) $(DEFINED) $(BLOCKS) $(LIFTED) $(UTILS) $(SUITE_DIR)/stub/Arduino.h $(SUITE_DIR)/stub/FtpsErrors.h \
-           $(WARM_DIR)/WarmTierStore.h $(COMMON_DIR)/TankAlarm_ChargerWatch.h $(COMMON_DIR)/TankAlarm_Solar.h
+           $(WARM_DIR)/WarmTierStore.h $(COMMON_DIR)/TankAlarm_ChargerWatch.h $(COMMON_DIR)/TankAlarm_Solar.h \
+           $(WARM_DIR)/TankAlarm_PanelWeather.h $(WARM_DIR)/NwsHttp.h $(COMMON_DIR)/TankAlarm_PanelDay.h
 
 TEST_SAN := $(BUILD_DIR)/ftp_transfer_test_san
 TEST_O2  := $(BUILD_DIR)/ftp_transfer_test_o2
