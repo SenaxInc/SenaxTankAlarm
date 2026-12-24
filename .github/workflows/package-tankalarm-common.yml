@@ -26,9 +26,15 @@ jobs:
       - name: Build ZIP
         shell: bash
         run: |
+          # The same files always make the same ZIP, byte for byte: every entry has one fixed time
+          # (a checkout gives each file its own), the names are sorted, and there are no extra
+          # fields. So a branch gets a ZIP of its own only when it changes the library, and a merge
+          # does not stop at a ZIP that differs by its times alone.
+          export TZ=UTC LC_ALL=C
           rm -f TankAlarm-112025-Common.zip
-          zip -r TankAlarm-112025-Common.zip TankAlarm-112025-Common \
-            -x "**/.DS_Store" "**/Thumbs.db"
+          find TankAlarm-112025-Common -exec touch -d '2025-11-01 00:00:00' {} +
+          find TankAlarm-112025-Common ! -name .DS_Store ! -name Thumbs.db | sort \
+            | zip -q -X TankAlarm-112025-Common.zip -@
 
       - name: Commit ZIP (if changed)
         shell: bash
@@ -51,4 +57,5 @@ jobs:
           fi
 
           git commit -m "chore: update TankAlarm-112025-Common.zip"
+          git pull --rebase
           git push
