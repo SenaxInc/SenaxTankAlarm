@@ -611,9 +611,11 @@ struct SensorRecord {
   char contents[24];          // Tank contents (e.g., "Diesel", "Water") - not used for RPM monitors
   uint8_t sensorIndex;        // Internal key (auto-assigned index, part of composite key with clientUid)
   uint8_t userNumber;         // Optional user-assigned display number (0 = unset). Allows associating sensors on same physical tank.
-  // When Notehub passed on the note that last said what userNumber is, also that there is none;
-  // 0: not known. A note from before that does not change the number (TankAlarm_SensorName.h).
-  double userNumberEpoch;
+  // When Notehub passed on the note that last told the names, in whole seconds, 0: not known: the site
+  // and the label, and the number (also that there is none; an alarm note tells it, and no label). An
+  // older note, which can be read later, does not change them (TankAlarm_SensorName.h).
+  uint32_t nameEpoch;
+  uint32_t userNumberEpoch;
   float currentValue;         // Latest reading in the sensor's own measurement unit; NaN: none yet
                               // (inches for level, psi for pressure, rpm for engines,
                               // gpm for flow, 1.0/0.0 for digital float switches).
@@ -1419,6 +1421,7 @@ struct ClientConfigSnapshot {
 // or while it runs older firmware). Field sizes mirror SensorRecord.
 struct ConfiguredSensorDisplay {
   char name[24];
+  uint8_t userNumber;  // the Display Number, 0: none
   char monitorType[16];
   char measurementUnit[8];
   char contents[24];
@@ -16097,9 +16100,28 @@ static double noteValueEpoch(JsonObjectConst note, bool alarmNote) {
 // says that there is none. epoch: when Notehub passed the note on (the handler's own argument).
 static void takeNoteDisplayNumber(SensorRecord &rec, JsonVariantConst un, bool alwaysCarriesUn, double epoch) {
   if (takeDisplayNumber(!un.isNull(), un.is<int32_t>() ? un.as<int32_t>() : -1, alwaysCarriesUn,
-                        (epoch > 0.0) ? epoch : currentEpoch(), &rec.userNumber, &rec.userNumberEpoch)) {
+                        (uint32_t)((epoch > 0.0) ? epoch : currentEpoch()), &rec.userNumber, &rec.userNumberEpoch)) {
     gSensorRegistryDirty = true;
   }
+}
+
+// The same for the site ("s") and the label ("n"). An empty label neither clears a stored one nor
+// writes a placeholder: a sensor without one is named by its site (and Display Number) alone.
+// tellsBoth: this kind of note always has both. One that has not (an unload's) changes what it has,
+// and does not count as the last to tell them: an older note can still bring the label.
+static void takeNoteNames(SensorRecord &rec, const char *site, const char *label, bool tellsBoth, double epoch) {
+  uint32_t toldAt = rec.nameEpoch;
+  if (!noteTellsNewest((uint32_t)((epoch > 0.0) ? epoch : currentEpoch()), &toldAt)) {
+    return;
+  }
+  if (tellsBoth) {
+    rec.nameEpoch = toldAt;
+  }
+  strlcpy(rec.site, site, sizeof(rec.site));
+  if (label[0] != '\0') {
+    strlcpy(rec.label, label, sizeof(rec.label));
+  }
+  gSensorRegistryDirty = true;
 }
 
 static void handleTelemetry(JsonDocument &doc, double epoch) {
@@ -16125,6 +16147,7 @@ static void handleTelemetry(JsonDocument &doc, double epoch) {
   // Optional user-assigned Display Number (0 = unset). Telemetry carries "un" whenever it is set,
   // so a note without it clears a number removed on the client config page (TankAlarm_SensorName.h).
   takeNoteDisplayNumber(*rec, doc["un"], true, epoch);
+  takeNoteNames(*rec, doc["s"] | "", doc["n"] | "", true, epoch);
 
   // Track client firmware version and reconcile against any expected OTA target.
   noteClientFirmwareAndReconcile(clientUid, doc["fv"] | "", epoch);
@@ -16174,16 +16197,6 @@ static void handleTelemetry(JsonDocument &doc, double epoch) {
     }
   }
 
-  strlcpy(rec->site, doc["s"] | "", sizeof(rec->site));
-  
-  // Only update label if provided in message (optional field). An empty "n" neither clears a
-  // stored label nor writes a placeholder: a sensor with no label is named by its site (and
-  // Display Number) alone (TankAlarm_SensorName.h).
-  const char *label = doc["n"] | "";
-  if (label && strlen(label) > 0) {
-    strlcpy(rec->label, label, sizeof(rec->label));
-  }
-  
   // Store contents if provided - optional field (not used for RPM/engine monitors)
   const char *contents = doc["cn"] | "";
   if (contents && strlen(contents) > 0) {
@@ -17329,6 +17342,7 @@ static void handleDaily(JsonDocument &doc, double epoch) {
             ConfiguredSensorDisplay known;
             getConfiguredSensorDisplay(clientUid, sensorIdx, known);
             strlcpy(rec->label, known.name, sizeof(rec->label));
+            rec->userNumber = known.userNumber;
             if (isDigitalSensorType(effType)) strlcpy(rec->sensorType, effType, sizeof(rec->sensorType));
           }
           gSensorRegistryDirty = true;
@@ -17407,14 +17421,8 @@ static void handleDaily(JsonDocument &doc, double epoch) {
     // Optional user-assigned Display Number (0 = unset). Each daily sensors[] entry carries "un"
     // whenever it is set, so an entry without it clears a removed number (TankAlarm_SensorName.h).
     takeNoteDisplayNumber(*rec, t["un"], true, epoch);
+    takeNoteNames(*rec, siteName, t["n"] | "", true, epoch);
 
-    strlcpy(rec->site, siteName, sizeof(rec->site));
-    // Only a non-empty "n" replaces the label; no placeholder (see handleTelemetry).
-    const char *label = t["n"] | "";
-    if (label && strlen(label) > 0) {
-      strlcpy(rec->label, label, sizeof(rec->label));
-    }
-    
     // Store contents if provided - optional field (not used for RPM/engine monitors)
     const char *contents = t["cn"] | "";
     if (contents && strlen(contents) > 0) {
@@ -20156,12 +20164,7 @@ static void handleUnload(JsonDocument &doc, double epoch) {
   
   // Update sensor record with current level (the record resolved above)
   if (rec) {
-    strlcpy(rec->site, siteName, sizeof(rec->site));
-    // Only a real label from the note replaces the record's (the unload note has no "n" today);
-    // an empty label is never filled with a placeholder, so the dashboard keeps the client's name.
-    if (noteLabel[0] != '\0') {
-      strlcpy(rec->label, noteLabel, sizeof(rec->label));
-    }
+    takeNoteNames(*rec, siteName, noteLabel, false, epoch);  // it has no label ("n") today
     // A future note with a valid "un" sets the number; a missing or malformed one keeps the
     // record's own.
     takeNoteDisplayNumber(*rec, un, false, epoch);
@@ -22532,6 +22535,7 @@ static ClientConfigSnapshot *findClientConfigSnapshot(const char *clientUid) {
 // defaults a client emits before it applies its configuration).
 static void getConfiguredSensorDisplay(const char *clientUid, uint8_t sensorIndex, ConfiguredSensorDisplay &out) {
   out.name[0] = '\0';
+  out.userNumber = 0;
   out.monitorType[0] = '\0';
   out.measurementUnit[0] = '\0';
   out.contents[0] = '\0';
@@ -22556,6 +22560,7 @@ static void getConfiguredSensorDisplay(const char *clientUid, uint8_t sensorInde
     uint8_t num = s["number"] | 0;
     if (num == sensorIndex) {
       strlcpy(out.name, s["name"] | "", sizeof(out.name));
+      out.userNumber = s["userNumber"] | (uint8_t)0;
       strlcpy(out.monitorType, s["monitorType"] | "", sizeof(out.monitorType));
       strlcpy(out.measurementUnit, s["measurementUnit"] | "", sizeof(out.measurementUnit));
       strlcpy(out.contents, s["contents"] | "", sizeof(out.contents));
@@ -22860,7 +22865,8 @@ static void saveSensorRegistry() {
       obj["c"] = rec.clientUid;
       obj["k"] = rec.sensorIndex;
       if (rec.userNumber > 0) obj["un"] = rec.userNumber;
-      if (rec.userNumberEpoch > 0.0) obj["ne"] = (uint32_t)rec.userNumberEpoch;
+      if (rec.userNumberEpoch > 0) obj["ne"] = rec.userNumberEpoch;
+      if (rec.nameEpoch > 0) obj["nt"] = rec.nameEpoch;
       obj["s"] = rec.site;
       obj["n"] = rec.label;
       if (rec.contents[0] != '\0') obj["cn"] = rec.contents;
@@ -22962,7 +22968,8 @@ static void fillSensorRegistry(JsonArray arr) {
           existing->dailyTimePending = obj["up"] | false;
           existing->alarmSeenEpoch = obj["as"] | 0.0;
           existing->userNumber = obj["un"] | 0;
-          existing->userNumberEpoch = obj["ne"] | 0.0;
+          existing->userNumberEpoch = obj["ne"] | (uint32_t)0;
+          existing->nameEpoch = obj["nt"] | (uint32_t)0;
           // Preserve the earliest firstSeenEpoch across duplicates
           double loadedFs = obj["fs"] | 0.0;
           if (loadedFs > 0.0 && (existing->firstSeenEpoch <= 0.0 || loadedFs < existing->firstSeenEpoch)) {
@@ -22978,7 +22985,8 @@ static void fillSensorRegistry(JsonArray arr) {
       strlcpy(rec.clientUid, loadedUid, sizeof(rec.clientUid));
       rec.sensorIndex = loadedSensorIdx;
       rec.userNumber = obj["un"] | 0;
-      rec.userNumberEpoch = obj["ne"] | 0.0;
+      rec.userNumberEpoch = obj["ne"] | (uint32_t)0;
+      rec.nameEpoch = obj["nt"] | (uint32_t)0;
       strlcpy(rec.site, obj["s"] | "", sizeof(rec.site));
       strlcpy(rec.label, obj["n"] | "", sizeof(rec.label));
       strlcpy(rec.contents, obj["cn"] | "", sizeof(rec.contents));

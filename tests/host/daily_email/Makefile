@@ -66,7 +66,7 @@ BLOCKS      := $(BUILD_DIR)/daily_email_blocks.inc
 LIFTED      := $(BUILD_DIR)/daily_email_server.inc
 SRC         := $(SUITE_DIR)/daily_email_test.cpp
 DEPS        := $(SRC) $(BLOCKS) $(LIFTED) $(STUB)/Arduino.h $(HEADERS)/TankAlarm_ClientPower.h \
-               $(HEADERS)/TankAlarm_DigitalDisplay.h
+               $(HEADERS)/TankAlarm_DigitalDisplay.h $(HEADERS)/TankAlarm_SensorName.h
 
 STRING_SAN := $(BUILD_DIR)/String_san.o
 STRING_O2  := $(BUILD_DIR)/String_o2.o

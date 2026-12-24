@@ -43,9 +43,14 @@
 //
 // WHICH NOTE COUNTS. The server reads its inbox file by file: telemetry, then alarms, then daily
 // reports. After an outage a daily report of 2 AM can so come up behind telemetry of 5 AM, and
-// would take back a number that was set in between. The record therefore keeps when Notehub passed
-// on the note that last told the number, and an older note changes nothing (takeDisplayNumber()).
-// A reading's own time ("t") would not do: a note can bring a reading of hours before.
+// would take back a number, a site or a label that was set in between. The record therefore keeps
+// when Notehub passed on the note that last told them, and an older note changes nothing
+// (noteTellsNewest()). It keeps two such times: a whole alarm note tells the number, and has no
+// label. A reading's own time ("t") would not do: a note can bring a reading of hours before.
+// That is the order in which the notes left the client, and not always the one in which it made
+// them: a note that had waited in the client's flash while the Notecard was out of reach goes out
+// behind the next new one, and then its names count until the sensor's next note. The notes have
+// no time of their own that could tell (CODE REVIEW/TODO.md, S-D02).
 //
 // NO PLACEHOLDER LABEL. The server stores a note's label ("n") only when it is non-empty and
 // never writes one of its own (P326: telemetry and daily notes used to store "Tank" for an
@@ -69,6 +74,24 @@ static inline bool noteTellsDisplayNumber(bool hasUn, int32_t un, bool noteAlway
   return hasUn ? (0 <= un && un <= 255) : noteAlwaysCarriesUn;
 }
 
+// Whether a note still counts for what it says of a sensor's names. If so, its time becomes the one
+// at which they were told last.
+//   noteTime - when Notehub passed the note on, in whole seconds; 0: not known, and the note counts
+//              as the newest
+//   toldTime - the same of the note that told them last; 0: not known
+// One from before toldTime does not count. (One of the same second does: such notes count in the
+// order in which they are read.)
+static inline bool noteTellsNewest(uint32_t noteTime, uint32_t *toldTime) {
+  if (noteTime == 0) {
+    return true;
+  }
+  if (noteTime < *toldTime) {
+    return false;
+  }
+  *toldTime = noteTime;
+  return true;
+}
+
 // Display Number after a note, `current` being the one before it (0 = none).
 static inline uint8_t noteDisplayNumber(bool hasUn, int32_t un, bool noteAlwaysCarriesUn,
                                         uint8_t current) {
@@ -79,21 +102,15 @@ static inline uint8_t noteDisplayNumber(bool hasUn, int32_t un, bool noteAlwaysC
 }
 
 // Takes what a note says of the Display Number into the server's record of the sensor.
-//   noteTime - when Notehub passed the note on; 0: not known, and the note counts as the newest
+//   noteTime - when Notehub passed the note on (noteTellsNewest())
 //   number   - the number in the record (0 = none)
 //   toldTime - when Notehub passed on the note that told it; 0: not known
-// A note from before toldTime changes neither. (One of the same second does: such notes count in
-// the order in which they are read.) Returns true when the number changed.
-static inline bool takeDisplayNumber(bool hasUn, int32_t un, bool noteAlwaysCarriesUn, double noteTime,
-                                     uint8_t *number, double *toldTime) {
-  if (!noteTellsDisplayNumber(hasUn, un, noteAlwaysCarriesUn)) {
+// A note that says nothing of it, or is from before toldTime, changes neither. Returns true when the
+// number changed.
+static inline bool takeDisplayNumber(bool hasUn, int32_t un, bool noteAlwaysCarriesUn, uint32_t noteTime,
+                                     uint8_t *number, uint32_t *toldTime) {
+  if (!noteTellsDisplayNumber(hasUn, un, noteAlwaysCarriesUn) || !noteTellsNewest(noteTime, toldTime)) {
     return false;
-  }
-  if (noteTime > 0.0) {
-    if (noteTime < *toldTime) {
-      return false;
-    }
-    *toldTime = noteTime;
   }
   const uint8_t before = *number;
   *number = noteDisplayNumber(hasUn, un, noteAlwaysCarriesUn, before);

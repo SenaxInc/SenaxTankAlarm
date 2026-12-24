@@ -196,8 +196,9 @@ static const char *const kRegistryReadings[] = {
   "readingEpoch",        // when the level was measured, where its note says so. A report
                          // brings it with the level it belongs to.
   "dailyTimePending",    // whether lastUpdateEpoch is a report's time still, and no reading's
-  "userNumberEpoch",     // when the note was passed on that last told the Display Number (which is
-                         // in the hash). The next note tells it again.
+  "nameEpoch",           // when the note was passed on that last told the site and the label (which
+                         // are in the hash). The next note tells them again.
+  "userNumberEpoch",     // the same for the Display Number
   "alarmSeenEpoch",      // when a daily report last listed the sensor's alarm. The next one does so
                          // again, and three days may go by before the record is in question.
 };
@@ -288,7 +289,8 @@ static const SetTest kRegistrySetTests[] = {
   {"reminderSnoozeEpoch", ">0.0", "0: not snoozed"},
   {"readingEpoch", ">0.0", "0: no note said when the level was measured"},
   {"dailyTimePending", "", "false"},
-  {"userNumberEpoch", ">0.0", "0: no note has told the number"},
+  {"nameEpoch", ">0", "0: no note has told the site and the label"},
+  {"userNumberEpoch", ">0", "0: no note has told the number"},
   {"alarmSeenEpoch", ">0.0", "0: no daily report has listed an alarm of the sensor"},
 };
 static const SetTest kMetadataSetTests[] = {
@@ -314,8 +316,7 @@ static const SetTest kMetadataSetTests[] = {
 // `double` that a `float` holds exactly gets seven digits from ArduinoJson, and a whole time
 // comes back minutes off. The cast is for these alone: of any other field it would drop a
 // part of the value (and none of these may be read by a hash).
-static const char *const kRegistryInSeconds[] = {"lastUpdateEpoch", "readingEpoch", "alarmSeenEpoch",
-                                                  "userNumberEpoch"};
+static const char *const kRegistryInSeconds[] = {"lastUpdateEpoch", "readingEpoch", "alarmSeenEpoch"};
 static const char *const kMetadataInSeconds[] = {"locationEpoch", "locationAskedEpoch", "signalEpoch",
                                                   "vinVoltageEpoch"};
 

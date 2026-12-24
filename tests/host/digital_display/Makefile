@@ -43,7 +43,7 @@ LIFTED_FUNCTIONS := isValidClientUid isValidMeasurementUnit readingUnit dailyRea
                     configSensorAndTriggerFor getConfiguredSensorDisplay nameFloatAlarm noteWrittenAt \
                     loopCurrentIsReading \
                     hashSensorKey initSensorHashTable insertSensorIntoHash rebuildSensorHashTable \
-                    findSensorByHash sensorHeardEpoch upsertSensorRecord takeNoteDisplayNumber \
+                    findSensorByHash sensorHeardEpoch upsertSensorRecord takeNoteDisplayNumber takeNoteNames \
                     saveSensorRegistry fillSensorRegistry \
                     deduplicateSensorRecordsLinear pruneStaleOrphanSensors checkStaleClients
 # ... and out of the Common library's headers. TankAlarm_PanelDay.h is included as it stands.

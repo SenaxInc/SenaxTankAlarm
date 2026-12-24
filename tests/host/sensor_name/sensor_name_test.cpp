@@ -736,38 +736,53 @@ static const char *findAfter(const char *needle, const char *from) {
   return (from != nullptr) ? strstr(from, needle) : nullptr;
 }
 
+// Which of two notes counts, for each of a sensor's names
+static void testNoteOrder() {
+  const uint32_t AT = 1797393600;
+  uint32_t toldAt = 0;
+  CHECK(noteTellsNewest(AT, &toldAt) && toldAt == AT);          // the first one
+  CHECK(!noteTellsNewest(AT - 1, &toldAt) && toldAt == AT);     // an older one
+  CHECK(noteTellsNewest(AT, &toldAt) && toldAt == AT);          // of the same second
+  CHECK(noteTellsNewest(0, &toldAt) && toldAt == AT);           // no time is known: it counts, the time stays
+  CHECK(noteTellsNewest(AT + 1, &toldAt) && toldAt == AT + 1);  // a newer one
+  toldAt = 0;
+  CHECK(noteTellsNewest(0, &toldAt) && toldAt == 0);
+  CHECK(noteTellsNewest(0xFFFFFFFFu, &toldAt) && toldAt == 0xFFFFFFFFu);
+  CHECK(!noteTellsNewest(AT, &toldAt));
+}
+
 // The server's record of a number over several notes. The inbox is read file by file, so a note can
 // come up behind one that Notehub passed on after it.
 static void testDisplayNumberOrder() {
-  const double AM2 = 1797393600.0;  // a daily report, 2 AM
-  const double AM5 = AM2 + 3 * 3600.0;
+  const uint32_t AM2 = 1797393600;  // a daily report, 2 AM
+  const uint32_t AM5 = AM2 + 3 * 3600;
   uint8_t number = 0;
-  double toldAt = 0.0;
+  uint32_t toldAt = 0;
   // After an outage: telemetry of 5 AM first, then the report of 2 AM, made before the number was set
   CHECK(takeDisplayNumber(true, 7, true, AM5, &number, &toldAt) && number == 7 && toldAt == AM5);
   CHECK(!takeDisplayNumber(false, -1, true, AM2, &number, &toldAt) && number == 7 && toldAt == AM5);
   // ...or while it was another one, or by an alarm note
   CHECK(!takeDisplayNumber(true, 3, true, AM2, &number, &toldAt) && number == 7 && toldAt == AM5);
-  CHECK(!takeDisplayNumber(true, 3, false, AM2 + 60.0, &number, &toldAt) && number == 7 && toldAt == AM5);
+  CHECK(!takeDisplayNumber(true, 3, false, AM2 + 60, &number, &toldAt) && number == 7 && toldAt == AM5);
   // The other way round: the number was cleared, and an older note still has it
-  CHECK(takeDisplayNumber(false, -1, true, AM5 + 60.0, &number, &toldAt) && number == 0 && toldAt == AM5 + 60.0);
-  CHECK(!takeDisplayNumber(true, 7, true, AM5, &number, &toldAt) && number == 0 && toldAt == AM5 + 60.0);
+  CHECK(takeDisplayNumber(false, -1, true, AM5 + 60, &number, &toldAt) && number == 0 && toldAt == AM5 + 60);
+  CHECK(!takeDisplayNumber(true, 7, true, AM5, &number, &toldAt) && number == 0 && toldAt == AM5 + 60);
   // A note that says nothing of the number moves nothing, however new it is: a short alarm note, and
   // one with a value that is no Display Number
-  CHECK(!takeDisplayNumber(false, -1, false, AM5 + 600.0, &number, &toldAt) && number == 0 && toldAt == AM5 + 60.0);
-  CHECK(!takeDisplayNumber(true, 300, true, AM5 + 600.0, &number, &toldAt) && number == 0 && toldAt == AM5 + 60.0);
+  CHECK(!takeDisplayNumber(false, -1, false, AM5 + 600, &number, &toldAt) && number == 0 && toldAt == AM5 + 60);
+  CHECK(!takeDisplayNumber(true, 300, true, AM5 + 600, &number, &toldAt) && number == 0 && toldAt == AM5 + 60);
   // Newer notes go on as before, and the same number again still makes the record newer
-  CHECK(takeDisplayNumber(true, 9, true, AM5 + 120.0, &number, &toldAt) && number == 9 && toldAt == AM5 + 120.0);
-  CHECK(!takeDisplayNumber(true, 9, true, AM5 + 180.0, &number, &toldAt) && number == 9 && toldAt == AM5 + 180.0);
-  CHECK(!takeDisplayNumber(false, -1, true, AM5 + 150.0, &number, &toldAt) && number == 9 && toldAt == AM5 + 180.0);
+  CHECK(takeDisplayNumber(true, 9, true, AM5 + 120, &number, &toldAt) && number == 9 && toldAt == AM5 + 120);
+  CHECK(!takeDisplayNumber(true, 9, true, AM5 + 180, &number, &toldAt) && number == 9 && toldAt == AM5 + 180);
+  CHECK(!takeDisplayNumber(false, -1, true, AM5 + 150, &number, &toldAt) && number == 9 && toldAt == AM5 + 180);
   // Two notes of one second count in the order in which they are read
-  CHECK(takeDisplayNumber(true, 10, true, AM5 + 180.0, &number, &toldAt) && number == 10 && toldAt == AM5 + 180.0);
+  CHECK(takeDisplayNumber(true, 10, true, AM5 + 180, &number, &toldAt) && number == 10 && toldAt == AM5 + 180);
   // Without a time (neither Notehub nor the server has one) a note counts as the newest, and leaves
   // the time that is known
-  CHECK(takeDisplayNumber(true, 11, true, 0.0, &number, &toldAt) && number == 11 && toldAt == AM5 + 180.0);
+  CHECK(takeDisplayNumber(true, 11, true, 0, &number, &toldAt) && number == 11 && toldAt == AM5 + 180);
   // A record that an older version saved has no such time: the first note counts
   number = 7;
-  toldAt = 0.0;
+  toldAt = 0;
   CHECK(takeDisplayNumber(false, -1, true, AM2, &number, &toldAt) && number == 0 && toldAt == AM2);
 }
 
@@ -798,11 +813,14 @@ static void testSketchText() {
 
   // handleTelemetry and handleDaily's sensors[] loop use the helper: their notes always carry "un"
   // while a number is set. The note's own time, the handler's epoch, says which note counts.
-  static const char kTelemetryCall[] = "\n  takeNoteDisplayNumber(*rec, doc[\"un\"], true, epoch);\n";
-  static const char kDailyCall[] = "\n    takeNoteDisplayNumber(*rec, t[\"un\"], true, epoch);\n";
+  // The site and the label go in by the same rule (takeNoteNames(), run in tests/host/digital_display).
+  static const char kTelemetryCall[] = "\n  takeNoteDisplayNumber(*rec, doc[\"un\"], true, epoch);\n"
+                                       "  takeNoteNames(*rec, doc[\"s\"] | \"\", doc[\"n\"] | \"\", true, epoch);\n";
+  static const char kDailyCall[] = "\n    takeNoteDisplayNumber(*rec, t[\"un\"], true, epoch);\n"
+                                   "    takeNoteNames(*rec, siteName, t[\"n\"] | \"\", true, epoch);\n";
   CHECK(countOf(text, "static void takeNoteDisplayNumber(SensorRecord &rec, JsonVariantConst un, bool alwaysCarriesUn, double epoch) {\n"
                       "  if (takeDisplayNumber(!un.isNull(), un.is<int32_t>() ? un.as<int32_t>() : -1, alwaysCarriesUn,\n"
-                      "                        (epoch > 0.0) ? epoch : currentEpoch(), &rec.userNumber, &rec.userNumberEpoch)) {\n"
+                      "                        (uint32_t)((epoch > 0.0) ? epoch : currentEpoch()), &rec.userNumber, &rec.userNumberEpoch)) {\n"
                       "    gSensorRegistryDirty = true;\n"
                       "  }\n"
                       "}\n") == 1);
@@ -834,6 +852,16 @@ static void testSketchText() {
   // The unload's texts take the number that the note or the record has. Unload notes never carry
   // "un", so one without it keeps the number.
   CHECK(countOf(text, "takeNoteDisplayNumber(") == 5);  // with its definition
+  // Three write its site and label, by the other one: telemetry, daily and unload. Beside it there are
+  // only an alarm that finds a record without a site, a record that the report's list of alarms makes
+  // (the stored configuration's label), and the registry's load.
+  CHECK(countOf(text, "takeNoteNames(") == 4);
+  CHECK(countOf(text, "strlcpy(rec.site, site, sizeof(rec.site));") == 1);
+  CHECK(countOf(text, "strlcpy(rec.label, label, sizeof(rec.label));") == 1);
+  CHECK(countOf(text, "strlcpy(rec->site, ") == 2);
+  CHECK(countOf(text, "strlcpy(rec->label, ") == 1);
+  CHECK(foundBetween("            strlcpy(rec->label, known.name, sizeof(rec->label));\n"
+                     "            rec->userNumber = known.userNumber;\n", daily, sensorsLoop));
   CHECK(countOf(text, " noteDisplayNumber(") == 1);
   CHECK(countOf(text, "userNumber = displayNumber;") == 1);  // the unload log entry's
   CHECK(foundBetween("  JsonVariantConst un = doc[\"un\"];\n"
@@ -848,7 +876,7 @@ static void testSketchText() {
   {
     const char *unloadRec = findAfter("  // Update sensor record with current level (the record resolved above)\n"
                                       "  if (rec) {\n"
-                                      "    strlcpy(rec->site, siteName, sizeof(rec->site));\n", unload);
+                                      "    takeNoteNames(*rec, siteName, noteLabel, false, epoch);", unload);
     CHECK(unloadRec != nullptr && unloadEnd != nullptr && unloadRec < unloadEnd);
     const char *unloadRecTail = findAfter(
         "    takeNoteDisplayNumber(*rec, un, false, epoch);\n"
@@ -1055,18 +1083,16 @@ static void testSketchText() {
   CHECK(foundBetween("  const char *noteLabel = doc[\"n\"] | \"\";", unload, unloadEnd));
   CHECK(strstr(text, "doc[\"n\"] | \"Tank\"") == nullptr);
   // P326 (Copilot 4157714734, 4105954696): handleTelemetry and handleDaily no longer write a "Tank"
-  // placeholder into an empty label either. They copy only a non-empty "n", so an empty one
-  // never clears a stored label.
+  // placeholder into an empty label either. They and handleUnload copy only a non-empty "n", so an
+  // empty one never clears a stored label.
   CHECK(countOf(text, "strlcpy(rec->label, \"Tank\"") == 0);
   CHECK(countOf(text, "} else if (rec->label[0] == '\\0') {") == 0);
-  CHECK(foundBetween("  const char *label = doc[\"n\"] | \"\";\n"
-                     "  if (label && strlen(label) > 0) {\n"
-                     "    strlcpy(rec->label, label, sizeof(rec->label));\n"
-                     "  }\n", telemetry, alarm));
-  CHECK(foundBetween("    const char *label = t[\"n\"] | \"\";\n"
-                     "    if (label && strlen(label) > 0) {\n"
-                     "      strlcpy(rec->label, label, sizeof(rec->label));\n"
-                     "    }\n", sensorsLoop, unload));
+  CHECK(foundBetween("  strlcpy(rec.site, site, sizeof(rec.site));\n"
+                     "  if (label[0] != '\\0') {\n"
+                     "    strlcpy(rec.label, label, sizeof(rec.label));\n"
+                     "  }\n",
+                     findAfter("static void takeNoteNames(SensorRecord &rec, const char *site, const char *label, bool tellsBoth, double epoch) {\n",
+                               text), telemetry));
   // The contacts manager names a sensor with no label "Sensor", as the dashboard does: in
   // alarmName(), for the filter and the contacts' cards, and in the contact form's list.
   CHECK(countOf(text, "${a.label||'Sensor'}") == 1);
@@ -1082,10 +1108,6 @@ static void testSketchText() {
         !foundBetween("\"Tank\")", unload, unloadEnd));
   CHECK(foundBetween("  strlcpy(entry.tankLabel, tankLabel, sizeof(entry.tankLabel));\n", unload, unloadEnd));
   CHECK(foundBetween("  entry.userNumber = displayNumber;\n", unload, unloadEnd));
-  // Only a label the note carries replaces the record's; an empty one is never filled in.
-  CHECK(foundBetween("    if (noteLabel[0] != '\\0') {\n"
-                     "      strlcpy(rec->label, noteLabel, sizeof(rec->label));\n"
-                     "    }\n", unload, unloadEnd));
   CHECK(!foundBetween("strlcpy(rec->label, tankLabel", unload, unloadEnd));
   // With no label the unload text names the sensor by site (and Display Number) alone.
   {
@@ -1156,6 +1178,7 @@ static void testClientText() {
 
 int main() {
   testNoteDisplayNumber();
+  testNoteOrder();
   testDisplayNumberOrder();
   testClientText();
   testNoteSensorNumber();

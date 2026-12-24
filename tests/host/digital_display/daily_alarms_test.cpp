@@ -424,6 +424,71 @@ static void testDisplayNumberInReports() {
   if (sensor(1) != nullptr) CHECK(sensor(1)->userNumber == 7 && sensor(1)->userNumberEpoch == AM5);
 }
 
+// So it is with the site and the label. An outage ends: telemetry of 5 AM has the names that the
+// configuration gave this morning, and the report of 2 AM, which is read behind it, the old ones.
+static void testNamesInReports() {
+  const double AM2 = T0 + 2 * HOUR;
+  const double AM5 = T0 + 5 * HOUR;
+  const auto entry = [](const char *site, const char *label) {
+    std::string json = std::string("{\"_sv\":2,\"p\":0,\"s\":\"") + site + "\",\"sensors\":[" + sensorEntry(1, T0 + HOUR) + "]}";
+    const std::string was = "\"n\":\"Sensor 1\"";
+    CHECK(json.find(was) != std::string::npos);
+    json.replace(json.find(was), was.size(), std::string("\"n\":\"") + label + "\"");
+    return json;
+  };
+  const auto named = [](const char *site, const char *label, double toldAt) {
+    const SensorRecord *rec = sensor(1);
+    return rec != nullptr && strcmp(rec->site, site) == 0 && strcmp(rec->label, label) == 0 &&
+           rec->nameEpoch == (uint32_t)toldAt;
+  };
+  for (int withRestart = 0; withRestart < 2; ++withRestart) {
+    start();
+    gNow = T0 + 9 * HOUR;
+    report(entry("Silas", "Tank").c_str(), T0);
+    CHECK(named("Silas", "Tank", T0));
+    gSensorRegistryDirty = false;
+    takeNoteNames(*sensor(1), "Silas East", "Cox Wellhead", true, AM5);  // telemetry
+    CHECK(named("Silas East", "Cox Wellhead", AM5) && gSensorRegistryDirty);
+    if (withRestart) restart();
+    report(entry("Silas", "Tank").c_str(), AM2);
+    CHECK(named("Silas East", "Cox Wellhead", AM5));
+    CHECK(sensor(1)->readingEpoch == T0 + HOUR);  // (the reading's order is its own)
+    report(entry("Silas West", "").c_str(), AM5);  // of the same second, and without a label
+    CHECK(named("Silas West", "Cox Wellhead", AM5));
+    if (withRestart) restart();
+    report(entry("Silas", "Tank 2").c_str(), AM5 + DAY);
+    CHECK(named("Silas", "Tank 2", AM5 + DAY));
+    // An unload has a site alone: it goes in, unless it is the older word. Not the last to tell both,
+    // it leaves the label to a report from before it.
+    takeNoteNames(*sensor(1), "Elsewhere", "", false, AM5);
+    CHECK(named("Silas", "Tank 2", AM5 + DAY));
+    takeNoteNames(*sensor(1), "Silas North", "", false, AM5 + DAY + 2 * HOUR);
+    CHECK(named("Silas North", "Tank 2", AM5 + DAY));
+    report(entry("Silas North", "Tank 3").c_str(), AM5 + DAY + HOUR);
+    CHECK(named("Silas North", "Tank 3", AM5 + DAY + HOUR));
+    // An alarm note tells the number and no label: the two are ordered apart
+    takeNoteDisplayNumber(*sensor(1), JsonVariantConst(), true, AM5 + 2 * DAY);
+    report(entry("Silas", "Tank 4").c_str(), AM5 + 2 * DAY - HOUR);
+    CHECK(named("Silas", "Tank 4", AM5 + 2 * DAY - HOUR));
+    CHECK(sensor(1)->userNumberEpoch == (uint32_t)(AM5 + 2 * DAY));
+  }
+  // Without a time from Notehub, the server's clock is the note's
+  start();
+  gNow = AM5;
+  report(entry("Silas", "Tank").c_str(), 0.0);
+  CHECK(named("Silas", "Tank", AM5));
+  // A sensor that the file holds twice: the time goes with the names
+  start();
+  char file[400];
+  snprintf(file, sizeof(file), "[{\"c\":\"%s\",\"k\":1,\"s\":\"Silas\",\"n\":\"Tank\",\"u\":%.0f,\"nt\":%.0f},"
+           "{\"c\":\"%s\",\"k\":1,\"s\":\"Silas East\",\"n\":\"Cox Wellhead\",\"u\":%.0f,\"nt\":%.0f}]",
+           CLIENT, T0, T0, CLIENT, AM5, AM5);
+  JsonDocument doc;
+  CHECK(deserializeJson(doc, file) == DeserializationError::Ok);
+  fillSensorRegistry(doc.as<JsonArray>());
+  CHECK(gSensorRecordCount == 1 && named("Silas East", "Cox Wellhead", AM5));
+}
+
 // The list has an alarm that the server does not know of before one whose sensor has said nothing for
 // days. The new record needs a place in the full registry, and does not take that of the second one:
 // its value, its snooze and its reminders stay.
@@ -476,14 +541,16 @@ static void testWhatTheRecordHoldsWithoutANote() {
   struct {
     const char *configuration;  // of sensor 2
     const char *label, *type, *alarm;
+    uint8_t number;  // the Display Number
   } const cases[] = {
-      {"", "", "", "high"},  // none is stored
-      {"{\"number\":1,\"name\":\"Other\",\"sensor\":\"digital\"}", "", "", "high"},  // none of this sensor
+      {"", "", "", "high", 0},  // none is stored
+      {"{\"number\":1,\"name\":\"Other\",\"sensor\":\"digital\",\"userNumber\":3}", "", "", "high", 0},  // none of this sensor
       {"{\"number\":2,\"name\":\"High Float\",\"sensor\":\"digital\",\"digitalTrigger\":\"activated\"}", "High Float",
-       "digital", "triggered"},
-      {"{\"number\":2,\"name\":\"Low Float\",\"sensor\":\"digital\",\"digitalTrigger\":\"not_activated\"}", "Low Float",
-       "digital", "not_triggered"},
-      {"{\"number\":2,\"name\":\"Wellhead\",\"sensor\":\"current\",\"monitorType\":\"gas\"}", "Wellhead", "", "high"},
+       "digital", "triggered", 0},
+      {"{\"number\":2,\"name\":\"Low Float\",\"sensor\":\"digital\",\"digitalTrigger\":\"not_activated\",\"userNumber\":7}", "Low Float",
+       "digital", "not_triggered", 7},
+      {"{\"number\":2,\"name\":\"Wellhead\",\"sensor\":\"current\",\"monitorType\":\"gas\",\"userNumber\":255}", "Wellhead", "", "high", 255},
+      {"{\"number\":2,\"name\":\"Wellhead\",\"userNumber\":300}", "Wellhead", "", "high", 0},
   };
   for (const auto &c : cases) {
     start();
@@ -494,7 +561,7 @@ static void testWhatTheRecordHoldsWithoutANote() {
       const SensorRecord *rec = sensor(2);
       CHECK(rec != nullptr);
       if (rec == nullptr) break;
-      CHECK(strcmp(rec->label, c.label) == 0 && strcmp(rec->sensorType, c.type) == 0);
+      CHECK(strcmp(rec->label, c.label) == 0 && strcmp(rec->sensorType, c.type) == 0 && rec->userNumber == c.number);
       CHECK(rec->alarmActive && strcmp(rec->alarmType, c.alarm) == 0);
       CHECK(isnan(rec->currentValue) && rec->readingEpoch == 0.0);
       restart();
@@ -505,6 +572,7 @@ static void testWhatTheRecordHoldsWithoutANote() {
            "\"lvl\":0,\"t\":1797379000}]}", T0 + DAY);
     report("{\"_sv\":2,\"p\":0,\"s\":\"Silas\",\"alarms\":[{\"k\":2,\"hi\":true}],\"sensors\":[]}", T0 + 2 * DAY);
     CHECK(strcmp(sensor(2)->label, "Tank") == 0 && strcmp(sensor(2)->sensorType, "analog") == 0);
+    CHECK(sensor(2)->userNumber == 0);  // the report has none
     CHECK(sensor(2)->currentValue == 0.0f && sensor(2)->readingEpoch == 1797379000.0);  // a 0 is a reading
     restart();
     CHECK(sensor(2)->currentValue == 0.0f);
@@ -725,6 +793,7 @@ int main() {
   testAlarmWithoutReports();
   testFullRegistry();
   testDisplayNumberInReports();
+  testNamesInReports();
   testFullRegistryAndTheListsOrder();
   testWhatTheRecordHoldsWithoutANote();
   testAFloatThatIsNamedLater();
