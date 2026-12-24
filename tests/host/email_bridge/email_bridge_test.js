@@ -393,6 +393,123 @@ try {
   checkEq('(h) one email in total', br.sent.length, 1);
 }
 
+// (t) the daily shape with the solar panels that need a look: their lines follow the levels, under
+// "Solar panels:", by site, else by client. How a level's own line reads is case (i)'s to check:
+// here the levels are what the same sensors give without panels.
+{
+  const br = makeBridge(source);
+  const silas = [{ client: 'dev:2', site: 'Silas', label: 'Cox Wellhead', sensorIndex: 1, levelInches: 43.8,
+                   alarm: false, alarmType: 'clear' }];
+  const north = [{ client: 'dev:3', site: 'North', label: 'Tank 2', sensorIndex: 2, levelInches: 10, alarm: false }];
+  checkEq('(t) daily without panels ok', br.post(routed('ev-1498', {
+    to: 'ops@example.com', subject: 'Daily Sensor Summary', id: 'dev:1-1796371080-15', sensors: silas,
+  })), 'ok');
+  checkEq('(t) second daily without panels ok', br.post(routed('ev-1499', {
+    to: 'ops@example.com', subject: 'Daily Sensor Summary', id: 'dev:1-1796371140-16', sensors: north,
+  })), 'ok');
+  const silasLevels = String((br.sent[0] || {}).body);
+  const northLevels = String((br.sent[1] || {}).body);
+  checkEq('(t) the levels alone name the site and the reading',
+          /Silas.*43\.8/.test(silasLevels) && /North.*10/.test(northLevels), true);
+  checkEq('(t) the levels alone say nothing of panels', (silasLevels + northLevels).indexOf('Solar panels') < 0, true);
+
+  checkEq('(t) daily with panels ok', br.post(routed('ev-1500', {
+    to: 'ops@example.com', subject: 'Daily Sensor Summary - 2026-12-04', id: 'dev:1-1796371200-17',
+    sensors: silas,
+    panels: [
+      { client: 'dev:2', site: 'Silas', text: 'no steady sun on the solar panel for 31 h' },
+      { client: 'dev:4', text: 'the solar panel drops out: sun on it for 4.4 h in the last day, 13.8 h is usual' },
+    ],
+  })), 'ok');
+  checkEq('(t) daily body with panels', (br.sent[2] || {}).body, [
+    silasLevels,
+    '',
+    'Solar panels:',
+    'Silas: no steady sun on the solar panel for 31 h',
+    'dev:4: the solar panel drops out: sun on it for 4.4 h in the last day, 13.8 h is usual',
+  ].join('\n'));
+  checkEq('(t) empty panels ok', br.post(routed('ev-1501', {
+    to: 'ops@example.com', subject: 'Daily Sensor Summary', id: 'dev:1-1796371260-18',
+    sensors: north,
+    panels: [],
+  })), 'ok');
+  checkEq('(t) empty panels add nothing', (br.sent[3] || {}).body, northLevels);
+  // A line without its text still names the site.
+  checkEq('(t) a panel line without text ok', br.post(routed('ev-1502', {
+    to: 'ops@example.com', subject: 'Daily Sensor Summary', id: 'dev:1-1796371320-19',
+    sensors: north,
+    panels: [{ client: 'dev:3', site: 'North' }],
+  })), 'ok');
+  checkEq('(t) daily body with a bare panel line', (br.sent[4] || {}).body,
+          [northLevels, '', 'Solar panels:', 'North: '].join('\n'));
+  checkEq('(t) five emails', br.sent.length, 5);
+
+  // A server without a level to report still has panels to name: a client whose only notes were
+  // solar alarms has no sensor record. The lines are readable then too, and not the note's JSON.
+  const panels = [
+    { client: 'dev:2', site: 'Silas', text: 'no steady sun on the solar panel for 31 h' },
+    { client: 'dev:4', text: 'no sun on the solar panel in the last day (it read 0.4 V at most)' },
+  ];
+  const panelLines = ['Solar panels:', 'Silas: no steady sun on the solar panel for 31 h',
+                      'dev:4: no sun on the solar panel in the last day (it read 0.4 V at most)'];
+  checkEq('(t) panels with no levels ok', br.post(routed('ev-1503', {
+    to: 'ops@example.com', subject: 'Daily Sensor Summary', id: 'dev:1-1796371380-20', sensors: [], panels: panels,
+  })), 'ok');
+  checkEq('(t) panels with no levels: their lines alone', (br.sent[5] || {}).body, panelLines.join('\n'));
+  checkEq('(t) panels without a sensors member ok', br.post(routed('ev-1504', {
+    to: 'ops@example.com', subject: 'Daily Sensor Summary', id: 'dev:1-1796371440-21', panels: panels,
+  })), 'ok');
+  checkEq('(t) panels without a sensors member: their lines alone', (br.sent[6] || {}).body, panelLines.join('\n'));
+  // Under the company and the server's name, with the one empty line that follows those.
+  checkEq('(t) panels with no levels, under a heading, ok', br.post(routed('ev-1505', {
+    to: 'ops@example.com', subject: 'Daily Sensor Summary', id: 'dev:1-1796371500-22', company: 'Acme Oil',
+    serverName: 'Yard server', sensors: [], panels: panels,
+  })), 'ok');
+  checkEq('(t) panels with no levels, under a heading', (br.sent[7] || {}).body,
+          ['Acme Oil', 'Yard server', ''].concat(panelLines).join('\n'));
+  // With neither levels nor panels the note still goes out as it is, as before.
+  checkEq('(t) neither levels nor panels ok', br.post(routed('ev-1506', {
+    to: 'ops@example.com', subject: 'Daily Sensor Summary', id: 'dev:1-1796371560-23', sensors: [], panels: [],
+  })), 'ok');
+  checkEq('(t) neither levels nor panels: the note as it is',
+          String((br.sent[8] || {}).body).indexOf('"sensors": []') >= 0, true);
+  // One panel is enough for the readable form.
+  checkEq('(t) one panel with no levels ok', br.post(routed('ev-1507', {
+    to: 'ops@example.com', subject: 'Daily Sensor Summary', id: 'dev:1-1796371620-24', panels: [panels[0]],
+  })), 'ok');
+  checkEq('(t) one panel with no levels: its line alone', (br.sent[9] || {}).body, panelLines.slice(0, 2).join('\n'));
+  checkEq('(t) ten emails', br.sent.length, 10);
+}
+
+// (u) a reading says when it was taken, and one of a day or more says first of all that there is no new
+// one: the email has the last reading that came, also of a client that has gone quiet since. On Dec 24,
+// 2026 it gave the reading of the day before again, with nothing to tell it from a new one.
+{
+  const br = makeBridge(source);
+  const line = (sensor) => {
+    const n = br.sent.length;
+    checkEq('(u) daily ' + n + ' ok', br.post(routed('ev-160' + n, {
+      to: 'ops@example.com', subject: 'Daily Sensor Summary - 2026-12-24', id: 'dev:1-1798106400-' + n,
+      sensors: [Object.assign({ client: 'dev:2', site: 'Silas', label: 'Cox Wellhead', sensorIndex: 1, levelInches: 31.7,
+                                sensorMa: 8.23, alarm: false, alarmType: 'clear' }, sensor)],
+    })), 'ok');
+    return (br.sent[n] || {}).body;
+  };
+  checkEq('(u) a new reading', line({ readAt: '1:15 AM on Dec 23' }),
+          'Silas Cox Wellhead #1: 31.7 (8.23 mA), read at 1:15 AM on Dec 23');
+  checkEq('(u) an old reading', line({ readAt: '1:15 AM on Dec 23', oldFor: '26 h 45 min' }),
+          'Silas Cox Wellhead #1: NO NEW READING for 26 h 45 min. Last: 31.7 (8.23 mA), read at 1:15 AM on Dec 23');
+  checkEq('(u) with an alarm', line({ readAt: '1:15 AM on Dec 23', oldFor: '3 days', alarm: true, alarmType: 'low' }),
+          'Silas Cox Wellhead #1: NO NEW READING for 3 days. Last: 31.7 (8.23 mA), read at 1:15 AM on Dec 23  ** ALARM: low **');
+  checkEq('(u) no current and a time that is not known', line({ sensorMa: undefined, readAt: 'an unknown time' }),
+          'Silas Cox Wellhead #1: 31.7, read at an unknown time');
+  checkEq('(u) a float switch', line({ sensorType: 'digital', levelInches: 1, sensorMa: 0, readAt: '1:15 AM on Dec 23', oldFor: '3 days' }),
+          'Silas Cox Wellhead #1: NO NEW READING for 3 days. Last: ON, read at 1:15 AM on Dec 23');
+  // A server leaves the times out of an email that is too large with them, and one of v2.4.0 or before has none
+  checkEq('(u) without a time', line({}), 'Silas Cox Wellhead #1: 31.7 (8.23 mA)');
+  checkEq('(u) six emails', br.sent.length, 6);
+}
+
 // (i) both body shapes render as before
 {
   const br = makeBridge(source);

@@ -33,8 +33,11 @@
 #define BOOTLOADER_ADDR   (0x8000000)
 #define SIGNING_KEY_ADDR  (0x8000300)
 #define ENCRYPT_KEY_ADDR  (0x8000400)
-#define ENCRYPT_KEY_SIZE  (0x0000100)
-#define SIGNING_KEY_SIZE  (0x0000100)
+
+// The internal flash is written in words of 32 bytes, each of them once: a
+// second write without an erase between spoils the word. The keys stand in the
+// bootloader's own sector, which this sketch must not erase.
+#define FLASH_WORD_BYTES  (32)
 
 mbed::FlashIAP flash;
 QSPIFBlockDevice root(QSPI_SO0, QSPI_SO1, QSPI_SO2, QSPI_SO3,  QSPI_SCK, QSPI_CS, QSPIF_POLARITY_MODE_1, 40000000);
@@ -116,7 +119,10 @@ bool setupMCUBootOTAData() {
     return false;
   }
   // Wipe the MBR sector so the partition table is written cleanly.
-  root.erase(0x0, root.get_erase_size());
+  if (root.erase(0x0, root.get_erase_size()) != 0) {
+    Serial.println("Error: QSPI erase failed. Cannot create partitions.");
+    return false;
+  }
   int e1 = mbed::MBRBlockDevice::partition(&root, 1, 0x0B, 0,                1 * 1024 * 1024);
   int e2 = mbed::MBRBlockDevice::partition(&root, 2, 0x0B, 1 * 1024 * 1024,  6 * 1024 * 1024);
   int e3 = mbed::MBRBlockDevice::partition(&root, 3, 0x0B, 6 * 1024 * 1024,  7 * 1024 * 1024);
@@ -212,28 +218,75 @@ bool setupMCUBootOTAData() {
   return true;
 }
 
-void applyUpdate() {
-  flash.init();
+// Put one key in its place in the bootloader's flash, and look whether it is
+// there. True only when it is.
+bool writeKey(const char* name, uint32_t address, const unsigned char* key, size_t length) {
+  const unsigned char* place = (const unsigned char*)address;
+  Serial.print(name);
+  if (memcmp(place, key, length) == 0) {
+    Serial.println(": already there.");
+    return true;
+  }
+  size_t words = (length + FLASH_WORD_BYTES - 1) / FLASH_WORD_BYTES;
+  for (size_t i = 0; i < words * FLASH_WORD_BYTES; ++i) {
+    if (place[i] != 0xFF) {
+      Serial.println(": NOT written. Another key is in its place.");
+      Serial.println("  Load the bootloader again (STM32H747_manageBootloader), which removes it, then run this sketch once more.");
+      return false;
+    }
+  }
+  // program() fills the last word up with 0xFF.
+  int err = flash.program(key, address, length);
+  if (err != 0) {
+    Serial.print(": NOT written. The flash answered error ");
+    Serial.println(err);
+    return false;
+  }
+  if (memcmp(place, key, length) != 0) {
+    Serial.println(": NOT in place. It was written, but reads back differently.");
+    return false;
+  }
+  Serial.println(": written, and read back right.");
+  return true;
+}
+
+// True when the board can take updates over the air from now on.
+bool applyUpdate() {
+  // The partition comes first. With the keys in place the board starts nothing
+  // but signed programs; without them a run that failed can simply be repeated.
   bool otaOk = setupMCUBootOTAData();
-  flash.program(&enc_priv_key, ENCRYPT_KEY_ADDR, ENCRYPT_KEY_SIZE);
-  flash.program(&ecdsa_pub_key, SIGNING_KEY_ADDR, SIGNING_KEY_SIZE);
-  flash.deinit();
+  bool keysOk = false;
+  if (otaOk) {
+    Serial.println();
+    if (flash.init() != 0) {
+      Serial.println("Error: the internal flash cannot be written.");
+    } else {
+      keysOk = writeKey("Encryption key", ENCRYPT_KEY_ADDR, enc_priv_key, enc_priv_key_len) &&
+               writeKey("Signing key", SIGNING_KEY_ADDR, ecdsa_pub_key, ecdsa_pub_key_len);
+      flash.deinit();
+    }
+  }
 
   // Print an explicit, per-component provisioning summary so an operator can
   // never mistake a half-provisioned board for a healthy one (the §11.3 bug).
   Serial.println("\n================ PROVISIONING SUMMARY ================");
-  Serial.println("  MCUboot keys programmed:        yes");
   Serial.print("  QSPI OTA partition (p2) ready:  "); Serial.println(otaOk ? "yes" : "NO");
   Serial.print("  update.bin (0x1E0000) allocated:"); Serial.println(otaOk ? " yes" : " NO");
   Serial.print("  scratch.bin (0x20000) allocated:"); Serial.println(otaOk ? " yes" : " NO");
-  if (otaOk) {
+  Serial.print("  MCUboot keys in place:          "); Serial.println(keysOk ? "yes" : otaOk ? "NO" : "not tried");
+  if (otaOk && keysOk) {
     Serial.println("  RESULT: System provisioned for MCUboot OTA.");
   } else {
     Serial.println("  RESULT: *** OTA PROVISIONING INCOMPLETE - DO NOT DEPLOY ***");
-    Serial.println("  Keys are written but the OTA partition is not usable.");
-    Serial.println("  Re-run this sketch; if it keeps failing, the QSPI may need a full erase.");
+    if (otaOk) {
+      Serial.println("  The lines on the two keys above say what is wrong.");
+    } else {
+      Serial.println("  The OTA partition is not usable, so the keys were left alone.");
+      Serial.println("  Re-run this sketch; if it keeps failing, the QSPI may need a full erase.");
+    }
   }
   Serial.println("======================================================");
+  return otaOk && keysOk;
 }
 
 bool waitResponse() {
@@ -283,8 +336,11 @@ void setup() {
   }
   
   if (writeKeys) {
-    applyUpdate();
-    Serial.println("System provisioned. It's now safe to reboot or disconnect your board.");
+    if (applyUpdate()) {
+      Serial.println("System provisioned. It's now safe to reboot or disconnect your board.");
+    } else {
+      Serial.println("NOT provisioned: see the summary above.");
+    }
   }
 }
 

@@ -1,7 +1,7 @@
 # TankAlarm Master TODO List
 
-> **Current Version:** 2.2.16 (history, alarm debounce, duplicate emails, times to the minute; September 23, 2026)  
-> **Last Updated:** September 23, 2026 (PRs #318 → #321 merged into `master` as `df7195e`, `6706044`, `e5442a2`, `3fc9d22`; S-D03 and C-T01 done, S-T06 closed as a duplicate of S-T01, C-P07 closed; relay/float project (C-A01, C-A02, S-T01, C-A04) next; see `CODE_REVIEW_09232026_PRS_318_321_CLAUDE.md`)  
+> **Current Version:** 2.5.0 (firmware build 307; December 24, 2026)  
+> **Last Updated:** December 22, 2026 (full review of code and documents: every item of the 2026-09 review below has the state that `master` and that review's fixes give it, and [2026-12 Full Review](#2026-12-full-review-v231) lists what the review found and left open). Earlier updates are in this file's history.  
 > **Purpose:** Comprehensive tracker for all unimplemented changes identified in code reviews and logic reviews. Update after every new review or commit.
 
 ---
@@ -9,6 +9,7 @@
 ## Table of Contents
 
 - [Legend](#legend)
+- [2026-12 Full Review (v2.3.1)](#2026-12-full-review-v231)
 - [2026-09 Repository Review (v2.2.14)](#2026-09-repository-review-v2214)
 - [Critical Bugs — Fix Immediately](#critical-bugs--fix-immediately)
 - [High-Priority Issues](#high-priority-issues)
@@ -38,6 +39,47 @@
 
 ---
 
+## 2026-12 Full Review (v2.3.1)
+
+> A read of all code and documents in this repository and in FTPSclientOPTA, December 21, 2026. The documents were corrected in PR #366. What was fixed in the code is marked "full review, 2026-12-21" in the items of 2026-09 below, and the commits say the rest. This list holds what was found and is still open, apart from the open items below.
+
+**For the owner to decide**
+
+- [ ] **GitHub check and self-update (S)(V)** The check cannot work: GitHub's answer has about 25,000 bytes, a Notecard request takes 8,192, and it needs a route that nobody has set up. The code behind it (policies 2 to 4) would replace the running program in place with no way back; it is switched off in the released builds. Either a small file with the newest version, made by the release workflow and read through a route, or take the code out.
+- [ ] **The PIN is stored as it is (S)** S-7 of the July 2026 review. A stored check value instead of the PIN needs a new cover for the FTP password as well, which is made from the PIN.
+- [ ] **A forgotten PIN (S)** can only be read out of a backup. The USER button held at the start could reset it.
+- [ ] **Old recipients (S)** see S-T05.
+- [ ] **The server's own fixed address (S)** never takes the place of DHCP while the router does not answer (left as it was by PR #354). The viewer's way (V-T03) is a pattern.
+- [ ] **The wait of 65 s between two files of an FTPS backup (S)** may not be needed any more. A run on the bench with `-DFTP_BACKUP_INTER_FILE_DELAY_MS=2000` would tell.
+
+**Errors left open**
+
+- [ ] **24 V battery with a SunSaver (C)** see C-P02.
+- [ ] **A restored spare server (S)** texts "Client stale" for every client that has not reported since the backup was made. An hour of patience after a restore would do.
+- [ ] **Contacts written back by an old page (S)** The Contacts page and the configuration page send whole lists of contacts, as they were when the page was opened. What somebody else or a viewer has added since is lost without a word. A mark of the list that was loaded, sent back with it, would let the server refuse such a save.
+- [ ] **Reports and choices (S)** Most choices of the report editor (`/email-format`) are saved, but the script of `/email-setup` never looks at them. The page says so now.
+- [ ] **The daily email's levels have no unit (S)** PRs #325, #326 and #332 change that part.
+- [ ] **One wrong battery reading is enough (C, H-10)** A change of the power state asks for three readings in a row, but counts the passes of `loop()`, which looks at one reading many times. So one wrong value (a dip while the modem sends, a late reply of the charger) puts the client to sleep for about a quarter of an hour, with its relays off. Count the readings, and read again after a few seconds while a change is pending, so that a battery that really is empty is still seen soon. PR #367 works on the same passes: after it.
+- [ ] **Two relays in one alarm (C)** make two notes, and the client reads one at each look.
+- [ ] **A relay that is on when its client restarts (C)** is never switched off at another client, when the alarm has ended meanwhile (part of C-A02).
+- [ ] **Shared folder (S)** Servers that save to the same FTP path write their monthly archives into one `history` folder.
+- [ ] **A text that the Notecard does not take (S)** counts against the sensor's hourly limit and is not tried again: the next one is the reminder, 6 hours later. A client's battery, power and panel alarms that the server reads before its clock is set send none.
+- [ ] **A save that failed (S)** is not tried again for the clients' configurations, nor for contacts that came from a viewer, a STOP or a START: a restart brings the older ones back, and the page does not say so. A new calibration is not saved again either, but there the page says so. The server's other files are saved again by themselves.
+- [ ] **A removed client's calibrations stay (S)** and count at once when its UID is set up again, also with other sensors. The removal could ask whether they should go too. Until then the Dashboard Guide says to reset them.
+- [ ] **`tankalarm_posix_write_file_atomic()` (A)** puts the new file in place also when closing it has failed. Cured in PRs #334 and #335.
+
+**Improvements**
+
+- [ ] Fields on the pages for settings that have none: texts on high, low and clear, the reminder's interval, unloads, hysteresis, the units kPa, mbar and inH2O.
+- [ ] The daily summaries on the History page, for ranges behind the readings in memory (S-W04).
+- [ ] An automatic backup once a day, not only after a change of the server settings.
+- [ ] The chart library served by the server itself, for a site without internet.
+- [ ] A client in CRITICAL_HIBERNATE that still reads its configuration (C-P05).
+- [ ] The viewer's firmware version on the server's page.
+- [ ] A workflow that compiles the utility and bench sketches (X-R03), and fixed versions of the core and the libraries (X-R01).
+
+---
+
 ## 2026-09 Repository Review (v2.2.14)
 
 > Imported 2026-09-14 from `CODE_REVIEW_09092026_MASTER_REPOSITORY_REVIEW.md`, which consolidates the four 2026-09-08 reviews (FULL, COPILOT, INDEPENDENT, CLAUDE) against `master` at `4f30a7f` (firmware 2.2.14). IDs and priorities are the master review's; each row lists the source findings it consolidates, and the master review's Source Crosswalk maps every CLAUDE H-/M-/L- row. Status reflects `master` plus open pull requests where noted. P1 = physical/control correctness, missed or false alarms, lost durable state, or a security exposure; P2 = bounded defect or operator-facing error; P3 = documentation.
@@ -50,7 +92,9 @@
   - **Done — PR #315 merged 2026-09-15 (`2aaecf1`, three commits)**: the six controls carry their UID/key in HTML-escaped `data-*` attributes and are bound by delegated listeners inside the page IIFE (the old inline attributes spliced UIDs into JavaScript source), and `isValidClientUid()` restricts UIDs to letters, digits, `:`, `_`, `-`, `.` at ingestion and in `handleConfigPost`; `TankAlarm-112025-Server-BluesOpta/check_web_pages.py` (node --check per script block + inline-handler reachability, every call in an attribute) runs as the `check-web-pages` CI job and flagged exactly these six before the fix; after review it tokenises regex literals after keywords, matches any `on<event>` attribute, only counts `window.fn =` assignments that execute on load, fails closed on a missing node/sketch/page, carries a `--selftest`, and gates `build-firmware`. Also clamps Sample Minutes to 1092 and momentary relay durations to 65535 (client `uint16_t` limits, CLAUDE M-06/M-08). The dashboard and client-console controls (`requestUpdate`, `snoozeAlarm`, `clearRelays`, `deleteClient`, `approveDeletion`, the Edit Config links) got the same data-attribute treatment in the second commit; no page renders a client UID into JavaScript source any more. The third commit gives every page a quote-escaping `escapeHtml()` (six pages escaped only `& < >`), rejects the bare `dev:` prefix, and validates persisted UIDs (calibrations, history, FTP cache, config snapshots, metadata) when they load at boot.
 - [x] **S-W03 (P1) (S)** Calibration Identity, Units, and Input Validation — _FULL/COPILOT F-03; INDEPENDENT R-07; CLAUDE H-19, M-60_
   - **Done — PR #316 merged 2026-09-15 (`31a80bd`)**: `parseSensorKey()` splits at the last colon with a 0–255 integer suffix at all three sites (submit used to POST `clientUid:"dev"` for a `dev:…:1` key); POST/DELETE `/api/calibration` use `is<uint8_t>()` / `is<float>()` presence checks so a verified level of 0 in is accepted (indexes are 1-based; 0 is rejected), require a finite non-negative level, and resolve the client/sensor pair before any work (404 otherwise). Review follow-ups (2026-09-14): blank calibration fields are no longer submitted as 0; an SMS Alerts checkbox makes `alarmSms` round-trip and `alarmsEnabled`/`digitalTrigger` open the alarm section on load.
-- [ ] **S-W04 (P2) (S)** History Selection, Units, Offline Rendering, and Scope — _FULL/COPILOT F-19, F-20, F-22; INDEPENDENT R-16; CLAUDE M-24, M-25, M-56_
+- [~] **S-W04 (P2) (S)** History Selection, Units, Offline Rendering, and Scope — _FULL/COPILOT F-19, F-20, F-22; INDEPENDENT R-16; CLAUDE M-24, M-25, M-56_
+  - **Merged — PR #355 (2026-12-20, v2.3.1)**: every sensor on the History page has its own unit.
+  - **Done — full review, 2026-12-21**: the page shows its figures when the chart library cannot be loaded, says which readings a chart covers, keeps the chosen site and sensor, and says when readings could not be loaded. Open: ranges of up to two years are offered, but `/api/history` answers from the readings in memory only (90 for each sensor). The daily summaries on the flash hold more.
 - [~] **S-W05 (P2) (S)** Responsive Layout, Contacts Grid, and Shared Styling — _FULL/COPILOT F-21; INDEPENDENT R-17; CLAUDE H-14, M-19, M-21, M-22, M-23, M-28, M-29, M-32, L-13, L-15, L-16, L-17, L-26, L-58_
   - **Merged — PR #314 (`1b516d9`, 2026-09-15)**: one header/nav on every page, missing `--card-bg`/`--accent`/`--chart-grid` tokens defined, rules for ~45 unstyled classes, toast hidden by opacity/visibility, wrapping tooltips, tables scroll inside cards on phones, contacts rendered as a real table, boxed checkbox fields matching input height, site-wide checkbox sizing, phone header as a scrolling strip (212px → 112px). Residual: ~60 inline status hex colours still bypass the new `--ok/--warn/--bad` tokens (CLAUDE L-26 partial); viewer stylesheet parity is tracked under V-W01.
 - [~] **S-W06 (P2) (S)** Operator Status Can Be Misleading — _FULL/COPILOT F-23; INDEPENDENT R-24; CLAUDE M-30, M-31, M-41, L-25, L-51_
@@ -60,45 +104,92 @@
   - PR #314 gives `/contacts` error toasts the shared `isError` colouring.
   - **Merged — PR #317 (`2e2c97c`, 2026-09-15)**: Transmission Log filters built from the emitted vocabulary and export sharing the table filter incl. detail search (M-26, M-27); `saved:false` shown as an error on Contacts and Server Settings (M-57); route alias / FTP user / FTP password rejected above 31 chars with `maxlength` on the inputs (M-58); `/api/location` URL-decodes `client=` (M-61); year-over-year key at the last colon (L-49); login shows the 429/400 reason (L-22/L-24); Config Generator commissioning path for an unknown UID, 8-sensor cap in page and `handleConfigPost`, no daily time from a guessed 05:00 UTC (L-19, L-20, L-21); single settings load (L-18). Residual: L-42 (SMS/email log entries without site/client, 47-char detail) is open.
 
-- [ ] **S-W09 (P3) (S)** Dashboard "24 h change" is computed across gaps in data — _owner discussion, 2026-09-23_
+- [x] **S-W09 (P3) (S)** Dashboard "24 h change" is computed across gaps in data — _owner discussion, 2026-09-23_
   - `sendHistoryJson` interpolates across multi-day gaps and falls back to an older snapshot, so a sensor whose last reading is days old still shows a change. Question to the owner is open.
+  - **Merged — PR #356 (2026-12-20, v2.3.1)**: the change is the reading less the level that the stored history has for 24 hours before it. Where the history cannot say, there is no figure.
 
 ### Server — Data Ingestion and History
 
-- [ ] **S-D01 (P1) (S)** Registration Is Dropped Before Client Discovery — _CLAUDE H-25_
+- [x] **S-D01 (P1) (S)** Registration Is Dropped Before Client Discovery — _CLAUDE H-25_
+  - **Merged — PR #351 (2026-12-14, v2.3.0)**: a client without monitors is heard and shown as such.
+  - **Done — full review, 2026-12-21**: the Client Console lists a new client under New Sites. Before, its first report put it under Active Sites.
 - [ ] **S-D02 (P1) (S)** Freshness, Quality, and Event Ordering Need One Contract — _FULL/COPILOT F-11, F-12, F-29; CLAUDE M-45, M-46, M-48, M-49, L-37, L-38, L-39; related INDEPENDENT R-13_
+  - **In progress — PR #325 (`1e1b13a`, open)**: `handleDaily` stores the raw mA (L-38; Copilot 2026-09-24 R11) and admits a real 0 into history through `dailyReadingAdmissible()` (R03); the part-0 missed-alarm reconcile creates a missing record (R10). Held for the relay/float release (owner, 2026-09-24).
+  - When #325 is taken up: its daily gate (`mA >= 4.0f && mA <= 20.0f`) should use `loopCurrentIsReading()`, as telemetry and alarms do since the full review of 2026-12-21. A current of 3.6 to 21 mA is a reading.
 - [x] **S-D03 (P1) (S)** Warm History and Archive Manifests Lose Data at Size Boundaries — _CLAUDE H-23, M-54, M-55, L-29_
   - **Merged — PR #319 (`6706044`, 2026-09-23, v2.2.16)**: month files streamed and merged row by row, fail-closed with `.tmp` + rename and `.bad` salvage (H-23); missed days that have readings rolled up later, days without readings stay blank (L-29); archived-client manifest kept whole, salvaged, `?file=` limited to manifest entries (M-54/M-55). Owner rule applied: only fresh readings at their acquisition time enter history (see the review doc). Residuals: S-D04 items (retention, yoy, compare cost, 8 KB download buffer, `dev:` upload path); v2.2.15 hot-tier snapshots are charted but never rolled up, so days H-23 already wiped are not rebuilt; bench checks in the PR (LittleFS semantics, timing/heap self-test, power cut).
-- [ ] **S-D04 (P2) (S)** Retention, Monthly Completeness, and Peak Memory Are Overstated — _CLAUDE H-26, M-39, M-56; FULL/COPILOT F-20 and performance recommendations_
+- [~] **S-D04 (P2) (S)** Retention, Monthly Completeness, and Peak Memory Are Overstated — _CLAUDE H-26, M-39, M-56; FULL/COPILOT F-20 and performance recommendations_
+  - **Done — full review, 2026-12-21**: the monthly archive takes a day from the daily summaries where they know more than the readings in memory, and names the source (`dataSource`). Open: `/api/history/yoy` counts days where it says `monthsWithData`, and the lowest level of `/api/history/compare` starts at 9999.
 - [ ] **S-D05 (P2) (S)** Calibration and Weather History Are Not Reliable Reference Data — _CLAUDE M-37, M-38, M-59, L-50_
+  - Confirmed on 2026-12-21: the outdoor temperature never comes, so the "with temperature" part of a calibration never starts. The weather service answers over HTTPS only, and its grid answer is larger than the buffer. PR #331 takes the grid out; where the temperature should come from is the owner's decision.
+- [D] **S-D06 (P3) (S)(C)** Daily history assumes battery voltage is at most an hour old — _Copilot 2026-09-24 R04 (first Copilot review R2)_
+  - `warmVinOnReadingDay()` assumes the voltage was measured within 3600 s of the note. The client allows `solarCharger.pollIntervalSec` up to 3600 s and keeps the last MPPT data through failed polls, and `vinMonitor.pollIntervalSec` has no upper limit, so with a hand-set interval of about 30 min or more yesterday's voltage can enter today's row. The defaults (MPPT 60 s, Vin 300 s) are safe, and levels are not affected.
+  - Fix (client + server): the client sends the voltage's age next to `v`, and the server uses it in place of the fixed 3600 s when present. Do not just raise `WARM_VIN_MAX_AGE_SEC`. The Vin poll clamp (5–3600 s) goes in the CS-1 wave (see C-P01).
+- [D] **S-D07 (P3) (S)** A late alarm cannot raise a day's alarm count once some of that day's readings have left the hot ring — _Copilot 2026-09-24 R05 (first Copilot review R3)_
+  - `warmDecideVisitor()` keeps the stored row whenever its `n` is larger (`WarmTierStore.h:792`), so a recomputed row with a higher `al` is dropped, and a day with no readings left emits no row. Practically unreachable with default settings (about one history reading per day). Only the warm-history alarm count is affected; levels, emails and texts are not.
+  - Fix: when the stored `n` is larger but the new `al` is higher, rewrite the stored row raising only `al`; allow an alarm-only raise on an existing row for a day with no readings left; never create a row (no fabricated levels). Tests with partial and empty rings; repeat delivery must be idempotent.
+- [x] **S-D08 (P2) (S)** A later daily-report part can run the first-part alarm reconcile — _Copilot 2026-09-08 independent review R-01; re-checked in the #325 review of 2026-10-08_
+  - `handleDaily` sets `isFirstPart = (part == 0 || part == 1)` (kept for old 1-based clients), and `runAlarmReconcile = isFirstPart && (dailyAlarms || dailySchema >= 2)`. Current clients number parts from 0, send `alarms[]` only in part 0 and stamp `_sv` = `NOTEFILE_SCHEMA_VERSION` = 1, so part 1 does not run the reconcile today and part 0's alarms survive. Dormant: it turns on as soon as the schema version is raised to 2, when part 1 would clear every high/low alarm part 0 just confirmed (and their snooze state).
+  - Fix (server only, small): `isFirstPart = (dailySchema >= 1) ? (part == 0) : (part == 0 || part == 1)`, after checking which client versions stamp `_sv` and how they number parts. Host test: part 1 does not clear an alarm part 0 confirmed. Recommended before the relay/float release, and required before any schema bump.
+  - **Merged — PR #328 (`c35576d`, 2026-12-17, v2.3.0)**: `dailyIsFirstPart(schemaVersion, part)` in the new `TankAlarm_DailyParts.h`: a note that carries `_sv` >= 1 has its first part at part 0 only; a note without one keeps the old rule. New host suite `tests/host/daily_parts`. Git history shows no client that both stamps `_sv` and numbers parts from 1 (parts became 0-based in `c7361ce`, 2025-12-22; `_sv` arrived in `d9d19d6`, v1.1.6). The bug was live in v1.8.0 to v1.8.4, which shipped schema 2, and has been dormant since v1.8.5 returned to schema 1.
 
 ### Server — Alarms, Delivery, and Remote Commands
 
 - [ ] **S-T01 (P1) (S)** Stable Relay Identity Requires an Explicit Protocol Migration — _FULL/COPILOT F-02; INDEPENDENT R-02; CLAUDE prior F-02/R-02_
   - Includes S-T06 (same defect: Clear Relay sends the dashboard array position). Part of the relay/float project started 2026-09-23; P1 because relays are about to be deployed.
+  - **S5 scope (release gate, 2026-09-24)**: client PR #324 (CL-4) ignores the legacy `relay_reset_sensor` key, so it ships only in the same release as S5, server first. S5 must have the dashboard post the sensor number `k`, not the card index (`data-idx` is the position in `/api/clients` `ts[]`); validate `k` in `handleRelayClearPost` before sending `relay_reset_sensor_number`; and word the success message so it does not claim delivery (200 means queued). _Copilot 2026-09-24 CR-1/R08; R08's legacy fallback is rejected because it restores the wrong-sensor clear._
 - [ ] **S-T02 (P1) (S)** Notification Eligibility Must Belong to the Current Alarm Episode — _FULL/COPILOT F-09, F-15; INDEPENDENT R-10/R-13; CLAUDE M-51, M-52, L-45, L-47_
-- [ ] **S-T03 (P1) (S)** Config Revision, ACK, and Retry Semantics Can Misreport Success — _FULL/COPILOT F-10; INDEPENDENT R-09; CLAUDE H-01, M-42, M-43_
-- [ ] **S-T04 (P2) (S)** Note Consumption Needs Idempotency and Observable Failure — _FULL/COPILOT F-24; INDEPENDENT R-19; CLAUDE M-47, L-35, L-36_
-- [ ] **S-T05 (P2) (S)** Contacts, Opt-Outs, and Delivery Metadata Need Consistent Rules — _CLAUDE M-50, M-53, L-40, L-41, L-42, L-43, L-44; earlier recipient/persistence recommendations_
+- [~] **S-T03 (P1) (S)** Config Revision, ACK, and Retry Semantics Can Misreport Success — _FULL/COPILOT F-10; INDEPENDENT R-09; CLAUDE H-01, M-42, M-43_
+  - **Merged — PR #345 (2026-12-13, v2.3.0)**: clients read the time of a configuration, and a confirmation of an older one no longer counts for the newer one (H-01, M-42).
+  - **Done — full review, 2026-12-21**: the configuration page and the Transmission Log show whether the client has confirmed, and "retry all" sends only what waits. Open: the server sends an unanswered configuration again every hour and gives up after five times, but the Notecard of a client that saves power looks for notes only every 4 or 12 hours. Such a client can get up to five copies, and the server can say "delivery failed" too early (M-43).
+- [~] **S-T04 (P2) (S)** Note Consumption Needs Idempotency and Observable Failure — _FULL/COPILOT F-24; INDEPENDENT R-19; CLAUDE M-47, L-35, L-36_
+  - **Done — full review, 2026-12-21**: every inbound file has a place in the table that counts bad notes. Before, the thirteenth file had none, so a bad note there blocked that file for good. The senders of commands free what they took when they fail (L-35).
+- [~] **S-T05 (P2) (S)** Contacts, Opt-Outs, and Delivery Metadata Need Consistent Rules — _CLAUDE M-50, M-53, L-40, L-41, L-42, L-43, L-44; earlier recipient/persistence recommendations_
+  - **Done — full review, 2026-12-21**: phone numbers are compared by their digits (M-50), and a person with two entries gets one text and one daily email (L-43). Open: the lists of people who opted out drop the oldest at 32 (L-41); the old recipient fields `smsPrimary`, `smsSecondary` and `dailyEmail` still get messages when no contact is chosen, and no page shows or changes them.
 - [x] **S-T06 (P2) (S)** Dashboard Clear Relay targets the client monitor by dashboard array position — _Copilot review of #315 (2026-09-14)_ — **closed as a duplicate of S-T01** (2026-09-23)
   - `renderDataCard` sends `t.sensorIdx`, the position of the sensor in `/api/clients` `ts[]` (registry order), and the client applies `relay_reset_sensor` as its configured monitor-array index, so a client whose sensors report as `[2, 1]` can clear the wrong monitor. Pre-existing (the inline handler did the same); #315 only moved the value into a data attribute. Fix: send the persistent sensor identity (`sensorIndex`, 1-based) and resolve it to the monitor on the client, or have the server translate it.
 - [x] **S-T07 (P2) (S)** Duplicate emails from Notehub route retries — _owner report, 2026-09-23_
-  - **Merged — PR #320 (`e5442a2`, 2026-09-23, v2.2.16)**: `email.qo` bodies carry a message `id`; the Apps Script bridge on `/email-setup` skips repeats by Notehub event ID and message id (script lock + cache, `sending`/`sent`, 6 h) and waits for a send in progress; Notehub retry schedule in the docs corrected to 30 s / 1 min / 5 min. Operators must paste the new `doPost` and keep their `SECRET`. Residual (Copilot final pass): in a rare three-way retry race the bridge could send an extra copy (per-execution claim token would close it; never a lost email).
+  - **Merged — PR #320 (`e5442a2`, 2026-09-23, v2.2.16)**: `email.qo` bodies carry a message `id`; the Apps Script bridge on `/email-setup` skips repeats by Notehub event ID and message id (script lock + cache, `sending`/`sent`, 6 h) and waits for a send in progress; Notehub retry schedule in the docs corrected to 30 s / 1 min / 5 min. Operators must paste the new `doPost` and keep their `SECRET`. Residual (Copilot final pass): in a rare three-way retry race the bridge could send an extra copy (a per-execution claim token would close it); the race costs an extra copy, not a lost email. Delivery is still best-effort, not lossless: if both MailApp attempts fail (for example, the daily quota is used up), `doPost` answers `error: …`, but Apps Script still answers the POST with HTTP 302 (200 after the redirect) and Notehub reroutes only a 5XX or a timeout, so the email is lost unless a later repeat of the same event arrives (a timed-out Notehub retry or a server re-send). Only the Apps Script Executions log shows it (case (e) in `tests/host/email_bridge/email_bridge_test.js`). _Copilot 2026-10-01 on #327_
+  - **Release gate (relay/float release)**: operators re-paste the Apps Script from `/email-setup` (first line `// TankAlarm email bridge v2.2.17 (Display Number, float ON/OFF)`) and redeploy it as a new version of the same Web App; a server update does not replace a deployed script. The script carries this dedupe and #326's naming. Until then, the one-line Display Number edit in #326's PR text stops the daily email from printing the internal sensor number. _Copilot 2026-09-24, first review suggestion 2 and CR-8_
+- [D] **S-T08 (P3) (S)(C)** Sensor-name and message residuals after #326 — _Copilot 2026-09-24 R14, CR-7, CR-10c; Copilot 2026-09-25 and 2026-10-01 on #326_
+  - Alarm and snooze emails are built from the same `char message[160]` as the SMS (`handleAlarm`, `broadcastSnoozeChange`), so they are cut to SMS length. Decouple the email text from the SMS buffer later.
+  - ~~`handleTelemetry` and `handleDaily` still write the placeholder `Tank` into an empty record label, so a sensor with a blank name reads `<site> Tank` in texts; #326 stopped only the unload path from doing this.~~ **Done in #326 (`abdd3ff`, 2026-10-07)**: both fallbacks are removed. A non-empty `"n"` is still copied, and an empty one never clears a stored label, so a sensor with no label is named by its site (and Display Number) alone. A stored `Tank` is not migrated: it cannot be told apart from the client and Config Generator (CR-3) default of the same text. The contacts manager's alarm list shows "Sensor" for a sensor with no label. A sketch-text pin in `tests/host/sensor_name` checks that no `strlcpy(rec->label, "Tank"` remains. _Copilot 2026-09-25 and 2026-10-01 on #326_
+  - Display Number reads use `is<int32_t>()`, so a `7.0` is ignored and the stored number is kept; #324's `relayJsonUint` accepts it. No sender produces a double today. If a shared whole-number rule is added, apply it to the Display Number only: sensor-number reads must keep matching the client's `is<uint8_t>()`.
+  - **Client: UTF-8-safe name copies (Copilot 2026-09-25 on #326)**: the client copies the sensor name and site with a byte-wise `strlcpy` (`master` Client `.ino` ~3051 `mon.name`, ~3460 `cfg.siteName`), so a long name can be cut inside a UTF-8 character. The server now drops an incomplete tail in the SMS name part (`84d2145`) and in the daily email's site and label (`9678cb1`), but the client is where the split happens. Add a UTF-8-safe copy for these strings in the relay/float client wave.
+- [D] **S-T09 (P3) (S)** Optional warning for an unknown sensor number — _Copilot 2026-09-24 CR-6_
+  - After #323 the registry accepts any `k` from 1 to 255 (the old `k < 64` bound is gone). Optional: log a warning when `k` is not in the client's cached config, and evict unknown-number records first. Do not drop such notes: that would lose real alarms from a client whose new config is still pending.
+  - **Fixed in #323 (`a35b328`, 2026-09-25)**: the page reads the server's stored mark (`GET /api/client`) before numbering an imported file and uses it as a floor, so repairs made during the load also land above it; a send answered with 200, WARNING or 202 raises the page's mark; the mark is never lowered. Host tests in `tests/host/sensor_numbers/generator_numbers_test.js` (160 checks). _Copilot 2026-09-25 on #323_
+  - **Retired numbers need confirmation (#323 `b09516e`, 2026-10-07)**: raising `snh` did not stop a post from bringing back a retired number (cached `[1,2,4]` with `snh:5`, posted `[1,2,3]`), and #3 would inherit the old sensor's history, alarm contacts and learned calibration. Owner decision (2026-10-07): a retired number may be reused only after the operator confirms a warning. `handleConfigPost` answers 409 "Retired sensor numbers: <list>" unless the top-level `reuseRetired` is true; the Config Generator asks for confirmation and resends with `reuseRetired:true`. No guard without a usable snapshot, so commissioning is unchanged. _Copilot 2026-10-01 on #323_
+  - ~~Import of an old file for a known client (review of #323, 2026-09-24): the Config Generator allocates new numbers from the loaded file's `snh`, so importing an older file (no `snh`, or a lower one) and then adding a sensor can hand out a retired number. #323's CR-5 fix only stops the server's stored mark from going down; it cannot undo a number the page already chose. Fix: when a config is loaded or imported for a client that has a cached snapshot, the page starts from max(file `snh`, cached mark) before allocating (for example, fetch the cached mark with the client's config).~~
 
 ### Server — Persistence, Scheduling, and Maintenance
 
-- [ ] **S-O01 (P1) (S)** Save Contracts Lose Empty State and Starve Metadata — _FULL/COPILOT F-08/F-14; INDEPENDENT R-05/R-12; CLAUDE M-35 and prior-item confirmations_
-- [ ] **S-O02 (P1) (S)** Restore Is Partial, Capacity-Mismatched, and Not Coherently Activated — _FULL/COPILOT F-13; INDEPENDENT R-11; CLAUDE H-22, H-24, H-27_
-- [ ] **S-O03 (P2) (S)** Cooperative Maintenance, Scheduling, and HTTP Budgets — _FULL/COPILOT F-07/F-17; INDEPENDENT R-08/R-20; CLAUDE M-34, M-40, M-44, L-27, L-30, L-31, L-32, L-33_
-- [ ] **S-O04 (P2) (S)** Settings Transactions and Administrative Security — _FULL/COPILOT F-28; INDEPENDENT R-18; CLAUDE M-20, M-33, M-36, L-14, L-23, L-28, L-34_
+- [~] **S-O01 (P1) (S)** Save Contracts Lose Empty State and Starve Metadata — _FULL/COPILOT F-08/F-14; INDEPENDENT R-05/R-12; CLAUDE M-35 and prior-item confirmations_
+  - **Merged — PRs #341 and #344 (2026-12-13, v2.3.0)**: far fewer saves, each in one step, and no save over a file that could not be read. PR #349 holds the saved fields against those that a save looks at.
+  - **Done — full review, 2026-12-21**: a list that has become empty is saved as empty, so removed sensors and clients stay removed after a restart. Open: a periodic save that fails is not tried again until something else changes (PR #331 rewrites that part).
+- [~] **S-O02 (P1) (S)** Restore Is Partial, Capacity-Mismatched, and Not Coherently Activated — _FULL/COPILOT F-13; INDEPENDENT R-11; CLAUDE H-22, H-24, H-27_
+  - **S6 scope (config storage, relay/float release; Copilot 2026-10-01 on #323)**: client config snapshots are capped at 20 (`MAX_CLIENT_CONFIG_SNAPSHOTS`, a 4096-byte payload each), and `cacheClientConfigFromBuffer` evicts the earliest-created non-pending snapshot when a 21st client UID is posted, with only a serial-log warning (pre-existing since v2.2.16). That silently drops the earliest client's whole config, including the sensor-number high mark `snh`, so `GET /api/client` answers 404 and the Config Generator would number that client from #1. Restoring an older FTP backup can also lower `snh` or drop clients. S6 must store configs without silent eviction: when storage is full, refuse the new client with a distinct "config storage full" status (not the 413 a failed cache maps to today). On FTP restore it must keep `snh` = max(restored, local) and must not drop clients missing from the backup. A client deleted on purpose (`DELETE /api/client`) forgets its mark, so a recommissioned device starts at #1 (owner, 2026-10-07: no tombstone). Host tests: a 21st UID is refused and the first client is intact; a restore with a lower `snh` keeps the higher one; `/api/client` still serves `snh` after a reboot. #323 (`b09516e`) notes these limits beside the cached-mark helper in `TankAlarm_SensorNumbers.h`. Field impact today: none (one client).
+  - **Merged — PRs #339, #342, #344 (2026-12-13, v2.3.0) and #357 (2026-12-20, v2.3.1)**: a restore takes only whole files, and a client's configuration of any size.
+  - **Done — full review, 2026-12-21**: what is restored is used at once (contacts, history settings, sensors, clients), also over what was known before, and the names of backup files hold no `:`, which some servers refuse. Files under the old names are still found. Open: S6 below.
+- [~] **S-O03 (P2) (S)** Cooperative Maintenance, Scheduling, and HTTP Budgets — _FULL/COPILOT F-07/F-17; INDEPENDENT R-08/R-20; CLAUDE M-34, M-40, M-44, L-27, L-30, L-31, L-32, L-33_
+  - **Done — full review, 2026-12-21**: a browser that stops reading no longer restarts the server: an answer is given up after four tries or 20 seconds (`TankAlarm_WebAnswer.h`). Open: a connection that sends nothing holds the server up for 5 seconds.
+- [~] **S-O04 (P2) (S)** Settings Transactions and Administrative Security — _FULL/COPILOT F-28; INDEPENDENT R-18; CLAUDE M-20, M-33, M-36, L-14, L-23, L-28, L-34_
+  - **Done — full review, 2026-12-21**: settings are taken all or not at all, by one function for both addresses, and the page says what was wrong (L-34); the page after a login can only be one of the server's own (L-23). Open: the wait after wrong PINs holds for everybody (M-20), `/api/serial-export` puts the client's name into a header (L-28), and how the PIN is stored (M-36, owner's decision).
 
 ### Client — Sensor Acquisition and Control
 
 - [ ] **C-A01 (P1) (C)** Map Physical Outputs and Input Terminals Explicitly — _CLAUDE H-04, H-11, H-12_
+  - **CL-2 notes (2026-09-24, from the #322 review)**: `usedClass` stays sticky for the whole boot; firmware never calls `optaLegacyRelayPin` (bench sketch and host tests only); `OPTA_LED_ON_LEVEL` is a placeholder and is used in firmware only after bench A2 measures it. _Copilot 2026-09-24 CR-10d_
+  - **CL-2 and C-A02: coil level before `pinMode` (Copilot 2026-10-01 and 2026-10-07 on #322 and #327; required)**: on the Opta core 4.6.0, `pinMode()` rebuilds the pin and sets only its direction, never its level, so a coil latched HIGH is driven HIGH again when the pin returns to OUTPUT. `master`'s client does not follow this rule yet. `initializeRelays()` runs `pinMode(..., OUTPUT)` before `digitalWrite(..., LOW)` (`master` client `.ino` :9291-9299); that is safe because it runs once at boot, when the output register is still 0. `activateLocalAlarm()` runs `pinMode(..., OUTPUT)` before `digitalWrite()` on every actuation (:6769-6795), and in v2.2.16 it drives the LED pins `LED_D0`-`LED_D3`, not the coils (see above). Required in CL-2 / C-A02: configure each coil pin once at boot with the level written first, and never call `pinMode` on a driven coil afterwards (`setRelayState` :9309 already only writes). The bench sketch's `p` command was fixed this way in #322 (`cf613fa`).
 - [ ] **C-A02 (P1) (C)** Unify Relay Ownership, Modes, and Reconfiguration — _CLAUDE H-02, H-05, H-07; related FULL/COPILOT F-05 and S-T01_
+  - **Remote OFF (Copilot 2026-09-24 CR-1; 2026-10-01 on #327; owner decision 2026-10-07)**: `resetRelayForMonitor` sends a remote OFF only for the RAM-tracked `activeMask`. That mask is 0 after a reboot that did not restore the relay, and it leaves out bits another monitor took over, so Clear Relay can leave a remote coil ON and log `none-active`. Sending the monitor's whole configured `relayMask` instead is not safe just because OFF is idempotent: overlapping masks are only warned about (`master` Client `.ino` :3609-3617), `activateRelayForMonitor` gives each bit a single owner, the last monitor to activate it (:9341-9351), and the target client turns a coil off on any OFF (`processRelayCommand` :9534-9537). So clearing monitor A's full mask can turn off a relay that monitor B still needs, and today B's clear can likewise turn off a bit that A still needs. Owner decision (2026-10-07): shared relay bits on the same Opta are allowed. In the C-A02 wave: track every owner of each bit; send a remote OFF for a bit only when no other monitor on this client that targets the same client still needs it (in alarm, or tracked active); log the bits that were kept, for example `OFF sent 0x1, kept 0x2 (monitor 1)`; restore the tracked owners after a reboot; and log "OFF sent (none tracked)" instead of `none-active`. Config validation (Config Generator and server, S6) refuses one coil shared by monitors on different clients, because neither sender can see the other's claim. Pre-existing, not from #324.
+  - **Blank relay target (Copilot 2026-09-25 on #324)**: in CL-6b, convert the blank-target guards to `relayScopeOf` (rule R6: a blank target or the client's own UID is LOCAL, any other UID is REMOTE; "no relay" is `relayMask` 0). The guards in `master`'s client `.ino` are at 5282 (config push counts a cleared target as "relay removed"), 6293 (boot restore), 6824 (`sendAlarm`), 8318, 9658 and 9681 (`resetRelayForMonitor`). Update the `MonitorConfig` comment `relayTargetClient[48]; // ... (empty = none)` (`master` :714) to match. In the relay plan, strike R6's stale "the 2.2.17 generator emits the relay keys only when both target and mask are non-empty" in favour of CP-4's "mask always sent". #324 (`082bc24`) only rewrote the `relayScopeOf` comment; in CL-4 the scope labels the Clear Relay log line and nothing else.
+  - **Remote release wording (Copilot 2026-09-25 on #324)**: #324 (`082bc24`) logs `off-requested` for a remote release (`relayClearLogWord`), and the `RELAY_CLEAR_RELEASED` comment says a remote OFF was only requested (queued to the server, not confirmed, not retried). When C-A02's OFF retry or C-T02's delivery confirmation adds a queue or confirmation status, update that log word and the `RELAY_CLEAR_RELEASED` comment (and the `.ino` comment above `logRelayClearOutcome`) to report it.
 - [ ] **C-A03 (P1) (C)** Pulse Acquisition Must Observe the Whole Measurement Window — _FULL/COPILOT F-06; INDEPENDENT R-14; CLAUDE M-02 and prior-item evidence_
-- [ ] **C-A04 (P2) (C)** Sensor Failure and Recovery Need Fresh, Sensor-Specific Evidence — _CLAUDE H-03, M-09, M-11, L-06; FULL/COPILOT F-12_
-- [ ] **C-A05 (P2) (C)** Analog Scale, Acquisition Delays, and I2C Timeout Assumptions — _CLAUDE M-10, L-07, L-56_
+- [~] **C-A04 (P2) (C)** Sensor Failure and Recovery Need Fresh, Sensor-Specific Evidence — _CLAUDE H-03, M-09, M-11, L-06; FULL/COPILOT F-12_
+  - **Done — full review, 2026-12-21**: a float switch that keeps its state is no failed sensor, a count above the high limit is a reading, a sensor has recovered after three good readings in a row, and each 4-20 mA sensor has the reason of its own fault (H-03, M-09, M-11). Open: an engine that stands still is still called stuck.
+- [~] **C-A05 (P2) (C)** Analog Scale, Acquisition Delays, and I2C Timeout Assumptions — _CLAUDE M-10, L-07, L-56_
+  - **Done — full review, 2026-12-21**: the Opta's inputs read 0 to 10.877 V, not 10 V, and the 8.9 kOhm of an input count in a voltage divider (M-10: levels were 8 % low, a battery behind the recommended divider read a third of its voltage). The watchdog is kicked between samples (L-07). To do: compare with a known voltage on a board. Open: L-56.
 
 ### Client — Alarm Evaluation and Delivery
 
@@ -106,36 +197,64 @@
   - **Merged — PR #318 (`df7195e`, 2026-09-23, v2.2.16)**: strictly consecutive debounce (`TankAlarm_AlarmDebounce.h`, host-tested), invalid samples held, boot clamp removed, wrap-safe hourly prune, publish-only pending retry while the sample is in alarm, re-assertion after sensor-recovered, relay-restore notification, alarm `t` = reading time, whole-minute note times. Residuals: NEW-A config-push latch reset and the stuck-disable path without re-assertion (C-A02); I2C silent `sensorFailed` clear and non-consecutive `recoveryCount` (C-A04, M-09); pulse freshness (C-A03); pending state is RAM-only.
 - [ ] **C-T04 (P3) (C)** Alarm rate limiter edge cases at the `millis()` wrap — _Copilot final pass on #318, 2026-09-23_
   - Near the first ~49.7-day wrap the synthetic "expired" boot stamp becomes recent again, so the first alarm of a type can be held 5 minutes (sensor-fault notes have no pending retry); on a long-quiet device a stamp older than one wrap can make a stale hourly budget look recent. Fix: explicit per-type "never sent" state, and age out stamps on a timer, not only when an alarm is checked.
+- [ ] **C-T05 (P3) (C)** Float alarms skip the 5-minute minimum alarm spacing — _Copilot 2026-09-24 R07_
+  - `checkAlarmRateLimit()` applies the 300 s spacing to `high`, `low`, `sensor-fault` and `sensor-stuck` only; `triggered`/`not_triggered` have just the hourly cap. With the 3-sample debounce and the page's 1-minute sample minimum, a float alarms at most once per 6 minutes. Add the float types to the spacing check when CL-5 changes float alarm timing. Pre-existing (same in v2.2.15).
+  - **CL-5 host test (Copilot 2026-09-25 on #325)**: the server trusts a daily entry's `y` whichever channel latched, because a conforming client sends `y` only on high-latched float entries (floats latch only on the high channel). CL-5's host test must assert that every digital `alarms[]` entry the client builds has `hi:true`, `lo:false`.
 - [ ] **C-T02 (P1) (C)** Remote Commands Need Delivery and Freshness Guarantees — _CLAUDE H-13, M-15, M-16; S-T01_
+  - **Optional cooldown hardening (Copilot 2026-09-24 CR-9/R09)**: the 5 s relay command cooldown cannot fire in a field build (one `relay.qi` note per inbound poll, at least 60 s apart), so nothing is lost today. In the C-T02 wave, optionally: keep a note refused for cooldown instead of deleting it, exempt OFF/Clear from the cooldown, and guard the awaiting-config and solar inbound-interval overrides the way `GRID_INBOUND_INTERVAL_MS` is guarded (bench builds only).
 - [ ] **C-T03 (P2) (C)** Replay Order and Capacity Must Match the Publisher — _FULL/COPILOT F-11/F-16; CLAUDE M-14; prior July reviews_
 
 ### Client — Configuration, Power, and OTA
 
-- [ ] **C-P01 (P1) (C)** Numeric Configuration Must Be Validated Before Narrowing — _CLAUDE H-01, M-06, M-08, M-42, L-19, L-57; FULL/COPILOT F-10_
-- [ ] **C-P02 (P1) (C)** Battery Alerts Can Repeat Without a Bounded Episode Policy — _CLAUDE H-08/H-09 (one issue), M-05, H-29, L-52_
+- [~] **C-P01 (P1) (C)** Numeric Configuration Must Be Validated Before Narrowing — _CLAUDE H-01, M-06, M-08, M-42, L-19, L-57; FULL/COPILOT F-10_
+  - **CS-1 wave (Copilot 2026-09-24 R07, R04)**: the client accepts any `sampleSeconds`, including 0 (the 1-minute floor exists only because the page sends `sampleMinutes*60`); add a client minimum, for example 60 s. `vinMonitor.pollIntervalSec` has no upper limit; clamp it to 5–3600 s like `solarCharger.pollIntervalSec` (see S-D06).
+  - **Merged — PR #342 (2026-12-13, v2.3.0)**: a configuration is saved whole, however many monitors it has.
+  - **Done — full review, 2026-12-21**: pulse limits and relay times that do not fit are cut to the largest that does, not to what is left of them (M-06), and what a new configuration leaves out is switched off. Open: the two limits of the CS-1 wave below.
+- [~] **C-P02 (P1) (C)** Battery Alerts Can Repeat Without a Bounded Episode Policy — _CLAUDE H-08/H-09 (one issue), M-05, H-29, L-52_
+  - **Done — full review, 2026-12-21**: a critical battery behind a divider is told at once and then once an hour, going to and fro between low and critical is not news, and the words in the log follow the alarms (H-08, H-09, L-52). The limits of the power states are doubled for a 24 V battery. Open: the same with a SunSaver (M-05), and its three alarm limits, which are for 12 V whatever the configuration says (H-29). PRs #334 and #367 change that code.
 - [ ] **C-P03 (P2) (C)** Power Transitions Must Use Fresh Voltage and Complete Side Effects — _FULL/COPILOT F-18; INDEPENDENT R-15; CLAUDE H-10, M-13, L-05_
-- [ ] **C-P04 (P1) (C)** Solar State Is Stored on the Wrong Logical Volume — _CLAUDE H-28/M-62 (one issue)_
-- [ ] **C-P05 (P2) (C)** Recovery, Health Polling, and Energy Budgets — _CLAUDE M-03, M-04, M-07, L-02/L-03, L-04, L-08, L-09, L-10; working-tree W-03_
-- [ ] **C-P06 (P2) (C)** OTA Trial State, Health Confirmation, and Build Guarantees — _CLAUDE M-63, L-55; FULL/COPILOT W-04 and provisioning recommendations_
+  - Checked on 2026-12-21: the failure flag is kept (M-13, PR #343). Still open: three looks at one reading count as three readings (H-10), and a new configuration sets the state to NORMAL without a word (L-05).
+- [x] **C-P04 (P1) (C)** Solar State Is Stored on the Wrong Logical Volume — _CLAUDE H-28/M-62 (one issue)_
+  - **Merged — PR #343 (2026-12-13, v2.3.0)**: the state is kept under `/cfg`.
+- [~] **C-P05 (P2) (C)** Recovery, Health Polling, and Energy Budgets — _CLAUDE M-03, M-04, M-07, L-02/L-03, L-04, L-08, L-09, L-10; working-tree W-03_
+  - **Merged — PR #350 (2026-12-14, v2.3.0)**: the watchdog is kicked around every Notecard request. **PR #361 (2026-12-21)**: the Notecard checks in less often in ECO and below.
+  - **PR #369 (December 2026)**: the check for a stuck modem goes by what the Notecard has received from Notehub, once an hour, and the signal is read for each daily report (M-03). Open of M-03: a Notecard that gave no device UID at the start is asked for it again only once it has failed.
+  - **Open (found 2026-12-22, by reading and by a run of the Notecard library 1.8.5 on a dead bus)**: a request that gets no answer comes back from the library as an error object with `{io}` in it, not as null. `checkNotecardHealth()` takes that for a Notecard that answers ("I2C OK, wireless error"), and `pollForConfigUpdates()` and `pollForRelayCommands()` set the count of failures back to 0. So a Notecard that no longer answers over I2C is never taken for unavailable: no offline mode, no recovery of the I2C bus, no restart after a dual failure. Its notes are kept all the same (`publishNote()` reads the error). The server and the viewer do the same in `processNotefile()` and in the health check of their `loop()`. `askNotecard()` in the client tells the two apart.
+  - A client in CRITICAL_HIBERNATE reads no configuration. Reading one costs no radio time, so it could.
+- [~] **C-P06 (P2) (C)** OTA Trial State, Health Confirmation, and Build Guarantees — _CLAUDE M-63, L-55; FULL/COPILOT W-04 and provisioning recommendations_
+  - **Done — full review, 2026-12-21**: the client reads the staged image back before it restarts, and notes a version as tried only once the bootloader has its order (M-63): neither a damaged copy nor a power cut before that makes it refuse a good version any more. `tankalarm_performIapUpdate()` is gone (L-55).
 - [x] **C-P07 (P1) (C)** Existing Working-Tree Regressions Are a Separate Release Gate — _FULL/COPILOT W-01..W-04; INDEPENDENT R-04/R-06; CLAUDE section 1_ — **closed 2026-09-22**: the stale copies were verified to hold nothing that is not in history and were discarded; the working tree has been clean since.
   - Working tree on the review machine held byte-identical late-June copies of the client sketch, two Common headers, `TankAlarm_Solar.cpp` and the CI workflow; nothing was committed from it. See CLAUDE review section 1.
 
 ### Viewer
 
-- [ ] **V-W01 (P2) (V)** Match Measurement Quality, Staleness, Units, and Status — _FULL/COPILOT F-12 and parity suggestions; CLAUDE L-46, L-58, L-59, L-62_
-- [ ] **V-W02 (P2) (V)** Failed Contact Saves Leave Optimistic State Without Recovery — _CLAUDE L-60_
+- [x] **V-W01 (P2) (V)** Match Measurement Quality, Staleness, Units, and Status — _FULL/COPILOT F-12 and parity suggestions; CLAUDE L-46, L-58, L-59, L-62_
+  - **Merged — PR #329 (2026-12-17, v2.3.0)**: the dashboard and the printed page state a reading as the server does.
+- [x] **V-W02 (P2) (V)** Failed Contact Saves Leave Optimistic State Without Recovery — _CLAUDE L-60_
+  - **Done — full review, 2026-12-21**: a save that fails is told, and the page shows what is stored.
 - [ ] **V-T01 (P1) (V)** Viewer Writes Cross the Administrative Trust Boundary — _CLAUDE H-31/H-32 (one issue); FULL website/security recommendations_
-- [ ] **V-T02 (P2) (V)** Summary Schedules Can Stay Unarmed or Consistently Late — _INDEPENDENT R-08; CLAUDE M-65, M-66, L-61_
-- [ ] **V-T03 (P2) (V)** Network Reconfiguration Needs Explicit Lifecycle and Recovery — _CLAUDE H-30, M-64_
+  - Owner's decision: `POST /api/contacts` and `POST /api/request-update` still need no login. Since 2026-12-21 a save on the viewer no longer undoes what the server's admin has set for a contact.
+- [x] **V-T02 (P2) (V)** Summary Schedules Can Stay Unarmed or Consistently Late — _INDEPENDENT R-08; CLAUDE M-65, M-66, L-61_
+  - **Done — full review, 2026-12-21**: the viewer looks for a summary every 30 seconds, whatever its clock says.
+- [x] **V-T03 (P2) (V)** Network Reconfiguration Needs Explicit Lifecycle and Recovery — _CLAUDE H-30, M-64_
+  - **Done — full review, 2026-12-21**: without an address for 5 minutes the viewer takes its fallback, asks the router again after 5, 10, 20, 40 and 60 minutes, and uses a new network profile at once. Network hardware that did not start is started again. To do: try it on a board. The server's own fallback is in the list of 2026-12.
 - [ ] **V-T04 (P2) (V)** GitHub Update Metadata Uses the Wrong Response Shape — _CLAUDE M-67_
+  - Confirmed on 2026-12-21, on the server as well: see "GitHub check" in the list of 2026-12.
 
 ### Shared Platform and Repository Tooling
 
 - [~] **X-R01 (P2) (A)** Reproducible Builds and Regression Tests — _FULL/COPILOT F-27; CLAUDE M-01, M-17, L-01, L-12, L-53, L-63, L-64_
   - v2.2.16 adds the `host-tests` CI job (C++ suites with ASan/UBSan and -O2, plus a node suite for the email bridge). Still open: the firmware jobs install the core and libraries unpinned (the host tests pin ArduinoJson 7.4.3).
-- [ ] **X-R02 (P3) (A)** Documentation, Published Artifacts, and Trust Model — _INDEPENDENT R-21/R-22; CLAUDE M-18, L-01, L-11, L-12, L-54; FULL documentation/security recommendations_
+  - Optional (Copilot 2026-09-24 R15, refuted as a failure): suites that read a sketch as text could strip CR first, so a CRLF copy made outside git cannot make their negative "must not contain" checks pass without testing anything. `*.ino text eol=lf` already keeps real checkouts LF.
+  - December 2026: 36 suites, each run by CI. A page's script is run with a small stand-in for a browser (`tests/host/server_pages/small_browser.js`). Still unpinned: the Opta core, the Arduino libraries, and FTPSclientOPTA, which the builds take from its `main`.
+- [~] **X-R02 (P3) (A)** Documentation, Published Artifacts, and Trust Model — _INDEPENDENT R-21/R-22; CLAUDE M-18, L-01, L-11, L-12, L-54; FULL documentation/security recommendations_
   - Also: the committed `firmware/112025/viewer/*.bin` dates from 2026-06-12 because `build-firmware` does not export the viewer (the release asset is current).
-- [ ] **X-R03 (P2) (A)** Provisioning and Diagnostic Utilities — _FULL/COPILOT F-25/F-26; CLAUDE prior appendix_
+  - **Merged — PR #366 (2026-12-21)**: every document in use was checked against the code. The dated files in this folder stay as they were written.
+  - **Done — full review, 2026-12-21**: `build-firmware` builds the viewer too. Open, for the owner to decide: about 90 old client images (45 MB) in `firmware/112025/client`, and text files with serial output in the root folder.
+- [~] **X-R03 (P2) (A)** Provisioning and Diagnostic Utilities — _FULL/COPILOT F-25/F-26; CLAUDE prior appendix_
+  - OptaView 0.2 covers the OptaView part (F-26): a reply is checked against its request (slave, function, length, echo) before it is decoded, an exception never counts as data or as a found controller, currents are signed, settings are written by name within limits with a confirmation and a read-back, and raw writes need `expert on`. Host tests are in `tests/host/optaview`. Not yet run on hardware. Key provisioning (F-25) and the FTPS test helper: below.
+  - **Merged — PR #333 (2026-12-13, v2.3.0)**: OptaView 0.3.
+  - **Done — full review, 2026-12-21**: key provisioning (F-25) says "provisioned" only when both keys and the partition are in place, and the FTPS test sketch never formats a flash. Open: that sketch's own update from GitHub cannot work, and no workflow compiles the utility and bench sketches.
 - [ ] **X-R04 (open) (A)** Suggestions Requiring Measurement or Further Evidence — _CLAUDE section 9 and efficiency sections; other review recommendations_
 
 ---
@@ -423,7 +542,7 @@ These items represent data loss, safety, or security risks.
 ### ~~M-11: Config Generator Hides Dispatch / ACK Status **(S)** — OPERATIONS~~ ✅ FIXED
 - [x] `GET /api/client?uid=` now returns `dispatch` object with: `pending`, `attempts`, `lastDispatchEpoch`, `lastAckEpoch`, `lastAckStatus`, `configVersion`. Config Generator JS can now populate `#configStatus`.
 - **Source:** CODE_REVIEW_04092026_COPILOT.md, LOGICREVIEW-20260402-GitHubCopilot-GPT54.md
-- **Fixed:** April 9, 2026 — v1.6.2 (API-side only; JS rendering is a follow-up)
+- **Fixed:** April 9, 2026 — v1.6.2 (API side). The page shows it since the full review of 2026-12-21.
 
 ### ~~Config Buffer Mismatch **(S)**~~ ✅ FIXED
 - [x] Buffer sizes aligned: payload buffer 1536 bytes (line ~880), dispatch uses 8192-byte static buffer (line ~7851). No mismatch risk.
@@ -498,10 +617,10 @@ These items represent data loss, safety, or security risks.
 - [ ] `linearMap()` is defined only in the Client sketch. If Server or Viewer ever need inline sensor conversion, function must be duplicated. Consider moving to `TankAlarm_Utils.h`.
 - **Source:** CODE_REVIEW_04092026_COMPREHENSIVE.md (CR-L1)
 
-### m-12: `posix_read_file()` Silently Truncates Large Files **(S)**
-- [ ] Files exceeding `bufSize - 1` are silently truncated with no error indication. Could corrupt JSON parsing for oversized `sensor_registry.json`.
+### ~~m-12: `posix_read_file()` Silently Truncates Large Files **(S)**~~ ✅ FIXED
+- [x] Files exceeding `bufSize - 1` are silently truncated with no error indication. Could corrupt JSON parsing for oversized `sensor_registry.json`.
 - **Source:** CODE_REVIEW_04092026_COMPREHENSIVE.md (CR-L4)
-- **Fix:** Return error code or log warning when truncation occurs.
+- **Fixed:** PR #344 (2026-12-13, v2.3.0). The stored files are read by readers that take a file whole or not at all; `posix_read_file()` is left for the heartbeat file of 128 bytes.
 
 ### m-1: Stuck Tolerance Hard-Coded **(C)**
 - [ ] `0.05` inches hard-coded threshold, not proportional to sensor range. High-resolution sensors (0–1 PSI) read within normal noise.
@@ -549,7 +668,7 @@ These items represent data loss, safety, or security risks.
 - **Fix:** Log each setting change (old → new value) to Serial output.
 
 ### m-14: Viewer Summary Fetch Misaligned After Large Time Correction **(V)** — TIMING
-- [ ] After a large NTP or Notecard time correction (e.g., +24 hours), `gNextSummaryFetchEpoch` is not recalculated. May trigger an immediate out-of-schedule fetch.
+- [x] After a large NTP or Notecard time correction (e.g., +24 hours), `gNextSummaryFetchEpoch` is not recalculated. May trigger an immediate out-of-schedule fetch. **Done — full review, 2026-12-21**: the viewer looks every 30 seconds.
 - **Source:** LOGIC_REVIEW_04132026.md (LR-15)
 - **Fix:** After each time sync, validate that `gNextSummaryFetchEpoch` is still in the future; if not, reschedule.
 
@@ -593,7 +712,7 @@ Items from the COMMON_HEADER_AUDIT_02192026.md that need cleanup.
   `tankalarm_ensureNotecardBinding()` wrapper created in TankAlarm_Notecard.h (line ~108). Used across 20+ callsites in all components.
 
 - [x] **3.1.2 — Extract I2C Operations to Shared Header** ✅ COMPLETED  
-  TankAlarm_I2C.h created (~300 lines) with `tankalarm_recoverI2CBus()`, `tankalarm_scanI2CBus()`, and `tankalarm_readCurrentLoopMilliamps()`. All 4 sketches now use shared functions.
+  TankAlarm_I2C.h created (~300 lines) with `tankalarm_recoverI2CBus()`, `tankalarm_scanI2CBus()`, and `tankalarm_readCurrentLoopMilliamps()` (removed in December 2026: `tankalarm_readCurrentAdcFramed()` took its place). All 4 sketches now use shared functions.
 
 - [x] **3.1.3 — Server/Viewer I2C Hardening** ✅ COMPLETED  
   Server and Viewer both use shared I2C recovery + bus scan with watchdog integration. Error counters and exponential backoff implemented.
@@ -619,7 +738,7 @@ Items from the COMMON_HEADER_AUDIT_02192026.md that need cleanup.
 
 ### FTPS Integration — Migrate Server FTP to Explicit FTPS (resolves I-20)
 
-> **Library:** [dorkmo/ArduinoOPTA-FTPS](https://github.com/dorkmo/ArduinoOPTA-FTPS) (CC0-1.0)  
+> **Library:** [dorkmo/FTPSclientOPTA](https://github.com/dorkmo/FTPSclientOPTA) (CC0-1.0; called ArduinoOPTA-FTPS at first)  
 > **Study:** FTPS_LIBRARY_INTEGRATION_STUDY_04152026.md  
 > **Prerequisite:** Library must be validated on real Opta hardware against at least one reference server before server-side integration begins.
 
@@ -642,40 +761,41 @@ Items from the COMMON_HEADER_AUDIT_02192026.md that need cleanup.
 > - [PER_FILE_RETRY_PLAN_04172026.md](PER_FILE_RETRY_PLAN_04172026.md) — bounded per-file retry plan for `-3005` failures.
 > - [NIGHTLY_BACKUP_PLAN_04172026.md](NIGHTLY_BACKUP_PLAN_04172026.md) — scheduled nightly backup plan.
 >
-> Items F-1 through F-13 below are landed in code but have not yet been
-> individually re-audited and re-checked in this list. F-15 (pyftpdlib
-> validation) is **complete**. F-16 (PR1400 NAS validation) is still
-> outstanding.
+> **Checked against the code on 2026-12-21:** F-1, F-2, F-4 to F-11 and F-13
+> are in it, without the imported certificate, which was never built (the
+> settings page no longer offers it). F-3 is not needed: the server's
+> settings do not travel over the Notecard. F-15 (pyftpdlib) is complete.
+> F-12 and F-16 (a NAS, vsftpd, FileZilla Server) are outstanding.
 
 #### Phase 1 — Config Schema & Persistence **(S)**
-- [ ] **F-1: Add FTPS fields to `ServerConfig`** — `ftpsTrustMode` (fingerprint / imported-cert), `ftpsFingerprint[65]`, `ftpsTlsServerName[128]`, `ftpsRootCaPem[4097]`, `ftpsEnabled` (bool, opt-in gate to avoid breaking existing plain-FTP users).
-- [ ] **F-2: Extend `server_config.json` schema** — Serialize/deserialize the new FTPS fields. Maintain backward compat: missing fields default to plain FTP (FTPS off).
-- [ ] **F-3: Extend Notecard config sync** — Add shortened keys for FTPS fields in the Notecard serialization paths so config can be pushed/pulled remotely.
+- [x] **F-1: Add FTPS fields to `ServerConfig`** — `ftpsTrustMode` (fingerprint / imported-cert), `ftpsFingerprint[65]`, `ftpsTlsServerName[128]`, `ftpsRootCaPem[4097]`, `ftpsEnabled` (bool, opt-in gate to avoid breaking existing plain-FTP users).
+- [x] **F-2: Extend `server_config.json` schema** — Serialize/deserialize the new FTPS fields. Maintain backward compat: missing fields default to plain FTP (FTPS off).
+- [X] **F-3: Extend Notecard config sync** — Add shortened keys for FTPS fields in the Notecard serialization paths so config can be pushed/pulled remotely.
 
 #### Phase 2 — Transport Replacement **(S)**
-- [ ] **F-4: Add ArduinoOPTA-FTPS library dependency** — Add to `lib_deps` or local library checkout alongside existing dependencies.
-- [ ] **F-5: Replace FTP helpers with `FtpsClient`** — Replace `ftpConnectAndLogin()`, `ftpStoreBuffer()`, `ftpRetrieveBuffer()`, `ftpQuit()`, `ftpEnterPassive()` with `FtpsClient::begin()` / `connect()` / `store()` / `retrieve()` / `quit()`. Use `mkd()` to create remote paths and `size()` for download preflight.
-- [ ] **F-6: Remove redundant FTP helper code** — `ftpReadResponse()`, `ftpSendCommand()`, `ftpEnterPassive()`, `parsePasv()` can be removed once `FtpsClient` is the sole transport. Keep `FtpSession` struct or replace with `FtpsClient` instance.
-- [ ] **F-7: Feed watchdog between `FtpsClient` calls** — The server backup loop iterates 9 files. Feed watchdog between each `store()` / `retrieve()` call. Individual transfers (max 24KB, 15s library timeout) should complete within a single watchdog window.
+- [x] **F-4: Add ArduinoOPTA-FTPS library dependency** — Add to `lib_deps` or local library checkout alongside existing dependencies.
+- [x] **F-5: Replace FTP helpers with `FtpsClient`** — Replace `ftpConnectAndLogin()`, `ftpStoreBuffer()`, `ftpRetrieveBuffer()`, `ftpQuit()`, `ftpEnterPassive()` with `FtpsClient::begin()` / `connect()` / `store()` / `retrieve()` / `quit()`. Use `mkd()` to create remote paths and `size()` for download preflight.
+- [x] **F-6: Remove redundant FTP helper code** — `ftpReadResponse()`, `ftpSendCommand()`, `ftpEnterPassive()`, `parsePasv()` can be removed once `FtpsClient` is the sole transport. Keep `FtpSession` struct or replace with `FtpsClient` instance.
+- [x] **F-7: Feed watchdog between `FtpsClient` calls** — The server backup loop iterates 9 files. Feed watchdog between each `store()` / `retrieve()` call. Individual transfers (max 24KB, 15s library timeout) should complete within a single watchdog window.
 
 #### Phase 3 — Web UI & REST API **(S)**
-- [ ] **F-8: Add FTPS settings to Web UI** — Add trust mode selector (Fingerprint / Imported Cert), fingerprint input, TLS server name input, PEM textarea, and FTPS enable toggle to the existing FTP settings form.
-- [ ] **F-9: Update REST API endpoints** — Add FTPS fields to `GET /api/server-settings` response and `POST` handler. Respect existing `pset`-style password masking; do not expose fingerprint or PEM in full over the API unless saving.
-- [ ] **F-10: Credential/cert obfuscation at rest** — Extend existing FTP credential obfuscation to cover the fingerprint and PEM fields in `server_config.json`.
+- [x] **F-8: Add FTPS settings to Web UI** — Add trust mode selector (Fingerprint / Imported Cert), fingerprint input, TLS server name input, PEM textarea, and FTPS enable toggle to the existing FTP settings form.
+- [x] **F-9: Update REST API endpoints** — Add FTPS fields to `GET /api/server-settings` response and `POST` handler. Respect existing `pset`-style password masking; do not expose fingerprint or PEM in full over the API unless saving.
+- [x] **F-10: Credential/cert obfuscation at rest** — Extend existing FTP credential obfuscation to cover the fingerprint and PEM fields in `server_config.json`.
 
 #### Phase 4 — Validation & Cutover **(S)**
-- [ ] **F-11: Dual-mode transition support** — Keep plain FTP as the default. FTPS activates only when `ftpsEnabled == true` and trust config is present. Allows field upgrade without breaking existing deployments.
+- [x] **F-11: Dual-mode transition support** — Keep plain FTP as the default. FTPS activates only when `ftpsEnabled == true` and trust config is present. Allows field upgrade without breaking existing deployments.
 - [ ] **F-12: Test against reference servers** — Validate against WD My Cloud PR4100, vsftpd, and FileZilla Server. Confirm backup (9 files), restore, client config manifests, and monthly archive flows all work over FTPS.
-- [ ] **F-13: Error reporting integration** — Map `FtpsError` enum to existing FTP status UI (web dashboard, serial diagnostics). The library's `char* error` buffer provides human-readable messages at every call site.
+- [x] **F-13: Error reporting integration** — Map `FtpsError` enum to existing FTP status UI (web dashboard, serial diagnostics). The library's `char* error` buffer provides human-readable messages at every call site.
 
 #### Phase 5 — Execution Checklist (install + live validation) **(S)**
-- [ ] **F-14: Deploy latest Server firmware to Opta** — Install the updated `TankAlarm-112025-Server-BluesOpta.ino` build on the operational server hardware and confirm clean boot, Ethernet link, Notecard online status, and web settings page access.
-- [ ] **F-15: Validate against local Pyftpdlib FTPS test server**
-  - [ ] Configure Server FTPS settings for local host, explicit TLS, fingerprint trust mode, and test path.
-  - [ ] Run **Backup Now** and verify remote directory creation (base path, server UID folder, `clients/`, `history/` as needed).
-  - [ ] Verify expected files transfer: baseline backup files, `clients_manifest.txt`, per-client config JSON files, and monthly archive JSON when triggered.
-  - [ ] Run **Restore Now** and confirm restore path works without truncation/errors.
-  - [ ] Capture serial/web diagnostics for pass/fail evidence.
+- [x] **F-14: Deploy latest Server firmware to Opta** — Install the updated `TankAlarm-112025-Server-BluesOpta.ino` build on the operational server hardware and confirm clean boot, Ethernet link, Notecard online status, and web settings page access.
+- [x] **F-15: Validate against local Pyftpdlib FTPS test server**
+  - [x] Configure Server FTPS settings for local host, explicit TLS, fingerprint trust mode, and test path.
+  - [x] Run **Backup Now** and verify remote directory creation (base path, server UID folder, `clients/`, `history/` as needed).
+  - [x] Verify expected files transfer: baseline backup files, `clients_manifest.txt`, per-client config JSON files, and monthly archive JSON when triggered.
+  - [x] Run **Restore Now** and confirm restore path works without truncation/errors.
+  - [x] Capture serial/web diagnostics for pass/fail evidence.
 - [ ] **F-16: Validate against operational PR1400 NAS FTPS server**
   - [ ] Manually configure NAS FTPS service, account permissions, and target path for TankAlarm.
   - [ ] Enter NAS FTPS settings in Server UI (host, port, user, FTPS enabled, trust settings).
@@ -689,6 +809,8 @@ Items from the COMMON_HEADER_AUDIT_02192026.md that need cleanup.
 - [ ] **Modularization** — Break monolithic `.ino` files into modular compilation units. Blocked by Arduino IDE constraints. Consider PlatformIO migration.
 - [ ] **Power State Machine Test Automation** — Execute the 7 documented test scenarios (POWER_STATE_TEST_COVERAGE.md). Currently test procedures exist, but execution status is unknown.
 - [ ] **Pre-LVD Emergency Save/Sync Path (Client)** — After hardware validation confirms baseline behavior, add an optional pre-LVD path that triggers one-time state save + telemetry sync when battery/load indicators show imminent disconnect risk. Keep this deferred until code-hardware validation is complete.
+- [ ] **The SunSaver's own log, on a real charger (S)(C)** Built in v2.5.0 by Morningstar's document alone (`TankAlarm_ChargerLog.h`). On the site page, hold the words of a few days under **Charger Log** against the daily reports of the same days: the last four figures stand at bytes 18, 20, 22 and 24 by the document's C structure, and at 18 to 21 by its table. If the figures are right, take the sentence that nobody has checked them out of the page and of the READMEs; if not, `chargerlog::dayOf()` on the server is the one place to change. Look too whether the log outlives a time in which the charger has no power.
+- [ ] **What the SunSaver's log could still be used for** (from the plan of December 23, 2026; none of it is begun): a warning when less goes into the battery than out of LOAD for days on end, once a few weeks of real days are in; the charge state by the half hour beside the panel's profile, once register `0x0011` is proven; days without charge counted by the client itself, if a text at its start is wanted.
 
 ---
 
@@ -867,6 +989,10 @@ This TODO was compiled from the following documents, sorted by date:
 
 | Date | Document | Type |
 |------|----------|------|
+| 2026-09-24 | CODE_REVIEW_09242026_COPILOT_REVIEWS_RESPONSE_CLAUDE.md | Verdicts and actions for the three Copilot reviews below; owner decisions, release gates, open bench items |
+| 2026-09-24 | CODE_REVIEW_09242026_PRS_318_321_COPILOT.md | Copilot review of PRs #318-#326 (R01-R15) |
+| 2026-09-24 | CODE_REVIEW_09242026_PRS_322_326_COPILOT.md | Copilot review of open PRs #322-#326 (CR-1 to CR-10) |
+| 2026-09-24 | CODE_REVIEW_09242026_PRS_318_321_HISTORY_COPILOT.md | Copilot review of PRs #318-#321 and history edge cases (R1-R4); restored from `a1a2c16` |
 | 2026-09-23 | CODE_REVIEW_09232026_PRS_318_321_CLAUDE.md | PRs #318-#321 (v2.2.16): history, alarm debounce, duplicate emails, times to the minute; verification, review rounds, residuals |
 | 2026-09-15 | CODE_REVIEW_09152026_WEBSITE_PRS_314_317_CLAUDE.md | Website PRs #314-#317: changes, verification, Copilot rounds, residuals |
 | 2026-09-09 | CODE_REVIEW_09092026_MASTER_REPOSITORY_REVIEW.md | Consolidated master review of the four 2026-09-08 reviews; tracked above |

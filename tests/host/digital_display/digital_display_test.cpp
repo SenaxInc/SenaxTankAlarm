@@ -273,7 +273,9 @@ static void testSketchText() {
   CHECK(strstr(text, "stuckDisabledInConfig = configSensorStuckDisabled(ct);") != nullptr);
   // A float is exempt even with no cached config snapshot.
   CHECK(strstr(text, "bool stuckDisabledInConfig = isDigitalSensorType(rec->sensorType);") != nullptr);
-  CHECK(strstr(text, "if (alarmNoteCarriesValue(doc.as<JsonObjectConst>())) {") != nullptr);
+  // The value and the time that it was read at are kept, or replaced, together.
+  CHECK(strstr(text, "  if (alarmNoteCarriesValue(doc.as<JsonObjectConst>())) {\n    rec->currentValue = level;\n"
+                     "    rec->readingEpoch = noteValueEpoch(doc.as<JsonObjectConst>(), true);") != nullptr);
   // The missed-alarm reconcile classifies by the effective type (report st, config, record) and
   // never stores it in the record.
   CHECK(strstr(text, "dailyReconcileAlarmType(a[\"y\"] | \"\", effType, hiAlarm, cfgTrigger)") != nullptr);
@@ -288,7 +290,7 @@ static void testSketchText() {
   CHECK(strstr(text, "strlcpy(triggerOut, ct[\"digitalTrigger\"] | \"\", triggerLen);") != nullptr);
   CHECK(strstr(text, "obj[\"sensorType\"] = \"digital\";") != nullptr);
   CHECK(strstr(text, "Float Switch clear (%s)") != nullptr);
-  CHECK(strstr(text, "type, digitalStateText(rec.currentValue));") != nullptr);  // reminder
+  CHECK(strstr(text, "type, digitalStateText(rec.currentValue), readAt);") != nullptr);  // reminder
   CHECK(strstr(text, "Still in %s alarm (%s).%s") != nullptr);                  // snooze/resume notice
   CHECK(strstr(text, "rec.alarmType, digitalStateText(rec.currentValue),") != nullptr);
   CHECK(strstr(text, "  rec->currentValue = level;\n  // S-D03") == nullptr);  // the unconditional write is gone
@@ -303,7 +305,7 @@ static void testSketchText() {
   // R02: handleDaily's sensors[] loop never moves lastUpdateEpoch back. Its only write in the loop
   // (from its upsert to the history snapshot) is the guarded one; a record the loop's own upsert
   // just made (server clock, not a reading) takes `now` outright.
-  CHECK(strstr(text, "    if (trustLevel) {\n      rec->currentValue = newLevel;\n    }\n") != nullptr);
+  CHECK(strstr(text, "    if (trustLevel) {\n      rec->currentValue = newLevel;\n") != nullptr);
   CHECK(strstr(text, "\n    if (dailyUpdateTimeWins(recCreated, rec->dailyTimePending, now, rec->lastUpdateEpoch)) rec->lastUpdateEpoch = now;\n"
                      "    rec->dailyTimePending = false;\n    gSensorRegistryDirty = true;\n") != nullptr);
   CHECK(strstr(text, "if (recCreated || now > rec->lastUpdateEpoch)") == nullptr);
@@ -342,7 +344,7 @@ static void testSketchText() {
   // ...and the pending mark it can set is RAM-only and cleared by every other writer of the time:
   // telemetry, alarm notes and unload events (a reading newer than the daily part's t).
   CHECK(strstr(text, "  bool dailyTimePending;\n") != nullptr);
-  CHECK(strstr(text, "  rec->currentValue = newLevel;\n  rec->lastUpdateEpoch = now;\n  rec->dailyTimePending = false;\n") != nullptr);
+  CHECK(strstr(text, "\n  rec->lastUpdateEpoch = now;\n  rec->dailyTimePending = false;\n") != nullptr);
   CHECK(strstr(text, "  rec->lastUpdateEpoch = (epoch > 0.0) ? epoch : currentEpoch();\n  rec->dailyTimePending = false;\n") != nullptr);
   CHECK(strstr(text, "    rec->lastUpdateEpoch = eventEpoch;\n    rec->dailyTimePending = false;\n") != nullptr);
   {

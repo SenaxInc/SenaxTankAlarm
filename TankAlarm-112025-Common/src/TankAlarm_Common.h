@@ -16,11 +16,11 @@
 // Firmware Version
 // ============================================================================
 #ifndef FIRMWARE_VERSION
-#define FIRMWARE_VERSION "2.2.16"
+#define FIRMWARE_VERSION "2.5.0"
 #endif
 
 #ifndef FIRMWARE_BUILD_SEQ
-#define FIRMWARE_BUILD_SEQ 303   // monotonic; bump every release (v2.2.16 = 303)
+#define FIRMWARE_BUILD_SEQ 307   // monotonic; bump every release (v2.5.0 = 307)
 #endif
 
 // Notefile schema version — increment when payload field names or semantics change.
@@ -174,6 +174,14 @@ struct RelayRuntime {
 #define UNLOAD_INBOX_FILE "unload.qi"           // Server receives unload events
 #endif
 
+// --- Power notes of a client's Notecard, Server inbound (.qi) ---
+// Not sent by a sketch: the Notecard itself writes _health.qo when the 12 V supply of its expansion
+// goes or comes back (the client turns that on, card.voltage), and Notehub's route
+// PowerToServerRelay brings those notes to the server (Route #6 in NOTEHUB_ROUTES_SETUP.md).
+#ifndef POWER_INBOX_FILE
+#define POWER_INBOX_FILE "power.qi"             // Server receives power lost / power back
+#endif
+
 // --- Config notefiles ---
 // Client receives config from server (via command.qo → Route #2 → config.qi)
 #ifndef CONFIG_INBOX_FILE
@@ -191,10 +199,10 @@ struct RelayRuntime {
 #endif
 
 // --- Command notefile: Server outbound (consolidated) ---
-// Server sends ALL commands (config, relay, serial_request, location_request)
-// via a single command.qo notefile. The body includes:
+// Server sends ALL commands via a single command.qo notefile. The body includes:
 //   "_target": "<client-device-uid>"  — which client to deliver to
 //   "_type":   "config"|"relay"|"serial_request"|"location_request"
+//              |"telemetry_request"|"sync_request"
 // The ServerToClientRelay route in Notehub reads _type and delivers to
 // the appropriate .qi notefile on the target client.
 #ifndef COMMAND_OUTBOX_FILE
@@ -323,6 +331,8 @@ struct RelayRuntime {
 // fresh sensor reading, publishes a telemetry note, then forces hub.sync so the
 // fresh reading reaches Notehub immediately (instead of waiting for the next
 // scheduled outbound window — up to 6 hours away on solar/periodic clients).
+// The same file brings the server's requests for the solar charger's own log
+// (chargerlog::REQUEST, TankAlarm_ChargerLog.h).
 #ifndef TELEMETRY_REQUEST_FILE
 #define TELEMETRY_REQUEST_FILE "telemetry_request.qi"  // Client receives telemetry request
 #endif
@@ -343,6 +353,7 @@ struct RelayRuntime {
 // Include all common headers
 // ============================================================================
 #include "TankAlarm_Platform.h"
+#include "TankAlarm_StoredFile.h"
 #include "TankAlarm_Config.h"
 #include "TankAlarm_Utils.h"
 #include "TankAlarm_I2C.h"
