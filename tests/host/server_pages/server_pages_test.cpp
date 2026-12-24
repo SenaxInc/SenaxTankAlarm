@@ -617,11 +617,23 @@ static void testSensorNumbers() {
   CHECK_TEXT(post("{\"snh\":5,\"sensors\":[{\"number\":4},{\"number\":6}]}"), "200 OK | ");
   CHECK_TEXT(dispatchedConfig, "{\"snh\":6,\"sensors\":[{\"number\":4},{\"number\":6}]}");
   // The number of one that is gone: only when the person says so, and the client is not told that.
-  CHECK_TEXT(post("{\"sensors\":[{\"number\":5},{\"number\":1},{\"number\":3}]}"), "409 Retired sensor numbers: 3, 5 | ");
-  CHECK_TEXT(post("{\"sensors\":[{\"number\":3}],\"reuseRetired\":true}"), "409 Retired sensor numbers: 3 | ");
+  CHECK_TEXT(post("{\"sensors\":[{\"number\":5},{\"number\":1},{\"number\":3}]}"), "409 Sensor numbers already used: 3, 5 | ");
+  CHECK_TEXT(post("{\"sensors\":[{\"number\":3}],\"reuseRetired\":true}"), "409 Sensor numbers already used: 3 | ");
   CHECK(dispatched.empty());
   CHECK_TEXT(post("{\"sensors\":[{\"number\":3}]}", ",\"reuseRetired\":true"), "200 OK | ");
   CHECK_TEXT(dispatched + " " + dispatchedConfig, "dev:1 {\"sensors\":[{\"number\":3}],\"snh\":5}");
+  // The number that the page gave to a new sensor, when the client has a sensor with it by now, which
+  // was added from another tab. It is refused in the same way, and "newNumbers" goes no further.
+  CHECK_TEXT(post("{\"sensors\":[{\"number\":4},{\"number\":1},{\"number\":2}]}"), "200 OK | ");
+  CHECK_TEXT(post("{\"sensors\":[{\"number\":4},{\"number\":1},{\"number\":2}]}", ",\"newNumbers\":[4]"),
+             "409 Sensor numbers already used: 4 | ");
+  CHECK_TEXT(post("{\"sensors\":[{\"number\":4},{\"number\":3},{\"number\":2}]}", ",\"newNumbers\":[4,3]"),
+             "409 Sensor numbers already used: 3, 4 | ");
+  CHECK(dispatched.empty());
+  CHECK_TEXT(post("{\"sensors\":[{\"number\":4},{\"number\":6}]}", ",\"newNumbers\":[6]"), "200 OK | ");
+  CHECK_TEXT(dispatchedConfig, "{\"sensors\":[{\"number\":4},{\"number\":6}],\"snh\":6}");
+  CHECK_TEXT(post("{\"sensors\":[{\"number\":4}]}", ",\"newNumbers\":[4],\"reuseRetired\":true"), "200 OK | ");
+  CHECK_TEXT(dispatchedConfig, "{\"sensors\":[{\"number\":4}],\"snh\":5}");
 
   // While the stored configurations are not read, nobody knows the mark, and the load that is tried
   // again when this one is taken would bring it back too late.

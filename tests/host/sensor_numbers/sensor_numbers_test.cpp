@@ -10,6 +10,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <string>
+
 #include <ArduinoJson.h>
 
 #include "TankAlarm_SensorNumbers.h"
@@ -343,6 +345,33 @@ static void testRetiredReuse() {
   // A cached high of 0 (no mark) retires nothing.
   CHECK(sensorNumbersRetiredReuse(posted["sensors"], active, 0, big, sizeof(big)) == 0);
   CHECK(big[0] == '\0');
+
+  // A number that the page gave to a new sensor is not the stored sensor's: it is named like the
+  // number of a removed one. Everything else that the list can hold changes nothing.
+  static const char kAll[] = "{\"sensors\":[{\"number\":1},{\"number\":2},{\"number\":4},{\"number\":255}],\"snh\":255}";
+  struct {
+    const char *given;
+    const char *used;
+  } const newNumbers[] = {
+      {"[4]", "4"}, {"[4,1]", "1, 4"}, {"[255]", "255"}, {"[4,4]", "4"}, {"[1,2,4,255]", "1, 2, 4, 255"},
+      {"[]", ""}, {"null", ""}, {"4", ""}, {"\"4\"", ""}, {"{\"0\":4}", ""}, {"true", ""},
+      {"[\"4\",4.5,null,[4],{\"number\":4},true,0,-4,256,260,4294967300]", ""},
+      {"[3]", ""},  // given to a sensor that is not in the post
+  };
+  for (const auto &c : newNumbers) {
+    CHECK(sensorNumbersCachedState(kAll, high, active));
+    JsonDocument body;
+    CHECK(!deserializeJson(body, std::string("{\"newNumbers\":") + c.given + ",\"sensors\":[{\"number\":255},{\"number\":4},"
+                                 "{\"number\":2},{\"number\":1}]}"));
+    sensorNumbersTakeOut(body["newNumbers"], active);
+    sensorNumbersRetiredReuse(body["sensors"], active, high, big, sizeof(big));
+    CHECK(strcmp(big, c.used) == 0);
+  }
+  // Without the list, too
+  CHECK(sensorNumbersCachedState(kAll, high, active));
+  sensorNumbersTakeOut(JsonVariantConst(), active);
+  uint8_t before[32];
+  CHECK(sensorNumbersCachedState(kAll, high, before) && memcmp(active, before, sizeof(active)) == 0);
 }
 
 // handleConfigPost's order for one post against the cached snapshot text: the number check (400),

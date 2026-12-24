@@ -85,7 +85,7 @@ Configure the Client on its configuration page first and wait until it has confi
 
 3. The answer is `OK`. The Client takes the settings over the next time it looks for a configuration: within 10 minutes on grid power, up to 2 hours on solar.
 
-> ⚠️ **The configuration page does not know these settings.** When you save the page later, the Client keeps them, but the Server's copy no longer has them. So a new or reset Client does not get them back: repeat the steps above after replacing one. To turn the tracking off, send `trackUnloads: false` in the same way.
+> ⚠️ **The configuration page does not know these settings.** When you save the page later, the Client keeps them, but the Server's copy no longer has them. So a new or reset Client does not get them back: repeat the steps above after replacing one. The Client also keeps them for a place in its list of sensors, not for a sensor: when you remove one that is not the last, the ones after it move up, so repeat the steps then, too. To turn the tracking off, send `trackUnloads: false` in the same way.
 
 More on this method: [settings without a field](ADVANCED_CONFIGURATION_GUIDE.md#settings-without-a-field).
 

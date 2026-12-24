@@ -155,6 +155,19 @@ static inline uint8_t sensorNumbersCachedHigh(const char *payload) {
   return high;
 }
 
+// Takes numbers out of the set of those in use (active, from sensorNumbersCachedState): the ones that
+// the page gave to sensors which it added itself ("newNumbers" of a post, a list). The stored sensor
+// with such a number is another one, added from another browser tab since the page was loaded, or
+// there before the page knew of the client. sensorNumbersRetiredReuse() then names it like the number
+// of a removed sensor: its history would go on with the new one just the same. What is no list, and
+// what is no number of 1 to 255 in it, is passed over.
+static inline void sensorNumbersTakeOut(JsonVariantConst given, uint8_t active[32]) {
+  for (JsonVariantConst number : given.as<JsonArrayConst>()) {
+    const uint8_t n = sensorNumbersByteValue(number);
+    active[n >> 3] &= (uint8_t)~(1u << (n & 7u));  // 0, which is none, has a bit that nothing reads
+  }
+}
+
 // ---- Reusing a retired number (C323, owner 2026-10-07) ---------------------------------------
 // A posted number at or below the cached high mark that the cached config no longer holds belonged
 // to a removed sensor; its history, alarm contacts and learned calibration are still keyed by it.

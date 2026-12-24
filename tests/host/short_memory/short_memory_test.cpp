@@ -1225,7 +1225,7 @@ static void testConfigPost() {
       [&]() { handleConfigPost(client, request); },
       [&](bool wasRefused) {
         if (status == 409) {
-          CHECK_TEXT(answer, "Retired sensor numbers: 3");
+          CHECK_TEXT(answer, "Sensor numbers already used: 3");
           ++told;
         } else {
           CHECK(wasRefused && (status == 503 || status == 400));

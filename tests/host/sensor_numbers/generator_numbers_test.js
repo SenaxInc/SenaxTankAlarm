@@ -294,7 +294,7 @@ let flowTests = null;
     addSensorCard: (num) => cards.push(fakeCard(num, false)),
   });
   for (const declared of ['let sensorNumberHigh=0;', "let sensorHighUid='';", 'let sensorHighAsk=null;', 'let formLoads=0;',
-    'let reusedNumbers=[];', "const noConfigWords='No config found for client';"]) {
+    'let reusedNumbers=[];', 'let givenNumbers=[];', "const noConfigWords='No config found for client';"]) {
     check('the page has ' + declared, page.split(declared).length === 2);
     vm.runInContext(declared, ctx);
   }
@@ -387,7 +387,7 @@ let flowTests = null;
     "if(els.clientUid)els.clientUid.value=c.deviceUid||'';" +
     'const loadedNumbers=loadSensorNumbers(c.sensors,c.snh,floor);' +
     "sensorNumberHigh=loadedNumbers.high;sensorHighUid='';formLoads++;" +
-    'reusedNumbers=loadedNumbers.repaired.filter(r=>r.reused).map(r=>r.number);' +
+    'reusedNumbers=loadedNumbers.repaired.filter(r=>r.reused).map(r=>r.number);givenNumbers=[];' +
     '__setCards(loadedNumbers.nums);};', ctx);
   // collectConfig's number handling: each card's number, snh = max(mark, numbers in use).
   vm.runInContext('var collectConfig=function(){const ns=__nums();return {sensors:ns.map(n=>({number:n})),' +
@@ -406,7 +406,7 @@ let flowTests = null;
     postReply = null; confirmAnswer = false; confirms.length = 0;
     gets.length = 0; posts.length = 0; toasts.length = 0; dispatchLines.length = 0;
     cards = []; setHigh(0); setHighUid(''); ctx.els.clientUid.value = 'dev:A';
-    vm.runInContext('reusedNumbers=[];', ctx);
+    vm.runInContext('reusedNumbers=[];givenNumbers=[];', ctx);
   };
   // Client dev:A once used #1, #2, #4 and #5; #3 and #5 were removed (the server's mark is 5).
   const clientA = { config: { snh: 5, sensors: [{ number: 1 }, { number: 2 }, { number: 4 }] } };
@@ -841,9 +841,10 @@ let flowTests = null;
       if (!c || !Array.isArray(c.sensors) || body.reuseRetired === true) return [200, 'OK'];
       const active = new Set(c.sensors.map((t) => t.number));
       const high = Math.max(Number.isInteger(c.snh) ? c.snh : 0, ...active);
+      for (const n of body.newNumbers || []) active.delete(n);
       const retired = body.config.sensors.map((t) => t.number).filter((n) => n <= high && !active.has(n))
         .sort((a, b) => a - b);
-      return retired.length ? [409, 'Retired sensor numbers: ' + retired.join(', ')] : [200, 'OK'];
+      return retired.length ? [409, 'Sensor numbers already used: ' + retired.join(', ')] : [200, 'OK'];
     };
     const lastToast = () => toasts[toasts.length - 1] || {};
     // Client A holds #1, #2, #4 with mark 5; the page sends #1, #2, #3 (#3 was removed).
@@ -865,7 +866,7 @@ let flowTests = null;
       if (!answer) {
         checkEq('retired reuse cancelled: no second post', posts.length, 1);
         checkEq('retired reuse cancelled: refusal toast', lastToast(),
-          { msg: 'Not sent: Retired sensor numbers: 3', kind: true });
+          { msg: 'Not sent: Sensor numbers already used: 3', kind: true });
         checkEq('retired reuse cancelled: mark unchanged, no GET', [high(), gets.length], [5, 0]);
       } else {
         checkEq('retired reuse confirmed: resent once', posts.length, 2);
@@ -893,7 +894,7 @@ let flowTests = null;
     setHigh(5);
     await submit();
     check('two retired numbers in one confirm', confirms.length === 1 && confirms[0].includes(' 3, 5 '), confirms[0]);
-    checkEq('two retired numbers: refusal toast', lastToast().msg, 'Not sent: Retired sensor numbers: 3, 5');
+    checkEq('two retired numbers: refusal toast', lastToast().msg, 'Not sent: Sensor numbers already used: 3, 5');
     // A 409 that is not the retired-number refusal is an ordinary error: no confirm.
     reset();
     stored = { 'dev:A': clientA };
@@ -933,6 +934,84 @@ let flowTests = null;
     ctx.__setCards([1, 2]);
     await submit();
     checkEq('commissioning: no confirm, one post', [confirms.length, posts.length], [0, 1]);
+
+    // A number that Add Sensor gave is one of a new sensor. The page names it with every send until one
+    // has stored it, and no other: not one that the loaded configuration has, nor that of a sensor which
+    // was added and removed again.
+    const given = () => posts.map((b) => b.newNumbers || []);
+    const known = { config: { ...clientA.config, deviceUid: 'dev:A' } };  // as the loader wants it
+    reset();
+    stored = { 'dev:A': known };
+    postReply = guard;
+    await loadClient('dev:A');
+    await submit();
+    checkEq('nothing was added: nothing is named', [given(), 'newNumbers' in posts[0]], [[[]], false]);
+    ctx.addSensor();
+    ctx.addSensor();
+    checkEq('two are added', nums(), [1, 2, 4, 6, 7]);
+    cards.splice(3, 1);
+    postReply = () => [503, 'Try again in a minute.'];
+    await submit();
+    postReply = guard;
+    await submit();
+    await submit();
+    checkEq('the added one is named until it is stored', given(), [[], [7], [7], []]);
+    check('beside the configuration', posts.every((b) => !('newNumbers' in b.config)));
+    checkEq('no question', confirms.length, 0);
+
+    // Another tab saved a sensor of its own under the same number in between.
+    for (const answer of [false, true]) {
+      const label = 'given by two tabs, ' + (answer ? 'confirmed' : 'cancelled');
+      reset();
+      stored = { 'dev:A': known };
+      postReply = guard;
+      confirmAnswer = answer;
+      await loadClient('dev:A');
+      ctx.addSensor();
+      stored = { 'dev:A': { config: { ...known.config, snh: 6, sensors: [...known.config.sensors, { number: 6 }] } } };
+      await submit();
+      check(label + ': asked', confirms.length === 1 && confirms[0].includes(' 6 are already used on this client'), confirms[0]);
+      checkEq(label + ': posts', posts.map((b) => [b.newNumbers, b.reuseRetired === true]), answer ? [[[6], false], [[6], true]] : [[[6], false]]);
+      if (answer) {
+        await submit();
+        checkEq(label + ': stored now, so not asked again', [posts.length, confirms.length], [3, 1]);
+      } else {
+        checkEq(label + ': told', lastToast(), { msg: 'Not sent: Sensor numbers already used: 6', kind: true });
+        await submit();
+        checkEq(label + ': asked again at the next send', confirms.length, 2);
+        await loadClient('dev:A');  // as the question says: with the other tab's sensor
+        ctx.addSensor();
+        await submit();
+        checkEq(label + ': the client loaded again, and the sensor added there', [nums(), given().pop(), confirms.length],
+          [[1, 2, 4, 6, 7], [7], 2]);
+      }
+    }
+    // A form that was filled in before its client was typed: that client has other sensors with these numbers.
+    reset();
+    setHighUid('dev:A');  // (asked for already, so that addSensor() does not wait)
+    ctx.addSensor();
+    ctx.addSensor();
+    stored = { 'dev:A': known };
+    postReply = guard;
+    await submit();
+    check('typed later: asked', confirms.length === 1 && confirms[0].includes(' 1, 2 are already used'), confirms[0]);
+    // A template that is used for a new client: every number is the page's own
+    reset();
+    ctx.__setCards([1, 4]);
+    ctx.startCommissioning('dev:B');
+    ctx.addSensor();
+    await submit();
+    checkEq('commissioning from a template', given(), [[1, 2, 3]]);
+    // Another form took this one's place while its send was on the way
+    reset();
+    stored = { 'dev:A': known };
+    await loadClient('dev:A');
+    ctx.addSensor();
+    onPost = () => { ctx.__setCards([]); ctx.startCommissioning('dev:C'); ctx.addSensor(); };
+    await submit();
+    onPost = null;
+    await submit();
+    checkEq('the new form keeps its own', given(), [[6], [1, 2]]);
   };
 }
 
@@ -942,7 +1021,7 @@ check('card carries its number',
   page.includes('<span class="sensor-title">Sensor #${num}</span>'));
 check('addSensor allocates the next number',
   page.includes('const num=nextSensorNumber(cards.map(cardSensorNumber),sensorNumberHigh);') &&
-  page.includes('sensorNumberHigh=num;addSensorCard(num);}'));
+  page.includes('sensorNumberHigh=num;givenNumbers.push(num);addSensorCard(num);}'));
 check('the button of Add Sensor is the one that waits',
   page.split('id="addSensorBtn" class="secondary">+ Add Sensor</button>').length === 2 &&
   page.includes("if(addSensorBtn)addSensorBtn.addEventListener('click',addSensor);"));
@@ -953,7 +1032,7 @@ check('alarm-contact id uses the number', page.includes("const num=cardSensorNum
 check('loader keeps numbers',
   page.includes('window.loadConfig=function(c,floor){') &&
   page.includes("const loadedNumbers=loadSensorNumbers(c.sensors,c.snh,floor);sensorNumberHigh=loadedNumbers.high;sensorHighUid='';formLoads++;" +
-    'reusedNumbers=loadedNumbers.repaired.filter(r=>r.reused).map(r=>r.number);') &&
+    'reusedNumbers=loadedNumbers.repaired.filter(r=>r.reused).map(r=>r.number);givenNumbers=[];') &&
   page.includes('addSensorCard(loadedNumbers.nums[ti])') && !page.includes('forEach(t=>{addSensor();'));
 check('loader reports repaired numbers', page.includes('if(loadedNumbers.repaired.length){') &&
   page.includes("sensor numbers repaired (missing, duplicate, 0 or invalid): '") &&
@@ -989,9 +1068,10 @@ check('import handler loads with the server\'s mark',
 {
   const submitSrc = extractFunction(page, 'submitConfig');
   check('submitConfig confirms a retired number and resends with the override outside the config',
-    submitSrc.includes("const send=async(reuseRetired)=>{const body={client:clientUid,config:cfg};if(reuseRetired)body.reuseRetired=true;") &&
-    submitSrc.includes('if(sent.res.status===409&&sent.text.startsWith(retiredPrefix)){' +
-      "const retired=sent.text.slice(retiredPrefix.length);if(!retired.split(', ').every(n=>again.includes(Number(n)))&&!confirm(") &&
+    submitSrc.includes("const send=async(reuseRetired)=>{const body={client:clientUid,config:cfg};" +
+      'if(given.length)body.newNumbers=given;if(reuseRetired)body.reuseRetired=true;') &&
+    submitSrc.includes('if(sent.res.status===409&&sent.text.startsWith(usedPrefix)){' +
+      "const used=sent.text.slice(usedPrefix.length);if(!used.split(', ').every(n=>again.includes(Number(n)))&&!confirm(") &&
     submitSrc.includes("{showToast('Not sent: '+sent.text,true);return;}sent=await send(true);}") &&
     submitSrc.split("fetch('/api/config'").length === 2);
 }
@@ -1010,7 +1090,7 @@ check('submitConfig captures the client before its awaits',
     'function submitConfig(e){e.preventDefault();try{const clientUid=currentClientUid();if(!clientUid){'));
 check('submitConfig raises the mark after 200 or 202, for the client it sent to',
   extractFunction(page, 'submitConfig').includes(
-    'if(res.status===200||res.status===202){dispatchUid=clientUid;refreshDispatch();' +
+    'if(res.status===200||res.status===202){if(loads===formLoads)givenNumbers=givenNumbers.filter(n=>!given.includes(n));dispatchUid=clientUid;refreshDispatch();' +
     'const h=await cachedSensorHigh(clientUid);if(raiseSensorHighFor(clientUid,Math.max(cfg.snh,h))&&h>0)sensorHighUid=clientUid;}'));
 check('Device UID change raises the mark, for the client it read',
   page.includes("if(els.clientUid)els.clientUid.addEventListener('change',async()=>{await takeSensorHigh(currentClientUid());});"));
@@ -1039,7 +1119,7 @@ checkEq('every assignment of the mark',
 check('commissioning restarts numbering at 1',
   page.includes("function startCommissioning(uid){if(els.clientUid)els.clientUid.value=uid;") &&
   page.includes('card.dataset.sensorNumber=String(i+1);') &&
-  page.includes('sensorNumberHigh=tpl.length;sensorHighUid=uid;formLoads++;reusedNumbers=[];if(!tpl.length)addSensor();'));
+  page.includes('sensorNumberHigh=tpl.length;sensorHighUid=uid;formLoads++;reusedNumbers=[];givenNumbers=tpl.map((card,i)=>i+1);if(!tpl.length)addSensor();'));
 
 // The server registry takes every number the page can send (1-255). Numbers are never reused, so
 // they pass MAX_SENSOR_RECORDS (which caps the record count, not the number); a note with no "k"
@@ -1084,10 +1164,11 @@ check('commissioning restarts numbering at 1',
   const guardAt = post.indexOf(
     '        const bool reuseRetired = doc["reuseRetired"].is<bool>() && doc["reuseRetired"].as<bool>();\n' +
     '        if (cachedKnown && !reuseRetired) {\n' +
+    '          sensorNumbersTakeOut(doc["newNumbers"], cachedActive);\n' +
     '          char retired[64];\n' +
     '          if (sensorNumbersRetiredReuse(doc["config"]["sensors"], cachedActive, cachedHigh, retired, sizeof(retired)) > 0) {\n' +
     '            char body[96];\n' +
-    '            snprintf(body, sizeof(body), "Retired sensor numbers: %s", retired);\n' +
+    '            snprintf(body, sizeof(body), "Sensor numbers already used: %s", retired);\n' +
     '            respondStatus(client, 409, body);\n' +
     '            return;\n' +
     '          }\n' +
@@ -1107,6 +1188,7 @@ check('commissioning restarts numbering at 1',
     checkAt >= 0 && stateAt > checkAt && guardAt > stateAt && post.split('dispatchClientConfig(').length === 2);
   check('config post keeps the high mark from the same snapshot parse',
     !post.includes('sensorNumbersCachedHigh(') && post.split('sensorNumbersCachedState(').length === 2);
+  check('newNumbers is read only at the top level', post.split('newNumbers"]').length === 2);
   check('reuseRetired is read only at the top level',
     post.split('doc["reuseRetired"]').length === 3 && !post.includes('["config"]["reuseRetired"]'));
   // C323 review: dispatchClientConfig caches a post whole, so a config without its "sensors" list
