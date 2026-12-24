@@ -6,13 +6,13 @@
     4-20mA sensor on Channel 0 (CH0) connected via the A0602 expansion module.
   - It automatically scans the I2C bus to find the A0602 module address.
   - It repeatedly cycle-tests:
-    1. Turns P1 ON (High-side transistor channel 0).
+    1. Turns P1 ON (High-side transistor channel 0) and sets CH0 up as a 4-20mA input.
     2. Waits for 3.0 seconds (3000ms) of stabilization delay.
     3. Takes several sequential 4-20mA current loop readings from CH0, spaced 300ms apart.
     4. Calculates pressure (PSI) using a 0-50 PSI range to check if it matches 1.61psi (4.516ma).
     5. Displays all intermediate reads so you see if the reading is stable or drifting.
     6. Turns P1 OFF to simulate the low-power gating cycle.
-    7. Pauses for 5 seconds before the next test cycle.
+    7. Pauses for 10 seconds before the next test cycle.
 
   How to use:
   1. Upload this sketch to the Arduino Opta.
@@ -114,6 +114,12 @@ void loop() {
     Serial.println(F("ERROR: Failed to turn on P1 via I2C."));
   }
 
+  // The module answers with a value that means nothing until the channel is set up. This is
+  // done at each cycle, as the client does it: the module forgets it when it loses its power.
+  if (!tankalarm_configureCurrentAdcChannel(0, resolvedA0602Addr)) {
+    Serial.println(F("ERROR: Channel 0 was not set up as a 4-20mA input."));
+  }
+
   // 2. Wait for stabilization delay
   Serial.println(F("STABILIZATION: Waiting 3.0 seconds (3000ms) for sensor power to stabilize..."));
   delay(3000);
@@ -124,7 +130,7 @@ void loop() {
   int validReads = 0;
 
   for (int s = 1; s <= 5; ++s) {
-    float ma = tankalarm_readCurrentLoopMilliamps(0, resolvedA0602Addr);
+    float ma = tankalarm_readCurrentAdcFramed(0, resolvedA0602Addr);
     if (ma >= 0.0f) {
       float psi = (ma - 4.0f) * (50.0f / 16.0f);
       if (psi < 0.0f) psi = 0.0f; // clamp negative noise
