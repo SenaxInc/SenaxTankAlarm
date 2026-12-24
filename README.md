@@ -1,7 +1,7 @@
-# TankAlarm v2.4.0 - Industrial Tank Monitoring System
+# TankAlarm v2.5.0 - Industrial Tank Monitoring System
 
-**Release Date:** December 22, 2026  
-**Version:** 2.4.0 ([release notes](release-notes/v2.4.0.md))  
+**Release Date:** December 24, 2026  
+**Version:** 2.5.0 ([release notes](release-notes/v2.5.0.md))  
 **Platform:** Arduino Opta + Blues Wireless Notecard
 
 A production-ready industrial monitoring system for remote tank level monitoring, alarm management, and fleet coordination using cellular IoT connectivity.
@@ -65,7 +65,7 @@ The system consists of three components:
 - **Watchdog Protection** - Automatic recovery from system hangs
 - **Low Power Design** - Power states for battery/solar sites: as the battery drops, the client samples less often and its Notecard checks in less often
 - **Modem Watch** - Tells the server when the Notecard loses its supply, reports a weak cellular signal, and asks for a connection, then restarts the Notecard, when it has stayed out of contact
-- **Solar Watch** - Reads a SunSaver MPPT charger over RS-485 and reports the battery, the panel and a panel that stops giving power; after v2.4.0 also the charger's own faults, the log that it keeps of its last 30 days or so, and a warning before it switches the site off at a low battery
+- **Solar Watch** - Reads a SunSaver MPPT charger over RS-485 and reports the battery, the panel and a panel that stops giving power; from v2.5.0 on also the charger's own faults, the log that it keeps of its last 30 days or so, and a warning before it switches the site off at a low battery
 - **Over-the-Air Updates** - Firmware images through Notehub, checked for damage and rolled back when they do not start (MCUboot)
 
 ### Server (Central Hub)
@@ -95,7 +95,7 @@ The system consists of three components:
 
 ## 🚧 Known Limitations
 
-As of firmware v2.4.0:
+As of firmware v2.5.0:
 
 - **Relays R1-R4 do not switch.** The client drives them by the wrong pin numbers: a relay command lights a status LED and leaves the relay open. Do not rely on relay control for a shutoff. The fix is in preparation ([pull request 322](https://github.com/SenaxInc/SenaxTankAlarm/pull/322)).
 - **Float switches, Hall RPM sensors and a clear button on the Opta's inputs I1-I8 are not read**, for the same reason. 4-20mA sensors on the A0602 and the SunSaver MPPT over RS-485 are read correctly.
@@ -386,7 +386,7 @@ CLIENT                      BLUES NOTEHUB              SERVER
 
 - [ ] **Hardware Validation**
   - [ ] All sensors reading correctly
-  - [ ] Relay control: not usable up to v2.4.0 (see Known Limitations)
+  - [ ] Relay control: not usable up to v2.5.0 (see Known Limitations)
   - [ ] Cellular connectivity stable
   - [ ] Ethernet connectivity stable
   
@@ -480,6 +480,7 @@ Since v2.0.0 each release has its own file in [release-notes/](release-notes). T
 
 | Version | Date | What it brought |
 |---------|------|-----------------|
+| [2.5.0](release-notes/v2.5.0.md) | December 24, 2026 | The daily email marks old readings; the solar charger's warnings and its own log; the weather forecast in the solar panel's alarm; an update at the press of a button |
 | [2.4.0](release-notes/v2.4.0.md) | December 22, 2026 | Power-loss emails, weak signal and a watch on a silent modem; the full review's fixes to readings, alarms, FTP restore, pages, viewer and updates |
 | [2.3.1](release-notes/v2.3.1.md) | December 20, 2026 | FTP backups that survive a cut transfer, no restart loop without a network, true units and day change on the pages |
 | [2.3.0](release-notes/v2.3.0.md) | December 17, 2026 | Solar panel and battery watch, stored files that survive a bad read |

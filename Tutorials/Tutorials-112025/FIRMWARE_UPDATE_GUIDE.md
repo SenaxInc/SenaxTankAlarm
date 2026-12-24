@@ -64,7 +64,7 @@ Nothing has to be pressed at the Client. This is what happens:
 | Grid power | Every 10 minutes |
 | Solar, power state NORMAL or ECO | Every hour, the first time an hour after a start |
 | Power state LOW_POWER or CRITICAL_HIBERNATE | Once a day, the first time 2 minutes after a start |
-| After a press of its USER button (firmware after v2.4.0) | At once, then every minute for 30 minutes, in every power state |
+| After a press of its USER button (firmware from v2.5.0 on) | At once, then every minute for 30 minutes, in every power state |
 
 On solar power the Notecard also has to check in with Notehub before it can hear of the update. Up to and including v2.3.1 it does so every hour. From v2.4.0 on the Notecard's own check-ins follow the power state: every hour in NORMAL, every 4 hours in ECO, and every 12 hours in LOW_POWER and CRITICAL_HIBERNATE.
 
@@ -72,7 +72,7 @@ So a Client on grid power usually has the new firmware within half an hour. For 
 
 **To shorten the wait on site:** press the Client's USER button. On a low battery it has to be [held down for longer](CLIENT_INSTALLATION_GUIDE.md#the-user-button). The Notecard then checks in at once and stays connected for 30 minutes (on a solar Client only in the power state NORMAL), so the download starts sooner.
 
-**Firmware after v2.4.0** also looks for the update itself during those 30 minutes. It starts on an update that is already in the Notecard at once, and on one that is still on its way within about a minute of the finished download (about 5 minutes in CRITICAL_HIBERNATE, where the Client wakes only that often). Writing it to the flash takes 15 to 20 minutes more, and then the Client restarts.
+**Firmware from v2.5.0 on** also looks for the update itself during those 30 minutes. It starts on an update that is already in the Notecard at once, and on one that is still on its way within about a minute of the finished download (about 5 minutes in CRITICAL_HIBERNATE, where the Client wakes only that often). Writing it to the flash takes 15 to 20 minutes more, and then the Client restarts.
 
 - If the download takes longer than the 30 minutes, press the button again. The Client otherwise goes on at the times in the table, counted from its last look: in LOW_POWER and CRITICAL_HIBERNATE that is a day later.
 - The Client tries an update once for each press. If that fails ([OTA stage-failed](#the-server-shows-ota-stage-failed)), apply the update again in Notehub and press the button again.
@@ -225,7 +225,7 @@ When a release changes more than one device, update the **Server first**, then t
 
 ### The Download Is Finished but the Client Has Not Changed
 
-- Wait for the Client's next look at its Notecard: up to 10 minutes on grid power, up to an hour on solar power, up to a day with a low battery. On site, a press of the USER button makes firmware after v2.4.0 look at once.
+- Wait for the Client's next look at its Notecard: up to 10 minutes on grid power, up to an hour on solar power, up to a day with a low battery. On site, a press of the USER button makes firmware from v2.5.0 on look at once.
 - Check that the version in Notehub is higher than the one the Client runs.
 - Look at the text beside the update in Notehub: a refused update names the reason.
 

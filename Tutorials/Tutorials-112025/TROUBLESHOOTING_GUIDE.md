@@ -63,13 +63,13 @@ The system is quiet by design, to save battery and data. These are normal:
 
 ## 3. A Client Does Not Report
 
-After 49 hours without a word the Server marks a Client as stale and sends one text. After v2.4.0 the daily email tells sooner: its subject names each site whose last reading is a day old or more, after **NO NEW READING**.
+After 49 hours without a word the Server marks a Client as stale and sends one text. From v2.5.0 on the daily email tells sooner: its subject names each site whose last reading is a day old or more, after **NO NEW READING**.
 
 1. **Notehub, Devices:** when was the Client there last?
    - *Never:* it does not know its project, or has no coverage. If its serial output says `WARNING: No Product UID configured!`, the firmware was built without one: [Config Files Guide](CONFIG_FILES_GUIDE.md).
    - *Some time ago:* power, antenna or coverage. Go on with 2.
    - *Just now:* the fault is behind it. Look at Route #1 and at the Server.
-2. **Was the battery going down?** Look at the last `VIN` on its card and at its panel badge on the site page. At 11.5V the Client stops measuring (after v2.4.0 the Server sends a text about it, "battery too low, no tank readings until it recovers", with the voltage), and near that voltage a SunSaver switches its LOAD output off, and with it a Client that runs from LOAD. After v2.4.0 a text tells of that before it happens where the Client gets it out in time, and the charger's badge on the site page then says **near LOAD cut-off**. No text does not rule it out: the battery can fall through the last 0.2V (0.1V with a lithium battery) between two polls, the power can go before the note has left, and a Client that never read a current on LOAD says nothing of LOAD. The Client comes back by itself when the battery recovers. After v2.4.0 **Charger Log** on the site page then shows what the battery and the panel did meanwhile, by the SunSaver's own log, and the next daily email has a line about it.
+2. **Was the battery going down?** Look at the last `VIN` on its card and at its panel badge on the site page. At 11.5V the Client stops measuring (from v2.5.0 on the Server sends a text about it, "battery too low, no tank readings until it recovers", with the voltage), and near that voltage a SunSaver switches its LOAD output off, and with it a Client that runs from LOAD. From v2.5.0 on a text tells of that before it happens where the Client gets it out in time, and the charger's badge on the site page then says **near LOAD cut-off**. No text does not rule it out: the battery can fall through the last 0.2V (0.1V with a lithium battery) between two polls, the power can go before the note has left, and a Client that never read a current on LOAD says nothing of LOAD. The Client comes back by itself when the battery recovers. From v2.5.0 on **Charger Log** on the site page then shows what the battery and the panel did meanwhile, by the SunSaver's own log, and the next daily email has a line about it.
 3. **Did its supply go?** From v2.4.0 on the Client's modem says so. In Notehub, look for an event `_health.qo` of the Client with `{usb-disabled}` in its text. With [Route #6](NOTEHUB_ROUTES_SETUP.md#step-8-create-route-6--powertoserverrelay-optional) the Server sends an email, and the **Transmission Log** has an entry `power`.
 4. **At the site:** measure the 12-24V at the Client's terminals, look at both antennas and their plugs, and press **RESET**. A Client reports right after its start.
 
@@ -143,7 +143,7 @@ A Client up to v2.3.1 with several of these sensors names the reason of the one 
 
 **"Sensor stuck":** ten readings in a row that differ by less than 0.05. A tank that nobody uses does that too. Switch **Stuck Sensor Detection** off for it. Up to v2.3.1, switch it off for every float switch: it holds the alarm back.
 
-**Float switches and pulse sensors** on the Opta's own inputs are not read up to v2.4.0: see [Known limitations](../../README.md#-known-limitations). **0-10V sensors** on them read about 8% low up to v2.3.1.
+**Float switches and pulse sensors** on the Opta's own inputs are not read up to v2.5.0: see [Known limitations](../../README.md#-known-limitations). **0-10V sensors** on them read about 8% low up to v2.3.1.
 
 ---
 
@@ -168,7 +168,7 @@ A Client up to v2.3.1 with several of these sensors names the reason of the one 
 
 **The daily email is missing:** its time and recipients are on the **Contacts** page. The Server must have been running and online at that time. **Firmware up to v2.3.1 sends none at all when the Server started before its Notecard had the time**, as at its first start and after a long power failure: restart the Server once it is online, or save another time on the Contacts page.
 
-**The daily email shows the same reading as the day before:** it has the last reading that came, and there has been none since. After v2.4.0 the email says so: each reading with the time at which it was taken, one of a day or more marked **NO NEW READING**, and its site named in the subject. (Up to v2.4.0 nothing tells it from a new one: look at the time on the sensor's card.)
+**The daily email shows the same reading as the day before:** it has the last reading that came, and there has been none since. From v2.5.0 on the email says so: each reading with the time at which it was taken, one of a day or more marked **NO NEW READING**, and its site named in the subject. (Up to v2.4.0 nothing tells it from a new one: look at the time on the sensor's card.)
    - Nothing comes from the Client any more: go on with [Section 3](#3-a-client-does-not-report).
    - It comes every day, for a Client that reports: its **Client Data Send Time** is T-0:00, so its report reaches the Server after the email has gone. Set it to an hour or two.
    - The subject says it and the lines of the email do not: the script that lays out the email is an older one. Take the one from the **Email Setup Guide** (`/email-setup`), and deploy it as a new version of the same deployment.

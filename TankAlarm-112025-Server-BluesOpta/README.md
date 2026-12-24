@@ -53,7 +53,7 @@ The site's use is what the charger's LOAD output gave on a typical day of the la
 
 ## The Solar Charger
 
-*After firmware v2.4.0.* A Client that reads a SunSaver MPPT over RS-485 sends alarms of the charger's own (`load_cut_near`, `load_cut`, `load_cut_clear`, `load_on` and `charger_fault`), and in its daily report what the charger says of itself (`solar.chg`). Both are described in the [Client's README](../TankAlarm-112025-Client-BluesOpta/README.md#the-chargers-own-alarms-and-figures). The Server makes two things of them.
+*From firmware v2.5.0 on.* A Client that reads a SunSaver MPPT over RS-485 sends alarms of the charger's own (`load_cut_near`, `load_cut`, `load_cut_clear`, `load_on` and `charger_fault`), and in its daily report what the charger says of itself (`solar.chg`). Both are described in the [Client's README](../TankAlarm-112025-Client-BluesOpta/README.md#the-chargers-own-alarms-and-figures). The Server makes two things of them.
 
 **A badge on the site page**, beside the panel's. Press it for the details: the voltage at which LOAD is switched off, where the Client knew it, the faults and alarms by name, every one of them however many there are (and whether all of them were read), the amp hours into the battery and out of LOAD, each with the hours in which they came (usually about a day), the best sweep of the panel, and the temperatures.
 
@@ -82,7 +82,7 @@ The Server keeps all this in memory: after it restarts, a Client's badge is back
 
 ### The Charger's Own Log
 
-*After firmware v2.4.0.* A SunSaver MPPT keeps a log of its last 30 days or so by itself, also while the Client hibernates or is off because LOAD is. The Client reads it and sends the records as the charger gives them ([when](../TankAlarm-112025-Client-BluesOpta/README.md#the-chargers-own-log)). The Server gives them their dates and makes figures of them.
+*From firmware v2.5.0 on.* A SunSaver MPPT keeps a log of its last 30 days or so by itself, also while the Client hibernates or is off because LOAD is. The Client reads it and sends the records as the charger gives them ([when](../TankAlarm-112025-Client-BluesOpta/README.md#the-chargers-own-log)). The Server gives them their dates and makes figures of them.
 
 **On the site page**, **Charger Log** on a Client's card opens it. Each day has the battery's lowest and highest voltage, the amp hours into the battery and out of LOAD, the panel's highest voltage, the minutes in absorption, equalizing (where there were any) and float, and the faults of that day by name. A figure that cannot be is shown as "--". New days come with the daily reports.
 
@@ -112,7 +112,7 @@ The pages load without a login, but hold no data. Every address under `/api/` ex
 | `/api/clients`, `/api/clients?summary=1` | Clients with their sensors, the Server's state (`srv`) and settings |
 | `/api/sensors` | Sensor records |
 | `/api/client?uid=...` | One Client's stored configuration |
-| `/api/charger-log?client=...` | The log of a Client's solar charger, the newest day first. After v2.4.0 |
+| `/api/charger-log?client=...` | The log of a Client's solar charger, the newest day first. From v2.5.0 on |
 | `/api/history`, `/api/history/archived` | Readings, alarms and voltages; removed Clients |
 | `/api/history/compare`, `/api/history/yoy` | Month against month, year against year. No page uses them yet |
 | `/api/unloads` | Unload events. No page shows them yet |
@@ -125,8 +125,8 @@ The pages load without a login, but hold no data. Every address under `/api/` ex
 | `/api/login`, `/api/logout`, `/api/pin` | Session and PIN |
 | `/api/config`, `/api/config/retry`, `/api/config/cancel`, `/api/sync-request` | A Client's configuration |
 | `/api/request-update` | Ask a Client for a reading |
-| `/api/charger-log` | Ask a Client for all of its solar charger's log. After v2.4.0 |
-| `/api/relay`, `/api/relay/clear` | Relay commands. The relays do not switch in Client firmware up to v2.4.0 |
+| `/api/charger-log` | Ask a Client for all of its solar charger's log. From v2.5.0 on |
+| `/api/relay`, `/api/relay/clear` | Relay commands. The relays do not switch in Client firmware up to v2.5.0 |
 | `/api/alarm/snooze` | Stop or resume the reminders of an alarm |
 | `/api/contacts`, `/api/email-format`, `/api/sms/optout`, `/api/email/optout`, `/api/sms/test`, `/api/email/test` | People and messages |
 | `/api/server-settings`, `/api/pause` | The Server itself |
@@ -179,7 +179,7 @@ A new Server starts with the name "Tank Alarm Server", DHCP, texts for high and 
 - **System alarms** of a solar site go to all recipients, each at most once in 5 minutes per Client: a critical battery, a Client that goes into its lowest power state and takes no readings from then on, a battery that failed, a panel without sun. None holds back another. (Up to v2.4.0 the first three shared one limit, and the one about the power state was lost as a rule: it comes about a minute after the one about the battery.) The alarms that the charger itself raises have rules of their own: see [The Solar Charger](#the-solar-charger).
 - **A Client that is silent for 49 hours** brings one text to the recipients of Server events. After 7 days it is marked for removal, which somebody has to approve on the **Client Console**.
 - **A Client that loses its power** (from v2.4.0 on): its Notecard says so itself, on a small capacitor. The Server waits 2 minutes, as the note of the return may be right behind, and sends one email to the contacts under **Admin Email Recipients** on the settings page, to nobody else, and no text. At most two in 3 hours per Client; then one that says how often the power went. It needs [Route #6](../Tutorials/Tutorials-112025/NOTEHUB_ROUTES_SETUP.md#step-8-create-route-6--powertoserverrelay-optional). What it owes is lost at a restart of the Server.
-- **The daily email** lists every sensor with its last reading, and lines about solar panels and batteries that need attention. After v2.4.0 each says from when it is, and a reading of 24 hours or more is marked **NO NEW READING**, also in the subject, with its site. (Up to v2.4.0 nothing tells the last reading of a Client that has gone quiet from a new one.) Its time, time zone and recipients are on the **Contacts** page.
+- **The daily email** lists every sensor with its last reading, and lines about solar panels and batteries that need attention. From v2.5.0 on each says from when it is, and a reading of 24 hours or more is marked **NO NEW READING**, also in the subject, with its site. (Up to v2.4.0 nothing tells the last reading of a Client that has gone quiet from a new one.) Its time, time zone and recipients are on the **Contacts** page.
 
 **The weather in a solar panel alarm.** A panel under snow and a panel that failed look the same from the client: no sun. So the alarm of a panel without sun (`panel_dark`) names snow only where the National Weather Service forecast some for the site in the time without sun, with how much and for when. Snow that was forecast for the day after the last sun can be why the sun was lost, and the text says to look for it first ("4 in of snow was forecast there for Dec 19: check for snow first."). Snow that was forecast only for later came to a panel that had been without sun for a day already: the text tells of it, and where to look stays what the panel's input read ("0.1 in of snow was forecast for Dec 23. Check the panel and its connections."). Where none was forecast, the text says that, with the clouds that were ("Forecast there: mostly cloudy, no snow."). Where the server has no forecast for that time, it says nothing of the weather. An alarm that tells of sun in bursts, a few minutes of it in a day, tells of snow as it was forecast too, whenever it came, and keeps its own advice: snow does not come and go by the minute ("0.2 in of snow was forecast for Dec 23. Look for a loose connection."). Of a forecast without snow such an alarm says nothing. The alarm goes out in each case, and waits for nothing.
 

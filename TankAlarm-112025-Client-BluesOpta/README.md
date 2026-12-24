@@ -32,7 +32,7 @@ The unit at the site: an Arduino Opta with a Blues Notecard. It reads up to eigh
 
 Every message with its fields is in the [Firmware Communication Guide](../Tutorials/Tutorials-112025/FIRMWARE_COMMUNICATION_GUIDE.md).
 
-**What does not work yet in v2.4.0:** the Opta's relays do not switch, and float switches, pulse (Hall RPM) sensors and a clear button on the Opta's inputs are not read: the firmware addresses the wrong pins for them. See [Known Limitations](../README.md#-known-limitations). Up to v2.3.1, 0-10V sensors also read about 8% low, and a battery voltage over a resistor divider reads far too low.
+**What does not work yet in v2.5.0:** the Opta's relays do not switch, and float switches, pulse (Hall RPM) sensors and a clear button on the Opta's inputs are not read: the firmware addresses the wrong pins for them. See [Known Limitations](../README.md#-known-limitations). Up to v2.3.1, 0-10V sensors also read about 8% low, and a battery voltage over a resistor divider reads far too low.
 
 ## Solar Charger Monitoring (SunSaver MPPT)
 
@@ -52,7 +52,7 @@ On the configuration page, choose **Voltage Monitor**: *RS485 (SunSaver Modbus)*
 | `alertOnLow` | true | Texts and emails for a critical battery, for a LOAD output that is about to go off, is off or is on again, and for a panel without sun |
 | `alertOnFault` | true | Texts and emails for the charger's own faults. No effect up to v2.4.0 |
 | `alertOnCommFail` | false | Alert when the charger does not answer five times in a row |
-| `includeInDaily` | true | The charger's figures in the daily report, and after v2.4.0 [its own log](#the-chargers-own-log) with them |
+| `includeInDaily` | true | The charger's figures in the daily report, and from v2.5.0 on [its own log](#the-chargers-own-log) with them |
 
 The three voltages are for a 12V battery and are not converted for a 24V one: enter them yourself there.
 
@@ -128,7 +128,7 @@ North Tank Farm: the solar charger reports: overload on LOAD (battery 12.7V).
 
 ### The Charger's Own Log
 
-*After firmware v2.4.0.* The SunSaver MPPT keeps a log of its days by itself: 32 records of 16 registers each, from `0x8000` on, as a rule one record a day. It goes on while the Client hibernates, and while the Client is off because LOAD is. The Client reads it and sends the records to the Server as the controller gave them. The Server makes figures of them ([what it shows](../TankAlarm-112025-Server-BluesOpta/README.md#the-chargers-own-log)). Here too nothing is written to the controller.
+*From firmware v2.5.0 on.* The SunSaver MPPT keeps a log of its days by itself: 32 records of 16 registers each, from `0x8000` on, as a rule one record a day. It goes on while the Client hibernates, and while the Client is off because LOAD is. The Client reads it and sends the records to the Server as the controller gave them. The Server makes figures of them ([what it shows](../TankAlarm-112025-Server-BluesOpta/README.md#the-chargers-own-log)). Here too nothing is written to the controller.
 
 - **It is read** after a poll that succeeded, when what the alarms and figures above need has been read: up to 16 registers, one after the other, under the same limits (none after one that gets no answer, and 2 seconds for all reads after a poll). With the usual poll interval all of the log is read about 40 minutes after a start. Every 3 hours the Client looks again: at the first two registers of each record, which tell whether it is a new one, and at all of the newest two, because no document says when the controller writes the last figures of a day.
 - **It is sent** once in full after a start of the Client (about 1.6 KB), and again with what is left of it when the Client finds that the log was cleared. With each daily report goes what is new or has changed since then, as a rule one or two records (about 200 bytes). All of this needs `includeInDaily`, and goes out with the Notecard's next session. When the Server asks for the log, all of it goes out at once, whatever `includeInDaily` says. The Client looks for such a request as often as for the Server's other notes. A Client that has just started answers when it has read all of the log, or after 2 hours with what it has by then. Nothing of the log is sent before the Client's clock is set, which it is after the Notecard's first session.

@@ -17244,7 +17244,7 @@ static void testChargerLateNotes() {
   CHECK_TEXT(chargerJson(), "{\"at\":1796457606,\"ls\":3,\"cut\":2,\"lvd\":11.5,\"flt\":\"short circuit on LOAD, overload on LOAD\",\"al\":1,\"th\":23}");
 }
 
-// A report's `t` is cut to the minute, and "at" of its solar block has the second (after v2.4.0): so an
+// A report's `t` is cut to the minute, and "at" of its solar block has the second (from v2.5.0 on): so an
 // alarm of that minute is from before the report or after it.
 static void testChargerReportToTheSecond() {
   const uint32_t minute = kDaySec, made = minute + 40;

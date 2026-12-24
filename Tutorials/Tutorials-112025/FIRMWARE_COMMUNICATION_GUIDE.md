@@ -61,7 +61,7 @@ The route **ClientToServerRelay** copies each of these files into the file with 
 |------|------|---------------|
 | `telemetry.qo` | A reading: the first one after a start or a new configuration, one that moved by the sensor's report threshold, and one that somebody asked for (**Update** on the dashboard) | Only when asked for |
 | `alarm.qo` | An alarm begins or ends, a sensor fails or works again, something is wrong with the battery, the charger or the solar panel | Yes |
-| `daily.qo` | The daily report, in one or more parts. After v2.4.0 also the log that a SunSaver keeps of its days ([below](#the-solar-chargers-own-log)) | With the last part; the log when the Server asked for it |
+| `daily.qo` | The daily report, in one or more parts. From v2.5.0 on also the log that a SunSaver keeps of its days ([below](#the-solar-chargers-own-log)) | With the last part; the log when the Server asked for it |
 | `unload.qo` | A tank was emptied (only with [unload tracking](UNLOAD_TRACKING_GUIDE.md)) | Yes |
 | `config_ack.qo` | The answer to a configuration, and the result of a firmware update | Yes |
 | `relay_forward.qo` | An alarm here should switch a relay of another Client | Yes |
@@ -107,7 +107,7 @@ Telemetry, alarms and the entries of the daily report describe a sensor in the s
 | `c`, `s` | Device UID and site name of the Client |
 | `r` | Why it was sent: `sample` or `ondemand`; `boot` and `heartbeat` in a registration (below) |
 | `v`, `vs` | Supply voltage, and where it was read: `mppt` (over the charger's RS-485 line) or `vin-divider`. Left out when the Client reads neither. |
-| `scInit`, `scOk`, `scLast`, `scSpv`, `scOkEver` | With a SunSaver set up, 1 or 0: the RS-485 port works, the charger answers, the last poll was answered, its settings were read (`scSpv` goes away after v2.4.0: they were read at wrong register numbers, and the Server's pages do not show it any more), it has answered since the start |
+| `scInit`, `scOk`, `scLast`, `scSpv`, `scOkEver` | With a SunSaver set up, 1 or 0: the RS-485 port works, the charger answers, the last poll was answered, its settings were read (`scSpv` is gone from v2.5.0 on: they were read at wrong register numbers, and the Server's pages do not show it any more), it has answered since the start |
 | `scErr`, `scResMs`, `scMaddr`, `scLastOkS`, `scImpl` | Only while it does not answer: kind of error (`to` no answer, `crc`, `ida`, `ifu`, `?`), time of the last answer in ms, register, seconds since the last good poll, 1 when it answered with values that cannot be |
 
 **Registration.** A Client without any sensor sends a short note into the same file, at its start and every six hours: `c`, `s`, `r`, `t`, and `"mc": 0`. It has no `k`. The Server then lists the Client.
@@ -131,7 +131,7 @@ For the Client as a whole there is no `k`:
 | `y` | Other fields |
 |-----|--------------|
 | `solar` | `alert` (`battery_low`, `battery_critical`, `battery_high`, `no_charge`, `comm_fail`, `panel_dark`, `panel_ok`), and the charger's voltages and current (`bv`, `av`, `ic`) |
-| `solar` (after v2.4.0) | `alert` (`load_cut_near`, `load_cut`, `load_cut_clear`, `load_on`, `charger_fault`), the battery's voltage `bv`, and `lvd`, the voltage at which the charger switches its LOAD output off (where the Client knows it), or for `charger_fault` the faults that are new, `flt`. Also `up`, the seconds that the Client had run when it found the alarm (counted on where its `millis()` starts over after 49.7 days), and `run`, a mark of that run of the Client (made of the microseconds that it had run when it first said it, in an alarm of the charger or in a daily report, of its clock's second then where the clock was set, and of the run's number in the Client's count of its runs), and `rn`, that number itself where the Client keeps a count (the count in its lower 16 bits, a tag of the counting in its upper 16): of one run the Server takes the alarm with the greater `up` as the newer, whichever note reached it last and whether or not the Client's clock was set (`t` is 0 where it was not), and of two runs with numbers of one counting it takes all that the earlier one said as older than what the later one says |
+| `solar` (from v2.5.0 on) | `alert` (`load_cut_near`, `load_cut`, `load_cut_clear`, `load_on`, `charger_fault`), the battery's voltage `bv`, and `lvd`, the voltage at which the charger switches its LOAD output off (where the Client knows it), or for `charger_fault` the faults that are new, `flt`. Also `up`, the seconds that the Client had run when it found the alarm (counted on where its `millis()` starts over after 49.7 days), and `run`, a mark of that run of the Client (made of the microseconds that it had run when it first said it, in an alarm of the charger or in a daily report, of its clock's second then where the clock was set, and of the run's number in the Client's count of its runs), and `rn`, that number itself where the Client keeps a count (the count in its lower 16 bits, a tag of the counting in its upper 16): of one run the Server takes the alarm with the greater `up` as the newer, whichever note reached it last and whether or not the Client's clock was set (`t` is 0 where it was not), and of two runs with numbers of one counting it takes all that the earlier one said as older than what the later one says |
 | `battery` | `alert` (`low`, `critical`, `high`, `declining`, `recovered`), `v` |
 | `battery_failure` | The battery stays empty, and the Client goes on as one without a battery: `v`, `failCount` |
 | `power` | A new power state: `from`, `to` (`NORMAL`, `ECO`, `LOW_POWER`, `CRITICAL_HIBERNATE`), `v`, `dur` (seconds in the old state) |
@@ -156,7 +156,7 @@ The last five of the solar alerts are the charger's own. Their `t` is to the sec
 | Field | Meaning |
 |-------|---------|
 | `p`, `m` | The part of the report, from 0, and whether more follow. A part is at most 960 bytes; the sensors that do not fit go into the next one. |
-| `solar` | The charger, with `panel`: the solar panel's day (its fields are described at the top of `TankAlarm_PanelDay.h`). While the charger does not answer it holds `"commOk": 0` and error counts. After v2.4.0 also `chg`, what the charger says of itself ([its fields](../../TankAlarm-112025-Client-BluesOpta/README.md#the-chargers-own-alarms-and-figures)), and with it `at`, the report's time to the second, `up`, the seconds that the Client had run at that time, `run`, the mark of that run, and `rn`, the run's number where the Client counts its runs, as the charger's alarms have them: by `run` and `up` the Server gives the report its place among the alarms of that run, and by `rn` among the Client's runs. A block without `chg` says nothing of the charger: a Client that had no memory for it sends the day's figures with its next report. |
+| `solar` | The charger, with `panel`: the solar panel's day (its fields are described at the top of `TankAlarm_PanelDay.h`). While the charger does not answer it holds `"commOk": 0` and error counts. From v2.5.0 on also `chg`, what the charger says of itself ([its fields](../../TankAlarm-112025-Client-BluesOpta/README.md#the-chargers-own-alarms-and-figures)), and with it `at`, the report's time to the second, `up`, the seconds that the Client had run at that time, `run`, the mark of that run, and `rn`, the run's number where the Client counts its runs, as the charger's alarms have them: by `run` and `up` the Server gives the report its place among the alarms of that run, and by `rn` among the Client's runs. A block without `chg` says nothing of the charger: a Client that had no memory for it sends the day's figures with its next report. |
 | `battery` | Voltage now, and the lowest and highest since the last report |
 | `power` | Only outside the state `NORMAL`: `state`, `v`, `sleepMs`, `stateDurSec` |
 | `sig` | From v2.4.0 on, and only while the cellular signal is very weak (1 of 4 bars): `bars`, `rssi`, `rsrp`, `rsrq` and `rat` from the Notecard's `card.wireless`. A report without it means that the signal is better, or not known. |
@@ -168,7 +168,7 @@ All but `c`, `s`, `t`, `p`, `m` and `sensors` are in part 0 only.
 
 #### The solar charger's own log
 
-After v2.4.0 a Client that reads a SunSaver MPPT also sends the log that the charger keeps by itself, about one record for each of its last 30 days. The records come in this file, in notes of their own that are no part of a report:
+From v2.5.0 on a Client that reads a SunSaver MPPT also sends the log that the charger keeps by itself, about one record for each of its last 30 days. The records come in this file, in notes of their own that are no part of a report:
 
 ```json
 {"c": "dev:860000000000001", "s": "North Lease", "y": "chglog", "t": 1781506791, "p": 8, "m": true,
@@ -241,7 +241,7 @@ The Server writes every command into one file, `command.qo`. Two fields in the b
 |---------|-----------|--------------|-----------|
 | `config` | `config.qi` | The whole configuration, `_cv` (its version) and `_ts` (the time it was sent) | **Save to Device**; again every hour, up to 5 times, until the Client answers |
 | `relay` | `relay.qi` | `relay` (1 to 4), `state`, `source`; or `relay_reset_sensor` (the sensor's place, from 0) | A relay forwarded for another Client, `POST /api/relay`, **Clear Relay Alarm** |
-| `telemetry_request` | `telemetry_request.qi` | `request: "telemetry"`, or after v2.4.0 `"charger_log"` for the solar charger's own log | **Update** on a dashboard card; **Read charger log** on the site page. The Server also asks for the log by itself, once a day at most, while it has only a part of it, as after its own restart |
+| `telemetry_request` | `telemetry_request.qi` | `request: "telemetry"`, or from v2.5.0 on `"charger_log"` for the solar charger's own log | **Update** on a dashboard card; **Read charger log** on the site page. The Server also asks for the log by itself, once a day at most, while it has only a part of it, as after its own restart |
 | `sync_request` | `sync_request.qi` | `request: "sync"` | **Request Client Sync** |
 | `serial_request` | `serial_request.qi` | `request: "send_logs"` | The **Serial Monitor** page |
 | `location_request` | `location_request.qi` | `request: "get_location"` | The temperature for a calibration |
@@ -265,7 +265,7 @@ The summary goes over the route **ServerToViewerRelay**, the Viewer's two files 
 ## Texts and emails
 
 - **`sms.qo`**: `message` and `to`, one note for each number.
-- **`email.qo`**: `to`, `subject`, `message`, `type: "alarm"` and `id` for an alert. The daily report has `sensors` instead of a message, after v2.4.0 each with the time at which it was read. The formats are in the [routes guide](NOTEHUB_ROUTES_SETUP.md#what-the-server-sends-1).
+- **`email.qo`**: `to`, `subject`, `message`, `type: "alarm"` and `id` for an alert. The daily report has `sensors` instead of a message, from v2.5.0 on each with the time at which it was read. The formats are in the [routes guide](NOTEHUB_ROUTES_SETUP.md#what-the-server-sends-1).
 - **`sms_inbound.qi`**, **`email_inbound.qi`**: an answer to a text or an email, `from` and `body`. Twilio or the Apps Script writes them to the Server through the Notehub API, so there is no `.qo` file for them.
 
 ## How a note is sent
