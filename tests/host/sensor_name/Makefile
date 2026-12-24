@@ -1,6 +1,6 @@
 # Host tests for how the server names a sensor in SMS and email text and keeps its Display Number
 # ("un") in step with the client: TankAlarm-112025-Server-BluesOpta/TankAlarm_SensorName.h, plus
-# pins on the sketch text that uses it.
+# pins on the sketch text that uses it, and on the client's, whose notes it goes by.
 #
 #   make test
 #
@@ -15,7 +15,9 @@ BUILD := build
 
 WARNINGS := -std=gnu++14 -fno-rtti -funsigned-char -Wall -Wextra
 INCLUDES = -I$(SERVER_DIR)
-DEFINES = -DSERVER_SKETCH='"$(abspath $(SERVER_DIR))/TankAlarm-112025-Server-BluesOpta.ino"'
+CLIENT_DIR := ../../../TankAlarm-112025-Client-BluesOpta
+DEFINES = -DSERVER_SKETCH='"$(abspath $(SERVER_DIR))/TankAlarm-112025-Server-BluesOpta.ino"' \
+          -DCLIENT_SKETCH='"$(abspath $(CLIENT_DIR))/TankAlarm-112025-Client-BluesOpta.ino"'
 SAN_FLAGS := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
              -D_GLIBCXX_ASSERTIONS
 OPT_FLAGS := -O2 -Werror

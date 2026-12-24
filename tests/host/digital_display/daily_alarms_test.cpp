@@ -360,6 +360,44 @@ static void testFullRegistry() {
   }
 }
 
+// The number that people know a sensor by ("un") comes with every report while it is set. A report that
+// was passed on before the note that told the number last, and is read behind it, changes nothing:
+// the server reads its inbox file by file. (sensor_name tests the rule itself.)
+static void testDisplayNumberInReports() {
+  const double AM5 = T0 + 5 * HOUR;
+  const std::string with = sensorEntry(1, T0 + HOUR);
+  std::string numbered = with;
+  numbered.insert(1, "\"un\":7,");
+  const std::string without = "{\"_sv\":2,\"p\":0,\"s\":\"Silas\",\"sensors\":[" + with + "]}";
+  const std::string seven = "{\"_sv\":2,\"p\":0,\"s\":\"Silas\",\"sensors\":[" + numbered + "]}";
+  for (int withRestart = 0; withRestart < 2; ++withRestart) {
+    start();
+    gNow = T0 + 9 * HOUR;
+    report(seven.c_str(), AM5);
+    CHECK(sensor(1) != nullptr);
+    if (sensor(1) == nullptr) return;
+    CHECK(sensor(1)->userNumber == 7 && sensor(1)->userNumberEpoch == AM5);
+    if (withRestart) restart();
+    report(without.c_str(), AM5 - 3 * HOUR);  // made before the number was set
+    CHECK(sensor(1)->userNumber == 7 && sensor(1)->userNumberEpoch == AM5);
+    report(without.c_str(), AM5 + HOUR);  // and one from after it was cleared
+    CHECK(sensor(1)->userNumber == 0 && sensor(1)->userNumberEpoch == AM5 + HOUR);
+    if (withRestart) restart();
+    report(seven.c_str(), AM5);
+    CHECK(sensor(1)->userNumber == 0 && sensor(1)->userNumberEpoch == AM5 + HOUR);
+  }
+  // A sensor that the file holds twice: the time goes with the number
+  start();
+  char file[400];
+  snprintf(file, sizeof(file), "[{\"c\":\"%s\",\"k\":1,\"un\":3,\"u\":%.0f,\"ne\":%.0f},"
+           "{\"c\":\"%s\",\"k\":1,\"un\":7,\"u\":%.0f,\"ne\":%.0f}]", CLIENT, T0, T0, CLIENT, AM5, AM5);
+  JsonDocument doc;
+  CHECK(deserializeJson(doc, file) == DeserializationError::Ok);
+  fillSensorRegistry(doc.as<JsonArray>());
+  CHECK(gSensorRecordCount == 1 && sensor(1) != nullptr);
+  if (sensor(1) != nullptr) CHECK(sensor(1)->userNumber == 7 && sensor(1)->userNumberEpoch == AM5);
+}
+
 // What the file holds of both: nothing for a record that has neither
 static void testFile() {
   start();
@@ -398,6 +436,7 @@ int main() {
   testMadeWithAnOldReading();
   testAlarmWithoutReports();
   testFullRegistry();
+  testDisplayNumberInReports();
   testFile();
   if (gFailures) {
     printf("digital_display (daily alarms): %lu of %lu checks FAILED\n", gFailures, gChecks);

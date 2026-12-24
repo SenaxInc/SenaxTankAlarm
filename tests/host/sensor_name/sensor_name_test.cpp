@@ -93,6 +93,11 @@ static void testNoteDisplayNumber() {
   CHECK(noteDisplayNumber(false, 0, true, 0) == 0);
   CHECK(noteDisplayNumber(true, INT32_MIN, true, 9) == 9);
   CHECK(noteDisplayNumber(true, INT32_MAX, true, 9) == 9);
+
+  // Which notes say what the number is
+  CHECK(noteTellsDisplayNumber(true, 0, false) && noteTellsDisplayNumber(true, 255, false));
+  CHECK(!noteTellsDisplayNumber(true, 256, true) && !noteTellsDisplayNumber(true, -1, true));
+  CHECK(noteTellsDisplayNumber(false, 0, true) && !noteTellsDisplayNumber(false, 0, false));
 }
 
 // P326 (Copilot 4105954637): a note's k is a sensor number 1-255 or the note names no sensor.
@@ -732,6 +737,41 @@ static const char *findAfter(const char *needle, const char *from) {
 }
 
 // True when needle occurs in [begin, end).
+// The server's record of a number over several notes. The inbox is read file by file, so a note can
+// come up behind one that Notehub passed on after it.
+static void testDisplayNumberOrder() {
+  const double AM2 = 1797393600.0;  // a daily report, 2 AM
+  const double AM5 = AM2 + 3 * 3600.0;
+  uint8_t number = 0;
+  double toldAt = 0.0;
+  // After an outage: telemetry of 5 AM first, then the report of 2 AM, made before the number was set
+  CHECK(takeDisplayNumber(true, 7, true, AM5, &number, &toldAt) && number == 7 && toldAt == AM5);
+  CHECK(!takeDisplayNumber(false, -1, true, AM2, &number, &toldAt) && number == 7 && toldAt == AM5);
+  // ...or while it was another one, or by an alarm note
+  CHECK(!takeDisplayNumber(true, 3, true, AM2, &number, &toldAt) && number == 7 && toldAt == AM5);
+  CHECK(!takeDisplayNumber(true, 3, false, AM2 + 60.0, &number, &toldAt) && number == 7 && toldAt == AM5);
+  // The other way round: the number was cleared, and an older note still has it
+  CHECK(takeDisplayNumber(false, -1, true, AM5 + 60.0, &number, &toldAt) && number == 0 && toldAt == AM5 + 60.0);
+  CHECK(!takeDisplayNumber(true, 7, true, AM5, &number, &toldAt) && number == 0 && toldAt == AM5 + 60.0);
+  // A note that says nothing of the number moves nothing, however new it is: a short alarm note, and
+  // one with a value that is no Display Number
+  CHECK(!takeDisplayNumber(false, -1, false, AM5 + 600.0, &number, &toldAt) && number == 0 && toldAt == AM5 + 60.0);
+  CHECK(!takeDisplayNumber(true, 300, true, AM5 + 600.0, &number, &toldAt) && number == 0 && toldAt == AM5 + 60.0);
+  // Newer notes go on as before, and the same number again still makes the record newer
+  CHECK(takeDisplayNumber(true, 9, true, AM5 + 120.0, &number, &toldAt) && number == 9 && toldAt == AM5 + 120.0);
+  CHECK(!takeDisplayNumber(true, 9, true, AM5 + 180.0, &number, &toldAt) && number == 9 && toldAt == AM5 + 180.0);
+  CHECK(!takeDisplayNumber(false, -1, true, AM5 + 150.0, &number, &toldAt) && number == 9 && toldAt == AM5 + 180.0);
+  // Two notes of one second count in the order in which they are read
+  CHECK(takeDisplayNumber(true, 10, true, AM5 + 180.0, &number, &toldAt) && number == 10 && toldAt == AM5 + 180.0);
+  // Without a time (neither Notehub nor the server has one) a note counts as the newest, and leaves
+  // the time that is known
+  CHECK(takeDisplayNumber(true, 11, true, 0.0, &number, &toldAt) && number == 11 && toldAt == AM5 + 180.0);
+  // A record that an older version saved has no such time: the first note counts
+  number = 7;
+  toldAt = 0.0;
+  CHECK(takeDisplayNumber(false, -1, true, AM2, &number, &toldAt) && number == 0 && toldAt == AM2);
+}
+
 static bool foundBetween(const char *needle, const char *begin, const char *end) {
   const char *p = findAfter(needle, begin);
   return p != nullptr && end != nullptr && p < end;
@@ -756,15 +796,16 @@ static void testSketchText() {
   CHECK(n > 500000 && n < sizeof(text) - 1);
   CHECK(strstr(text, "#include \"TankAlarm_SensorName.h\"") != nullptr);
 
-  // handleTelemetry and handleDaily's sensors[] loop use the helper, with noteAlwaysCarriesUn = true.
-  static const char kTelemetryCall[] =
-      "    JsonVariantConst un = doc[\"un\"];\n"
-      "    const uint8_t displayNumber = noteDisplayNumber(!un.isNull(), un.is<int32_t>() ? un.as<int32_t>() : -1,\n"
-      "                                                    true, rec->userNumber);\n";
-  static const char kDailyCall[] =
-      "      JsonVariantConst un = t[\"un\"];\n"
-      "      const uint8_t displayNumber = noteDisplayNumber(!un.isNull(), un.is<int32_t>() ? un.as<int32_t>() : -1,\n"
-      "                                                      true, rec->userNumber);\n";
+  // handleTelemetry and handleDaily's sensors[] loop use the helper: their notes always carry "un"
+  // while a number is set. The note's own time, the handler's epoch, says which note counts.
+  static const char kTelemetryCall[] = "\n  takeNoteDisplayNumber(*rec, doc[\"un\"], true, epoch);\n";
+  static const char kDailyCall[] = "\n    takeNoteDisplayNumber(*rec, t[\"un\"], true, epoch);\n";
+  CHECK(countOf(text, "static void takeNoteDisplayNumber(SensorRecord &rec, JsonVariantConst un, bool alwaysCarriesUn, double epoch) {\n"
+                      "  if (takeDisplayNumber(!un.isNull(), un.is<int32_t>() ? un.as<int32_t>() : -1, alwaysCarriesUn,\n"
+                      "                        (epoch > 0.0) ? epoch : currentEpoch(), &rec.userNumber, &rec.userNumberEpoch)) {\n"
+                      "    gSensorRegistryDirty = true;\n"
+                      "  }\n"
+                      "}\n") == 1);
   const char *telemetry = strstr(text, "static void handleTelemetry(JsonDocument &doc, double epoch) {");
   const char *alarm = strstr(text, "static void handleAlarm(JsonDocument &doc, double epoch) {");
   const char *alarmEnd = strstr(text, "static ClientMetadata *findClientMetadata(const char *clientUid) {");
@@ -789,10 +830,12 @@ static void testSketchText() {
   CHECK(dailyCall != nullptr);
   const char *sensorsLoop = findAfter("  JsonArray sensors = doc[\"sensors\"];\n  for (JsonObject t : sensors) {", daily);
   CHECK(sensorsLoop != nullptr && dailyCall != nullptr && sensorsLoop < dailyCall);
-  // Five call sites: telemetry, daily, alarm and unload twice (the texts, then the record). Alarm
-  // and unload keep the number when "un" is missing: recovered/clear/fault alarm notes and
-  // unload notes never carry it.
-  CHECK(countOf(text, "noteDisplayNumber(") == 5);
+  // Four handlers write the record's number, each by the helper: telemetry, daily, alarm and unload.
+  // The unload's texts take the number that the note or the record has. Unload notes never carry
+  // "un", so one without it keeps the number.
+  CHECK(countOf(text, "takeNoteDisplayNumber(") == 5);  // with its definition
+  CHECK(countOf(text, " noteDisplayNumber(") == 1);
+  CHECK(countOf(text, "userNumber = displayNumber;") == 1);  // the unload log entry's
   CHECK(foundBetween("  JsonVariantConst un = doc[\"un\"];\n"
                      "  const int32_t unValue = un.is<int32_t>() ? un.as<int32_t>() : -1;\n"
                      "  const uint8_t displayNumber = noteDisplayNumber(!un.isNull(), unValue,\n"
@@ -808,22 +851,17 @@ static void testSketchText() {
                                       "    strlcpy(rec->site, siteName, sizeof(rec->site));\n", unload);
     CHECK(unloadRec != nullptr && unloadEnd != nullptr && unloadRec < unloadEnd);
     const char *unloadRecTail = findAfter(
-        "    rec->userNumber = noteDisplayNumber(!un.isNull(), unValue, false, rec->userNumber);\n"
+        "    takeNoteDisplayNumber(*rec, un, false, epoch);\n"
         "    rec->currentValue = emptyInches;\n", unloadRec);
     CHECK(unloadRecTail != nullptr && unloadRecTail < unloadEnd);
     const char *unloadDirty = findAfter("    gSensorRegistryDirty = true;\n  }\n}\n", unloadRecTail);
     CHECK(unloadDirty != nullptr && unloadDirty < unloadEnd);
     CHECK(!foundBetween("rec->userNumber = displayNumber;", unload, unloadEnd));
   }
-  // R12: handleAlarm uses the helper with noteAlwaysCarriesUn = false and marks the registry dirty
-  // on a change, like telemetry.
-  CHECK(foundBetween("    JsonVariantConst un = doc[\"un\"];\n"
-                     "    const uint8_t displayNumber = noteDisplayNumber(!un.isNull(), un.is<int32_t>() ? un.as<int32_t>() : -1,\n"
-                     "                                                    false, rec->userNumber);\n"
-                     "    if (displayNumber != rec->userNumber) {\n"
-                     "      rec->userNumber = displayNumber;\n"
-                     "      gSensorRegistryDirty = true;\n"
-                     "    }\n", alarm, alarmEnd));
+  // R12: a whole alarm note, known by its two thresholds, clears the number when it has no "un"; the
+  // short ones keep it.
+  CHECK(foundBetween("\n  takeNoteDisplayNumber(*rec, doc[\"un\"], !doc[\"th\"].isNull() && !doc[\"tl\"].isNull(), epoch);\n",
+                     alarm, alarmEnd));
   // The presence-only writes are gone everywhere (a null "un" read as 0, 300 cleared the number).
   CHECK(strstr(text, "    if (t.containsKey(\"un\")) {\n      rec->userNumber = t[\"un\"].as<uint8_t>();") == nullptr);
   CHECK(strstr(text, "containsKey(\"un\")") == nullptr);
@@ -1094,8 +1132,31 @@ static void testSketchText() {
   CHECK(strstr(text, "char shortSite[24];") == nullptr);
 }
 
+// What the server goes by when an alarm note has no "un": a note with both thresholds is a whole one,
+// which would have it. In the client's sketch publishAlarmNote() is the one place that writes them,
+// each time, and writes "un" whenever a number is set.
+static void testClientText() {
+  FILE *f = fopen(CLIENT_SKETCH, "rb");
+  CHECK(f != nullptr);
+  if (!f) return;
+  static char text[2 << 20];
+  const size_t n = fread(text, 1, sizeof(text) - 1, f);
+  fclose(f);
+  text[n] = '\0';
+  CHECK(n > 300000 && n < sizeof(text) - 1);
+  const char *begin = findAfter("\nstatic void publishAlarmNote(uint8_t idx, const char *alarmType, float inches) {\n", text);
+  const char *end = begin != nullptr ? strstr(begin, "\n}\n") : nullptr;
+  CHECK(begin != nullptr && end != nullptr);
+  CHECK(foundBetween("\n  if (cfg.userNumber > 0) doc[\"un\"] = cfg.userNumber;\n", begin, end));
+  CHECK(foundBetween("\n  doc[\"th\"] = roundTo(cfg.highAlarmThreshold, 1);\n"
+                     "  doc[\"tl\"] = roundTo(cfg.lowAlarmThreshold, 1);\n", begin, end));
+  CHECK(countOf(text, "[\"th\"]") == 1 && countOf(text, "[\"tl\"]") == 1);
+}
+
 int main() {
   testNoteDisplayNumber();
+  testDisplayNumberOrder();
+  testClientText();
   testNoteSensorNumber();
   testUtf8FitLen();
   testUtf8CompleteLen();

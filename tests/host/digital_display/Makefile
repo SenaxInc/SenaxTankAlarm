@@ -40,7 +40,7 @@ LIFTED_VARIABLES := gSensorRecords gSensorRecordCount gSensorHashTable gSensorRe
                     gClientMetadata gClientMetadataCount gClientMetadataDirty
 LIFTED_FUNCTIONS := isValidClientUid isValidMeasurementUnit readingUnit dailyReadingEndsFault \
                     hashSensorKey initSensorHashTable insertSensorIntoHash rebuildSensorHashTable \
-                    findSensorByHash sensorHeardEpoch upsertSensorRecord \
+                    findSensorByHash sensorHeardEpoch upsertSensorRecord takeNoteDisplayNumber \
                     saveSensorRegistry fillSensorRegistry \
                     deduplicateSensorRecordsLinear pruneStaleOrphanSensors checkStaleClients
 LIFT        := ../tools/lift_from_sketch.py

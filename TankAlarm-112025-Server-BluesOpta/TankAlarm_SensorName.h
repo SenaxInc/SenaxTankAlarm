@@ -27,15 +27,25 @@
 //   "Silas Cox Wellhead #7 high alarm 34.4 in"   (Display Number 7)
 // Serial and transmission logs are diagnostics and keep printing sensorIndex.
 //
-// DISPLAY NUMBER UPDATES. The client stamps "un" on every telemetry note and on every
-// daily-report sensors[] entry while the sensor's Display Number is set (1-255), and omits it
-// when the box is blank (0):
+// DISPLAY NUMBER UPDATES. The client stamps "un" on every telemetry note, on every daily-report
+// sensors[] entry and on every whole alarm note while the sensor's Display Number is set (1-255),
+// and omits it when the box is blank (0):
 //   sendTelemetry():      if (cfg.userNumber > 0) doc["un"] = cfg.userNumber;
 //   appendDailyMonitor(): if (cfg.userNumber > 0) t["un"] = cfg.userNumber;
+//   publishAlarmNote():   if (cfg.userNumber > 0) doc["un"] = cfg.userNumber;
 // So on those notes a missing "un" means "no Display Number", and a Display Number that was set
 // and later cleared must go back to 0 on the server. Writing only when "un" is present left the
 // old number in the registry (and in "#N" on emails and the dashboard) forever.
-// Alarm and unload notes do not always carry "un", so there a missing "un" keeps the number.
+// A whole alarm note is known by the alarm's two thresholds, "th" and "tl", which
+// publishAlarmNote() sends each time and no other alarm note has. The short ones (a sensor fault,
+// its end, the clear of a changed configuration) and unload notes do not say what the number is:
+// there a missing "un" keeps it.
+//
+// WHICH NOTE COUNTS. The server reads its inbox file by file: telemetry, then alarms, then daily
+// reports. After an outage a daily report of 2 AM can so come up behind telemetry of 5 AM, and
+// would take back a number that was set in between. The record therefore keeps when Notehub passed
+// on the note that last told the number, and an older note changes nothing (takeDisplayNumber()).
+// A reading's own time ("t") would not do: a note can bring a reading of hours before.
 //
 // NO PLACEHOLDER LABEL. The server stores a note's label ("n") only when it is non-empty and
 // never writes one of its own (P326: telemetry and daily notes used to store "Tank" for an
@@ -50,18 +60,44 @@
 #include <stdio.h>
 #include <string.h>
 
-// Display Number to store after a note.
+// Whether a note says what the sensor's Display Number is.
 //   hasUn               - the note has an "un" key
 //   un                  - its value (read as a signed integer)
-//   noteAlwaysCarriesUn - the client stamps "un" on this note type whenever it is set
-//   current             - the number the server holds now (0 = none)
-// A present "un" outside 0-255 is not a valid Display Number and leaves the current one.
+//   noteAlwaysCarriesUn - the client stamps "un" on this kind of note whenever it is set
+// A present "un" outside 0-255 is not a valid Display Number and says nothing.
+static inline bool noteTellsDisplayNumber(bool hasUn, int32_t un, bool noteAlwaysCarriesUn) {
+  return hasUn ? (0 <= un && un <= 255) : noteAlwaysCarriesUn;
+}
+
+// Display Number after a note, `current` being the one before it (0 = none).
 static inline uint8_t noteDisplayNumber(bool hasUn, int32_t un, bool noteAlwaysCarriesUn,
                                         uint8_t current) {
-  if (hasUn) {
-    return (0 <= un && un <= 255) ? (uint8_t)un : current;
+  if (!noteTellsDisplayNumber(hasUn, un, noteAlwaysCarriesUn)) {
+    return current;
   }
-  return noteAlwaysCarriesUn ? (uint8_t)0 : current;
+  return hasUn ? (uint8_t)un : (uint8_t)0;
+}
+
+// Takes what a note says of the Display Number into the server's record of the sensor.
+//   noteTime - when Notehub passed the note on; 0: not known, and the note counts as the newest
+//   number   - the number in the record (0 = none)
+//   toldTime - when Notehub passed on the note that told it; 0: not known
+// A note from before toldTime changes neither. (One of the same second does: such notes count in
+// the order in which they are read.) Returns true when the number changed.
+static inline bool takeDisplayNumber(bool hasUn, int32_t un, bool noteAlwaysCarriesUn, double noteTime,
+                                     uint8_t *number, double *toldTime) {
+  if (!noteTellsDisplayNumber(hasUn, un, noteAlwaysCarriesUn)) {
+    return false;
+  }
+  if (noteTime > 0.0) {
+    if (noteTime < *toldTime) {
+      return false;
+    }
+    *toldTime = noteTime;
+  }
+  const uint8_t before = *number;
+  *number = noteDisplayNumber(hasUn, un, noteAlwaysCarriesUn, before);
+  return *number != before;
 }
 
 // A note's sensor number k (#323: permanent, 1..255). Callers pass k.is<int32_t>() and its
