@@ -1,6 +1,6 @@
 # Relay Control Configuration Update (Feb 2026)
 
-> 📜 **Release note of February 2026, kept for the record.** It describes a change of the configuration page as it was then. For how relay control works today, and for the fact that the relay contacts do not switch in firmware up to v2.4.0, see the [Relay Control Guide](RELAY_CONTROL_GUIDE.md).
+> 📜 **Release note of February 2026, kept for the record.** It describes a change of the configuration page as it was then. For how relay control works today, and for the fact that the relay contacts do not switch in firmware up to v2.5.0, see the [Relay Control Guide](RELAY_CONTROL_GUIDE.md).
 
 **New Sensor Card UI - Simplified Relay Setup**
 

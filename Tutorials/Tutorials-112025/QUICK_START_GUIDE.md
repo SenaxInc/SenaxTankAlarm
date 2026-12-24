@@ -8,7 +8,7 @@
 
 This guide takes the shortest way through. Each step links to the guide that explains it in full. Allow about two hours for the first system. Most of it is setting up Notehub and installing the Arduino tools, and you do that only once.
 
-> ⚠️ Firmware up to v2.4.0 does not switch the relays and does not read float switches. Start with a 4-20mA sensor. See [Known Limitations](../../README.md#-known-limitations).
+> ⚠️ Firmware up to v2.5.0 does not switch the relays and does not read float switches. Start with a 4-20mA sensor. See [Known Limitations](../../README.md#-known-limitations).
 
 ## What You Need
 

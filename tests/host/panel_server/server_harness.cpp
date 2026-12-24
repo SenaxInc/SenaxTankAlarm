@@ -33,6 +33,8 @@ typedef ArduinoJson::JsonDocument PlainJsonDocument;
 #include <TankAlarm_PanelDay.h>
 #include <TankAlarm_ChargerWatch.h>
 #include <TankAlarm_ChargerLog.h>
+// What was forecast for a client's site, as handleAlarm() reads it (tested in ../panel_weather).
+#include "../../../TankAlarm-112025-Server-BluesOpta/TankAlarm_PanelWeather.h"
 
 static unsigned long gChecks = 0;
 static unsigned long gFailures = 0;
@@ -103,6 +105,9 @@ static size_t harnessStrlcpy(char *dst, const char *src, size_t size) {
 #define MAX_EMAIL_BUFFER 800
 #define FILESYSTEM_AVAILABLE
 #define ARDUINO_OPTA
+// The build's switch for the weather in a panel alarm, which a test turns off.
+static bool gWeatherEnabled = true;
+#define PANEL_WEATHER_ENABLED gWeatherEnabled
 
 struct LogLine {
   std::string message, level, source;
@@ -1208,6 +1213,173 @@ static void testDarkAlarm() {
   CHECK_TEXT(fileText(), "{\"c\":\"dev:860000000000001\",\"pd\":[2,0,0,1796562000,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}\n");
   CHECK_TEXT(pageJson(kSilas), "{\"pan\":{\"st\":\"none\",\"at\":1796562000}}");
   CHECK_TEXT(emailLines(gNow), "null");
+}
+
+// ---------------------------------------------------------------------------------------------
+// What was forecast for the site, in the alarm's text (issue 360: the text named snow on a cloudy
+// day with none about)
+// ---------------------------------------------------------------------------------------------
+// The text of an alarm of 2026-12-04 08:00 UTC, on a server with the record `weather` for the site.
+// The daily reports came at that hour too, the last of them on that day. Of each day the client's
+// polls covered as many hours as `covered` has for it. The sun was last steady at 06:00 UTC of the
+// second one, and with `burst` there were some minutes of it at 20:00 UTC in the last.
+static std::string darkText(const char *weather, float longitude, const char *note = kDarkNote,
+                            double noteEpoch = 1796371260.0, const std::vector<unsigned> &covered = {24, 24, 24},
+                            bool burst = false) {
+  freshServer();
+  for (size_t day = 0; day < covered.size(); ++day) {
+    const unsigned sunMin = day == 1 ? 30 : (burst && day + 1 == covered.size() ? 6 : 0);
+    std::string profile(48, '.');
+    if (sunMin > 0) {
+      profile[day == 1 ? 12 : 40] = '9';
+    }
+    dailyReport(kSilas, "Silas", 1796371200UL - 86400UL * (uint32_t)(covered.size() - 1 - day), sunMin,
+                covered[day] * 60, (",\"pk\":0,\"wh\":0,\"prof\":\"" + profile + "\"").c_str());
+  }
+  CHECK(gSms.empty() && gEmails.empty());
+  gNow = 1796371290.0;
+  ClientMetadata *meta = findOrCreateClientMetadata(kSilas);
+  CHECK(meta != nullptr);
+  if (!meta) return "";
+  strlcpy(meta->weather, weather, sizeof(meta->weather));
+  meta->longitude = longitude;
+  alarmNote(note, noteEpoch);
+  CHECK(gSms.size() == 1 && gEmails.size() == 1);
+  if (gSms.size() != 1 || gEmails.size() != 1) return "";
+  CHECK_TEXT(gEmails[0].message, gSms[0]);  // the email says the same
+  CHECK_TEXT(meta->weather, weather);
+  return gSms[0];
+}
+
+static void testAlarmWeather() {
+  // The alarm of 2026-12-04 08:00 UTC, 2 in the morning in Tulsa, tells of the 26 hours before it:
+  // from the start of the period 83161, 06:00 UTC on the 3rd.
+  const std::string dark = "Silas: no sun on the solar panel for 26 h: it read 0.3V at most (battery 12.6V).";
+  const float tulsa = -95.99f;
+  CHECK_TEXT(darkText("83161:.0.T.T.0.0", tulsa),
+             dark + " Forecast there: mostly cloudy, no snow. Check its fuse, breaker and cable.");
+  CHECK_TEXT(darkText("83161:.0ATAT.0.0", tulsa),
+             dark + " 2 in of snow was forecast there for Dec 3: check for snow first.");
+  // Snow of the alarm's own six hours is not why there was no sun the day before: it is told as it
+  // was forecast, and where to look is what the panel's input read.
+  CHECK_TEXT(darkText("83161:.0.T.T.0A0", tulsa),
+             dark + " 1 in of snow was forecast for Dec 4. Check its fuse, breaker and cable.");
+  // Snow from before the last sun is not why there has been none since.
+  CHECK_TEXT(darkText("83157:.0KT.T.0.0.T.T.0.0", tulsa),
+             dark + " Forecast there: mostly cloudy, no snow. Check its fuse, breaker and cable.");
+  // No forecast, or none for the alarm's time: nothing of the weather.
+  CHECK_TEXT(darkText("", tulsa), dark + " Check its fuse, breaker and cable.");
+  CHECK_TEXT(darkText("83100:.0.T.T.0.0", tulsa), dark + " Check its fuse, breaker and cable.");
+  CHECK_TEXT(darkText("83161:.0-----.0.0", tulsa), dark + " Check its fuse, breaker and cable.");
+
+  // The daily reports tell how much of each day the client's polls covered. Where that was 10, 8 and 6
+  // hours of the last three, the 26 hours of the alarm reach back to the sun of the day before those:
+  // that there was no snow is said only of all of that time (from the period 83153 on), and of its
+  // snow the text says nothing. A few minutes of sun in the last night change nothing of that.
+  const std::vector<unsigned> missed = {24, 24, 10, 8, 6};
+  for (bool burst : {false, true}) {
+    CHECK_TEXT(darkText("83153:.0.T.T.0.0.T.T.0.0.T.T.0.0", tulsa, kDarkNote, 1796371260.0, missed, burst),
+               dark + " Forecast there: mostly cloudy, no snow. Check its fuse, breaker and cable.");
+    for (const char *weather : {"83153:.0.TKT.0.0.T.T.0.0.T.T.0.0", "83154:.T.T.0.0.T.T.0.0.T.T.0.0"}) {
+      CHECK_TEXT(darkText(weather, tulsa, kDarkNote, 1796371260.0, missed, burst),
+                 dark + " Check its fuse, breaker and cable.");
+    }
+  }
+  // Where the reports do not reach back that far, that there was none is not said at all.
+  for (const std::vector<unsigned> &covered : {std::vector<unsigned>{}, {24}, {24, 24}, {24, 10, 8, 6}}) {
+    CHECK_TEXT(darkText("83153:.0.T.T.0.0.T.T.0.0.T.T.0.0", tulsa, kDarkNote, 1796371260.0, covered),
+               dark + " Check its fuse, breaker and cable.");
+    CHECK_TEXT(darkText("83161:.0ATAT.0.0", tulsa, kDarkNote, 1796371260.0, covered),
+               dark + " 2 in of snow was forecast there for Dec 3: check for snow first.");
+  }
+
+  // Nor while the server has yet to read the file with the client's days, after a restart.
+  darkText("83161:.0.T.T.0.0", tulsa);
+  loseRam({kSilas});
+  strlcpy(findClientMetadata(kSilas)->weather, "83161:.0.T.T.0.0", sizeof(gClientMetadata[0].weather));
+  gSms.clear();
+  alarmNote(kDarkNote, 1796371260.0);
+  CHECK(findPanelClient(kSilas) == nullptr);
+  CHECK_TEXT(gSms.empty() ? "" : gSms.back(), dark + " Check its fuse, breaker and cable.");
+
+  // A build that asks for no weather speaks of none, also with what one that did has left in the file.
+  gWeatherEnabled = false;
+  for (const char *weather : {"83161:.0.T.T.0.0", "83161:.0ATAT.0.0"}) {
+    CHECK_TEXT(darkText(weather, tulsa), dark + " Check its fuse, breaker and cable.");
+  }
+  gWeatherEnabled = true;
+
+  // A note without a time of its own goes by when it reached Notehub; one that has none at all has
+  // no days to look up.
+  const char *const kNoTime =
+      "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"alert\":\"panel_dark\",\"h\":26,"
+      "\"avMax\":0.3,\"bv\":12.64,\"av\":0.21,\"ic\":0,\"se\":true}";
+  CHECK_TEXT(darkText("83161:.0.T.T.0.0", tulsa, kNoTime),
+             dark + " Forecast there: mostly cloudy, no snow. Check its fuse, breaker and cable.");
+  CHECK_TEXT(darkText("83161:.0.T.T.0.0", tulsa, kNoTime, 0.0), dark + " Check its fuse, breaker and cable.");
+
+  // The repeat a day later speaks of its own 50 hours: of the snow of the first of them too.
+  const auto repeatText = [tulsa](const char *weather) -> std::string {
+    freshServer();
+    gNow = 1796371290.0 + 86400.0;
+    ClientMetadata *meta = findOrCreateClientMetadata(kSilas);
+    CHECK(meta != nullptr);
+    if (!meta) return "";
+    strlcpy(meta->weather, weather, sizeof(meta->weather));
+    meta->longitude = tulsa;
+    alarmNote("{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":1796457600,"
+              "\"alert\":\"panel_dark\",\"h\":50,\"avMax\":10.4,\"bv\":12.21,\"av\":0.2,\"ic\":0,\"se\":true}",
+              1796457660.0);
+    return gSms.empty() ? "" : gSms.back();
+  };
+  const std::string repeat = "Silas: no sun on the solar panel for 50 h: it read 10.4V at most (battery 12.2V).";
+  CHECK_TEXT(repeatText("83161:.0AT.T.0.0.G.G.0.0"),
+             repeat + " 1 in of snow was forecast there for Dec 3: check for snow first.");
+  // Its sun was at 06:00 UTC on the 3rd. Snow of a period that began less than a day after that can
+  // be why it was lost. Snow that began a day after it, or later, came to a panel that had been
+  // without sun for a day: it is told as it was forecast, and where to look is what the panel's
+  // input read. So is snow of the repeat's own six hours.
+  CHECK_TEXT(repeatText("83161:.0.T.TA0.0.G.G.0.0"),
+             repeat + " 1 in of snow was forecast there for Dec 3: check for snow first.");
+  CHECK_TEXT(repeatText("83161:.0.T.T.0A0.G.G.0.0"),
+             repeat + " 1 in of snow was forecast for Dec 4. Check the panel and its connections.");
+  CHECK_TEXT(repeatText("83161:.0.T.T.0.0.G.G.0A0"),
+             repeat + " 1 in of snow was forecast for Dec 5. Check the panel and its connections.");
+  CHECK_TEXT(repeatText("83161:.0.T.TA0A0.G.G.0A0"),
+             repeat + " 3 in of snow was forecast there for Dec 3 to 5: check for snow first.");
+
+  // An alarm that tells of sun in bursts: snow does not come and go by the minute, so it is told as
+  // it was forecast, that of the first day as that of the alarm's own six hours, and where to look
+  // stays what the bursts say. Of a forecast without snow, and without a forecast, the text is the
+  // one that there was before.
+  const char *const kBurstNote =
+      "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":1796371200,\"alert\":\"panel_dark\","
+      "\"h\":26,\"avMax\":18.5,\"sunM\":12,\"bv\":12.64,\"av\":0.21,\"ic\":0,\"se\":true}";
+  const std::string bursts = "Silas: no steady sun on the solar panel for 26 h, only 12 min in bursts (battery 12.6V).";
+  CHECK_TEXT(darkText("83161:.0ATAT.0.0", tulsa, kBurstNote),
+             bursts + " 2 in of snow was forecast for Dec 3. Look for a loose connection.");
+  CHECK_TEXT(darkText("83161:.0.T.T.0A0", tulsa, kBurstNote),
+             bursts + " 1 in of snow was forecast for Dec 4. Look for a loose connection.");
+  // Of two days: with how much in the 159 characters that there are, and without where it takes one more.
+  CHECK_TEXT(darkText("83161:.0AT.T.0A0", tulsa, kBurstNote),
+             bursts + " 2 in of snow was forecast for Dec 3 to 4. Look for a loose connection.");
+  CHECK_TEXT(darkText("83161:.0zT.T.0z0", tulsa, kBurstNote),
+             bursts + " Snow was forecast for Dec 3 to 4. Look for a loose connection.");
+  for (const char *weather : {"83161:.0.T.T.0.0", "83157:.0KT.T.0.0.T.T.0.0", "83161:.0-----.0.0", ""}) {
+    CHECK_TEXT(darkText(weather, tulsa, kBurstNote), bursts + " Look for a loose or corroded connection.");
+  }
+  gWeatherEnabled = false;
+  CHECK_TEXT(darkText("83161:.0ATAT.0.0", tulsa, kBurstNote), bursts + " Look for a loose or corroded connection.");
+  gWeatherEnabled = true;
+
+  // Sun again: the forecast has no say.
+  freshServer();
+  gNow = 1796389290.0;
+  ClientMetadata *meta = findOrCreateClientMetadata(kSilas);
+  strlcpy(meta->weather, "83161:.0ATAT.0.0", sizeof(meta->weather));
+  alarmNote(kOkNote, 1796389260.0);
+  CHECK_TEXT(gSms.empty() ? "" : gSms.back(),
+             "Silas: sun on the solar panel again after 31 h (panel 18.4V, battery 12.9V).");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -17072,7 +17244,7 @@ static void testChargerLateNotes() {
   CHECK_TEXT(chargerJson(), "{\"at\":1796457606,\"ls\":3,\"cut\":2,\"lvd\":11.5,\"flt\":\"short circuit on LOAD, overload on LOAD\",\"al\":1,\"th\":23}");
 }
 
-// A report's `t` is cut to the minute, and "at" of its solar block has the second (after v2.4.0): so an
+// A report's `t` is cut to the minute, and "at" of its solar block has the second (from v2.5.0 on): so an
 // alarm of that minute is from before the report or after it.
 static void testChargerReportToTheSecond() {
   const uint32_t minute = kDaySec, made = minute + 40;
@@ -17641,6 +17813,7 @@ int main() {
   CHECK(!gPanelDaysTaken && gPanelDaysLoadTries == 0 && gPanelClientCount == 0 && !gPanelDaysDirty);
   CHECK(gPanelWaiting.size() == 0 && gPanelWaiting.dropped() == 0 && gPanelDaysLackUntil == 0);
   testDarkAlarm();
+  testAlarmWeather();
   testAlarmWithoutText();
   testAlarmOddNotes();
   testPanelAlarmOwnLimit();
