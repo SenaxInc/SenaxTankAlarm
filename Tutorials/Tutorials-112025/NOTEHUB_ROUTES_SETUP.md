@@ -364,10 +364,15 @@ to `sms.qo`, each with a scalar `to` field:
 
 ```json
 {
-  "message": "Silas #1 high alarm 43.8 psi",
+  "message": "Silas Cox Wellhead high alarm 43.8 psi",
   "to": "+15551234567"
 }
 ```
+
+The message names the sensor by its site and label, and adds `#N` only when the sensor has a
+**Display Number** (for example `Silas Cox Wellhead #7 high alarm 43.8 psi`). It never prints
+the server's internal sensor number (servers up to v2.5.0 write `Silas Cox sensor 1` or
+`Silas #1` there). Reminder, snooze, float, relay-timeout and unload texts use the same name.
 
 Because each event carries exactly one destination, a **single Twilio route** using the
 `[.body.to]` placeholder delivers to every recipient — the dashboard's Contacts → SMS Alert
@@ -452,11 +457,20 @@ The server publishes **two body shapes** to `email.qo`:
   "subject": "Daily Sensor Summary - 2026-07-08",
   "serverName": "Tank Alarm Server",
   "sensors": [ { "client": "dev:...", "site": "Silas", "label": "Cox Wellhead",
-                 "sensorIndex": 1, "levelInches": 43.8, "sensorMa": 8.2,
+                 "sensorIndex": 1, "userNumber": 7, "levelInches": 43.8, "sensorMa": 8.2,
                  "alarm": false, "alarmType": "clear", "readAt": "2:00 AM on Jul 8" } ],
   "fmt": { "groupBySite": true, "fieldLevelInches": true, "...": "..." }
 }
 ```
+
+Each `sensors[]` entry names the sensor by `site` and `label`. `userNumber` is the sensor's
+**Display Number** (the "Display Number" box on the client config page) and is left out when
+that box is blank; print it as `#N` after the name. `sensorIndex` is the server's internal
+sensor number: it is still sent for the route templates and scripts of v2.5.0 and before, but
+must not be printed (it shows `#1` for a sensor that has no Display Number). A float switch
+also carries `"sensorType": "digital"`. `sensorMa` (the raw 4-20 mA reading) is sent only for a
+current-loop sensor, where `0` means no valid reading at the last report; voltage, pulse and
+float sensors leave it out.
 
 The `subject` comes from the **/email-format** page (`{date}` token supported: from v2.5.0 on the
 date on the clock of the server's settings, before in UTC), and the page's field/summary toggles
@@ -468,7 +482,7 @@ where no note told it). A reading of 24 hours or more also has `oldFor`, for how
 been no other ("26 h 45 min", "3 days"), and the subject names its site behind your own text,
 whatever script or template lays out the email: "Daily Sensor Summary - 2026-07-08 - NO NEW
 READING: Silas". The Apps Script bridge (Option B) and the SendGrid template (Option A) below
-print both: "Silas Cox Wellhead #1: NO NEW READING for 26 h 45 min. Last: 43.8 (8.2 mA), read at
+print both: "Silas Cox Wellhead #7: NO NEW READING for 26 h 45 min. Last: 43.8 (8.2 mA), read at
 1:15 AM on Jul 7". A bridge script or a template installed before (one without the text `NO NEW
 READING`) prints such a reading like a new one, and only the subject tells. For the script,
 paste the current version from the server's `/email-setup` page and deploy it as a new version,
@@ -526,7 +540,7 @@ even without its `id` (below) is sent without these lines.
 
 ```json
 { "to": "ops@example.com", "subject": "TankAlarm Alert",
-  "message": "Silas #1 high alarm 43.8 psi", "type": "alarm",
+  "message": "Silas Cox Wellhead high alarm 43.8 psi", "type": "alarm",
   "id": "dev:860000000000000-1783501234-4" }
 ```
 
@@ -591,20 +605,31 @@ daily `sensors` array; a float switch, sent with `sensorType: "digital"`, prints
     "value": body.type = "alarm"
       ? body.message
       : $join($map(body.sensors, function($s) {
-          $s.site & " " & $s.label & " #" & $string($s.sensorIndex) & ": " &
-          ($type($s.levelInches) != "number" ? "no reading yet" :
-            ($s.oldFor ? "NO NEW READING for " & $s.oldFor & ". Last: " : "") &
-            ($s.sensorType = "digital" ? ($s.levelInches > 0.5 ? "ON" : "OFF") : $string($s.levelInches)) &
-            ($s.readAt ? ", read at " & $s.readAt : "")) &
-          ($s.alarm ? "  ** ALARM: " & $s.alarmType & " **" : "")
+          (
+            $name := $join([$trim($s.site), $trim($s.label)][$ != ""], " ");
+            ($name ? $name : "Sensor") &
+            ($s.userNumber > 0 ? " #" & $string($s.userNumber) : "") & ": " &
+            ($type($s.levelInches) != "number" ? "no reading yet" :
+              ($s.oldFor ? "NO NEW READING for " & $s.oldFor & ". Last: " : "") &
+              ($s.sensorType = "digital" ? ($s.levelInches > 0.5 ? "ON" : "OFF") : $string($s.levelInches)) &
+              ($s.readAt ? ", read at " & $s.readAt : "")) &
+            ($s.alarm ? "  ** ALARM: " & $s.alarmType & " **" : "")
+          )
         }), "\n")
   }]
 }
 ```
 
-> **An older expression in your route?** Put this one in its place. It prints when a reading was
-> taken, and the `[ ]` around `$map(...)` keeps `to` a list where there is a single address, as
-> SendGrid asks for.
+Each daily line is the site and label (each trimmed, a blank one left out, `Sensor` if both
+are blank), then ` #N` only when the sensor has a Display Number (`userNumber` > 0), then the
+reading and when it was taken: `Silas Cox Wellhead #7: 43.8, read at 2:00 AM on Jul 8` or
+`Silas Cox Wellhead: 43.8, read at 2:00 AM on Jul 8`. It never prints `sensorIndex`.
+
+> **An older expression in your route?** Put this one in its place. The one of v2.5.0 and before
+> prints the internal number (`" #" & $string($s.sensorIndex)`), and one without `readAt` does not
+> say when a reading was taken. The `[ ]` around `$map(...)` keeps `to` a list where there is a
+> single address, as SendGrid asks for. Check the expression in Notehub's JSONata tester (the
+> route's **Transform Data** panel) against a recent `email.qo` daily-report event before saving.
 
 > **Provider notes:** the `from` address must be a verified sender in SendGrid. For richer
 > formatting, point `content.type` at `text/html` and expand the template using the `fmt`

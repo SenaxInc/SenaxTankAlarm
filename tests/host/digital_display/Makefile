@@ -45,7 +45,7 @@ LIFTED_FUNCTIONS := isValidClientUid isValidMeasurementUnit readingUnit dailyRea
                     clientConfigAnswered clientHasTakenConfig clientHasSensorNoMore \
                     loopCurrentIsReading \
                     hashSensorKey initSensorHashTable insertSensorIntoHash rebuildSensorHashTable \
-                    findSensorByHash sensorHeardEpoch upsertSensorRecord \
+                    findSensorByHash sensorHeardEpoch upsertSensorRecord takeNoteDisplayNumber takeNoteNames \
                     saveSensorRegistry fillSensorRegistry \
                     sensorRegistryKeyHash sensorRegistryBehind flashNoteRamImageSaved \
                     deduplicateSensorRecordsLinear pruneStaleOrphanSensors checkStaleClients
@@ -58,8 +58,8 @@ LIFT_DAILY  := lift_daily.py
 STUB        := ../day_change/stub
 ALARMS_SRC  := daily_alarms_test.cpp
 ALARMS_INC  := $(BUILD)/daily_alarms_blocks.inc $(BUILD)/daily_alarms_lifted.inc $(BUILD)/daily_alarms_parts.inc
-ALARMS_DEPS := $(ALARMS_SRC) $(ALARMS_INC) $(HEADERS) $(SERVER_DIR)/WarmTierStore.h \
-               $(SERVER_DIR)/TankAlarm_FlashSave.h $(STUB)/Arduino.h \
+ALARMS_DEPS := $(ALARMS_SRC) $(ALARMS_INC) $(HEADERS) $(SERVER_DIR)/TankAlarm_SensorName.h \
+               $(SERVER_DIR)/WarmTierStore.h $(SERVER_DIR)/TankAlarm_FlashSave.h $(STUB)/Arduino.h \
                $(COMMON_DIR)/TankAlarm_PanelDay.h $(COMMON_DIR)/TankAlarm_Battery.h
 
 # (handleDaily() asks containsKey(), which ArduinoJson 7 still has and calls deprecated. The texts

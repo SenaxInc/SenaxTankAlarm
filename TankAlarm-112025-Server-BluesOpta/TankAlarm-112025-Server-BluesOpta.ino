@@ -50,6 +50,7 @@
 #include <FtpsTypes.h>
 #include <FtpsErrors.h>
 #include "TankAlarm_DigitalDisplay.h"  // S3: float (digital) display rules (host-tested in tests/host/digital_display)
+#include "TankAlarm_SensorName.h"      // Sensor names in SMS/email text; Display Number ("un") updates (host-tested in tests/host/sensor_name)
 
 // POSIX-compliant standard library headers
 #include <stdio.h>
@@ -611,6 +612,11 @@ struct SensorRecord {
   char contents[24];          // Tank contents (e.g., "Diesel", "Water") - not used for RPM monitors
   uint8_t sensorIndex;        // Internal key (auto-assigned index, part of composite key with clientUid)
   uint8_t userNumber;         // Optional user-assigned display number (0 = unset). Allows associating sensors on same physical tank.
+  // When Notehub passed on the note that last told the names, in whole seconds, 0: not known: the site
+  // and the label, and the number (also that there is none; an alarm note tells it, and no label). An
+  // older note, which can be read later, does not change them (TankAlarm_SensorName.h).
+  uint32_t nameEpoch;
+  uint32_t userNumberEpoch;
   float currentValue;         // Latest reading in the sensor's own measurement unit; NaN: none yet
                               // (inches for level, psi for pressure, rpm for engines,
                               // gpm for flow, 1.0/0.0 for digital float switches).
@@ -1007,6 +1013,7 @@ struct UnloadLogEntry {
   char clientUid[48];         // Client UID
   char tankLabel[24];         // Tank label/name
   uint8_t sensorIndex;         // Internal sensor index
+  uint8_t userNumber;          // Display Number (0 = none); names the sensor as " #N" in texts
   float peakInches;           // Peak level before unload
   float emptyInches;          // Level after unload (empty reading)
   float peakSensorMa;         // Sensor reading at peak (for diagnostics)
@@ -1025,6 +1032,7 @@ static void handleUnload(JsonDocument &doc, double epoch);
 static void logUnloadEvent(const UnloadLogEntry &entry);
 static void sendUnloadSms(const UnloadLogEntry &entry);
 static void sendUnloadEmail(const UnloadLogEntry &entry);
+static void buildUnloadText(char *out, size_t outLen, const UnloadLogEntry &entry);
 
 // Structure for hourly telemetry snapshots (hot tier)
 #ifndef MAX_HOURLY_HISTORY_PER_SENSOR
@@ -1414,6 +1422,7 @@ struct ClientConfigSnapshot {
 // or while it runs older firmware). Field sizes mirror SensorRecord.
 struct ConfiguredSensorDisplay {
   char name[24];
+  uint8_t userNumber;  // the Display Number, 0: none
   char monitorType[16];
   char measurementUnit[8];
   char contents[24];
@@ -2935,7 +2944,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
 static const char EMAIL_FORMAT_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Daily Report Editor - TankAlarm</title><link rel="stylesheet" href="/style.css"><style>.format-section{border:1px solid var(--border);padding:var(--space-3);margin-bottom:var(--space-3);background:#fafafa}.format-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:var(--space-2)}.format-title{font-weight:600;font-size:1rem}.preview-box{border:1px solid var(--border);background:#fff;padding:var(--space-3);font-family:ui-monospace,Consolas,monospace;font-size:0.85rem;white-space:pre-wrap;max-height:400px;overflow:auto}.field-list{display:flex;flex-direction:column;gap:var(--space-2)}.field-item{display:flex;align-items:center;gap:var(--space-2);padding:var(--space-2);border:1px solid var(--border);background:#fff}.field-item label{flex:1;display:flex;align-items:center;gap:8px}.field-item input[type="checkbox"]{width:auto}.drag-handle{cursor:grab;color:var(--muted);padding:0 8px}.drag-handle:active{cursor:grabbing}</style></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Daily Report Editor</h2><p style="color:var(--muted);margin-bottom:16px;">What the daily sensor summary email says of itself. Press Save Format to keep a change. The email is laid out by the script or service that sends it: with the script from <a href="/email-setup">Email Setup</a>, the subject, the company name and the server name take effect. The other choices are only passed on, for a layout of your own.</p><form id="formatForm"><div class="format-section"><div class="format-header"><span class="format-title">Email Header</span></div><div class="form-grid"><label class="field"><span>Email Subject</span><input type="text" id="emailSubject" value="Daily Sensor Summary - {date}" placeholder="Daily Sensor Summary - {date}"></label><label class="field"><span>Company/Organization Name</span><input type="text" id="companyName" value="" placeholder="Your Company Name (optional)"></label></div><div class="toggle-group" style="margin-top:12px"><label class="toggle"><span>Include Date in Header</span><input type="checkbox" id="includeDate" checked></label><label class="toggle"><span>Include Time Generated</span><input type="checkbox" id="includeTime"></label><label class="toggle"><span>Include Server Name</span><input type="checkbox" id="includeServerName" checked></label></div></div><div class="format-section"><div class="format-header"><span class="format-title">Site Information</span></div><div class="toggle-group"><label class="toggle"><span>Group Sensors by Site</span><input type="checkbox" id="groupBySite" checked></label><label class="toggle"><span>Show Site Summary (total change)</span><input type="checkbox" id="showSiteSummary" checked></label><label class="toggle"><span>Show Site Total Capacity</span><input type="checkbox" id="showSiteCapacity"></label></div></div><div class="format-section"><div class="format-header"><span class="format-title">Tank Details</span></div><p style="color:var(--muted);font-size:0.85rem;margin-bottom:12px">Select which fields to include for each sensor:</p><div class="toggle-group"><label class="toggle"><span>Tank Number</span><input type="checkbox" id="fieldSensorIndex" checked></label><label class="toggle"><span>Tank Name</span><input type="checkbox" id="fieldSensorName" checked></label><label class="toggle"><span>Contents (Diesel, Water, etc.)</span><input type="checkbox" id="fieldContents" checked></label><label class="toggle"><span>Current Level (inches)</span><input type="checkbox" id="fieldLevelInches" checked></label><label class="toggle"><span>Current Level (percentage)</span><input type="checkbox" id="fieldLevelPercent"></label><label class="toggle"><span>Level Change (24h)</span><input type="checkbox" id="fieldLevelChange" checked></label><label class="toggle"><span>Delivery Indicator</span><input type="checkbox" id="fieldDeliveryIndicator" checked></label><label class="toggle"><span>Last Reading Time</span><input type="checkbox" id="fieldLastReading"></label><label class="toggle"><span>Sensor Raw Value (mA)</span><input type="checkbox" id="fieldSensorMa"></label><label class="toggle"><span>High/Low Alarm Status</span><input type="checkbox" id="fieldAlarmStatus" checked></label><label class="toggle"><span>Tank Capacity (max height)</span><input type="checkbox" id="fieldCapacity"></label></div></div><div class="format-section"><div class="format-header"><span class="format-title">Summary Section</span></div><div class="toggle-group"><label class="toggle"><span>Include Fleet Summary</span><input type="checkbox" id="includeFleetSummary" checked></label><label class="toggle"><span>Total Sensors Monitored</span><input type="checkbox" id="summaryTotalSensors" checked></label><label class="toggle"><span>Sensors with Active Alarms</span><input type="checkbox" id="summaryActiveAlarms" checked></label><label class="toggle"><span>Total Deliveries (24h)</span><input type="checkbox" id="summaryDeliveries" checked></label><label class="toggle"><span>Stale Readings Warning</span><input type="checkbox" id="summaryStaleWarning" checked></label></div></div><div class="format-section"><div class="format-header"><span class="format-title">Formatting Options</span></div><div class="form-grid"><label class="field"><span>Number Format</span><select id="numberFormat"><option value="decimal">Decimal (12.5)</option><option value="fraction">Fraction (12 1/2)</option></select></label><label class="field"><span>Date Format</span><select id="dateFormat"><option value="us">US (MM/DD/YYYY)</option><option value="iso">ISO (YYYY-MM-DD)</option><option value="eu">EU (DD/MM/YYYY)</option></select></label><label class="field"><span>Change Indicator Style</span><select id="changeStyle"><option value="arrow">Arrows (&#x2191; &#x2193;)</option><option value="plusminus">Plus/Minus (+5.2 / -3.1)</option><option value="text">Text (increased/decreased)</option></select></label></div><div class="toggle-group" style="margin-top:12px"><label class="toggle"><span>Use Color Coding (HTML emails)</span><input type="checkbox" id="useColors" checked></label><label class="toggle"><span>Include Horizontal Dividers</span><input type="checkbox" id="useDividers" checked></label></div></div><div class="actions"><button type="submit">Save Format</button><button type="button" class="secondary" id="previewBtn">Preview Email</button><button type="button" class="secondary" id="resetBtn">Reset to Defaults</button><a class="pill secondary" href="/server-settings">Back to Settings</a></div></form></div><div class="card" id="previewCard" style="display:none"><h2>Email Preview</h2><div id="previewContent" class="preview-box"></div></div></main><div id="toast"></div><script>document.addEventListener('DOMContentLoaded',()=>{const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);const toast=document.getElementById('toast');const previewCard=document.getElementById('previewCard');const previewContent=document.getElementById('previewContent');function showToast(msg,isError){toast.textContent=msg;toast.style.background=isError?'#dc2626':'#0284c7';toast.classList.add('show');clearTimeout(toast._t);toast._t=setTimeout(()=>toast.classList.remove('show'),Math.max(2500,String(msg).split(/\s+/).length*300));}const fields=['emailSubject','companyName','includeDate','includeTime','includeServerName','groupBySite','showSiteSummary','showSiteCapacity','fieldSensorIndex','fieldSensorName','fieldContents','fieldLevelInches','fieldLevelPercent','fieldLevelChange','fieldDeliveryIndicator','fieldLastReading','fieldSensorMa','fieldAlarmStatus','fieldCapacity','includeFleetSummary','summaryTotalSensors','summaryActiveAlarms','summaryDeliveries','summaryStaleWarning','numberFormat','dateFormat','changeStyle','useColors','useDividers'];function getFormData(){const data={};fields.forEach(f=>{const el=document.getElementById(f);if(el.type==='checkbox')data[f]=el.checked;else data[f]=el.value;});return data;}function setFormData(data){fields.forEach(f=>{const el=document.getElementById(f);if(!el)return;if(el.type==='checkbox')el.checked=!!data[f];else if(data[f]!==undefined)el.value=data[f];});}let formatLoaded=false;async function loadFormat(){try{const res=await fetch('/api/email-format');if(!res.ok)throw new Error('HTTP '+res.status);setFormData(await res.json());formatLoaded=true;}catch(err){showToast('The saved format was not loaded: '+err.message,true);}}async function saveFormat(e){if(e)e.preventDefault();if(!formatLoaded){showToast('The saved format was not loaded, so nothing was saved. Reload the page and try again.',true);return;}const data=getFormData();try{const res=await fetch('/api/email-format',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});const answer=await res.json().catch(()=>({}));if(!res.ok||answer.saved===false)throw new Error(answer.message||'Failed to save');showToast('Format saved');}catch(err){showToast(err.message,true);}}function generatePreview(){const d=getFormData();const dateStr=d.dateFormat==='iso'?new Date().toISOString().split('T')[0]:d.dateFormat==='eu'?new Date().toLocaleDateString('en-GB'):new Date().toLocaleDateString('en-US');let subject=d.emailSubject.replace('{date}',new Date().toISOString().split('T')[0]);let preview='Subject: '+subject+'\n\n';if(d.companyName)preview+=d.companyName+'\n';if(d.includeServerName)preview+='Server: TankAlarm-Server-01\n';if(d.includeDate)preview+='Date: '+dateStr+'\n';if(d.includeTime)preview+='Generated: '+new Date().toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'})+'\n';preview+='\n'+'-'.repeat(50)+'\n\n';const sites=[{name:'Site Alpha',sensors:[{num:1,name:'Main Tank',contents:'Diesel',level:85.5,change:12.3,alarm:false,capacity:120},{num:2,name:'Reserve',contents:'Diesel',level:45.2,change:-8.1,alarm:true,alarmType:'low',capacity:100}]},{name:'Site Beta',sensors:[{num:1,name:'Water Tank',contents:'Water',level:92.0,change:0,alarm:false,capacity:150}]}];if(d.groupBySite){sites.forEach(site=>{preview+='=== '+site.name+' ===\n';if(d.showSiteSummary){const totalChange=site.sensors.reduce((s,t)=>s+t.change,0);const arrow=d.changeStyle==='arrow'?(totalChange>0?'\u2191':'\u2193'):d.changeStyle==='plusminus'?(totalChange>0?'+':''):' ';preview+='Site Total Change: '+arrow+(d.numberFormat==='fraction'?Math.round(Math.abs(totalChange)):Math.abs(totalChange).toFixed(1))+' in\n';}if(d.showSiteCapacity){const totalCap=site.sensors.reduce((s,t)=>s+t.capacity,0);preview+='Total Capacity: '+totalCap+' in\n';}preview+='\n';site.sensors.forEach(t=>{let line='';if(d.fieldSensorIndex)line+='Tank #'+t.num+' ';if(d.fieldSensorName)line+=t.name+' ';if(d.fieldContents)line+='['+t.contents+'] ';preview+=line.trim()+'\n';let details='  ';if(d.fieldLevelInches)details+='Level: '+(d.numberFormat==='fraction'?Math.round(t.level):t.level.toFixed(1))+' in  ';if(d.fieldLevelPercent)details+=Math.round(t.level/t.capacity*100)+'%  ';if(d.fieldLevelChange&&t.change!==0){const arrow=d.changeStyle==='arrow'?(t.change>0?'\u2191':'\u2193'):d.changeStyle==='plusminus'?(t.change>0?'+':''): '';details+=arrow+Math.abs(t.change).toFixed(1)+' in  ';}if(d.fieldDeliveryIndicator&&t.change>5)details+='\u{1F4E6} DELIVERY  ';if(d.fieldAlarmStatus&&t.alarm)details+='\u26A0\uFE0F '+t.alarmType.toUpperCase()+' ALARM  ';if(d.fieldCapacity)details+='(Cap: '+t.capacity+' in)  ';preview+=details.trim()+'\n';if(d.fieldLastReading)preview+='  Last: '+new Date().toLocaleString(undefined,{year:'numeric',month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit'})+'\n';if(d.fieldSensorMa)preview+='  Sensor: 12.45 mA\n';preview+='\n';});if(d.useDividers)preview+='-'.repeat(50)+'\n\n';});}if(d.includeFleetSummary){preview+='=== FLEET SUMMARY ===\n';if(d.summaryTotalSensors)preview+='Total Sensors: 3\n';if(d.summaryActiveAlarms)preview+='Active Alarms: 1\n';if(d.summaryDeliveries)preview+='Deliveries (24h): 1\n';if(d.summaryStaleWarning)preview+='Stale Readings: 0\n';}previewContent.textContent=preview;previewCard.style.display='block';previewCard.scrollIntoView({behavior:'smooth'});}document.getElementById('formatForm').addEventListener('submit',saveFormat);document.getElementById('previewBtn').addEventListener('click',generatePreview);document.getElementById('resetBtn').addEventListener('click',()=>{const defaults={emailSubject:'Daily Sensor Summary - {date}',companyName:'',includeDate:true,includeTime:false,includeServerName:true,groupBySite:true,showSiteSummary:true,showSiteCapacity:false,fieldSensorIndex:true,fieldSensorName:true,fieldContents:true,fieldLevelInches:true,fieldLevelPercent:false,fieldLevelChange:true,fieldDeliveryIndicator:true,fieldLastReading:false,fieldSensorMa:false,fieldAlarmStatus:true,fieldCapacity:false,includeFleetSummary:true,summaryTotalSensors:true,summaryActiveAlarms:true,summaryDeliveries:true,summaryStaleWarning:true,numberFormat:'decimal',dateFormat:'us',changeStyle:'arrow',useColors:true,useDividers:true};setFormData(defaults);showToast('Defaults filled in. Press Save Format to keep them.');});loadFormat();});</script></body></html>)HTML";
 
-static const char EMAIL_SETUP_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Email Setup - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Email Delivery Setup &mdash; Google Workspace</h2><p>The server never contacts an email provider directly. Alarm and daily-report emails are published as <code>email.qo</code> notes to the Notecard, which syncs them to Blues Notehub even across cellular outages. A Notehub <b>Route</b> then delivers each note by HTTP. This guide wires that route to your <b>Google Workspace (Gmail)</b> account through a free Apps Script bridge, so alerts are sent from your real company mailbox. Nothing on this page changes server behavior &mdash; all setup happens at script.google.com and notehub.io.</p><p style="color:var(--muted);font-size:0.85rem;">Prefer a transactional provider instead? The SendGrid variant is documented in the repository tutorial <code>NOTEHUB_ROUTES_SETUP.md</code>, Step 7. Only the Route destination differs &mdash; the firmware and this server's settings are identical either way.</p></div><div class="card"><h2>Step 1 &mdash; Create the Apps Script</h2><ol style="line-height:1.7;"><li>Sign in at <b>script.google.com</b> with the Workspace account that should send the mail (e.g. <code>alerts@yourcompany.com</code>).</li><li>Click <b>New project</b> and name it <i>TankAlarm Email Bridge</i>.</li><li>Replace the contents of <code>Code.gs</code> with the script below.</li><li>Change <code>SECRET</code> to a long random string &mdash; it shields the endpoint from strangers who discover the URL.</li></ol><div class="actions" style="margin-bottom:8px;"><button type="button" class="secondary" id="copyBtn" onclick="copyCode()">Copy Script</button></div><pre id="code" style="background:var(--panel,#f6f8fa);border:1px solid var(--border,#d0d7de);padding:12px;border-radius:8px;overflow:auto;font-size:0.78rem;line-height:1.5;max-height:420px;"></pre><p style="color:var(--muted);font-size:0.85rem;"><b>Repeated calls:</b> Notehub retries a route call that has not answered within the route timeout, even while the script is still sending, and the server retries a note it could not confirm. The script remembers each email for 6 hours by its Notehub event ID and the server's message <code>id</code>. A repeat of an email already sent is answered <code>duplicate</code> instead of being sent again (the run's log under <b>Executions</b> shows <i>duplicate, not sent</i>). A repeat that arrives while the email is still being sent waits up to 20 seconds for that send. If the send fails, the repeat sends the email. If it is still running after 20 seconds, the repeat sends it too (log: <i>still sending elsewhere after 20 s, sent anyway</i>), because a rare duplicate beats a lost alert. <b>Installed the script some time ago?</b> A copy without a <code>CacheService</code> line sends every repeat, and one without the words <code>NO NEW READING</code> shows a reading of days ago in the daily email like a new one. For either, paste this version over your old <code>SECRET</code> line and <code>doPost</code> function (keep any other functions in the project, such as <code>checkStopReplies</code>), set <code>SECRET</code> back to the value after <code>?key=</code> in your route URL, and save. Then use <b>Deploy &rarr; Manage deployments &rarr; edit (pencil) &rarr; Version: New version &rarr; Deploy</b> so the <code>/exec</code> URL stays the same, and click <b>Send Test Email</b> (Step 4) to confirm.</p></div><div class="card"><h2>Step 2 &mdash; Deploy as a Web App</h2><ol style="line-height:1.7;"><li>Click <b>Deploy &rarr; New deployment</b>, choose type <b>Web app</b>.</li><li>Set <b>Execute as: Me</b> and <b>Who has access: Anyone</b>, then click <b>Deploy</b> and authorize when prompted.</li><li>Copy the <b>Web app URL</b> (it ends in <code>/exec</code>).</li></ol><p style="color:var(--muted);font-size:0.85rem;"><b>Updating later:</b> use <b>Deploy &rarr; Manage deployments &rarr; edit (pencil) &rarr; Version: New</b> so the URL stays the same. Creating a brand-new deployment issues a different URL and silently breaks the route.</p></div><div class="card"><h2>Step 3 &mdash; Create the Notehub Route</h2><ol style="line-height:1.7;"><li>In your Notehub project open <b>Routes &rarr; Create Route</b> and choose <b>General HTTP/HTTPS Request/Response</b>.</li><li>Name it <code>EmailRoute</code>.</li><li><b>URL:</b> paste the Web app URL and append <code>?key=YOUR_SECRET</code> (the same value as <code>SECRET</code> in the script).</li><li><b>Notefiles:</b> Selected Notefiles &rarr; <code>email.qo</code>.</li><li><b>Transform Data:</b> none required &mdash; the script reads the note <code>body</code> from the full event.</li><li>Optional: raise <b>Timeout</b> from the default 30 seconds to 60. Notehub retries a call that has not answered in time, and Apps Script sometimes takes longer than 30 seconds to send. The script skips a retry of an email it has already sent (see <b>Repeated calls</b> above), but a longer timeout avoids most retries.</li><li>Enable <b>Automatic reroute on failure</b> and save.</li></ol><p style="color:var(--muted);font-size:0.85rem;"><b>Route log shows HTTP 302?</b> That is normal &mdash; Apps Script answers every POST with a redirect. Actual send results live in the Apps Script editor under <b>Executions</b>.</p></div><div class="card"><h2>Step 4 &mdash; Verify</h2><ol style="line-height:1.7;"><li>Open <a href="/server-settings">Server Settings</a> and click <b>Send Test Email</b> (recipients need the <b>Email alerts</b> checkbox on the <a href="/contacts">Contacts</a> page).</li><li>Check the recipient inbox, the Apps Script <b>Executions</b> log, and the Notehub route log.</li></ol><p style="color:var(--muted);font-size:0.85rem;"><b>Quotas:</b> Google Workspace accounts may send to 1,500 recipients/day via Apps Script (consumer Gmail: 100/day) &mdash; far above normal alarm + daily-report volume. Daily-report layout options are on the <a href="/email-format">Daily Report Editor</a> page; the script receives them in the <code>fmt</code> field and the sample below prints company and server name from it.</p></div><div class="card"><h2>Optional &mdash; Reply-STOP unsubscribe handling</h2><p>Recipients can unsubscribe by replying <b>STOP</b> to any alert email. A second, time-driven Apps Script scans the sending mailbox and forwards STOP/START replies to this server, which maintains the <b>Email Opt-Out List</b> on the <a href="/contacts">Contacts</a> page and suppresses all email (including daily reports) to listed addresses. Without this, the admin manages the list manually on the Contacts page &mdash; fine for small teams.</p><ol style="line-height:1.7;"><li>In Notehub: <b>Settings &rarr; Programmatic API access</b> &rarr; create an OAuth client (or reuse the one from the SMS setup) and note the client ID and secret.</li><li>Add the function below to an Apps Script project on the <b>sending</b> account and fill in the four constants.</li><li>Add a trigger: <b>Triggers &rarr; Add Trigger &rarr; checkStopReplies &rarr; time-driven &rarr; every 15 minutes</b>.</li></ol><div class="actions" style="margin-bottom:8px;"><button type="button" class="secondary" id="copyBtn2" onclick="copyCode2()">Copy Script</button></div><pre id="code2" style="background:var(--panel,#f6f8fa);border:1px solid var(--border,#d0d7de);padding:12px;border-radius:8px;overflow:auto;font-size:0.78rem;line-height:1.5;max-height:420px;"></pre><p style="color:var(--muted);font-size:0.85rem;">Matched replies are marked read. STOP, UNSUBSCRIBE, CANCEL, END, QUIT, and REMOVE opt an address out; START, SUBSCRIBE, or YES opts it back in.</p></div></main><script>var CODE=["var SECRET = 'CHANGE-ME';","","function doPost(e) {","  try {","    if (!e || !e.parameter || e.parameter.key !== SECRET) {","      return ContentService.createTextOutput('forbidden');","    }","    var ev = JSON.parse(e.postData.contents);","    var b = ev.body || ev;","    var to = String(b.to || '').split(',').map(function(s){ return s.trim(); }).filter(String);","    if (!to.length) return ContentService.createTextOutput('no recipients');","    var subject = b.subject || 'TankAlarm';","    var text;","    if (b.message) {","      // Alarm / reminder / unload / test alert shape","      text = b.message;","    } else if ((b.sensors && b.sensors.length) || (b.panels && b.panels.length)) {","      // Daily report shape","      var lines = [];","      if (b.company) lines.push(b.company);","      if (b.serverName) lines.push(b.serverName);","      if (lines.length) lines.push('');","      (b.sensors || []).forEach(function(s){","        // The last reading that came, a float switch's as ON or OFF. readAt: when it was read.","        // oldFor: for how long there has been no other, once that is a day or more.","        // A sensor that has given none yet has no level.","        var none = s.levelInches === null || s.levelInches === undefined;","        var digital = s.sensorType === 'digital';","        var l = none ? 'no reading yet' : digital ? (s.levelInches > 0.5 ? 'ON' : 'OFF') : String(s.levelInches);","        if (!none && !digital && s.sensorMa !== undefined) l += ' (' + s.sensorMa + ' mA)';","        if (s.readAt) l += ', read at ' + s.readAt;","        if (s.oldFor && !none) l = 'NO NEW READING for ' + s.oldFor + '. Last: ' + l;","        if (s.alarm) l += '  ** ALARM: ' + (s.alarmType || '') + ' **';","        lines.push((s.site || '') + ' ' + (s.label || '') + ' #' + s.sensorIndex + ': ' + l);","      });","      if (b.panels && b.panels.length) {","        if (b.sensors && b.sensors.length) lines.push('');","        lines.push('Solar panels:');","        b.panels.forEach(function(p){","          lines.push((p.site || p.client || '') + ': ' + (p.text || ''));","        });","      }","      text = lines.join('\\n');","    } else {","      text = JSON.stringify(b, null, 2);","    }","    // Notehub retries a call that has not answered within the route timeout","    // (30 s by default) even while this script is still sending, and the server","    // retries a note it could not confirm. Remember each email for 6 hours (the","    // cache maximum) by Notehub event ID and server message id; skip repeats.","    var keys = [];","    if (ev.event) keys.push('ev:' + ev.event);","    if (b.id) keys.push('id:' + b.id);","    var cache = null;","    var lock = null;","    var lockWait = 10000;  // ms; 2 s once this call waits for another","    // Runs fn(cached values) under the script lock and returns its result;","    // undefined if the lock stays busy for lockWait or the lock or cache fails.","    var locked = function(fn) {","      var result;","      try {","        cache = cache || CacheService.getScriptCache();","        lock = lock || LockService.getScriptLock();","        if (lock.tryLock(lockWait)) {","          try {","            result = fn(cache.getAll(keys));","          } finally {","            lock.releaseLock();","          }","        }","      } catch (dedupeErr) {","        // lock or cache unavailable","      }","      return result;","    };","    var mark = function(value) {","      var values = {};","      keys.forEach(function(k){ values[k] = value; });","      cache.putAll(values, 21600);","    };","    // 'sent': a repeat of a sent email. 'sending': another call is sending it.","    // 'claimed': this call sends it.","    var check = function(found) {","      var seen = keys.map(function(k){ return found[k]; });","      if (seen.indexOf('sent') >= 0) return 'sent';","      if (seen.indexOf('sending') >= 0) return 'sending';","      mark('sending');","      return 'claimed';","    };","    var state;","    if (keys.length) {","      var waitUntil = Date.now() + 20000;","      state = locked(check);","      // Wait up to 20 s for the other call, so this one still answers within","      // the route timeout. If that send fails, its claim goes and this call sends.","      // Each check waits 2 s at most for the lock, and a check that fails counts","      // as still sending.","      if (state === 'sending') lockWait = 2000;","      while (state === 'sending' && Date.now() < waitUntil) {","        Utilities.sleep(1000);","        state = locked(check) || 'sending';","      }","      if (state === 'sent') {","        console.log('duplicate, not sent: ' + keys.join(' '));","        return ContentService.createTextOutput('duplicate');","      }","      if (state === 'sending') {","        console.log('still sending elsewhere after 20 s, sent anyway: ' + keys.join(' '));","      }","    }","    // Lock busy, lock or cache service failing, or the other call still sending:","    // send anyway. A rare duplicate beats a lost alert.","    var mail = { to: to.join(','), subject: subject, body: text };","    try {","      try {","        MailApp.sendEmail(mail);","      } catch (firstErr) {","        // MailApp fails now and then, and Notehub does not retry a call that","        // answered in time: try once more.","        Utilities.sleep(2000);","        MailApp.sendEmail(mail);","      }","    } catch (sendErr) {","      if (state === 'claimed') {","        // Let a waiting or later repeat send it, unless one already has.","        locked(function(found){","          var mine = keys.filter(function(k){ return found[k] === 'sending'; });","          if (mine.length) cache.removeAll(mine);","        });","      }","      throw sendErr;","    }","    if (state === 'claimed' || state === 'sending') {","      locked(function(){ mark('sent'); });  // repeats from now on are duplicates","    }","    return ContentService.createTextOutput('ok');","  } catch (err) {","    return ContentService.createTextOutput('error: ' + String(err));","  }","}"];document.getElementById('code').textContent=CODE.join("\n");function copyCode(){var t=document.createElement('textarea');t.value=CODE.join("\n");document.body.appendChild(t);t.select();try{document.execCommand('copy');var btn=document.getElementById('copyBtn');btn.textContent='Copied!';setTimeout(function(){btn.textContent='Copy Script';},2000);}catch(e){}document.body.removeChild(t);}var CODE2=["// Optional: scan the sending mailbox for STOP/START replies and forward them","// to the TankAlarm server via Blues Notehub (time-driven trigger, every 15 min).","var CLIENT_ID = 'your-notehub-oauth-client-id';","var CLIENT_SECRET = 'your-notehub-oauth-client-secret';","var PROJECT_UID = 'app:00000000-0000-0000-0000-000000000000';","var DEVICE_UID = 'dev:000000000000000';","","function checkStopReplies() {","  var threads = GmailApp.search('in:inbox is:unread newer_than:2d');","  threads.forEach(function (t) {","    t.getMessages().forEach(function (m) {","      if (!m.isUnread()) return;","      var word = (m.getPlainBody() || '').trim().toUpperCase().split(/\\s+/)[0] || '';","      var keywords = ['STOP','UNSUBSCRIBE','CANCEL','END','QUIT','REMOVE','START','SUBSCRIBE','YES'];","      if (keywords.indexOf(word) >= 0) {","        var from = m.getFrom();","        var email = from.indexOf('<') >= 0 ? from.replace(/^.*</, '').replace(/>.*$/, '') : from;","        forwardToNotehub(email.trim(), word);","        m.markRead();","      }","    });","  });","}","","function forwardToNotehub(from, word) {","  var tok = UrlFetchApp.fetch('https://notehub.io/oauth2/token', {","    method: 'post',","    payload: { grant_type: 'client_credentials', client_id: CLIENT_ID, client_secret: CLIENT_SECRET }","  });","  var access = JSON.parse(tok.getContentText()).access_token;","  UrlFetchApp.fetch('https://api.notehub.io/v1/projects/' + PROJECT_UID +","      '/devices/' + DEVICE_UID + '/notes/email_inbound.qi', {","    method: 'post',","    contentType: 'application/json',","    headers: { Authorization: 'Bearer ' + access },","    payload: JSON.stringify({ body: { from: from, body: word } })","  });","}"];document.getElementById('code2').textContent=CODE2.join("\n");function copyCode2(){var t=document.createElement('textarea');t.value=CODE2.join("\n");document.body.appendChild(t);t.select();try{document.execCommand('copy');var btn=document.getElementById('copyBtn2');btn.textContent='Copied!';setTimeout(function(){btn.textContent='Copy Script';},2000);}catch(e){}document.body.removeChild(t);}</script></body></html>)HTML";
+static const char EMAIL_SETUP_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Email Setup - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Email Delivery Setup &mdash; Google Workspace</h2><p>The server never contacts an email provider directly. Alarm and daily-report emails are published as <code>email.qo</code> notes to the Notecard, which syncs them to Blues Notehub even across cellular outages. A Notehub <b>Route</b> then delivers each note by HTTP. This guide wires that route to your <b>Google Workspace (Gmail)</b> account through a free Apps Script bridge, so alerts are sent from your real company mailbox. Nothing on this page changes server behavior &mdash; all setup happens at script.google.com and notehub.io.</p><p style="color:var(--muted);font-size:0.85rem;">Prefer a transactional provider instead? The SendGrid variant is documented in the repository tutorial <code>NOTEHUB_ROUTES_SETUP.md</code>, Step 7. Only the Route destination differs &mdash; the firmware and this server's settings are identical either way.</p></div><div class="card"><h2>Step 1 &mdash; Create the Apps Script</h2><ol style="line-height:1.7;"><li>Sign in at <b>script.google.com</b> with the Workspace account that should send the mail (e.g. <code>alerts@yourcompany.com</code>).</li><li>Click <b>New project</b> and name it <i>TankAlarm Email Bridge</i>.</li><li>Replace the contents of <code>Code.gs</code> with the script below.</li><li>Change <code>SECRET</code> to a long random string &mdash; it shields the endpoint from strangers who discover the URL.</li></ol><div class="actions" style="margin-bottom:8px;"><button type="button" class="secondary" id="copyBtn" onclick="copyCode()">Copy Script</button></div><pre id="code" style="background:var(--panel,#f6f8fa);border:1px solid var(--border,#d0d7de);padding:12px;border-radius:8px;overflow:auto;font-size:0.78rem;line-height:1.5;max-height:420px;"></pre><p style="color:var(--muted);font-size:0.85rem;"><b>Repeated calls:</b> Notehub retries a route call that has not answered within the route timeout, even while the script is still sending, and the server retries a note it could not confirm. The script remembers each email for 6 hours by its Notehub event ID and the server's message <code>id</code>. A repeat of an email already sent is answered <code>duplicate</code> instead of being sent again (the run's log under <b>Executions</b> shows <i>duplicate, not sent</i>). A repeat that arrives while the email is still being sent waits up to 20 seconds for that send. If the send fails, the repeat sends the email. If it is still running after 20 seconds, the repeat sends it too (log: <i>still sending elsewhere after 20 s, sent anyway</i>), because a rare duplicate beats a lost alert. <b>Installed the script some time ago?</b> This version starts with the line <code>// TankAlarm email bridge, as of December 2026 (Display Number, float ON/OFF)</code>. A copy without that line prints a sensor's internal number as <b>#N</b> in the daily email, where this one prints its <b>Display Number</b> if it has one, and a float switch as a number instead of ON or OFF. One without the words <code>NO NEW READING</code> also shows a reading of days ago like a new one, and one without a <code>CacheService</code> line sends every repeat. For any of these, paste this version over your old <code>SECRET</code> line and <code>doPost</code> function (keep any other functions in the project, such as <code>checkStopReplies</code>), set <code>SECRET</code> back to the value after <code>?key=</code> in your route URL, and save. Then use <b>Deploy &rarr; Manage deployments &rarr; edit (pencil) &rarr; Version: New version &rarr; Deploy</b> (not <b>New deployment</b>) so the <code>/exec</code> URL stays the same, and click <b>Send Test Email</b> (Step 4) to confirm.</p></div><div class="card"><h2>Step 2 &mdash; Deploy as a Web App</h2><ol style="line-height:1.7;"><li>Click <b>Deploy &rarr; New deployment</b>, choose type <b>Web app</b>.</li><li>Set <b>Execute as: Me</b> and <b>Who has access: Anyone</b>, then click <b>Deploy</b> and authorize when prompted.</li><li>Copy the <b>Web app URL</b> (it ends in <code>/exec</code>).</li></ol><p style="color:var(--muted);font-size:0.85rem;"><b>Updating later:</b> use <b>Deploy &rarr; Manage deployments &rarr; edit (pencil) &rarr; Version: New</b> so the URL stays the same. Creating a brand-new deployment issues a different URL and silently breaks the route.</p></div><div class="card"><h2>Step 3 &mdash; Create the Notehub Route</h2><ol style="line-height:1.7;"><li>In your Notehub project open <b>Routes &rarr; Create Route</b> and choose <b>General HTTP/HTTPS Request/Response</b>.</li><li>Name it <code>EmailRoute</code>.</li><li><b>URL:</b> paste the Web app URL and append <code>?key=YOUR_SECRET</code> (the same value as <code>SECRET</code> in the script).</li><li><b>Notefiles:</b> Selected Notefiles &rarr; <code>email.qo</code>.</li><li><b>Transform Data:</b> none required &mdash; the script reads the note <code>body</code> from the full event.</li><li>Optional: raise <b>Timeout</b> from the default 30 seconds to 60. Notehub retries a call that has not answered in time, and Apps Script sometimes takes longer than 30 seconds to send. The script skips a retry of an email it has already sent (see <b>Repeated calls</b> above), but a longer timeout avoids most retries.</li><li>Enable <b>Automatic reroute on failure</b> and save.</li></ol><p style="color:var(--muted);font-size:0.85rem;"><b>Route log shows HTTP 302?</b> That is normal &mdash; Apps Script answers every POST with a redirect. Actual send results live in the Apps Script editor under <b>Executions</b>.</p></div><div class="card"><h2>Step 4 &mdash; Verify</h2><ol style="line-height:1.7;"><li>Open <a href="/server-settings">Server Settings</a> and click <b>Send Test Email</b> (recipients need the <b>Email alerts</b> checkbox on the <a href="/contacts">Contacts</a> page).</li><li>Check the recipient inbox, the Apps Script <b>Executions</b> log, and the Notehub route log.</li></ol><p style="color:var(--muted);font-size:0.85rem;"><b>Quotas:</b> Google Workspace accounts may send to 1,500 recipients/day via Apps Script (consumer Gmail: 100/day) &mdash; far above normal alarm + daily-report volume. Daily-report layout options are on the <a href="/email-format">Daily Report Editor</a> page; the script receives them in the <code>fmt</code> field and the sample below prints company and server name from it.</p></div><div class="card"><h2>Optional &mdash; Reply-STOP unsubscribe handling</h2><p>Recipients can unsubscribe by replying <b>STOP</b> to any alert email. A second, time-driven Apps Script scans the sending mailbox and forwards STOP/START replies to this server, which maintains the <b>Email Opt-Out List</b> on the <a href="/contacts">Contacts</a> page and suppresses all email (including daily reports) to listed addresses. Without this, the admin manages the list manually on the Contacts page &mdash; fine for small teams.</p><ol style="line-height:1.7;"><li>In Notehub: <b>Settings &rarr; Programmatic API access</b> &rarr; create an OAuth client (or reuse the one from the SMS setup) and note the client ID and secret.</li><li>Add the function below to an Apps Script project on the <b>sending</b> account and fill in the four constants.</li><li>Add a trigger: <b>Triggers &rarr; Add Trigger &rarr; checkStopReplies &rarr; time-driven &rarr; every 15 minutes</b>.</li></ol><div class="actions" style="margin-bottom:8px;"><button type="button" class="secondary" id="copyBtn2" onclick="copyCode2()">Copy Script</button></div><pre id="code2" style="background:var(--panel,#f6f8fa);border:1px solid var(--border,#d0d7de);padding:12px;border-radius:8px;overflow:auto;font-size:0.78rem;line-height:1.5;max-height:420px;"></pre><p style="color:var(--muted);font-size:0.85rem;">Matched replies are marked read. STOP, UNSUBSCRIBE, CANCEL, END, QUIT, and REMOVE opt an address out; START, SUBSCRIBE, or YES opts it back in.</p></div></main><script>var CODE=["// TankAlarm email bridge, as of December 2026 (Display Number, float ON/OFF)","var SECRET = 'CHANGE-ME';","","function doPost(e) {","  try {","    if (!e || !e.parameter || e.parameter.key !== SECRET) {","      return ContentService.createTextOutput('forbidden');","    }","    var ev = JSON.parse(e.postData.contents);","    var b = ev.body || ev;","    var to = String(b.to || '').split(',').map(function(s){ return s.trim(); }).filter(String);","    if (!to.length) return ContentService.createTextOutput('no recipients');","    var subject = b.subject || 'TankAlarm';","    var text;","    if (b.message) {","      // Alarm / reminder / unload / test alert shape","      text = b.message;","    } else if ((b.sensors && b.sensors.length) || (b.panels && b.panels.length)) {","      // Daily report shape","      var lines = [];","      if (b.company) lines.push(b.company);","      if (b.serverName) lines.push(b.serverName);","      if (lines.length) lines.push('');","      (b.sensors || []).forEach(function(s){","        // The last reading that came, a float switch's as ON or OFF. readAt: when it was read.","        // oldFor: for how long there has been no other, once that is a day or more.","        // A sensor that has given none yet has no level.","        var none = s.levelInches === null || s.levelInches === undefined;","        var digital = s.sensorType === 'digital';","        var l = none ? 'no reading yet' : digital ? (s.levelInches > 0.5 ? 'ON' : 'OFF') : String(s.levelInches);","        if (!none && !digital && s.sensorMa !== undefined) l += ' (' + s.sensorMa + ' mA)';","        if (s.readAt) l += ', read at ' + s.readAt;","        if (s.oldFor && !none) l = 'NO NEW READING for ' + s.oldFor + '. Last: ' + l;","        if (s.alarm) l += '  ** ALARM: ' + (s.alarmType || '') + ' **';","        // Site and label, blanks left out; #N only for a Display Number (never the internal sensorIndex)","        var name = [s.site, s.label].map(function(p){ return String(p || '').trim(); }).filter(String).join(' ') || 'Sensor';","        if (s.userNumber > 0) name += ' #' + s.userNumber;","        lines.push(name + ': ' + l);","      });","      if (b.panels && b.panels.length) {","        if (b.sensors && b.sensors.length) lines.push('');","        lines.push('Solar panels:');","        b.panels.forEach(function(p){","          lines.push((p.site || p.client || '') + ': ' + (p.text || ''));","        });","      }","      text = lines.join('\\n');","    } else {","      text = JSON.stringify(b, null, 2);","    }","    // Notehub retries a call that has not answered within the route timeout","    // (30 s by default) even while this script is still sending, and the server","    // retries a note it could not confirm. Remember each email for 6 hours (the","    // cache maximum) by Notehub event ID and server message id; skip repeats.","    var keys = [];","    if (ev.event) keys.push('ev:' + ev.event);","    if (b.id) keys.push('id:' + b.id);","    var cache = null;","    var lock = null;","    var lockWait = 10000;  // ms; 2 s once this call waits for another","    // Runs fn(cached values) under the script lock and returns its result;","    // undefined if the lock stays busy for lockWait or the lock or cache fails.","    var locked = function(fn) {","      var result;","      try {","        cache = cache || CacheService.getScriptCache();","        lock = lock || LockService.getScriptLock();","        if (lock.tryLock(lockWait)) {","          try {","            result = fn(cache.getAll(keys));","          } finally {","            lock.releaseLock();","          }","        }","      } catch (dedupeErr) {","        // lock or cache unavailable","      }","      return result;","    };","    var mark = function(value) {","      var values = {};","      keys.forEach(function(k){ values[k] = value; });","      cache.putAll(values, 21600);","    };","    // 'sent': a repeat of a sent email. 'sending': another call is sending it.","    // 'claimed': this call sends it.","    var check = function(found) {","      var seen = keys.map(function(k){ return found[k]; });","      if (seen.indexOf('sent') >= 0) return 'sent';","      if (seen.indexOf('sending') >= 0) return 'sending';","      mark('sending');","      return 'claimed';","    };","    var state;","    if (keys.length) {","      var waitUntil = Date.now() + 20000;","      state = locked(check);","      // Wait up to 20 s for the other call, so this one still answers within","      // the route timeout. If that send fails, its claim goes and this call sends.","      // Each check waits 2 s at most for the lock, and a check that fails counts","      // as still sending.","      if (state === 'sending') lockWait = 2000;","      while (state === 'sending' && Date.now() < waitUntil) {","        Utilities.sleep(1000);","        state = locked(check) || 'sending';","      }","      if (state === 'sent') {","        console.log('duplicate, not sent: ' + keys.join(' '));","        return ContentService.createTextOutput('duplicate');","      }","      if (state === 'sending') {","        console.log('still sending elsewhere after 20 s, sent anyway: ' + keys.join(' '));","      }","    }","    // Lock busy, lock or cache service failing, or the other call still sending:","    // send anyway. A rare duplicate beats a lost alert.","    var mail = { to: to.join(','), subject: subject, body: text };","    try {","      try {","        MailApp.sendEmail(mail);","      } catch (firstErr) {","        // MailApp fails now and then, and Notehub does not retry a call that","        // answered in time: try once more.","        Utilities.sleep(2000);","        MailApp.sendEmail(mail);","      }","    } catch (sendErr) {","      if (state === 'claimed') {","        // Let a waiting or later repeat send it, unless one already has.","        locked(function(found){","          var mine = keys.filter(function(k){ return found[k] === 'sending'; });","          if (mine.length) cache.removeAll(mine);","        });","      }","      throw sendErr;","    }","    if (state === 'claimed' || state === 'sending') {","      locked(function(){ mark('sent'); });  // repeats from now on are duplicates","    }","    return ContentService.createTextOutput('ok');","  } catch (err) {","    return ContentService.createTextOutput('error: ' + String(err));","  }","}"];document.getElementById('code').textContent=CODE.join("\n");function copyCode(){var t=document.createElement('textarea');t.value=CODE.join("\n");document.body.appendChild(t);t.select();try{document.execCommand('copy');var btn=document.getElementById('copyBtn');btn.textContent='Copied!';setTimeout(function(){btn.textContent='Copy Script';},2000);}catch(e){}document.body.removeChild(t);}var CODE2=["// Optional: scan the sending mailbox for STOP/START replies and forward them","// to the TankAlarm server via Blues Notehub (time-driven trigger, every 15 min).","var CLIENT_ID = 'your-notehub-oauth-client-id';","var CLIENT_SECRET = 'your-notehub-oauth-client-secret';","var PROJECT_UID = 'app:00000000-0000-0000-0000-000000000000';","var DEVICE_UID = 'dev:000000000000000';","","function checkStopReplies() {","  var threads = GmailApp.search('in:inbox is:unread newer_than:2d');","  threads.forEach(function (t) {","    t.getMessages().forEach(function (m) {","      if (!m.isUnread()) return;","      var word = (m.getPlainBody() || '').trim().toUpperCase().split(/\\s+/)[0] || '';","      var keywords = ['STOP','UNSUBSCRIBE','CANCEL','END','QUIT','REMOVE','START','SUBSCRIBE','YES'];","      if (keywords.indexOf(word) >= 0) {","        var from = m.getFrom();","        var email = from.indexOf('<') >= 0 ? from.replace(/^.*</, '').replace(/>.*$/, '') : from;","        forwardToNotehub(email.trim(), word);","        m.markRead();","      }","    });","  });","}","","function forwardToNotehub(from, word) {","  var tok = UrlFetchApp.fetch('https://notehub.io/oauth2/token', {","    method: 'post',","    payload: { grant_type: 'client_credentials', client_id: CLIENT_ID, client_secret: CLIENT_SECRET }","  });","  var access = JSON.parse(tok.getContentText()).access_token;","  UrlFetchApp.fetch('https://api.notehub.io/v1/projects/' + PROJECT_UID +","      '/devices/' + DEVICE_UID + '/notes/email_inbound.qi', {","    method: 'post',","    contentType: 'application/json',","    headers: { Authorization: 'Bearer ' + access },","    payload: JSON.stringify({ body: { from: from, body: word } })","  });","}"];document.getElementById('code2').textContent=CODE2.join("\n");function copyCode2(){var t=document.createElement('textarea');t.value=CODE2.join("\n");document.body.appendChild(t);t.select();try{document.execCommand('copy');var btn=document.getElementById('copyBtn2');btn.textContent='Copied!';setTimeout(function(){btn.textContent='Copy Script';},2000);}catch(e){}document.body.removeChild(t);}</script></body></html>)HTML";
 
 static const char SMS_SETUP_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>SMS Setup - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>SMS Delivery Setup &mdash; Twilio</h2><p>The server never talks to Twilio directly. Each alert is published as one <code>sms.qo</code> note per recipient (<code>{message, to}</code>) to the Notecard, which syncs to Blues Notehub even across cellular outages. A Notehub <b>Twilio route</b> then delivers each note as a text message. This guide covers the outbound route, the inbound <b>STOP/START/HELP</b> reply webhook, and the automatic <b>welcome message</b> sent to newly enrolled recipients. Nothing on this page changes server behavior &mdash; setup happens at twilio.com and notehub.io.</p><p style="color:var(--muted);font-size:0.85rem;">If Twilio rejects your account or campaign, drop-in alternatives (Telnyx, Vonage, Plivo, AWS SNS) are cataloged in the repository doc <code>CODE REVIEW/EMAIL_DELIVERY_OPTIONS_07082026.md</code> &sect;A7 &mdash; only the Notehub route changes, never the firmware.</p></div><div class="card"><h2>Step 1 &mdash; Twilio account &amp; phone number</h2><ol style="line-height:1.7;"><li>Create an account at <b>twilio.com</b> and open the Console.</li><li>Buy an SMS-capable phone number. For automated alarm traffic a <b>Toll-Free number</b> is recommended: submit its <b>Toll-Free Verification</b> (a single use-case form, typically approved in days). Unverified/unregistered numbers get carrier-filtered in the US.</li><li>Note your <b>Account SID</b> and <b>Auth Token</b> from the Console home page.</li></ol></div><div class="card"><h2>Step 2 &mdash; Outbound route in Notehub (Route #4)</h2><ol style="line-height:1.7;"><li>In your Notehub project open <b>Routes &rarr; Create Route</b> and choose the <b>Twilio</b> route type.</li><li>Name it <code>TwilioSMS</code>.</li><li><b>Account SID</b> / <b>Auth Token</b>: from Step 1.</li><li><b>From Number:</b> your Twilio number in E.164 form (e.g. <code>+18005551234</code>).</li><li><b>To Number:</b> <code>[.body.to]</code> &nbsp;&mdash;&nbsp; <b>Message:</b> <code>[.body.message]</code> (the leading dot is required &mdash; without it Notehub passes the text through literally and Twilio fails with error 21265)</li><li><b>Notefiles:</b> Selected Notefiles &rarr; <code>sms.qo</code>.</li><li>Enable <b>Automatic reroute on failure</b> and save.</li></ol><p style="color:var(--muted);font-size:0.85rem;">The server queues <b>one note per recipient</b>, so <code>[.body.to]</code> fans out correctly &mdash; do not put a fixed number in the To field.</p></div><div class="card"><h2>Step 3 &mdash; Inbound replies (STOP / START / HELP)</h2><p>Replies to your Twilio number reach this server through a small <b>Twilio Function</b> that forwards each message to the Blues Notehub API, which drops it into <code>sms_inbound.qi</code> on this device.</p><ol style="line-height:1.7;"><li>In Notehub: <b>Settings &rarr; Programmatic API access</b> &rarr; create an OAuth client and copy the <b>client ID</b> and <b>client secret</b>.</li><li>In Twilio Console: <b>Functions &amp; Assets &rarr; Services &rarr; Create Service</b> (name it <i>tankalarm</i>), add a Function at path <code>/sms-inbound</code>, paste the code below, fill in the four constants, then <b>Deploy All</b>.</li><li>Under <b>Phone Numbers &rarr; your number &rarr; Messaging Configuration</b>, set <b>"A message comes in"</b> to <b>Function</b> and pick the service/function. Save.</li></ol><div class="actions" style="margin-bottom:8px;"><button type="button" class="secondary" id="copyBtn" onclick="copyCode()">Copy Function Code</button></div><pre id="code" style="background:var(--panel,#f6f8fa);border:1px solid var(--border,#d0d7de);padding:12px;border-radius:8px;overflow:auto;font-size:0.78rem;line-height:1.5;max-height:420px;"></pre><p style="color:var(--muted);font-size:0.85rem;"><code>PROJECT_UID</code> is on the Notehub project settings page (<code>app:...</code>); <code>DEVICE_UID</code> is <b>this server's</b> device UID (<code>dev:...</code>).</p></div><div class="card"><h2>Step 4 &mdash; What happens automatically</h2><ul style="line-height:1.8;"><li><b>Welcome message:</b> every newly enrolled SMS recipient (checkbox on <a href="/contacts">Contacts</a>, or a viewer-added contact) is texted: <i>&quot;You are now receiving alerts from TankAlarm. For help, reply HELP. To opt-out, reply STOP.&quot;</i></li><li><b>STOP</b> (also STOPALL/UNSUBSCRIBE/CANCEL/END/QUIT): Twilio blocks the number at the platform level, and this server adds it to the <b>SMS Opt-Out List</b> &mdash; the contact shows an <b>OPTED OUT</b> badge and all SMS to them is suppressed.</li><li><b>START</b> (also UNSTOP/YES): the server removes them from the list and re-sends the welcome message.</li><li><b>HELP</b>: answered by Twilio &mdash; set the reply text in Twilio Console &rarr; <b>Messaging &rarr; Opt-out management</b>. The server logs it.</li><li><b>SNOOZE / UNSNOOZE</b>: pauses/resumes the recurring reminder texts for every active alarm that texts the sender's number (alarm recipients only &mdash; unknown numbers are ignored). All of the alarm's recipients are notified of the change, and a snooze auto-resets when the sensor returns to normal.</li><li>The opt-out list is managed at the bottom of the <a href="/contacts">Contacts</a> page (admin can manually remove an entry).</li></ul></div><div class="card"><h2>Step 5 &mdash; Verify</h2><ol style="line-height:1.7;"><li>Open <a href="/server-settings">Server Settings</a> and click <b>Send Test SMS</b>.</li><li>Add your own number as a contact and tick its <b>SMS alerts</b> checkbox &mdash; the welcome text should arrive.</li><li>Reply <b>STOP</b>: within about a minute the <b>OPTED OUT</b> badge appears on the <a href="/contacts">Contacts</a> page and the number joins the opt-out list.</li><li>Reply <b>START</b>: the badge clears and the welcome message arrives again.</li></ol></div></main><script>var CODE=["// Twilio Function: forward inbound SMS to the TankAlarm server via Blues Notehub","// Wire it to your number's 'A message comes in' webhook (see Step 3).","const PROJECT_UID = 'app:00000000-0000-0000-0000-000000000000';","const DEVICE_UID = 'dev:000000000000000';","const CLIENT_ID = 'your-notehub-oauth-client-id';","const CLIENT_SECRET = 'your-notehub-oauth-client-secret';","","exports.handler = async function (context, event, callback) {","  const twiml = new Twilio.twiml.MessagingResponse();","  try {","    const tokenRes = await fetch('https://notehub.io/oauth2/token', {","      method: 'POST',","      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },","      body: 'grant_type=client_credentials&client_id=' + CLIENT_ID +","            '&client_secret=' + CLIENT_SECRET","    });","    const token = (await tokenRes.json()).access_token;","    await fetch('https://api.notehub.io/v1/projects/' + PROJECT_UID +","                '/devices/' + DEVICE_UID + '/notes/sms_inbound.qi', {","      method: 'POST',","      headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' },","      body: JSON.stringify({ body: { from: event.From, body: event.Body } })","    });","  } catch (err) {","    console.error('Notehub forward failed:', err);","  }","  return callback(null, twiml); // empty response - Twilio's opt-out engine sends STOP/HELP replies","};"];document.getElementById('code').textContent=CODE.join("\n");function copyCode(){var t=document.createElement('textarea');t.value=CODE.join("\n");document.body.appendChild(t);t.select();try{document.execCommand('copy');var btn=document.getElementById('copyBtn');btn.textContent='Copied!';setTimeout(function(){btn.textContent='Copy Function Code';},2000);}catch(e){}document.body.removeChild(t);}</script></body></html>)HTML";
 
@@ -13358,6 +13367,9 @@ static void sendUnloadLogJson(EthernetClient &client) {
     obj["c"] = entry.clientUid;              // Client UID
     obj["n"] = entry.tankLabel;              // Tank label
     obj["k"] = entry.sensorIndex;             // Sensor index
+    if (entry.userNumber > 0) {
+      obj["un"] = entry.userNumber;          // Display Number (left out when blank)
+    }
     obj["pk"] = entry.peakInches;            // Peak height
     obj["em"] = entry.emptyInches;           // Empty height
     obj["dl"] = entry.peakInches - entry.emptyInches;  // Delivered amount
@@ -13690,8 +13702,11 @@ static void sendClientDataJson(EthernetClient &client, const String &query) {
     if ((double)recUpdate > previousUpdate) {
       if (useCfgName) { clientObj["n"] = cfgDisp.name; } else { clientObj["n"] = rec.label; }
       clientObj["k"] = rec.sensorIndex;
+      // "un" follows the same sensor as "n"/"k": drop an older sensor's number when this one has none.
       if (rec.userNumber > 0) {
         clientObj["un"] = rec.userNumber;
+      } else {
+        clientObj.remove("un");
       }
       clientObj["l"] = rec.currentValue;
       // Fix 13 (v2.0.52): emit any non-zero mA (gate dropped from >=4.0).
@@ -16162,6 +16177,32 @@ static double noteValueEpoch(JsonObjectConst note, bool alarmNote) {
   return warmAcquisitionEpoch(note["t"] | 0.0, currentEpoch());
 }
 
+// Takes what a note says of its sensor's Display Number ("un") into the sensor's record.
+// alwaysCarriesUn: this kind of note has "un" whenever the client has a number, so one without it
+// says that there is none; one with a null, which is no number, says nothing. epoch: when Notehub
+// passed the note on (the handler's own argument).
+static void takeNoteDisplayNumber(SensorRecord &rec, JsonVariantConst un, bool alwaysCarriesUn, double epoch) {
+  if (takeDisplayNumber(!un.isUnbound(), un.is<int32_t>() ? un.as<int32_t>() : -1, alwaysCarriesUn,
+                        (uint32_t)((epoch > 0.0) ? epoch : currentEpoch()), &rec.userNumber, &rec.userNumberEpoch)) {
+    gSensorRegistryDirty = true;
+  }
+}
+
+// The same for the site ("s") and the label ("n") of a note that always has both: telemetry and a
+// daily report. An empty label neither clears a stored one nor writes a placeholder: a sensor without
+// one is named by its site (and Display Number) alone. Alarms and unloads have the site alone. They
+// name a record that has no name yet, and change none: the record has one time for the two names.
+static void takeNoteNames(SensorRecord &rec, const char *site, const char *label, double epoch) {
+  if (!noteTellsNewest((uint32_t)((epoch > 0.0) ? epoch : currentEpoch()), &rec.nameEpoch)) {
+    return;
+  }
+  strlcpy(rec.site, site, sizeof(rec.site));
+  if (label[0] != '\0') {
+    strlcpy(rec.label, label, sizeof(rec.label));
+  }
+  gSensorRegistryDirty = true;
+}
+
 static void handleTelemetry(JsonDocument &doc, double epoch) {
   const char *clientUid = doc["c"] | "";
   if (takeRegistrationNote(doc, epoch)) {
@@ -16170,21 +16211,23 @@ static void handleTelemetry(JsonDocument &doc, double epoch) {
   // Fix #313-1a: reject notes that do not identify a sensor. Client sensor
   // indexes are 1-based; a missing "k" used to default to 0 and create a
   // phantom sensor-0 record that polluted history/trend charts forever.
-  if (!doc["k"].is<int>() || doc["k"].as<int>() < 1) {
-    Serial.println(F("Telemetry dropped: missing/invalid sensor index k"));
+  // P326: k must be 1-255 (noteSensorNumber); 256 used to pass the old guard and read as 0.
+  JsonVariantConst kv = doc["k"];
+  const uint8_t sensorIndex = noteSensorNumber(kv.is<int32_t>(), kv.is<int32_t>() ? kv.as<int32_t>() : 0);
+  if (sensorIndex == 0) {
+    Serial.println(F("Telemetry dropped: missing/invalid sensor index k (1-255)"));
     return;
   }
-  uint8_t sensorIndex = doc["k"].as<uint8_t>();
   SensorRecord *rec = upsertSensorRecord(clientUid, sensorIndex);
   if (!rec) {
     return;
   }
-  
-  // Store optional user-assigned display number (0 = unset)
-  if (doc.containsKey("un")) {
-    rec->userNumber = doc["un"].as<uint8_t>();
-  }
-  
+
+  // Optional user-assigned Display Number (0 = unset). Telemetry carries "un" whenever it is set,
+  // so a note without it clears a number removed on the client config page (TankAlarm_SensorName.h).
+  takeNoteDisplayNumber(*rec, doc["un"], true, epoch);
+  takeNoteNames(*rec, doc["s"] | "", doc["n"] | "", epoch);
+
   // Track client firmware version and reconcile against any expected OTA target.
   noteClientFirmwareAndReconcile(clientUid, doc["fv"] | "", epoch);
 
@@ -16233,16 +16276,6 @@ static void handleTelemetry(JsonDocument &doc, double epoch) {
     }
   }
 
-  strlcpy(rec->site, doc["s"] | "", sizeof(rec->site));
-  
-  // Only update label if provided in message (optional field)
-  const char *label = doc["n"] | "";
-  if (label && strlen(label) > 0) {
-    strlcpy(rec->label, label, sizeof(rec->label));
-  } else if (rec->label[0] == '\0') {
-    strlcpy(rec->label, "Tank", sizeof(rec->label)); // Default only if empty
-  }
-  
   // Store contents if provided - optional field (not used for RPM/engine monitors)
   const char *contents = doc["cn"] | "";
   if (contents && strlen(contents) > 0) {
@@ -16864,17 +16897,26 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
     return;
   }
 
-  uint8_t sensorIndex = doc["k"].as<uint8_t>();
+  // CR-7: a sensor alarm must name its sensor. The same guard as handleTelemetry (Fix #313-1a):
+  // a missing, non-integer or < 1 "k" would read as 0 and alert on a phantom sensor-0 record.
+  // System alarms (no "k") have already been handled above. P326: k must be 1-255.
+  JsonVariantConst kv = doc["k"];
+  const uint8_t sensorIndex = noteSensorNumber(kv.is<int32_t>(), kv.is<int32_t>() ? kv.as<int32_t>() : 0);
+  if (sensorIndex == 0) {
+    Serial.println(F("Alarm dropped: missing/invalid sensor index k (1-255)"));
+    return;
+  }
   SensorRecord *rec = upsertSensorRecord(clientUid, sensorIndex);
   if (!rec) {
     return;
   }
-  
-  // Store optional user-assigned display number (0 = unset)
-  if (doc.containsKey("un")) {
-    rec->userNumber = doc["un"].as<uint8_t>();
-  }
-  
+
+  // Optional user-assigned Display Number (0 = unset). R12: a whole alarm note, which has both of
+  // the alarm's thresholds, carries "un" whenever it is set, so one without it clears the number. The
+  // short ones (a sensor fault, its end, the clear of a changed configuration) never carry it, and
+  // keep the stored number (TankAlarm_SensorName.h); a malformed value is ignored.
+  takeNoteDisplayNumber(*rec, doc["un"], !doc["th"].isNull() && !doc["tl"].isNull(), epoch);
+
   // Track client firmware version and reconcile against any expected OTA target.
   noteClientFirmwareAndReconcile(clientUid, doc["fv"] | "", epoch);
 
@@ -16924,6 +16966,12 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
   if (stField && stField[0] != '\0') {
     if (strcmp(stField, "rpm") == 0) strlcpy(rec->sensorType, "pulse", sizeof(rec->sensorType));
     else strlcpy(rec->sensorType, stField, sizeof(rec->sensorType));
+  }
+
+  // A record first created by this alarm has no site yet (telemetry, daily and unload notes
+  // set it). Fill it from the note's "s" so the alarm text names the site; never overwrite.
+  if (rec->site[0] == '\0') {
+    strlcpy(rec->site, doc["s"] | "", sizeof(rec->site));
   }
 
   // Resolve the display level (trusts the client's self-describing "lvl" unless its
@@ -17011,26 +17059,28 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
   bool bypassMinimumInterval = (strcmp(type, "clear") == 0) || isRecovery;
   bool suppressSmsForDiagnostic = isDiagnostic && !isRecovery;
   if (!suppressSmsForDiagnostic && clientWantsSms && smsAllowedByServer && checkSmsRateLimit(rec, bypassMinimumInterval)) {
-    // BugFix v1.6.2 (M-16): Pre-truncate site name to leave room for alarm details.
-    // Long site names can consume the entire 160-char SMS budget.
-    char shortSite[24];
-    strlcpy(shortSite, rec->site, sizeof(shortSite));
+    // The text is NAME + tail (TankAlarm_SensorName.h): site and label, plus " #N" only for a
+    // Display Number; never the internal sensorIndex. composeSensorText caps the site and
+    // label (BugFix v1.6.2 M-16: a long site must not eat the 160-char SMS budget) and keeps
+    // the tail's reading.
     // S3: this note's reading, or the last one when the note carries none
     char value[40];
     sensorValueText(rec->sensorType, rec->currentValue, rec->measurementUnit, value, sizeof(value));
-    char message[160];
+    char tail[160];
     if (isRelayTimeout) {
-      snprintf(message, sizeof(message), "%s%s%d Relay safety timeout - relay forced OFF", shortSite, rec->userNumber > 0 ? " #" : " sensor ", rec->userNumber > 0 ? rec->userNumber : rec->sensorIndex);
+      snprintf(tail, sizeof(tail), " Relay safety timeout - relay forced OFF");
     } else if (isDigitalAlarm) {
       const char *stateDesc = (strcmp(type, "triggered") == 0) ? "ACTIVATED" : "NOT ACTIVATED";
-      snprintf(message, sizeof(message), "%s%s%d Float Switch %s", shortSite, rec->userNumber > 0 ? " #" : " sensor ", rec->userNumber > 0 ? rec->userNumber : rec->sensorIndex, stateDesc);
+      snprintf(tail, sizeof(tail), " Float Switch %s", stateDesc);
     } else if (strcmp(type, "clear") == 0 && isDigitalSensorType(rec->sensorType)) {
       // S3 (C-A04 B7): a float clear shows the switch state, not "clear alarm 0.0 in" ("1.0 in" for a
       // not_activated float).
-      snprintf(message, sizeof(message), "%s%s%d Float Switch clear (%s)", shortSite, rec->userNumber > 0 ? " #" : " sensor ", rec->userNumber > 0 ? rec->userNumber : rec->sensorIndex, value);
+      snprintf(tail, sizeof(tail), " Float Switch clear (%s)", value);
     } else {
-      snprintf(message, sizeof(message), "%s%s%d %s alarm%s %s", shortSite, rec->userNumber > 0 ? " #" : " sensor ", rec->userNumber > 0 ? rec->userNumber : rec->sensorIndex, rec->alarmType, isfinite(rec->currentValue) ? "" : ",", value);
+      snprintf(tail, sizeof(tail), " %s alarm%s %s", rec->alarmType, isfinite(rec->currentValue) ? "" : ",", value);
     }
+    char message[160];
+    composeSensorText(message, sizeof(message), "", rec->site, rec->label, rec->userNumber, tail);
     // CONTACT-2a: pass the alarm id so contacts with alarmAssociations only receive
     // the alarms they opted into (id format matches handleContactsGet).
     char alarmId[64];
@@ -17304,7 +17354,11 @@ static void handleDaily(JsonDocument &doc, double epoch) {
     const size_t listed = dailyAlarms.size();
     for (size_t i = 0; i < 2 * listed; ++i) {
       JsonObject a = dailyAlarms[i % listed];
-      uint8_t sensorIdx = a["k"] | 0;
+      // P326: an entry whose k is not 1-255 names no sensor (noteSensorNumber). The old `| 0`
+      // read into a uint8_t wrapped 257 and -255 to sensor 1.
+      JsonVariantConst ak = a["k"];
+      const uint8_t sensorIdx = noteSensorNumber(ak.is<int32_t>(), ak.is<int32_t>() ? ak.as<int32_t>() : 0);
+      if (sensorIdx == 0) continue;
       if ((findSensorByHash(clientUid, sensorIdx) != nullptr) != (i < listed)) continue;
       bool hiAlarm = a["hi"] | false;
       bool loAlarm = a["lo"] | false;
@@ -17316,7 +17370,7 @@ static void handleDaily(JsonDocument &doc, double epoch) {
         // record here, as handleAlarm does, instead of being skipped until tomorrow's report. The
         // sensors[] loop below fills in the rest. k is 1-based (see the sensors[] loop).
         bool recCreated = false;
-        SensorRecord *rec = (sensorIdx >= 1) ? upsertSensorRecord(clientUid, sensorIdx, &recCreated) : nullptr;
+        SensorRecord *rec = upsertSensorRecord(clientUid, sensorIdx, &recCreated);
         if (rec && rec->site[0] == '\0') {
           const char *noteSite = doc["s"] | "";
           if (noteSite[0] != '\0') strlcpy(rec->site, noteSite, sizeof(rec->site));
@@ -17372,10 +17426,12 @@ static void handleDaily(JsonDocument &doc, double epoch) {
                                                              &rec->dailyTimePending);
             // Nor has it a value (NaN) or a name, for long where the sensor has "daily" off. Until a
             // note brings them the emails call it what the client's stored configuration does, as
-            // the pages do, and a float is known as one.
+            // the pages do, and a float is known as one. The Display Number only where the client has
+            // taken that configuration: a wrong number would send someone to another tank.
             ConfiguredSensorDisplay known;
             getConfiguredSensorDisplay(clientUid, sensorIdx, known);
             strlcpy(rec->label, known.name, sizeof(rec->label));
+            if (clientHasTakenConfig(clientUid)) rec->userNumber = known.userNumber;
             if (isDigitalSensorType(effType)) strlcpy(rec->sensorType, effType, sizeof(rec->sensorType));
           }
           gSensorRegistryDirty = true;
@@ -17408,7 +17464,9 @@ static void handleDaily(JsonDocument &doc, double epoch) {
       // Check if this sensorIndex has an active alarm in the daily report
       bool foundInDaily = false;
       for (JsonObject a : dailyAlarms) {
-        uint8_t dailyIdx = a["k"] | 0;
+        JsonVariantConst ak = a["k"];
+        const uint8_t dailyIdx = noteSensorNumber(ak.is<int32_t>(), ak.is<int32_t>() ? ak.as<int32_t>() : 0);
+        if (dailyIdx == 0) continue;  // P326: not a sensor number 1-255 (see the reconcile above)
         if (dailyIdx == gSensorRecords[ri].sensorIndex) {
           bool hiAlarm = a["hi"] | false;
           bool loAlarm = a["lo"] | false;
@@ -17436,30 +17494,24 @@ static void handleDaily(JsonDocument &doc, double epoch) {
   // Process sensor records in the daily report
   JsonArray sensors = doc["sensors"];
   for (JsonObject t : sensors) {
-    // Fix #313-1a: skip entries without a valid 1-based sensor index (see handleTelemetry)
-    if (!t["k"].is<int>() || t["k"].as<int>() < 1) {
+    // Fix #313-1a: skip entries without a valid sensor index 1-255 (see handleTelemetry)
+    JsonVariantConst kv = t["k"];
+    const uint8_t sensorIndex = noteSensorNumber(kv.is<int32_t>(), kv.is<int32_t>() ? kv.as<int32_t>() : 0);
+    if (sensorIndex == 0) {
+      Serial.println(F("Daily sensor entry skipped: missing/invalid sensor index k (1-255)"));
       continue;
     }
-    uint8_t sensorIndex = t["k"].as<uint8_t>();
     bool recCreated = false;
     SensorRecord *rec = upsertSensorRecord(clientUid, sensorIndex, &recCreated);
     if (!rec) {
       continue;
     }
 
-    // Store optional user-assigned display number (0 = unset)
-    if (t.containsKey("un")) {
-      rec->userNumber = t["un"].as<uint8_t>();
-    }
+    // Optional user-assigned Display Number (0 = unset). Each daily sensors[] entry carries "un"
+    // whenever it is set, so an entry without it clears a removed number (TankAlarm_SensorName.h).
+    takeNoteDisplayNumber(*rec, t["un"], true, epoch);
+    takeNoteNames(*rec, siteName, t["n"] | "", epoch);
 
-    strlcpy(rec->site, siteName, sizeof(rec->site));
-    const char *label = t["n"] | "";
-    if (label && strlen(label) > 0) {
-      strlcpy(rec->label, label, sizeof(rec->label));
-    } else if (rec->label[0] == '\0') {
-      strlcpy(rec->label, "Tank", sizeof(rec->label)); // Default only if empty
-    }
-    
     // Store contents if provided - optional field (not used for RPM/engine monitors)
     const char *contents = t["cn"] | "";
     if (contents && strlen(contents) > 0) {
@@ -20096,9 +20148,8 @@ static void servicePanelWeather() {
 static void handleUnload(JsonDocument &doc, double epoch) {
   const char *clientUid = doc["c"] | "";
   const char *siteName = doc["s"] | "";
-  const char *tankLabel = doc["n"] | "Tank";
-  uint8_t sensorIndex = doc["k"].as<uint8_t>();
-  
+  const char *noteLabel = doc["n"] | "";  // the client's unload note does not send "n" today
+
   if (!clientUid || strlen(clientUid) == 0) {
     Serial.println(F("Unload event missing client UID"));
     return;
@@ -20106,7 +20157,16 @@ static void handleUnload(JsonDocument &doc, double epoch) {
   if (!isValidClientUid(clientUid)) {
     return;  // rejected and logged by the validator before any state or notification
   }
-  
+  // CR-7: the same guard as handleTelemetry (Fix #313-1a). A missing, non-integer or < 1 "k"
+  // would read as 0: an unload text/email routed as "<uid>_0" and a phantom sensor-0 record.
+  // P326: k must be 1-255 (noteSensorNumber).
+  JsonVariantConst kv = doc["k"];
+  const uint8_t sensorIndex = noteSensorNumber(kv.is<int32_t>(), kv.is<int32_t>() ? kv.as<int32_t>() : 0);
+  if (sensorIndex == 0) {
+    Serial.println(F("Unload dropped: missing/invalid sensor index k (1-255)"));
+    return;
+  }
+
   // Extract unload event data
   float peakInches = doc["pk"].as<float>();
   float emptyInches = doc["em"].as<float>();
@@ -20126,7 +20186,25 @@ static void handleUnload(JsonDocument &doc, double epoch) {
   
   // Get measurement unit if provided
   const char *unit = doc["mu"] | "inches";
-  
+
+  // Name the sensor from what the server already knows: the unload note carries neither "n"
+  // nor "un", so take the label and the Display Number from the sensor record when the note
+  // lacks them. CR-7: an unknown label stays empty (no "Tank" placeholder); the text then names
+  // the sensor by site (and Display Number) alone, and the unload log's "n" is empty too.
+  // P326: resolve the record once, before the log entry, with upsertSensorRecord: its linear scan
+  // recovers a record the hash table has lost (a bare findSensorByHash would miss it and log and
+  // notify without the stored label and number), and the same record takes the update below.
+  // It is null only when the registry cannot hold the sensor; the event is still logged and sent.
+  SensorRecord *rec = upsertSensorRecord(clientUid, sensorIndex);
+  const char *tankLabel = noteLabel;
+  if (tankLabel[0] == '\0' && rec != nullptr) {
+    tankLabel = rec->label;
+  }
+  JsonVariantConst un = doc["un"];
+  const int32_t unValue = un.is<int32_t>() ? un.as<int32_t>() : -1;
+  const uint8_t displayNumber = noteDisplayNumber(!un.isNull(), unValue,
+                                                  false, rec != nullptr ? rec->userNumber : 0);
+
   Serial.print(F("Unload event received: "));
   Serial.print(siteName);
   Serial.print(F(" #"));
@@ -20149,6 +20227,7 @@ static void handleUnload(JsonDocument &doc, double epoch) {
   strlcpy(entry.clientUid, clientUid, sizeof(entry.clientUid));
   strlcpy(entry.tankLabel, tankLabel, sizeof(entry.tankLabel));
   entry.sensorIndex = sensorIndex;
+  entry.userNumber = displayNumber;
   entry.peakInches = peakInches;
   entry.emptyInches = emptyInches;
   entry.peakSensorMa = peakSensorMa;
@@ -20175,11 +20254,19 @@ static void handleUnload(JsonDocument &doc, double epoch) {
     sendUnloadEmail(entry);
   }
   
-  // Update sensor record with current level
-  SensorRecord *rec = upsertSensorRecord(clientUid, sensorIndex);
+  // Update sensor record with current level (the record resolved above)
   if (rec) {
-    strlcpy(rec->site, siteName, sizeof(rec->site));
-    strlcpy(rec->label, tankLabel, sizeof(rec->label));
+    // A record that this note made is named by it. One that has its names keeps them, as with an
+    // alarm (takeNoteNames()): a new site comes with the sensor's next telemetry or daily report.
+    if (rec->site[0] == '\0') {
+      strlcpy(rec->site, siteName, sizeof(rec->site));
+    }
+    if (rec->label[0] == '\0') {
+      strlcpy(rec->label, noteLabel, sizeof(rec->label));
+    }
+    // A future note with a valid "un" sets the number; a missing or malformed one keeps the
+    // record's own.
+    takeNoteDisplayNumber(*rec, un, false, epoch);
     rec->currentValue = emptyInches;
     // The level's own time: the event's `t`, with no fallback to the note's arrival
     rec->readingEpoch = warmAcquisitionEpoch(doc["t"] | 0.0, currentEpoch());
@@ -20187,8 +20274,8 @@ static void handleUnload(JsonDocument &doc, double epoch) {
     rec->dailyTimePending = false;
   }
   // What the update above wrote into a record the server already has is saved in the
-  // registry too: its level and the time of it. Only a new record is marked where it is
-  // made, so the file is marked here, in a statement of its own that stays in place
+  // registry too: its name, its level and the time of it. Only a new record is marked where
+  // it is made, so the file is marked here, in a statement of its own that stays in place
   // whatever the update comes to write.
   if (rec) {
     gSensorRegistryDirty = true;
@@ -20213,16 +20300,21 @@ static void logUnloadEvent(const UnloadLogEntry &entry) {
   Serial.println(entry.measurementUnit[0] != '\0' ? entry.measurementUnit : "inches");
 }
 
-static void sendUnloadSms(const UnloadLogEntry &entry) {
-  char message[160];
+// Unload SMS and email text: NAME + " unloaded: ..." (TankAlarm_SensorName.h: site and label,
+// plus " #N" only for a Display Number; never the internal sensorIndex).
+static void buildUnloadText(char *out, size_t outLen, const UnloadLogEntry &entry) {
   float delivered = entry.peakInches - entry.emptyInches;
   const char *u = entry.measurementUnit[0] != '\0' ? entry.measurementUnit : "in";
-  
-  snprintf(message, sizeof(message), 
-           "%s #%d unloaded: %.1f %s delivered (peak %.1f, now %.1f)",
-           entry.siteName, entry.sensorIndex, delivered, u,
-           entry.peakInches, entry.emptyInches);
-  
+  char tail[160];
+  snprintf(tail, sizeof(tail), " unloaded: %.1f %s delivered (peak %.1f, now %.1f)",
+           delivered, u, entry.peakInches, entry.emptyInches);
+  composeSensorText(out, outLen, "", entry.siteName, entry.tankLabel, entry.userNumber, tail);
+}
+
+static void sendUnloadSms(const UnloadLogEntry &entry) {
+  char message[160];
+  buildUnloadText(message, sizeof(message), entry);
+
   // CONTACT-2a: unload SMS respects per-contact alarm associations for this sensor.
   char alarmId[64];
   snprintf(alarmId, sizeof(alarmId), "%s_%d", entry.clientUid, (int)entry.sensorIndex);
@@ -20235,13 +20327,7 @@ static void sendUnloadSms(const UnloadLogEntry &entry) {
 // unload note was parsed but never acted on). Mirrors sendUnloadSms via the email channel.
 static void sendUnloadEmail(const UnloadLogEntry &entry) {
   char message[160];
-  float delivered = entry.peakInches - entry.emptyInches;
-  const char *u = entry.measurementUnit[0] != '\0' ? entry.measurementUnit : "in";
-
-  snprintf(message, sizeof(message),
-           "%s #%d unloaded: %.1f %s delivered (peak %.1f, now %.1f)",
-           entry.siteName, entry.sensorIndex, delivered, u,
-           entry.peakInches, entry.emptyInches);
+  buildUnloadText(message, sizeof(message), entry);
 
   char alarmId[64];
   snprintf(alarmId, sizeof(alarmId), "%s_%d", entry.clientUid, (int)entry.sensorIndex);
@@ -21531,20 +21617,17 @@ static bool phoneReceivesAlarm(JsonDocument &contactsDoc, const char *phone, con
 // One-time notice to the alarm's subscribed recipients when reminders are paused/resumed —
 // without it, reminder silence is indistinguishable from "fixed".
 static void broadcastSnoozeChange(const SensorRecord &rec, bool snoozed, const char *who) {
-  char shortSite[24];
-  strlcpy(shortSite, rec.site, sizeof(shortSite));
+  // Runs on the SMS reply path (handleSmsInbound -> applyReminderSnooze) on the main-thread
+  // stack: a 48-byte reading, one 160-byte message and composeSnoozeText's 160-byte tail.
   // S3 (C-A04 B7): a float has no value or unit, only a state.
-  char value[40];
-  sensorValueText(rec.sensorType, rec.currentValue, rec.measurementUnit, value, sizeof(value));
+  char reading[48];
+  sensorValueText(rec.sensorType, rec.currentValue, rec.measurementUnit, reading, sizeof(reading));
+  // CR-8: when the SNOOZED text does not fit, it is rebuilt with the short " Reply UNSNOOZE to
+  // resume." hint, and then also without the reading (P326), so the command is never the part
+  // that is cut (TankAlarm_SensorName.h).
   char message[160];
-  snprintf(message, sizeof(message),
-           "%s: %s%s%d reminders %s by %s. Still in %s alarm (%s).%s",
-           snoozed ? "SNOOZED" : "RESUMED",
-           shortSite, rec.userNumber > 0 ? " #" : " sensor ",
-           rec.userNumber > 0 ? rec.userNumber : rec.sensorIndex,
-           snoozed ? "paused" : "active again", who,
-           rec.alarmType, value,
-           snoozed ? " Auto-resumes on recovery; reply UNSNOOZE to resume now." : "");
+  composeSnoozeText(message, sizeof(message), snoozed, rec.site, rec.label, rec.userNumber, who,
+                    rec.alarmType, reading);
   char alarmId[64];
   snprintf(alarmId, sizeof(alarmId), "%s_%d", rec.clientUid, (int)rec.sensorIndex);
   sendSmsAlert(message, alarmId);
@@ -21653,8 +21736,6 @@ static void checkAlarmReminders() {
     if (isHighLike && !gConfig.smsOnHigh) continue;
     if (isLow && !gConfig.smsOnLow) continue;
 
-    char shortSite[24];
-    strlcpy(shortSite, rec.site, sizeof(shortSite));
     // The value is the last one that came, also from a client that has gone quiet since: the
     // reminder says when it was read. S3 (C-A04 B7): a float has no value or unit, only a state.
     char value[40];
@@ -21664,11 +21745,11 @@ static void checkAlarmReminders() {
     if (hasReading) {
       clientpower::clockText((uint32_t)rec.readingEpoch, panelOffsetMinutes(), readAt, sizeof(readAt));
     }
+    char tail[160];
+    snprintf(tail, sizeof(tail), " still in %s alarm (%s%s%s)", type, value,
+             hasReading ? ", read at " : "", readAt);
     char message[160];
-    snprintf(message, sizeof(message), "REMINDER: %s%s%d still in %s alarm (%s%s%s)",
-             shortSite, rec.userNumber > 0 ? " #" : " sensor ",
-             rec.userNumber > 0 ? rec.userNumber : rec.sensorIndex,
-             type, value, hasReading ? ", read at " : "", readAt);
+    composeSensorText(message, sizeof(message), "REMINDER: ", rec.site, rec.label, rec.userNumber, tail);
 
     char alarmId[64];
     snprintf(alarmId, sizeof(alarmId), "%s_%d", rec.clientUid, (int)rec.sensorIndex);
@@ -21777,12 +21858,14 @@ static void oldReadingsMark(double now, char *out, size_t size) {
     if (name == nullptr) {
       continue;
     }
+    char whole[sizeof(SensorRecord::clientUid)];  // without a part of a character at its end, as in the list
+    utf8CompleteCopy(whole, sizeof(whole), name);
     const char *lead = used == 0 ? " - NO NEW READING: " : ", ";
-    if (used + strlen(lead) + strlen(name) + kRestSize > size) {
+    if (used + strlen(lead) + strlen(whole) + kRestSize > size) {
       ++rest;
       continue;
     }
-    used += snprintf(out + used, size - used, "%s%s", lead, name);
+    used += snprintf(out + used, size - used, "%s%s", lead, whole);
   }
   if (rest > 0) {
     snprintf(out + used, size - used, " +%u more", (unsigned)rest);
@@ -21921,8 +22004,14 @@ static void sendDailyEmail() {
   for (uint8_t i = 0; i < gSensorRecordCount; ++i) {
     JsonObject obj = sensors.add<JsonObject>();
     obj["client"] = gSensorRecords[i].clientUid;
-    obj["site"] = gSensorRecords[i].site;
-    obj["label"] = gSensorRecords[i].label;
+    // P326: the email routes name the sensor from site and label, so each goes without a partial
+    // UTF-8 character left at its end by a byte cut, as in SMS (TankAlarm_SensorName.h).
+    char dailySite[sizeof(gSensorRecords[i].site)];
+    char dailyLabel[sizeof(gSensorRecords[i].label)];
+    utf8CompleteCopy(dailySite, sizeof(dailySite), gSensorRecords[i].site);
+    utf8CompleteCopy(dailyLabel, sizeof(dailyLabel), gSensorRecords[i].label);
+    obj["site"] = dailySite;    // char[] assignment copies into the document
+    obj["label"] = dailyLabel;
     obj["sensorIndex"] = gSensorRecords[i].sensorIndex;
     if (gSensorRecords[i].userNumber > 0) {
       obj["userNumber"] = gSensorRecords[i].userNumber;
@@ -21931,7 +22020,13 @@ static void sendDailyEmail() {
     // even though the internal C++ field was renamed to `currentValue`. Renaming this wire
     // field would break existing SendGrid/SMTP email templates referencing {{levelInches}}.
     obj["levelInches"] = roundTo(gSensorRecords[i].currentValue, 1);
-    obj["sensorMa"] = roundTo(gSensorRecords[i].sensorMa, 2);
+    // R13: raw mA only for a current-loop sensor, where " (0 mA)" means no valid reading at the
+    // last report, plus a record with no stored type that holds a reading. Voltage, pulse and float
+    // sensors have no mA: without the key the email bridge prints no " (0 mA)".
+    if (strcmp(gSensorRecords[i].sensorType, "currentLoop") == 0 ||
+        (gSensorRecords[i].sensorType[0] == '\0' && gSensorRecords[i].sensorMa > 0.0f)) {
+      obj["sensorMa"] = roundTo(gSensorRecords[i].sensorMa, 2);
+    }
     obj["alarm"] = gSensorRecords[i].alarmActive;
     obj["alarmType"] = gSensorRecords[i].alarmType;
     // S3 (C-A04 B8): the email bridge prints ON/OFF for floats.
@@ -22533,6 +22628,7 @@ static ClientConfigSnapshot *findClientConfigSnapshot(const char *clientUid) {
 // defaults a client emits before it applies its configuration).
 static void getConfiguredSensorDisplay(const char *clientUid, uint8_t sensorIndex, ConfiguredSensorDisplay &out) {
   out.name[0] = '\0';
+  out.userNumber = 0;
   out.monitorType[0] = '\0';
   out.measurementUnit[0] = '\0';
   out.contents[0] = '\0';
@@ -22557,6 +22653,7 @@ static void getConfiguredSensorDisplay(const char *clientUid, uint8_t sensorInde
     uint8_t num = s["number"] | 0;
     if (num == sensorIndex) {
       strlcpy(out.name, s["name"] | "", sizeof(out.name));
+      out.userNumber = s["userNumber"] | (uint8_t)0;
       strlcpy(out.monitorType, s["monitorType"] | "", sizeof(out.monitorType));
       strlcpy(out.measurementUnit, s["measurementUnit"] | "", sizeof(out.measurementUnit));
       strlcpy(out.contents, s["contents"] | "", sizeof(out.contents));
@@ -22868,6 +22965,8 @@ static void saveSensorRegistry() {
       obj["c"] = rec.clientUid;
       obj["k"] = rec.sensorIndex;
       if (rec.userNumber > 0) obj["un"] = rec.userNumber;
+      if (rec.userNumberEpoch > 0) obj["ne"] = rec.userNumberEpoch;
+      if (rec.nameEpoch > 0) obj["nt"] = rec.nameEpoch;
       obj["s"] = rec.site;
       obj["n"] = rec.label;
       if (rec.contents[0] != '\0') obj["cn"] = rec.contents;
@@ -22969,6 +23068,8 @@ static void fillSensorRegistry(JsonArray arr) {
           existing->dailyTimePending = obj["up"] | false;
           existing->alarmSeenEpoch = obj["as"] | 0.0;
           existing->userNumber = obj["un"] | 0;
+          existing->userNumberEpoch = obj["ne"] | (uint32_t)0;
+          existing->nameEpoch = obj["nt"] | (uint32_t)0;
           // Preserve the earliest firstSeenEpoch across duplicates
           double loadedFs = obj["fs"] | 0.0;
           if (loadedFs > 0.0 && (existing->firstSeenEpoch <= 0.0 || loadedFs < existing->firstSeenEpoch)) {
@@ -22984,6 +23085,8 @@ static void fillSensorRegistry(JsonArray arr) {
       strlcpy(rec.clientUid, loadedUid, sizeof(rec.clientUid));
       rec.sensorIndex = loadedSensorIdx;
       rec.userNumber = obj["un"] | 0;
+      rec.userNumberEpoch = obj["ne"] | (uint32_t)0;
+      rec.nameEpoch = obj["nt"] | (uint32_t)0;
       strlcpy(rec.site, obj["s"] | "", sizeof(rec.site));
       strlcpy(rec.label, obj["n"] | "", sizeof(rec.label));
       strlcpy(rec.contents, obj["cn"] | "", sizeof(rec.contents));

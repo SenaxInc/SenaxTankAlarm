@@ -96,17 +96,18 @@ More on this method: [settings without a field](ADVANCED_CONFIGURATION_GUIDE.md#
 **Text and email**, to the people who get this sensor's alarms under **Contacts**:
 
 ```
-North Farm #1 unloaded: 68.5 in delivered (peak 74.0, now 5.5)
+North Farm Diesel Fuel Tank unloaded: 68.5 in delivered (peak 74.0, now 5.5)
 ```
 
-"Delivered" is the amount taken out of the tank. `#1` is the sensor's internal number, not its Display Number: the configuration page has it in the sensor's heading. The email comes at once, with the subject "TankAlarm Unload Report". Unloads are not part of the daily email.
+"Delivered" is the amount taken out of the tank. The sensor is named by its site and label, and by its Display Number when it has one: `North Farm Diesel Fuel Tank #7 unloaded: ...`. Up to v2.5.0 the text has the site and the sensor's internal number instead: `North Farm #1 unloaded: ...`. The email comes at once, with the subject "TankAlarm Unload Report". Unloads are not part of the daily email.
 
 **The list:** open `http://<server>/api/unloads` in the browser in which you are logged in. It has the last 50 unloads, newest first. They are held in memory: a restart of the Server clears the list.
 
 | Field | Meaning |
 |-------|---------|
 | `t`, `pt` | Time of the unload and of the peak, in seconds since 1970 (UTC) |
-| `s`, `c`, `k` | Site, Client UID, the sensor's internal number (the one after `#`) |
+| `s`, `c`, `k` | Site, Client UID, the sensor's internal number |
+| `n`, `un` | The sensor's label and Display Number (`un` is left out when it has none). Up to v2.5.0 `n` is always `Tank` and there is no `un` |
 | `pk`, `em`, `dl` | Peak, level left, difference |
 | `pma`, `ema` | The sensor's current in mA at the peak and at the end |
 | `mu` | Unit |

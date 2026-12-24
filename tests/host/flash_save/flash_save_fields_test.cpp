@@ -197,6 +197,9 @@ static const char *const kRegistryReadings[] = {
   "readingEpoch",        // when the level was measured, where its note says so. A report
                          // brings it with the level it belongs to.
   "dailyTimePending",    // whether lastUpdateEpoch is a report's time still, and no reading's
+  "nameEpoch",           // when the note was passed on that last told the site and the label (which
+                         // are in the hash). The next note tells them again.
+  "userNumberEpoch",     // the same for the Display Number
   "alarmSeenEpoch",      // when a daily report last listed the sensor's alarm. The next one does so
                          // again, and three days may go by before the record is in question. After a
                          // long silence it does not wait either.
@@ -288,6 +291,8 @@ static const SetTest kRegistrySetTests[] = {
   {"reminderSnoozeEpoch", ">0.0", "0: not snoozed"},
   {"readingEpoch", ">0.0", "0: no note said when the level was measured"},
   {"dailyTimePending", "", "false"},
+  {"nameEpoch", ">0", "0: no note has told the site and the label"},
+  {"userNumberEpoch", ">0", "0: no note has told the number"},
   {"alarmSeenEpoch", ">0.0", "0: no daily report has listed an alarm of the sensor"},
 };
 static const SetTest kMetadataSetTests[] = {
