@@ -53,16 +53,18 @@
  *     (writeProfile()).
  *
  * What the alarm cannot tell apart: a dead panel, an open fuse, breaker or cable, and a panel
- * under snow all show no sun. Its text says what the panel's input read, which narrows it down:
- * close to 0 V is an open circuit or a covered panel, some volts below the battery suggest a
- * panel that has lost part of its cells, and short bursts of sun suggest a loose connection.
+ * under snow all show no sun. So its text says what the panel's input read and where to look, and
+ * names no cause that nobody has checked: not a failed panel, nor snow, as no weather is known
+ * here. The reading narrows it down: close to 0 V is an open circuit or a covered panel, some
+ * volts below the battery suggest a panel that has lost part of its cells, and short bursts of
+ * sun suggest a loose connection.
  * Sun at a poll of the time that the text is about is told as a burst, of a minute at the least
- * (sunMinutesOf()): the text says "no sun", and that part of the panel may have failed, only
- * when no poll of that time showed sun. That time begins DARK_SETTLE_SEC into the time without
- * steady sun, or with the alarm before: sun in the first two hours is taken for the day's last
- * light, and is not in the text. (An alarm that the client could not tell, for lack of memory,
- * is joined by the next one that falls due, and the text is then of the time of both. It stays
- * the alarm it is: the first one is never left out as a repeat may be.)
+ * (sunMinutesOf()): the text says "no sun" only when no poll of that time showed sun. That time
+ * begins DARK_SETTLE_SEC into the time without steady sun, or with the alarm before: sun in the
+ * first two hours is taken for the day's last light, and is not in the text. (An alarm that the
+ * client could not tell, for lack of memory, is joined by the next one that falls due, and the
+ * text is then of the time of both. It stays the alarm it is: the first one is never left out as
+ * a repeat may be.)
  *
  * On the server (ClientPanel), fed the day each daily report carries:
  *
@@ -4656,12 +4658,12 @@ inline void describeAlert(const Alert &alert, const char *site, float batteryVol
   } else if (alert.panelMaxV < OPEN_INPUT_V) {
     written = snprintf(out, size,
                        "%s: no sun on the solar panel for %u h: it read %.1fV at most (battery %.1fV). "
-                       "Check for snow, then its fuse, breaker and cable.",
+                       "Check its fuse, breaker and cable.",
                        site, hours, (double)alert.panelMaxV, (double)batteryVolts);
   } else {
     written = snprintf(out, size,
                        "%s: no sun on the solar panel for %u h: it read %.1fV at most (battery %.1fV). "
-                       "Part of it may have failed, or snow covers it.",
+                       "Check the panel and its connections.",
                        site, hours, (double)alert.panelMaxV, (double)batteryVolts);
   }
   if (alert.dark && alert.sunMin == 0 && !fits(written, size)) {
@@ -5222,10 +5224,9 @@ inline void describeVerdictAlert(const ClientPanel &panel, uint8_t verdict, cons
       static_assert(BACKUP_TENTHS % 10U == 0, "the words give the backup's line in whole days");
       written = snprintf(out, size,
                          "%s: %s. %s The use is what the charger's LOAD output gave, typical of the last week, with %u "
-                         "Wh a day for the charger itself. With under %u days, a run of dark days, snow on the panel "
-                         "or a failed panel can flatten the battery before anyone gets there. Fit a bigger battery, "
-                         "with panel enough to fill it, or cut the load, and check the battery's capacity in the "
-                         "client's settings.",
+                         "Wh a day for the charger itself. With under %u days, a run of dark days or a failed panel "
+                         "can flatten the battery before anyone gets there. Fit a bigger battery, with panel enough "
+                         "to fill it, or cut the load, and check the battery's capacity in the client's settings.",
                          site, said, holds, (unsigned)chargerOwnWh(settings), (unsigned)(BACKUP_TENTHS / 10U));
     }
   }

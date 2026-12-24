@@ -16601,14 +16601,13 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
         char message[160];
         int written = 0;
         if (isPanelAlarm) {
-          // In words, with what the panel's input read, which tells an open fuse or a panel
-          // under snow from a panel that lost part of its cells (TankAlarm_PanelDay.h); an alarm
-          // whose note has no highest voltage, as no poll of its day read one, names none. It
-          // always fits: a text too long for the buffer is put more briefly. A note without
-          // "av" gives a text without. The client leaves "av" out when the poll whose readings
-          // the note gives did not read the panel's voltage (for panel_ok, the poll that brought
-          // the sun back), and from a panel_ok that a flash copy of its older version owed
-          // (panelday::readingsToTell()).
+          // In words, with what the panel's input read and where to look, and no cause that
+          // nobody has checked (TankAlarm_PanelDay.h); an alarm whose note has no highest
+          // voltage, as no poll of its day read one, names none. It always fits: a text too long
+          // for the buffer is put more briefly. A note without "av" gives a text without. The
+          // client leaves "av" out when the poll whose readings the note gives did not read the
+          // panel's voltage (for panel_ok, the poll that brought the sun back), and from a
+          // panel_ok that a flash copy of its older version owed (panelday::readingsToTell()).
           panelday::describeAlert(panelAlert, siteName[0] != '\0' ? siteName : clientUid, doc["bv"] | 0.0f,
                                   doc["av"] | (float)NAN, message, sizeof(message));
           written = (int)strlen(message);

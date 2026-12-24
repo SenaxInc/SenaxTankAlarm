@@ -2640,7 +2640,7 @@ static void testAlarmNeverTold() {
     CHECK(readAlert(alone.as<JsonObjectConst>(), &alert));
     describeAlert(alert, "Silas", 12.1f, 0.2f, text, sizeof(text));
     CHECK_TEXT(text, "Silas: no sun on the solar panel for 50 h: it read 0.2V at most (battery 12.1V). "
-                     "Check for snow, then its fuse, breaker and cable.");
+                     "Check its fuse, breaker and cable.");
   }
   // A day more, with a minute of sun at 15 V: the sun adds up, and the highest voltage stays
   // the highest.
@@ -6682,7 +6682,7 @@ static void testAlarmToldLate() {
     char text[SMS_TEXT_MAX];
     describeAlert(alert, "Silas", 12.1f, 0.2f, text, sizeof(text));
     CHECK_TEXT(text, "Silas: no sun on the solar panel for 26 h: it read 0.2V at most (battery 12.1V). "
-                     "Check for snow, then its fuse, breaker and cable.");
+                     "Check its fuse, breaker and cable.");
   }
   clear.run(kDead, 60);
   clear.run(kBurst, 3);
@@ -7590,10 +7590,10 @@ static void testAlertTexts() {
   char text[SMS_TEXT_MAX];
   describeAlert(alertOf(true, 26, 0.2f, 0), "Silas", 12.6f, 0.1f, text, sizeof(text));
   CHECK_TEXT(text, "Silas: no sun on the solar panel for 26 h: it read 0.2V at most (battery 12.6V). "
-                   "Check for snow, then its fuse, breaker and cable.");
+                   "Check its fuse, breaker and cable.");
   describeAlert(alertOf(true, 50, 10.4f, 0), "Silas", 12.1f, 9.8f, text, sizeof(text));
   CHECK_TEXT(text, "Silas: no sun on the solar panel for 50 h: it read 10.4V at most (battery 12.1V). "
-                   "Part of it may have failed, or snow covers it.");
+                   "Check the panel and its connections.");
   describeAlert(alertOf(true, 26, 18.5f, 19), "Silas", 12.4f, 0.3f, text, sizeof(text));
   CHECK_TEXT(text, "Silas: no steady sun on the solar panel for 26 h, only 19 min in bursts (battery 12.4V). "
                    "Look for a loose or corroded connection.");
@@ -7610,7 +7610,7 @@ static void testAlertTexts() {
   // The texts for no sun never name it: they name the highest of the day before.
   describeAlert(alertOf(true, 26, 0.2f, 0), "Silas", 12.6f, NAN, text, sizeof(text));
   CHECK_TEXT(text, "Silas: no sun on the solar panel for 26 h: it read 0.2V at most (battery 12.6V). "
-                   "Check for snow, then its fuse, breaker and cable.");
+                   "Check its fuse, breaker and cable.");
   // No poll of the alarm's day read the panel's voltage: the text names none, nor what one would
   // tell of the input, whatever the note's "av" (the poll at which it was made) and the highest
   // as kept (0 from a note without one). With sun in bursts, as any alarm with bursts.
@@ -7628,12 +7628,30 @@ static void testAlertTexts() {
   // ... and a highest of 0.0 that a poll read is an input with nothing behind it.
   describeAlert(alertOf(true, 26, 0.0f, 0), "Silas", 12.6f, NAN, text, sizeof(text));
   CHECK_TEXT(text, "Silas: no sun on the solar panel for 26 h: it read 0.0V at most (battery 12.6V). "
-                   "Check for snow, then its fuse, breaker and cable.");
+                   "Check its fuse, breaker and cable.");
   // The line between an input with nothing behind it and one with too little.
   describeAlert(alertOf(true, 26, 2.94f, 0), "S", 12.6f, 0.0f, text, sizeof(text));
-  CHECK(strstr(text, "it read 2.9V at most") != nullptr && strstr(text, "Check for snow") != nullptr);
+  CHECK(strstr(text, "it read 2.9V at most") != nullptr && strstr(text, "Check its fuse") != nullptr);
   describeAlert(alertOf(true, 26, 3.0f, 0), "S", 12.6f, 0.0f, text, sizeof(text));
-  CHECK(strstr(text, "it read 3.0V at most") != nullptr && strstr(text, "Part of it may have failed") != nullptr);
+  CHECK(strstr(text, "it read 3.0V at most") != nullptr && strstr(text, "Check the panel and its") != nullptr);
+  // No text names a cause that nobody has checked: snow, of which nothing is known here, or a
+  // panel that failed.
+  const Alert kEvery[] = {
+      alertOf(true, 26, 0.2f, 0),  alertOf(true, 26, 12.7f, 0), alertOf(true, 26, 18.5f, 19),
+      alertOf(false, 26, 0.0f, 0), unreadAlertOf(26),           unreadAlertOf(26, 19),
+  };
+  char longName[61];
+  memset(longName, 'W', 60);
+  longName[60] = '\0';
+  for (size_t i = 0; i < sizeof(kEvery) / sizeof(kEvery[0]); ++i) {
+    // The full wording, the shorter one that a long name gets, and the last, of a small buffer.
+    const size_t kRoom[] = {sizeof(text), sizeof(text), 27};
+    for (size_t n = 0; n < sizeof(kRoom) / sizeof(kRoom[0]); ++n) {
+      describeAlert(kEvery[i], n == 1 ? longName : "Silas", 11.9f, 12.4f, text, kRoom[n]);
+      CHECK(text[0] != '\0');
+      CHECK(strstr(text, "snow") == nullptr && strstr(text, "fail") == nullptr);
+    }
+  }
 
   // Every text fits a text message, in plain ASCII, whatever the site's name and the numbers.
   // A site name has up to 31 characters: with it, up to 999 hours and voltages under 100 V, each
@@ -7666,8 +7684,8 @@ static void testAlertTexts() {
         alertOf(true, 999, 2.9f, 0), alertOf(true, 999, 99.9f, 0), alertOf(true, 999, 99.9f, 1439),
         alertOf(false, 999, 0.0f, 0), unreadAlertOf(999),
     };
-    const char *const kAdvice[] = {"Check for snow, then its fuse, breaker and cable.",
-                                   "Part of it may have failed, or snow covers it.",
+    const char *const kAdvice[] = {"Check its fuse, breaker and cable.",
+                                   "Check the panel and its connections.",
                                    "Look for a loose or corroded connection.", "again after 999 h (panel 99.9V",
                                    "Its voltage was not read, only its charge current."};
     for (size_t i = 0; i < sizeof(kUsual) / sizeof(kUsual[0]); ++i) {
@@ -8173,7 +8191,7 @@ static void testDeadPanelEndToEnd() {
   // 26 hours after the last sun is 19 hours into this day: one text.
   CHECK(site.texts == 1);
   CHECK_TEXT(site.lastText, "Silas: no sun on the solar panel for 26 h: it read 0.2V at most (battery 12.6V). "
-                            "Check for snow, then its fuse, breaker and cable.");
+                            "Check its fuse, breaker and cable.");
   // The daily report 5 hours later says the same, should the text have been lost.
   CHECK(site.panel.status() == STATUS_NO_SUN);
   CHECK(site.panel.darkHours == 31);
@@ -8225,7 +8243,7 @@ static void testReadingsNotTakenEndToEnd() {
   site.day(openFuseDay);
   CHECK(site.texts == 1);
   CHECK_TEXT(site.lastText, "Silas: no sun on the solar panel for 26 h: it read 0.0V at most (battery 12.6V). "
-                            "Check for snow, then its fuse, breaker and cable.");
+                            "Check its fuse, breaker and cable.");
   CHECK(site.panel.status() == STATUS_NO_SUN);
   CHECK(site.panel.darkHours == 31);
   CHECK(site.panel.strip.newest()->seenMin == 1440 && site.panel.strip.newest()->sunMin == 0);
@@ -8418,7 +8436,7 @@ static void testOneDarkDayWithReportsAtNoonEndToEnd() {
   site.day(deadDay);
   CHECK(site.texts == 1 && site.rig.dark == 1);
   CHECK_TEXT(site.lastText, "Silas: no sun on the solar panel for 26 h: it read 0.2V at most (battery 12.6V). "
-                            "Check for snow, then its fuse, breaker and cable.");
+                            "Check its fuse, breaker and cable.");
   CHECK(site.panel.status() == STATUS_NO_SUN && site.panel.darkHours == 48);
   CHECK(site.lastChanges == 0);
 }
@@ -8656,7 +8674,7 @@ static void testSunAtPollsThatStandForNoTime() {
   CHECK(never.last.sunSec == 0);
   alarmText(never.last, kDead, text, sizeof(text));
   CHECK_TEXT(text, "Silas: no sun on the solar panel for 26 h: it read 0.2V at most (battery 12.6V). "
-                   "Check for snow, then its fuse, breaker and cable.");
+                   "Check its fuse, breaker and cable.");
 
   // Polls 10 seconds apart, and one of them with sun: 10 seconds of it, under half a minute.
   // And polls 25 seconds apart.
