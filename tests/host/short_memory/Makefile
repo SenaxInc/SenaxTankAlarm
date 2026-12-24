@@ -1,7 +1,7 @@
 # Host tests for what the server stores, sends and answers when its memory runs out: its own
 # settings file and the heartbeat, a request with a body, the answers that a page saves back (the
-# contacts, the daily report's format), the texts, and a sensor's calibration with what its client
-# is told of it. Each request for memory is refused in turn.
+# contacts, the daily report's format), the texts, a client's configuration, and a sensor's
+# calibration with what its client is told of it. Each request for memory is refused in turn.
 #
 #   make -C tests/host/short_memory test ARDUINOJSON_DIR=/path/to/ArduinoJson/src   # v7.4.3
 #        ARDUINO_HOST_DIR=/path/to/arduino-host
@@ -62,6 +62,7 @@ SERVER_FUNCTIONS := isValidPin buildFtpCredentialKey ftpCredentialHexDigit encod
                     loopCurrentIsReading findClientConfigSnapshot cacheClientConfigFromBuffer \
                     findSensorCalibration freeSensorCalibration findOrCreateSensorCalibration \
                     injectCalibrationIntoConfig nextConfigDispatchEpoch dispatchClientConfig \
+                    handleConfigPost \
                     recalculateCalibration clientConfigHasCalibration clientConfigAnswered clientHasTakenConfig \
                     redispatchConfigWithCalibration saveCalibrationEntry readCalibrationData \
                     saveCalibrationData calibrationCanChange handleCalibrationPost \
@@ -79,6 +80,7 @@ SRC         := $(SUITE_DIR)/short_memory_test.cpp
 # in it: a change of either builds the test anew.)
 COMMON_DIR  := $(REPO_ROOT)/TankAlarm-112025-Common/src
 DEPS        := $(SRC) $(BLOCKS) $(LIFTED) $(UTILS) $(STUB)/Arduino.h \
+               $(REPO_ROOT)/TankAlarm-112025-Server-BluesOpta/TankAlarm_SensorNumbers.h \
                $(COMMON_DIR)/TankAlarm_ChargerWatch.h $(COMMON_DIR)/TankAlarm_Solar.h
 
 STRING_SAN := $(BUILD_DIR)/String_san.o
