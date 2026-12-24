@@ -91,7 +91,7 @@ The Client sends a report right after its start. The Server then lists it in the
 | Client Fleet, Server Fleet | Kept for reference. Fleets are assigned in Notehub, not by the firmware |
 | Sample Minutes | Minutes between readings, 1 to 1092. Default 30 |
 | Daily Report Contacts | Who gets the daily email. This is the same list as on the **Contacts** page |
-| Client Data Send Time | How long before the daily email the Client sends its daily report. Default two hours, so that slow Clients arrive in time |
+| Client Data Send Time | How long before the daily email the Client sends its daily report. Default two hours, so that slow Clients arrive in time. With **T-0:00** the report comes after the email, which then has the reading of the day before, every day |
 
 ### Power
 

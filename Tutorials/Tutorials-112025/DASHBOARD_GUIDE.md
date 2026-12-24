@@ -158,6 +158,8 @@ A person gets a welcome text when SMS is switched on for them. People can text S
 
 The email itself is laid out by the script or service that receives the server's note. With the script from the Email Setup Guide, these fields take effect: **Email Subject** (`{date}` is replaced), **Company/Organization Name** and **Include Server Name**. The other options are stored and passed on, for a layout of your own.
 
+The email has the last reading of each sensor, also of a client that has gone quiet since. After v2.4.0 it says when each was read. A reading of a day or more is marked **NO NEW READING**, with how long there has been none, and the subject names its site, as in "Daily Sensor Summary - 2026-12-24 - NO NEW READING: Silas". The subject says so by itself; for the readings in the email, take the script from the Email Setup Guide (`/email-setup`) once more. What to do then: [Troubleshooting](TROUBLESHOOTING_GUIDE.md#7-an-alarm-a-text-or-an-email-is-missing).
+
 Press **Save Format** to keep a change. **Preview Email** shows an example. **Reset to Defaults** only fills the form: save it to keep it. When the page says that the saved format was not loaded, reload it: it does not save over a format that it could not read. (Up to v2.3.1 it does.)
 
 ---
