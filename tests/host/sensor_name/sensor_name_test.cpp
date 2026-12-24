@@ -736,7 +736,6 @@ static const char *findAfter(const char *needle, const char *from) {
   return (from != nullptr) ? strstr(from, needle) : nullptr;
 }
 
-// True when needle occurs in [begin, end).
 // The server's record of a number over several notes. The inbox is read file by file, so a note can
 // come up behind one that Notehub passed on after it.
 static void testDisplayNumberOrder() {
@@ -772,6 +771,7 @@ static void testDisplayNumberOrder() {
   CHECK(takeDisplayNumber(false, -1, true, AM2, &number, &toldAt) && number == 0 && toldAt == AM2);
 }
 
+// True when needle occurs in [begin, end).
 static bool foundBetween(const char *needle, const char *begin, const char *end) {
   const char *p = findAfter(needle, begin);
   return p != nullptr && end != nullptr && p < end;
@@ -923,6 +923,7 @@ static void testSketchText() {
   CHECK(foundBetween("      JsonVariantConst ak = a[\"k\"];\n"
                      "      const uint8_t sensorIdx = noteSensorNumber(ak.is<int32_t>(), ak.is<int32_t>() ? ak.as<int32_t>() : 0);\n"
                      "      if (sensorIdx == 0) continue;\n"
+                     "      if ((findSensorByHash(clientUid, sensorIdx) != nullptr) != (i < listed)) continue;\n"
                      "      bool hiAlarm = a[\"hi\"] | false;\n", daily, sensorsLoop));
   CHECK(foundBetween("        JsonVariantConst ak = a[\"k\"];\n"
                      "        const uint8_t dailyIdx = noteSensorNumber(ak.is<int32_t>(), ak.is<int32_t>() ? ak.as<int32_t>() : 0);\n"
@@ -990,8 +991,10 @@ static void testSketchText() {
   // handleAlarm: one tail per branch, one compose, the alarm id unchanged.
   CHECK(foundBetween("      snprintf(tail, sizeof(tail), \" Relay safety timeout - relay forced OFF\");\n", alarm, alarmEnd));
   CHECK(foundBetween("      snprintf(tail, sizeof(tail), \" Float Switch %s\", stateDesc);\n", alarm, alarmEnd));
-  CHECK(foundBetween("      snprintf(tail, sizeof(tail), \" Float Switch clear (%s)\", digitalStateText(rec->currentValue));\n", alarm, alarmEnd));
-  CHECK(foundBetween("      snprintf(tail, sizeof(tail), \" %s alarm %.1f %s\", rec->alarmType, rec->currentValue, rec->measurementUnit[0] ? rec->measurementUnit : \"in\");\n", alarm, alarmEnd));
+  // The value in words is sensorValueText()'s (TankAlarm_DigitalDisplay.h, tests/host/digital_display).
+  CHECK(foundBetween("    sensorValueText(rec->sensorType, rec->currentValue, rec->measurementUnit, value, sizeof(value));\n", alarm, alarmEnd));
+  CHECK(foundBetween("      snprintf(tail, sizeof(tail), \" Float Switch clear (%s)\", value);\n", alarm, alarmEnd));
+  CHECK(foundBetween("      snprintf(tail, sizeof(tail), \" %s alarm%s %s\", rec->alarmType, isfinite(rec->currentValue) ? \"\" : \",\", value);\n", alarm, alarmEnd));
   CHECK(foundBetween("    char tail[160];\n", alarm, alarmEnd));
   CHECK(foundBetween("    char message[160];\n"
                      "    composeSensorText(message, sizeof(message), \"\", rec->site, rec->label, rec->userNumber, tail);\n",
@@ -1009,22 +1012,20 @@ static void testSketchText() {
   CHECK(!foundBetween("strlcpy(rec->label", alarm, alarmEnd));
   CHECK(!foundBetween("\n  strlcpy(rec->site, doc[\"s\"] | \"\", sizeof(rec->site));\n", alarm, alarmEnd));
   // checkAlarmReminders.
-  CHECK(foundBetween("      snprintf(tail, sizeof(tail), \" still in %s alarm (%s, read at %s)\",\n"
-                     "               type, digitalStateText(rec.currentValue), readAt);\n", reminders, remindersEnd));
-  CHECK(foundBetween("      snprintf(tail, sizeof(tail), \" still in %s alarm (%.1f %s, read at %s)\",\n"
-                     "               type, rec.currentValue,\n"
-                     "               rec.measurementUnit[0] ? rec.measurementUnit : \"in\", readAt);\n", reminders, remindersEnd));
+  CHECK(foundBetween("    sensorValueText(rec.sensorType, rec.currentValue, rec.measurementUnit, value, sizeof(value));\n", reminders, remindersEnd));
+  CHECK(foundBetween("    snprintf(tail, sizeof(tail), \" still in %s alarm (%s%s%s)\", type, value,\n"
+                     "             hasReading ? \", read at \" : \"\", readAt);\n", reminders, remindersEnd));
   CHECK(foundBetween("    char message[160];\n"
                      "    composeSensorText(message, sizeof(message), \"REMINDER: \", rec.site, rec.label, rec.userNumber, tail);\n",
                      reminders, remindersEnd));
   CHECK(foundBetween("    snprintf(alarmId, sizeof(alarmId), \"%s_%d\", rec.clientUid, (int)rec.sensorIndex);\n"
                      "    sendSmsAlert(message, alarmId);\n"
                      "    sendEmailAlert(\"TankAlarm Reminder\", message, alarmId);", reminders, remindersEnd));
-  // broadcastSnoozeChange (SMS reply path): the reading is the float's state or "value unit", and
-  // composeSnoozeText (tested above) builds the text, falling back to the short UNSNOOZE hint.
-  CHECK(foundBetween("    strlcpy(reading, digitalStateText(rec.currentValue), sizeof(reading));\n", snooze, snoozeEnd));
-  CHECK(foundBetween("    snprintf(reading, sizeof(reading), \"%.1f %s\", rec.currentValue,\n"
-                     "             rec.measurementUnit[0] ? rec.measurementUnit : \"in\");\n",
+  // broadcastSnoozeChange (SMS reply path): the reading is the float's state, "value unit" or "no
+  // reading yet", and composeSnoozeText (tested above) builds the text, falling back to the short
+  // UNSNOOZE hint.
+  CHECK(foundBetween("  char reading[48];\n"
+                     "  sensorValueText(rec.sensorType, rec.currentValue, rec.measurementUnit, reading, sizeof(reading));\n",
                      snooze, snoozeEnd));
   CHECK(foundBetween("  char message[160];\n"
                      "  composeSnoozeText(message, sizeof(message), snoozed, rec.site, rec.label, rec.userNumber, who,\n"

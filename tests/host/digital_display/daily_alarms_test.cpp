@@ -7,11 +7,17 @@
 // - Such a record has no reading yet. Where the part brings none for the sensor, the record holds
 //   the report's time until the reading comes, and the reading's own time then takes its place,
 //   although it is the older one. That has to hold also when the server restarts in between.
+// - It has no value either, which is not a 0, and goes by the name and the type that the client's
+//   stored configuration has for the sensor.
 // - A sensor that is not in the report's "sensors" can send nothing for days while its alarm
 //   stands. Its record is not a stale one: the report says every day that the alarm is there. The
-//   prune of orphaned sensors and the registry's eviction go by that as well.
+//   prune of orphaned sensors and the registry's eviction go by that as well. A report that comes
+//   a second time says nothing new.
 //
-// The code under test is the sketch's own: lift_daily.py copies the two parts of handleDaily(), and
+// Then, of the same handlers: which 4-20 mA currents of a report are readings, and what a note says
+// of its sensor's type, whether an alarm note or one that ends a "sensor-stuck" alarm.
+//
+// The code under test is the sketch's own: lift_daily.py copies the parts of the handlers, and
 // ../tools/lift_from_sketch.py the registry's functions, the hourly sweep and the prune.
 
 #include <ctype.h>
@@ -30,6 +36,7 @@
 
 #include "TankAlarm_DigitalDisplay.h"
 #include "TankAlarm_SensorName.h"  // a note's sensor number and Display Number
+#include "TankAlarm_PanelDay.h"  // panelday::noteTime(), for noteWrittenAt()
 #include "WarmTierStore.h"  // warmAcquisitionEpoch() and the rules for a voltage's day
 
 static unsigned long gChecks = 0;
@@ -90,12 +97,27 @@ static void addServerSerialLog(const char *, const char *, const char *) {}
 static void logTransmission(const char *, const char *, const char *, const char *, const char *) {}
 static void serialPrintUntrusted(const char *) {}
 static void clearAlarmEvent(const char *, uint8_t) {}
-static void configSensorAndTriggerFor(const char *, uint8_t, char *sensorOut, size_t, char *triggerOut, size_t) {
-  sensorOut[0] = '\0';  // the server has no configuration of this client
-  triggerOut[0] = '\0';
+// The client's stored configuration: its text, or none
+struct ClientConfigSnapshot {
+  std::string payload;
+};
+static ClientConfigSnapshot gConfiguration;
+static ClientConfigSnapshot *findClientConfigSnapshot(const char *) {
+  return gConfiguration.payload.empty() ? nullptr : &gConfiguration;
 }
-static float resolveLevel(const char *, uint8_t, const char *, JsonObjectConst src) { return src["lvl"] | 0.0f; }
-static void recordTelemetrySnapshot(const char *, const char *, uint8_t, float, float, float, double) {}
+// The level that a note brings: its own, or ten times its current
+static float resolveLevel(const char *, uint8_t, const char *, JsonObjectConst src) {
+  return src["ma"].isNull() ? (src["lvl"] | 0.0f) : src["ma"].as<float>() * 10.0f;
+}
+// What the report files in the history
+static int gFiled = 0;
+static float gFiledLevel = 0.0f;
+static double gFiledAt = 0.0;
+static void recordTelemetrySnapshot(const char *, const char *, uint8_t, float, float level, float, double at) {
+  ++gFiled;
+  gFiledLevel = level;
+  gFiledAt = at;
+}
 static int gOrphanSearches = 0;  // how often the sweep went on to look for orphans
 static void pruneOrphanedSensorRecords(const char *) { ++gOrphanSearches; }  // by the configuration: none
 static uint8_t gTexts = 0;
@@ -105,10 +127,10 @@ static void removeClientData(const char *) {}
 static void saveClientMetadataCache() {}
 static bool flashMetadataSaveDue() { return false; }
 
-#include <daily_alarms_blocks.inc>  // the #defines and struct SensorRecord
+#include <daily_alarms_blocks.inc>  // the #defines and the structs
 static SensorRecord *upsertSensorRecord(const char *clientUid, uint8_t sensorIndex, bool *created = nullptr);
 #include <daily_alarms_lifted.inc>  // the registry's variables and functions, the sweep and the prune
-#include <daily_alarms_parts.inc>   // takeAlarmList(), takeReadings()
+#include <daily_alarms_parts.inc>   // takeAlarmList(), takeReadings(), endStuckAlarm(), takeNoteType()
 
 // ---------------------------------------------------------------------------------------------
 // A client, its reports, and the server's start
@@ -130,6 +152,8 @@ static void start() {  // an empty registry and one client
   gTexts = 0;
   gOrphanSearches = 0;
   gFile.clear();
+  gConfiguration.payload.clear();
+  gFiled = 0;
   Serial.printed.clear();
 }
 
@@ -180,6 +204,7 @@ static void testRestartBetweenParts() {
     CHECK(gSensorRecordCount == 1 && sensor(2) != nullptr);
     if (sensor(2) == nullptr) continue;
     CHECK(sensor(2)->alarmActive && sensor(2)->lastUpdateEpoch == reportTime);
+    CHECK(isnan(sensor(2)->currentValue) && sensor(2)->readingEpoch == 0.0);  // no reading, after a restart either
     gNow = reportTime + 5 * 60.0;
     report(readings.c_str(), reportTime + 60.0, false);
     // Nothing of the client says that it was read after readAt: an update asked for after that
@@ -203,7 +228,7 @@ static void testDuplicateInFile() {
   for (int pendingFirst = 0; pendingFirst < 2; ++pendingFirst) {
     start();
     char pending[200], older[200];
-    snprintf(pending, sizeof(pending), "{\"c\":\"%s\",\"k\":2,\"s\":\"Silas\",\"n\":\"\",\"l\":0,\"a\":true,\"at\":\"high\","
+    snprintf(pending, sizeof(pending), "{\"c\":\"%s\",\"k\":2,\"s\":\"Silas\",\"n\":\"\",\"l\":null,\"a\":true,\"at\":\"high\","
              "\"u\":%.0f,\"up\":true,\"as\":%.0f}", CLIENT, reportTime, listedAt);
     snprintf(older, sizeof(older), "{\"c\":\"%s\",\"k\":2,\"s\":\"Silas\",\"n\":\"\",\"l\":3,\"a\":false,\"u\":%.0f}", CLIENT,
              reportTime - DAY);
@@ -216,6 +241,7 @@ static void testDuplicateInFile() {
     if (sensor(2) == nullptr) continue;
     CHECK(sensor(2)->lastUpdateEpoch == reportTime);
     CHECK(sensor(2)->alarmSeenEpoch == listedAt);
+    CHECK(isnan(sensor(2)->currentValue));  // it has no reading yet, and the other's is not its own
     gNow = reportTime + HOUR;
     const std::string readings = "{\"s\":\"Silas\",\"sensors\":[" + sensorEntry(2, reportTime - 3 * HOUR) + "]}";
     report(readings.c_str(), reportTime + 60.0, false);
@@ -398,6 +424,268 @@ static void testDisplayNumberInReports() {
   if (sensor(1) != nullptr) CHECK(sensor(1)->userNumber == 7 && sensor(1)->userNumberEpoch == AM5);
 }
 
+// The list has an alarm that the server does not know of before one whose sensor has said nothing for
+// days. The new record needs a place in the full registry, and does not take that of the second one:
+// its value, its snooze and its reminders stay.
+static void testFullRegistryAndTheListsOrder() {
+  static const char *const LISTS[] = {
+      "[{\"k\":1,\"hi\":true},{\"k\":2,\"hi\":true}]",
+      "[{\"k\":2,\"hi\":true},{\"k\":1,\"hi\":true}]",
+      "[{\"k\":1,\"lo\":true},{\"k\":3,\"hi\":true},{\"k\":2,\"hi\":true},{\"k\":4,\"hi\":true}]",
+  };
+  for (const char *list : LISTS) {
+    for (int serverKnows = 0; serverKnows < 2; ++serverKnows) {
+      start();
+      gNow = T0;
+      char uid[48];
+      for (int i = 0; i < MAX_SENSOR_RECORDS - 1; ++i) {
+        snprintf(uid, sizeof(uid), "dev:%d", 1000 + i);
+        SensorRecord *rec = upsertSensorRecord(uid, 1);
+        CHECK(rec != nullptr);
+        if (rec == nullptr) return;
+        rec->lastUpdateEpoch = T0 - 2 * HOUR - i * 60.0;
+      }
+      SensorRecord *silent = upsertSensorRecord(CLIENT, 2);
+      CHECK(silent != nullptr && gSensorRecordCount == MAX_SENSOR_RECORDS);
+      if (silent == nullptr) return;
+      silent->currentValue = 40.0f;
+      silent->readingEpoch = silent->lastUpdateEpoch = T0 - 5 * DAY;
+      silent->alarmActive = serverKnows != 0;  // or its alarm note was lost
+      strlcpy(silent->alarmType, serverKnows ? "high" : "clear", sizeof(silent->alarmType));
+      silent->reminderSnoozeEpoch = T0 - 4 * DAY;
+      silent->lastSmsAlertEpoch = T0 - 3 * DAY;
+      const std::string json = std::string("{\"_sv\":2,\"p\":0,\"m\":true,\"s\":\"Silas\",\"alarms\":") + list + ",\"sensors\":[]}";
+      report(json.c_str(), T0);
+      CHECK(gSensorRecordCount == MAX_SENSOR_RECORDS);
+      silent = sensor(2);
+      CHECK(silent != nullptr && sensor(1) != nullptr && sensor(1)->alarmActive);
+      if (silent == nullptr) continue;
+      CHECK(silent->alarmActive && strcmp(silent->alarmType, "high") == 0 && silent->alarmSeenEpoch == T0);
+      CHECK(silent->currentValue == 40.0f && silent->readingEpoch == T0 - 5 * DAY);
+      CHECK(silent->reminderSnoozeEpoch == T0 - 4 * DAY && silent->lastSmsAlertEpoch == T0 - 3 * DAY);
+      snprintf(uid, sizeof(uid), "dev:%d", 1000 + MAX_SENSOR_RECORDS - 2);
+      CHECK(findSensorByHash(uid, 1) == nullptr);  // the stalest of the others went
+      CHECK((strstr(list, "\"k\":4") != nullptr) == (sensor(3) != nullptr && sensor(4) != nullptr));
+    }
+  }
+}
+
+// Of a record that the list made, the client's stored configuration says what the sensor is called,
+// and whether it is a float: "daily" off, so that no reading follows. Nothing says its value.
+static void testWhatTheRecordHoldsWithoutANote() {
+  struct {
+    const char *configuration;  // of sensor 2
+    const char *label, *type, *alarm;
+  } const cases[] = {
+      {"", "", "", "high"},  // none is stored
+      {"{\"number\":1,\"name\":\"Other\",\"sensor\":\"digital\"}", "", "", "high"},  // none of this sensor
+      {"{\"number\":2,\"name\":\"High Float\",\"sensor\":\"digital\",\"digitalTrigger\":\"activated\"}", "High Float",
+       "digital", "triggered"},
+      {"{\"number\":2,\"name\":\"Low Float\",\"sensor\":\"digital\",\"digitalTrigger\":\"not_activated\"}", "Low Float",
+       "digital", "not_triggered"},
+      {"{\"number\":2,\"name\":\"Wellhead\",\"sensor\":\"current\",\"monitorType\":\"gas\"}", "Wellhead", "", "high"},
+  };
+  for (const auto &c : cases) {
+    start();
+    gNow = T0 + 30.0;
+    if (c.configuration[0] != '\0') gConfiguration.payload = std::string("{\"sensors\":[") + c.configuration + "]}";
+    report("{\"_sv\":2,\"p\":0,\"s\":\"Silas\",\"alarms\":[{\"k\":2,\"hi\":true}],\"sensors\":[]}", T0);
+    for (int restarts = 0; restarts < 2; ++restarts) {
+      const SensorRecord *rec = sensor(2);
+      CHECK(rec != nullptr);
+      if (rec == nullptr) break;
+      CHECK(strcmp(rec->label, c.label) == 0 && strcmp(rec->sensorType, c.type) == 0);
+      CHECK(rec->alarmActive && strcmp(rec->alarmType, c.alarm) == 0);
+      CHECK(isnan(rec->currentValue) && rec->readingEpoch == 0.0);
+      restart();
+      CHECK(gFile.find("\"l\":null") != std::string::npos);
+    }
+    // A record that a note has made keeps what the note said
+    report("{\"_sv\":2,\"p\":0,\"s\":\"Silas\",\"alarms\":[],\"sensors\":[{\"k\":2,\"n\":\"Tank\",\"st\":\"analog\","
+           "\"lvl\":0,\"t\":1797379000}]}", T0 + DAY);
+    report("{\"_sv\":2,\"p\":0,\"s\":\"Silas\",\"alarms\":[{\"k\":2,\"hi\":true}],\"sensors\":[]}", T0 + 2 * DAY);
+    CHECK(strcmp(sensor(2)->label, "Tank") == 0 && strcmp(sensor(2)->sensorType, "analog") == 0);
+    CHECK(sensor(2)->currentValue == 0.0f && sensor(2)->readingEpoch == 1797379000.0);  // a 0 is a reading
+    restart();
+    CHECK(sensor(2)->currentValue == 0.0f);
+  }
+  // An older file has a level for every record
+  start();
+  JsonDocument file;
+  deserializeJson(file, std::string("[{\"c\":\"") + CLIENT + "\",\"k\":2,\"l\":0,\"u\":1797379000},{\"c\":\"" + CLIENT +
+                            "\",\"k\":3,\"l\":7.5,\"u\":1797379000}]");
+  fillSensorRegistry(file.as<JsonArray>());
+  CHECK(sensor(2)->currentValue == 0.0f && sensor(3)->currentValue == 7.5f);
+}
+
+// Nothing in part 0 says that sensor 2 is a float: the client is an older one ("y" is missing), the
+// server has no configuration of it and no record, and the readings come in part 1. That one names
+// the type, and the alarm then has a float's name; later reports leave it.
+static void testAFloatThatIsNamedLater() {
+  static const char PART0[] = "{\"_sv\":2,\"p\":0,\"m\":true,\"s\":\"Silas\",\"alarms\":[{\"k\":2,\"hi\":true}],\"sensors\":[]}";
+  struct {
+    const char *type;  // of part 1
+    const char *configuration;  // stored after part 0
+    const char *alarm;
+  } const cases[] = {
+      {"digital", "", "triggered"},
+      {"digital", "{\"sensors\":[{\"number\":2,\"sensor\":\"digital\",\"digitalTrigger\":\"not_activated\"}]}", "not_triggered"},
+      {"currentLoop", "", "high"},
+      {"", "", "high"},
+  };
+  for (const auto &c : cases) {
+    for (int restarts = 0; restarts < 2; ++restarts) {
+      start();
+      gNow = T0 + 30.0;
+      report(PART0, T0);
+      CHECK(sensor(2) != nullptr && strcmp(sensor(2)->alarmType, "high") == 0);
+      if (restarts > 0) restart();
+      gConfiguration.payload = c.configuration;
+      const std::string part1 = std::string("{\"_sv\":2,\"p\":1,\"s\":\"Silas\",\"sensors\":[{\"k\":2,\"st\":\"") + c.type +
+                                "\",\"fl\":1,\"lvl\":1,\"ma\":12,\"t\":1797379000}]}";
+      for (int day = 0; day < 2; ++day) {
+        report(part1.c_str(), T0 + 60.0, false);
+        CHECK(sensor(2)->alarmActive && strcmp(sensor(2)->alarmType, c.alarm) == 0);
+        report(PART0, T0 + (day + 1) * DAY);
+        CHECK(sensor(2)->alarmActive && strcmp(sensor(2)->alarmType, c.alarm) == 0);
+      }
+    }
+  }
+  // It names no other alarm of a float, and none that is over
+  static const char *const LEFT[] = {"triggered", "not_triggered", "low", "sensor-fault", "clear"};
+  for (const char *type : LEFT) {
+    start();
+    SensorRecord *rec = upsertSensorRecord(CLIENT, 2);
+    strlcpy(rec->sensorType, "digital", sizeof(rec->sensorType));
+    strlcpy(rec->alarmType, type, sizeof(rec->alarmType));
+    rec->alarmActive = strcmp(type, "clear") != 0;
+    nameFloatAlarm(*rec);
+    CHECK(strcmp(rec->alarmType, type) == 0);
+    strlcpy(rec->alarmType, "high", sizeof(rec->alarmType));
+    rec->alarmActive = false;
+    nameFloatAlarm(*rec);
+    CHECK(strcmp(rec->alarmType, "high") == 0);
+  }
+}
+
+// The report of T0 comes a second time two days later, with the time of the delivery: Notehub sent it
+// on again. The client has said nothing since, so the alarm's record goes 72 hours after T0.
+static void testTheSameReportDaysLater() {
+  for (int again = 0; again < 2; ++again) {
+    start();
+    char json[200];
+    snprintf(json, sizeof(json), "{\"_sv\":2,\"p\":0,\"s\":\"Silas\",\"t\":%.0f,\"alarms\":[{\"k\":2,\"hi\":true}],"
+             "\"sensors\":[]}", T0);
+    gNow = T0 + 30.0;
+    report(json, T0 + 20.0);
+    CHECK(sensor(2) != nullptr && sensor(2)->alarmSeenEpoch == T0 && sensor(2)->lastUpdateEpoch == T0);
+    upsertSensorRecord(CLIENT, 1);
+    for (int hour = 1; hour <= 74; ++hour) {
+      gNow = T0 + hour * HOUR;
+      if (again && hour == 48) {
+        report(json, gNow);
+        CHECK(sensor(2)->alarmSeenEpoch == T0);
+      }
+      sensor(1)->lastUpdateEpoch = gNow;  // its telemetry
+      checkStaleClients();
+      CHECK((sensor(2) != nullptr) == (hour < 72));
+    }
+  }
+  // A client whose clock is ahead has no time that counts: the note's own at Notehub does
+  start();
+  gNow = T0 + 30.0;
+  char ahead[200];
+  snprintf(ahead, sizeof(ahead), "{\"_sv\":2,\"p\":0,\"s\":\"Silas\",\"t\":%.0f,\"alarms\":[{\"k\":2,\"hi\":true}],"
+           "\"sensors\":[]}", T0 + 5 * DAY);
+  report(ahead, T0 + 20.0);
+  CHECK(sensor(2)->alarmSeenEpoch == T0 + 20.0);
+}
+
+// Which currents of a report are readings: 3.6 to 21 mA, as for telemetry and alarm notes. A sensor
+// may go a little past either end of its 4-20 mA. One outside of that is not filed, and does not
+// take the place of the last level where the client says that its read failed.
+static void testCurrents() {
+  struct {
+    float mA;
+    bool isReading;
+  } const cases[] = {{0.5f, false}, {3.59f, false}, {3.6f, true}, {3.8f, true}, {4.0f, true}, {12.0f, true},
+                     {20.0f, true}, {20.5f, true}, {21.0f, true}, {21.01f, false}, {22.8f, false}};
+  for (const auto &c : cases) {
+    for (int flag = 0; flag < 3; ++flag) {
+      start();
+      gNow = T0 + 30.0;
+      SensorRecord *rec = upsertSensorRecord(CLIENT, 1);
+      strlcpy(rec->sensorType, "currentLoop", sizeof(rec->sensorType));
+      rec->currentValue = 77.0f;
+      rec->readingEpoch = T0 - DAY;
+      char json[200];
+      snprintf(json, sizeof(json), "{\"_sv\":2,\"p\":0,\"s\":\"Silas\",\"sensors\":[{\"k\":1,\"st\":\"currentLoop\",\"ma\":%.2f,"
+               "\"t\":1797379000%s}]}", (double)c.mA, flag == 0 ? "" : flag == 1 ? ",\"ru\":1" : ",\"sf\":1");
+      report(json, T0);
+      rec = sensor(1);
+      const bool taken = c.isReading || flag == 0;
+      CHECK(rec->currentValue == (taken ? c.mA * 10.0f : 77.0f));
+      CHECK(rec->readingEpoch == (taken ? 1797379000.0 : T0 - DAY));
+      CHECK(gFiled == (c.isReading ? 1 : 0));
+      if (c.isReading) CHECK(gFiledLevel == c.mA * 10.0f && gFiledAt == 1797379000.0);
+    }
+  }
+}
+
+// Fresh telemetry ends a "sensor-stuck" alarm that the sensor's configuration has no use for: that of
+// a float, and of one whose stuck detection is off. A stored configuration that makes the sensor a
+// float before the client has it says nothing of the alarm while the sensor reports as another type.
+static void testStuckAlarm() {
+  static const char FLOAT[] = "{\"sensors\":[{\"number\":1,\"sensor\":\"analog\"},{\"number\":2,\"sensor\":\"digital\"}]}";
+  static const char WATCHED[] = "{\"sensors\":[{\"number\":2,\"sensor\":\"analog\",\"stuckDetection\":true}]}";
+  static const char UNWATCHED[] = "{\"sensors\":[{\"number\":2,\"sensor\":\"analog\",\"stuckDetection\":false}]}";
+  struct {
+    const char *reported, *configuration;
+    bool ends;
+  } const cases[] = {
+      {"currentLoop", FLOAT, false}, {"analog", FLOAT, false}, {"pulse", FLOAT, false}, {"", FLOAT, true},
+      {"digital", FLOAT, true},      {"digital", "", true},    {"digital", WATCHED, true},
+      {"analog", WATCHED, false},    {"analog", UNWATCHED, true}, {"analog", "", false}, {"", "", false},
+  };
+  for (const auto &c : cases) {
+    static const char *const TYPES[] = {"sensor-stuck", "sensor-fault", "high"};
+    for (const char *type : TYPES) {
+      start();
+      gConfiguration.payload = c.configuration;
+      SensorRecord *rec = upsertSensorRecord(CLIENT, 2);
+      strlcpy(rec->sensorType, c.reported, sizeof(rec->sensorType));
+      strlcpy(rec->alarmType, type, sizeof(rec->alarmType));
+      rec->alarmActive = true;
+      endStuckAlarm(rec, CLIENT, 2);
+      const bool ended = c.ends && strcmp(type, "sensor-stuck") == 0;
+      CHECK(rec->alarmActive == !ended);
+      CHECK(strcmp(rec->alarmType, ended ? "clear" : type) == 0);
+    }
+  }
+}
+
+// An alarm note names its sensor's type, and the record takes it, also in the place of another one: a
+// former float's next alarm is a level's, and the other way round. A short note names none.
+static void testAnAlarmNotesType() {
+  struct {
+    const char *before, *note, *after;
+  } const cases[] = {
+      {"digital", "{\"st\":\"currentLoop\"}", "currentLoop"}, {"currentLoop", "{\"st\":\"digital\"}", "digital"},
+      {"", "{\"st\":\"analog\"}", "analog"},                  {"digital", "{\"st\":\"rpm\"}", "pulse"},
+      {"digital", "{\"y\":\"clear\"}", "digital"},            {"analog", "{\"st\":\"\"}", "analog"},
+      {"analog", "{\"st\":7}", "analog"},                      {"digital", "{\"st\":\"digital\"}", "digital"},
+  };
+  for (const auto &c : cases) {
+    SensorRecord rec;
+    memset(&rec, 0, sizeof(rec));
+    strlcpy(rec.sensorType, c.before, sizeof(rec.sensorType));
+    JsonDocument doc;
+    CHECK(deserializeJson(doc, c.note) == DeserializationError::Ok);
+    takeNoteType(&rec, doc);
+    CHECK(strcmp(rec.sensorType, c.after) == 0);
+  }
+}
+
 // What the file holds of both: nothing for a record that has neither
 static void testFile() {
   start();
@@ -422,7 +710,7 @@ static void testFile() {
   // A report of before one that has been taken does not turn the time back
   const std::string before = "{\"_sv\":2,\"p\":0,\"s\":\"Silas\",\"alarms\":[{\"k\":2,\"hi\":true}],\"sensors\":[]}";
   report(before.c_str(), T0 - DAY);
-  CHECK(sensor(2)->alarmSeenEpoch == T0 + 0.75);
+  CHECK(sensor(2)->alarmSeenEpoch == T0);  // in whole seconds
   // A report without a time goes by the server's clock
   gNow = T0 + DAY;
   report(before.c_str(), 0.0);
@@ -437,6 +725,13 @@ int main() {
   testAlarmWithoutReports();
   testFullRegistry();
   testDisplayNumberInReports();
+  testFullRegistryAndTheListsOrder();
+  testWhatTheRecordHoldsWithoutANote();
+  testAFloatThatIsNamedLater();
+  testTheSameReportDaysLater();
+  testCurrents();
+  testStuckAlarm();
+  testAnAlarmNotesType();
   testFile();
   if (gFailures) {
     printf("digital_display (daily alarms): %lu of %lu checks FAILED\n", gFailures, gChecks);

@@ -59,6 +59,7 @@ calls:
   handleUnload         unloadValueTime(rec, doc)
   fillSensorRegistry   loadedValueTime(rec, obj), and loadedAgainValueTime(existing, obj) for a
                        record that the file holds twice
+  upsertSensorRecord   newRecordValueTime(rec): of a record that is new and has no level yet
   saveSensorRegistry   savedValueTime(obj, rec): the statement that writes the time to the file
 
 The sketch's own lines decide which time a level gets and what a restart keeps of it. A level
@@ -149,6 +150,8 @@ TIMES = [
     ("fillSensorRegistry",
      [("rec.", "static void loadedValueTime(SensorRecord &rec, JsonObject obj)"),
       ("existing->", "static void loadedAgainValueTime(SensorRecord *existing, JsonObject obj)")], []),
+    ("upsertSensorRecord",
+     [("rec.", "static void newRecordValueTime(SensorRecord &rec)")], []),
 ]
 # the function that writes the time to the file, how its statement begins, and the test's
 # function for it

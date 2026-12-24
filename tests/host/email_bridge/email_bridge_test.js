@@ -510,7 +510,15 @@ try {
           'Silas Cox Wellhead: NO NEW READING for 3 days. Last: ON, read at 1:15 AM on Dec 23');
   // A server leaves the times out of an email that is too large with them, and one of v2.4.0 or before has none
   checkEq('(u) without a time', line({}), 'Silas Cox Wellhead: 31.7 (8.23 mA)');
-  checkEq('(u) seven emails', br.sent.length, 7);
+  // A sensor that has given no reading yet (the server knows its alarm alone): the level is null
+  checkEq('(u) no reading yet', line({ levelInches: null, sensorMa: 0, alarm: true, alarmType: 'high' }),
+          'Silas Cox Wellhead: no reading yet  ** ALARM: high **');
+  checkEq('(u) none for days', line({ levelInches: null, sensorMa: 0, oldFor: '3 days' }), 'Silas Cox Wellhead: no reading yet');
+  checkEq('(u) none of a float switch', line({ sensorType: 'digital', levelInches: null, sensorMa: 0 }),
+          'Silas Cox Wellhead: no reading yet');
+  checkEq('(u) no level at all', line({ levelInches: undefined }), 'Silas Cox Wellhead: no reading yet');
+  checkEq('(u) a 0 is a reading', line({ levelInches: 0, sensorMa: 4 }), 'Silas Cox Wellhead: 0 (4 mA)');
+  checkEq('(u) twelve emails', br.sent.length, 12);
 }
 
 // (i) both body shapes render as before
