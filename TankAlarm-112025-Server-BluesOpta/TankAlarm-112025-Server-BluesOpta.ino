@@ -155,7 +155,7 @@
 #endif
 
 #ifndef MIN_SMS_ALERT_INTERVAL_SECONDS
-#define MIN_SMS_ALERT_INTERVAL_SECONDS 300  // Minimum 5 minutes between SMS for same sensor
+#define MIN_SMS_ALERT_INTERVAL_SECONDS 300  // Minimum 5 minutes between SMS for same sensor, or same system alarm
 #endif
 
 #ifndef CLIENT_CONFIG_CACHE_PATH
@@ -688,9 +688,12 @@ struct ClientMetadata {
   // Last system-level alarm (solar/battery/power) — stored here, not on SensorRecord
   char lastSystemAlarmType[16];  // "solar", "battery", "power", "battery_failure", "solar_sunset", "i2c-error-rate", or ""
   double lastSystemAlarmEpoch;   // When the last system alarm was received
-  double lastSystemSmsEpoch;     // When the last system-alarm text and email went out (per-client limit),
-                                 // but for the solar charger's alarms (noteChargerAlarm()) and the solar
-                                 // panel's, which have rules of their own (handleAlarm()). The panel's:
+  double lastSystemSmsEpoch;     // When the last text and email went out that the battery is critical
+                                 // ("solar", "battery"),
+  double lastPowerSmsEpoch;      // that the client went into its lowest power state ("power"),
+  double lastFailureSmsEpoch;    // and that its battery failed ("battery_failure"): each has a limit of
+                                 // its own (handleAlarm()). The solar charger's alarms have rules of
+                                 // their own (noteChargerAlarm()), and so have the solar panel's:
   double lastPanelSmsEpoch;      // when its last text and email went out,
   bool lastPanelSmsDark;         // whether that one was "panel_dark",
   bool lastPanelAlarmDark;       // whether the newest of its alarms was "panel_dark",
@@ -16516,8 +16519,14 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
     // the per-sensor rate limiter, allowing SMS floods from rapid power transitions.
     // v1.6.15 (P1-4): rate-limit per-client (stored on ClientMetadata) instead of a single
     // fleet-wide static, so one chatty client can no longer suppress alarms from others.
-    // The solar panel's alarm has rules of its own, apart from the limit that the client's other
-    // system alarms share. Under that one it lost its text and its email to any of them (a
+    // The five minutes are between two alarms of a client's that say the same: that its battery is
+    // critical (the charger's word of it, "solar", or the battery monitor's, "battery"), that it went
+    // into its lowest power state ("power"), or that its battery failed ("battery_failure"). One
+    // limit for all three let the first take the text and the email of the others: a client goes into
+    // its lowest power state at the voltage of the first, as a rule about a minute after it, and
+    // nobody was told that it takes no readings from then on.
+    // The solar panel's alarm has rules of its own, apart from the limits of the client's other
+    // system alarms. Under one limit with them it lost its text and its email to any of them (a
     // battery alarm, say) that had a text in the five minutes before it, and took theirs in the
     // five minutes after it, while a panel_dark is told again only a day later, and a panel_ok
     // not at all (but when a restart of the client sends it a second time). A panel alarm is told
@@ -16559,9 +16568,17 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
     }
     if (smsRequested) {
       double smsNow = currentEpoch();
-      double lastSms = meta ? meta->lastSystemSmsEpoch : 0.0;
-      if (isPanelAlarm && meta) {
-        lastSms = (meta->lastPanelSmsDark == panelAlert.dark) ? meta->lastPanelSmsEpoch : 0.0;
+      // The time of the client's last text that said what this alarm says
+      double *lastSmsEpoch = nullptr;
+      if (meta) {
+        lastSmsEpoch = isPanelAlarm                           ? &meta->lastPanelSmsEpoch
+                       : strcmp(type, "power") == 0           ? &meta->lastPowerSmsEpoch
+                       : strcmp(type, "battery_failure") == 0 ? &meta->lastFailureSmsEpoch
+                                                              : &meta->lastSystemSmsEpoch;
+      }
+      double lastSms = lastSmsEpoch ? *lastSmsEpoch : 0.0;
+      if (isPanelAlarm && meta && meta->lastPanelSmsDark != panelAlert.dark) {
+        lastSms = 0.0;
       }
       if (panelNotNewer) {
         Serial.println(F("Solar panel alarm text and email not sent: no newer than one before it"));
@@ -16595,7 +16612,14 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
           const char *from = doc["from"] | "?";
           const char *to = doc["to"] | "?";
           float v = doc["v"] | 0.0f;
-          written = snprintf(message, sizeof(message), "%s Power: %s->%s (%.1fV)", siteName, from, to, v);
+          if (strcmp(to, "CRITICAL_HIBERNATE") == 0) {
+            // The only change that a client asks a text for: in words, what it means for the site
+            written = snprintf(message, sizeof(message),
+                               "%s: battery too low (%.1fV), no tank readings until it recovers.",
+                               siteName[0] != '\0' ? siteName : clientUid, v);
+          } else {
+            written = snprintf(message, sizeof(message), "%s Power: %s->%s (%.1fV)", siteName, from, to, v);
+          }
         } else if (strcmp(type, "battery_failure") == 0) {
           // SMS-2 fix: client escalates this with se:true — battery failed persistently,
           // solar-only fallback behaviors are now active on the client.
@@ -16609,11 +16633,9 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
         sendSmsAlert(message);
         sendEmailAlert("TankAlarm Alert", message);  // per-contact email channel
         if (meta) {
+          *lastSmsEpoch = smsNow;
           if (isPanelAlarm) {
-            meta->lastPanelSmsEpoch = smsNow;
             meta->lastPanelSmsDark = panelAlert.dark;
-          } else {
-            meta->lastSystemSmsEpoch = smsNow;
           }
           gClientMetadataDirty = true;
         }

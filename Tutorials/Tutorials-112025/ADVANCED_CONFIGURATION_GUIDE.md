@@ -153,7 +153,7 @@ If you compile the firmware yourself, you can change some fixed values without t
 | | `UNLOAD_MIN_PEAK_HEIGHT` | 12.0f | Level at which unload tracking starts |
 | | `UNLOAD_DEBOUNCE_COUNT` | 3 | Low readings in a row for an unload |
 | `ServerConfig.h` | `MAX_SMS_ALERTS_PER_HOUR` | 2 | Texts per sensor |
-| | `MIN_SMS_ALERT_INTERVAL_SECONDS` | 300 | Shortest time between two texts for a sensor |
+| | `MIN_SMS_ALERT_INTERVAL_SECONDS` | 300 | Shortest time between two texts for a sensor, or about the same thing of a Client as a whole (its battery, its power state) |
 | | `STALE_CLIENT_THRESHOLD_SECONDS` | 176400UL | Silence after which a Client is reported, 49 hours |
 | | `SERVER_DOWN_THRESHOLD_SECONDS` | 86400UL | Length of a power cut that the Server reports afterwards, 24 hours |
 
