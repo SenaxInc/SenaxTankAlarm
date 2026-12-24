@@ -78,6 +78,11 @@ and its time go together, so the script stops when
 What it does not see: a level or a time written through a reference or a pointer to the member
 itself, and a whole record copied over another (which keeps the two together).
 
+An alarm note can come without a reading, and then gives neither. That is up to the condition that
+handleAlarm() has around the two, so the whole `if` is lifted as well, as alarmLevel(rec, doc,
+level). The script stops when it is not there exactly once, is part of another statement, has an
+else, or does not hold the statements that give the level and its time.
+
 After them it writes the statements that give a record its 4-20 mA current (sensorMa) and the
 time at which that was read (sensorMaEpoch): all of a handler's as one function that the test
 calls, with the statements that they read.
@@ -153,6 +158,10 @@ TIMES = [
     ("upsertSensorRecord",
      [("rec.", "static void newRecordValueTime(SensorRecord &rec)")], []),
 ]
+# the function that gives a record a level and its time under a condition, how the `if` begins, and
+# the test's function for all of it
+GUARDED = ("handleAlarm", "if (alarmNoteCarriesValue(",
+           "static void alarmLevel(SensorRecord *rec, JsonDocument &doc, float level)")
 # the function that writes the time to the file, how its statement begins, and the test's
 # function for it
 TIME_SAVED = ("saveSensorRegistry", "if (rec.readingEpoch > 0.0)",
@@ -351,6 +360,25 @@ def lift_times(src, code, name, records, statements):
     return "".join(lifted)
 
 
+def lift_guarded(src, code, name, begins, signature):
+    """The `if` of the function that gives a record a level and its time, or neither."""
+    opening, end = function_body(code, name)
+    found = [at for at in range(opening, end) if code.startswith(begins, at)]
+    if len(found) != 1:
+        fail('%s(): "%s" found %d times, expected once' % (name, begins, len(found)))
+    at = found[0]
+    if code[opening:at].rstrip()[-1] not in ";{}":
+        fail('%s(): "%s" is part of another statement: it has to be a statement of its own' % (name, begins))
+    brace = code.find("{", at)
+    stop = lift.closing_brace(code, brace) if 0 <= brace < end else -1
+    if stop < 0 or ";" in code[at:brace] or GOES_ON.match(code, stop + 1):
+        fail('%s(): "%s" has to have a block, and no else' % (name, begins))
+    for what in (GIVES_LEVEL, GIVES_TIME):
+        if not all(brace < given.start() < stop for given in what.finditer(code, opening, end)):
+            fail('%s(): the level or its time is given outside of "%s"' % (name, begins))
+    return "// from %s()\n%s {\n  %s\n}\n\n" % (name, signature, src[at:stop + 1])
+
+
 def lift_time_saved(src, code, name, begins, signature):
     """The statement of the function that writes a level's time to the file."""
     opening, end = function_body(code, name)
@@ -453,6 +481,7 @@ def main():
     else:
         writes_elsewhere(src, code)
         lifted = "".join(lift_times(src, code, *times) for times in TIMES)
+        lifted += lift_guarded(src, code, *GUARDED)
         lifted += lift_time_saved(src, code, *TIME_SAVED)
         lifted += "".join(lift_currents(src, code, *currents) for currents in CURRENTS)
     with open(out, "w", encoding="utf-8", newline="") as f:

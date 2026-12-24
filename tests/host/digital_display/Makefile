@@ -41,6 +41,7 @@ LIFTED_VARIABLES := gSensorRecords gSensorRecordCount gSensorHashTable gSensorRe
 LIFTED_STRUCTS   := SensorRecord ConfiguredSensorDisplay
 LIFTED_FUNCTIONS := isValidClientUid isValidMeasurementUnit readingUnit dailyReadingEndsFault \
                     configSensorAndTriggerFor getConfiguredSensorDisplay nameFloatAlarm noteWrittenAt \
+                    clientConfigAnswered clientHasTakenConfig \
                     loopCurrentIsReading \
                     hashSensorKey initSensorHashTable insertSensorIntoHash rebuildSensorHashTable \
                     findSensorByHash sensorHeardEpoch upsertSensorRecord \

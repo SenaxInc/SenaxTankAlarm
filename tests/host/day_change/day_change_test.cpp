@@ -44,6 +44,7 @@
 
 #include "Arduino.h"  // the suite's stub: F(), millis() and a Serial that keeps what is printed
 
+#include "TankAlarm_DigitalDisplay.h"  // alarmNoteCarriesValue(), which handleAlarm() asks
 #include "WarmTierStore.h"  // TelemetrySnapshot, warmRingChangeOverDay() and what files a reading
 
 static int failures = 0, checks = 0;
@@ -803,9 +804,10 @@ static SensorRecord &newSensor(const char *uid, uint8_t sensorIndex) {
 // a whole (other pull requests change them, and they take most of the sketch with them), so
 // these say what each does with a reading, and run the handlers' own statements for what the
 // figure hangs on: the one that gives the record the time of its level (telemetryValueTime(),
-// alarmValueTime(), dailyValueTime() and unloadValueTime()) and the one of handleDaily() that
-// lets a reading end a fault (dailyEntryFault()). They run those too that give the record its
-// 4-20 mA current and the current's time (telemetryCurrent(), alarmCurrent(), dailyCurrent()).
+// alarmValueTime(), dailyValueTime() and unloadValueTime(); alarmLevel() is all of handleAlarm()'s
+// `if` around it) and the one of handleDaily() that lets a reading end a fault (dailyEntryFault()).
+// They run those too that give the record its 4-20 mA current and the current's time
+// (telemetryCurrent(), alarmCurrent(), dailyCurrent()).
 // All are made by lift_parts.py.
 
 // The firmware of a client whose notes carry the time of the reading they bring (v2.2.16 or
@@ -894,9 +896,9 @@ static void flaggedDaily(SensorRecord &rec, double at, const char *entry, double
   dailyEntryFault(&rec, entryOf(entry));
   rec.lastUpdateEpoch = at;
 }
-// An alarm note (handleAlarm()): the record takes the level that the server reads from the
-// note, the note's fault or none, and the time at which the note arrived; the handler's own
-// statement gives it the time of that level. Nothing is filed.
+// An alarm note (handleAlarm()): the record takes the note's fault or none, and the time at which
+// the note arrived. The handler's own lines say whether it takes the level that the server reads
+// from the note, with its time, or keeps the one it has. Nothing is filed.
 static void alarmNoteOf(SensorRecord &rec, const std::string &note, float level, double arrival) {
   if (hostNow < arrival) hostNow = arrival;
   JsonDocument &doc = noteOf(note);
@@ -904,8 +906,7 @@ static void alarmNoteOf(SensorRecord &rec, const std::string &note, float level,
   const char *fault = doc["fault"] | "";
   if (fault[0] != '\0') hostStrlcpy(rec.sensorFault, fault, sizeof(rec.sensorFault));
   alarmCurrent(&rec, doc);
-  rec.currentValue = level;
-  alarmValueTime(&rec, doc);
+  alarmLevel(&rec, doc, level);
   rec.lastUpdateEpoch = arrival;
 }
 // ... with the reading that raised the alarm, taken at `taken`
@@ -926,8 +927,8 @@ static void faultedTelemetry(SensorRecord &rec, double at, const char *fault) {
   telemetryNote(rec, note, 0.0f, at, false);
 }
 // An alarm note without a reading (handleAlarm()): the clear that a client sends when a new
-// configuration ends a latched alarm, sensor-recovered, sensor-fault, sensor-stuck. The record
-// takes the 0 that the server reads from a note without a level, and the note's time.
+// configuration ends a latched alarm, sensor-recovered, sensor-fault, sensor-stuck. The server
+// reads a 0 from it, which is no level.
 static void alarmWithoutAReading(SensorRecord &rec, double at, const char *type) {
   const std::string note = std::string("{\"c\":\"") + CLIENT + "\",\"s\":\"Wellsite\",\"k\":1,\"fv\":\"" +
                            CLIENT_FIRMWARE + "\",\"y\":\"" + type + "\",\"rd\":0,\"t\":" + seconds(at) + "}";
@@ -2212,6 +2213,35 @@ static void theCurrentAndItsTime() {
   CHECK(loop.sensorMa == 6.5f && loop.sensorMaEpoch == taken + 6 * HOUR);
 }
 
+// An alarm note without a reading leaves the record its level, that level's time and with them the
+// figure. The card showed the 0 that the server reads from such a note, and the whole level as the
+// day's fall ("-33.4").
+static void anAlarmNoteWithoutAReading() {
+  const char *const bare[] = {"clear", "sensor-recovered", "sensor-fault", "sensor-stuck"};
+  for (const char *type : bare) {
+    reset();
+    SensorRecord &rec = newSensor(CLIENT, 1);
+    daily(rec, T0 + 8 * HOUR, 33.0f);
+    daily(rec, T0 + DAY + 8 * HOUR, 33.5f);
+    const double at = T0 + DAY + 14 * HOUR;
+    alarmWithoutAReading(rec, at, type);
+    for (int restarts = 0; restarts < 2; ++restarts) {
+      CHECK(rec.currentValue == 33.5f && rec.readingEpoch == T0 + DAY + 8 * HOUR && rec.lastUpdateEpoch == at + 20.0);
+      const Answer a = card(rec);
+      CHECK(a.has && a.change == 0.5f);
+      restart(rec);
+    }
+    daily(rec, T0 + 2 * DAY + 8 * HOUR, 34.5f);
+    const Answer next = card(rec);
+    CHECK(next.has && next.change == 1.0f);
+  }
+  // A sensor that nothing was read of yet has none after it either
+  reset();
+  SensorRecord &unread = newSensor(CLIENT, 1);
+  alarmWithoutAReading(unread, T0 + 8 * HOUR, "sensor-fault");
+  CHECK(isnan(unread.currentValue) && unread.readingEpoch == 0.0 && !card(unread).has);
+}
+
 // A level that no note dates has no figure, whatever the history holds: the card showed one
 // for each of these, counted back from the time at which the note came.
 static void aLevelThatNoNoteDates() {
@@ -2233,19 +2263,6 @@ static void aLevelThatNoNoteDates() {
     CHECK(a.change == 1.0f);
   };
   const double at = T0 + DAY + 14 * HOUR;
-
-  // An alarm note without a reading: the clear that a client sends when a new configuration
-  // ends a latched alarm, and the notes about a sensor's own state. The record's level becomes
-  // the 0 that the server reads from a note without one, and the card showed the whole level
-  // as the day's fall ("-33.4").
-  const char *const bare[] = {"clear", "sensor-recovered", "sensor-fault", "sensor-stuck"};
-  for (const char *type : bare) {
-    SensorRecord &rec = twoDays();
-    alarmWithoutAReading(rec, at, type);
-    CHECK(rec.currentValue == 0.0f && rec.readingEpoch == 0.0 && rec.lastUpdateEpoch == at + 20.0);
-    CHECK(!card(rec).has);
-    nextReading(rec);
-  }
 
   // An alarm's clear and a relay timeout, with the level that the client holds. Either can
   // go out between two sampling passes, and a client that has read nothing with its clock
@@ -2708,6 +2725,7 @@ int main() {
     {"which note dates its level", whichNoteDatesItsLevel},
     {"the handlers' own lines", theHandlersOwnLines},
     {"the current and its time", theCurrentAndItsTime},
+    {"an alarm without a reading", anAlarmNoteWithoutAReading},
     {"a level that no note dates", aLevelThatNoNoteDates},
     {"through a restart", throughARestart},
     {"an unload", anUnload},
