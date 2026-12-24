@@ -1,331 +1,111 @@
-# TankAlarm Config Files Guide
+# Config Files Guide
 
-*Keep your credentials out of Git and your devices talking to each other.*
+**`ClientConfig.h`, `ServerConfig.h`, `ViewerConfig.h`: how a device learns to which Notehub project it belongs**
 
----
+For firmware v2.3.1 (December 2026).
 
-## Introduction
-
-Every TankAlarm device — **Server**, **Client**, and **Viewer** — needs a **Product UID** to communicate through Blues Notehub. The Config.h file pattern gives you a clean, secure way to set that value at compile time without ever committing secrets to version control.
-
-This guide walks you through creating and using Config.h files for all three device types. If you've ever cloned the repo and wondered why your device won't connect, start here.
+You need these files only if you **build the firmware yourself**. The files on the [releases page](https://github.com/SenaxInc/SenaxTankAlarm/releases) are built for Senax's own Notehub project. With a project of your own you build all devices yourself, at least the Clients and the Viewer.
 
 ---
 
-## What You'll Learn
+## Why They Matter
 
-- What Config.h files are and how the firmware finds them
-- How to create one for each device type (Server, Client, Viewer)
-- How the `__has_include` preprocessor pattern works under the hood
-- Alternative ways to set the Product UID without a Config.h file
+Every device needs the **Product UID** of your Notehub project, for example `com.your-company.your-name:tankalarm`. It must be the same on all devices, letter for letter. You find it in Notehub on the page of your project.
 
----
-
-## Time Required
-
-**5 minutes** per device
+| Device | File | Name in it | Can it be set in another way? |
+|--------|------|-----------|-------------------------------|
+| **Client** | `ClientConfig.h` | `DEFAULT_PRODUCT_UID` | **No.** Without a Product UID the Client cannot reach Notehub, so nothing can be sent to it from the dashboard either |
+| **Server** | `ServerConfig.h` | `DEFAULT_SERVER_PRODUCT_UID` | Yes: **Server Settings → Blues Notehub → Product UID** |
+| **Viewer** | `ViewerConfig.h` | `DEFAULT_VIEWER_PRODUCT_UID` | **No** |
 
 ---
 
-## Prerequisites
+## Create the File
 
-| Requirement | Details |
-|---|---|
-| Arduino IDE | 2.0+ installed |
-| TankAlarm repository | Cloned or downloaded |
-| Notehub account | [notehub.io](https://notehub.io) — free tier works |
-| Product UID | From your Notehub project (format: `com.company.product:project`) |
+Do this once for each kind of device you build. The example is for the Client.
 
-> 💡 **Where do I find my Product UID?** Log in to [notehub.io](https://notehub.io), open your project, and look at the top of the page — it's displayed as `com.your-org.your-project:label`. You can also find it under **Settings → General**.
+1. In the sketch folder (`TankAlarm-112025-Client-BluesOpta/`) copy the template:
 
----
+   | System | Command |
+   |--------|---------|
+   | Windows | `copy ClientConfig.h.example ClientConfig.h` |
+   | macOS, Linux | `cp ClientConfig.h.example ClientConfig.h` |
 
-## How It Works
+2. Open `ClientConfig.h` in a text editor and enter your Product UID:
 
-Each firmware sketch uses the C/C++ `__has_include` preprocessor directive to check for a local Config.h file at compile time. Here's the pattern (shown for the Client):
+   ```cpp
+   #define DEFAULT_PRODUCT_UID "com.your-company.your-name:tankalarm"
+   ```
 
-```cpp
-#if __has_include("ClientConfig.h")
-  #include "ClientConfig.h"
-  #ifndef DEFAULT_PRODUCT_UID
-    #define DEFAULT_PRODUCT_UID ""
-  #endif
-#else
-  #define DEFAULT_PRODUCT_UID ""
-#endif
-```
+3. Build and load the sketch. The [Firmware Update Guide](FIRMWARE_UPDATE_GUIDE.md#part-3-build-it-yourself) has the steps. **The file only counts when you build**: after a change, build and load again.
+4. Check the Serial Monitor. At the start the device prints `Product UID: com.your-company.your-name:tankalarm`.
 
-**What this does:**
+The compiler takes the file up by itself when it is there (`__has_include`). If it is missing, the sketch still builds, with an empty Product UID. The Client then says at its start: `WARNING: No Product UID configured!`
 
-1. **If `ClientConfig.h` exists** → include it and use the `DEFAULT_PRODUCT_UID` you defined
-2. **If it doesn't exist** → fall back to an empty string (`""`)
-3. **If the file exists but doesn't define the macro** → also fall back to empty
+`.gitignore` lists all three names, so your files do not get into the repository.
 
-This means the firmware **always compiles** — with or without your Config.h file. No build errors, no manual editing of `.ino` files.
+### Which Value Counts
 
-> 📂 **Security by default**: All Config.h files are listed in `.gitignore`. Only the `.example` templates are committed. Your credentials never end up in version control.
+- A **Client** takes the Product UID from its stored configuration, if it has one, and from the build otherwise. Each configuration from the dashboard carries the Server's Product UID.
+- The **Server** takes the value from the build only at its very first start. After that the one in **Server Settings** counts.
+- The **Viewer** always takes the one from the build.
+
+To move devices to another Notehub project, change the field **Product UID** on each Client's configuration page while the old project still works, and the Server and the Viewer last.
 
 ---
 
-## The Three Config Files
+## What Else Can Go Into Them
 
-| Device | Config File | Example Template | Define Name |
-|---|---|---|---|
-| **Server** | `ServerConfig.h` | `ServerConfig.h.example` | `DEFAULT_SERVER_PRODUCT_UID` |
-| **Client** | `ClientConfig.h` | `ClientConfig.h.example` | `DEFAULT_PRODUCT_UID` |
-| **Viewer** | `ViewerConfig.h` | `ViewerConfig.h.example` | `DEFAULT_VIEWER_PRODUCT_UID` |
+**`ViewerConfig.h`** holds everything there is to set for a Viewer:
 
-> ⚠️ **Critical**: The Product UID must be **identical** across your server and all client devices. If they don't match, Notehub can't route messages between them and your devices will not communicate.
+| Name | Default | Meaning |
+|------|---------|---------|
+| `VIEWER_NAME` | `"Tank Alarm Viewer"` | Name on the printed page |
+| `VIEWER_USE_STATIC_IP` | `false` | `false`: ask the router for an address, and use the fixed one if there is no answer. `true`: always the fixed one |
+| `VIEWER_STATIC_IP_1` to `_4` | 192, 168, 1, 15 | Fixed address. Set all four |
+| `VIEWER_GATEWAY_1` to `_4` | 192, 168, 1, 1 | Router |
+| `VIEWER_SUBNET_1` to `_4` | 255, 255, 255, 0 | Network mask |
+| `VIEWER_DNS_1` to `_4` | 1, 1, 1, 1 | Name server |
+| `PRINT_ENABLED` | `false` | Print a page with all levels once a day |
+| `PRINTER_IP_1` to `_4` | 0, 0, 0, 0 | The printer's address |
+| `PRINTER_PORT` | 9100 | The printer's port for raw text |
+| `PRINT_DAILY_HOUR` | 8 | Hour of the print, in **UTC**: 14 is 8 AM in Chicago in winter |
 
----
+The network settings can also come from the Server: **Server Settings → Viewer Device**. The Viewer stores them, and they then replace the ones from the build.
 
-## Step-by-Step Setup
+**`ClientConfig.h` and `ServerConfig.h`** can also change some fixed values, such as the number of readings for an alarm: [values for your own build](ADVANCED_CONFIGURATION_GUIDE.md#values-for-your-own-build).
 
-### Step 1: Server Config
-
-The server is typically set up first since it provides the dashboard where you'll verify everything.
-
-**1.1** Navigate to your server sketch folder:
-```
-TankAlarm-112025-Server-BluesOpta/
-```
-
-**1.2** Copy the example template:
-
-| OS | Command |
-|---|---|
-| **Windows** | `copy ServerConfig.h.example ServerConfig.h` |
-| **macOS / Linux** | `cp ServerConfig.h.example ServerConfig.h` |
-
-Or simply duplicate the file in your file manager and rename it.
-
-**1.3** Open `ServerConfig.h` in any text editor and replace the placeholder:
-
-```cpp
-#define DEFAULT_SERVER_PRODUCT_UID "com.your-company.your-product:your-project"
-```
-
-Change it to your actual Product UID:
-
-```cpp
-#define DEFAULT_SERVER_PRODUCT_UID "com.senax.tankalarm:production"
-```
-
-**1.4** Save the file.
-
-> 💡 **Alternative**: You can skip this step entirely and set the Product UID at runtime through the server's web dashboard: **Server Settings** → **Blues Notehub** → **Product UID**.
-
-**✓ Checkpoint**: Your server folder should now contain both `ServerConfig.h.example` (template) and `ServerConfig.h` (your actual config).
+One flag does **not** work here: `TANKALARM_DFU_MCUBOOT`, which a Client needs for updates over the air. It must be given to the compiler as a build flag ([how](FIRMWARE_UPDATE_GUIDE.md#part-3-build-it-yourself)).
 
 ---
 
-### Step 2: Client Config
+## Builds on GitHub
 
-Every client device needs the **same** Product UID as the server.
+The workflows of this repository write the three files themselves, with the Product UID from a repository secret. In your own copy (fork) of the repository:
 
-**2.1** Navigate to your client sketch folder:
-```
-TankAlarm-112025-Client-BluesOpta/
-```
+1. **Settings → Secrets and variables → Actions → New repository secret**
+2. Name `BLUES_PRODUCT_UID`, value your Product UID, **Add secret**
 
-**2.2** Copy the example template:
+Without the secret the workflows still run, but the files they build have no Product UID. That is enough for a Server, and useless for Clients and Viewers.
 
-| OS | Command |
-|---|---|
-| **Windows** | `copy ClientConfig.h.example ClientConfig.h` |
-| **macOS / Linux** | `cp ClientConfig.h.example ClientConfig.h` |
-
-**2.3** Open `ClientConfig.h` and set the Product UID — **must match the server**:
-
-```cpp
-#define DEFAULT_PRODUCT_UID "com.senax.tankalarm:production"
-```
-
-**2.4** Save the file.
-
-> 💡 **Alternative**: Flash the client without a Config.h file. Then use the server's **Config Generator** page to push the Product UID at runtime — it auto-fills from the server settings so you can't accidentally mismatch.
-
-> ⚠️ **Warning**: If you flash a client with an empty Product UID and no server-pushed config, you'll see this warning in the serial monitor:
-> ```
-> WARNING: No Product UID configured! Create ClientConfig.h or push config from server Config Generator.
-> ```
-
-**✓ Checkpoint**: Compile the client sketch — no errors about missing files or undefined macros.
-
----
-
-### Step 3: Viewer Config (Optional)
-
-The Viewer is a read-only kiosk display. Only set this up if you're deploying a Viewer device.
-
-**3.1** Navigate to your viewer sketch folder:
-```
-TankAlarm-112025-Viewer-BluesOpta/
-```
-
-**3.2** Copy the example template:
-
-| OS | Command |
-|---|---|
-| **Windows** | `copy ViewerConfig.h.example ViewerConfig.h` |
-| **macOS / Linux** | `cp ViewerConfig.h.example ViewerConfig.h` |
-
-**3.3** Open `ViewerConfig.h` and set the Product UID:
-
-```cpp
-#define DEFAULT_VIEWER_PRODUCT_UID "com.senax.tankalarm:production"
-```
-
-**3.4** Save the file.
-
-**✓ Checkpoint**: Viewer sketch compiles without errors.
-
----
-
-## Quick Reference
-
-### Do I Need a Config.h File?
-
-| Scenario | Config.h Needed? | Alternative |
-|---|---|---|
-| Fresh deployment, want it working on first boot | **Yes** | — |
-| Server already running, pushing config to clients | **No** | Use Config Generator |
-| Production fleet, credentials in CI/CD | **Yes** | Build-time injection via GitHub secret |
-| Just testing locally | **No** | Set via web dashboard |
-
----
-
-## CI/CD: Build-Time Injection via GitHub Secret (Optional)
-
-If you use the **GitHub Actions firmware build workflow** (`.github/workflows/arduino-ci-112025.yml`), you can inject the Product UID at build time using a GitHub repository secret. This is **optional** — you only need this if you want CI-built `.bin` files to have the Product UID baked in. If you build locally with your own Config.h files, or configure devices at runtime through the web dashboard, you can skip this section entirely.
-
-### Step 1: Add the Secret
-
-1. Go to your GitHub repository on github.com
-2. Click **Settings** → **Secrets and variables** → **Actions**
-3. Click **New repository secret**
-4. Set the name to: `BLUES_PRODUCT_UID`
-5. Set the value to your Product UID (e.g. `com.your-company.your-product:your-project`)
-6. Click **Add secret**
-
-### Step 2: That's It
-
-The build workflow already has a step that generates all three Config.h files from this secret before compiling:
-
-- `ClientConfig.h` → `DEFAULT_PRODUCT_UID`
-- `ServerConfig.h` → `DEFAULT_SERVER_PRODUCT_UID`
-- `ViewerConfig.h` → `DEFAULT_VIEWER_PRODUCT_UID`
-
-The generated files are never committed — they only exist during the build.
-
-### What Happens Without the Secret?
-
-If you don't add the `BLUES_PRODUCT_UID` secret, the workflow still runs and compiles successfully. The Config.h files are generated with an empty Product UID, which means:
-
-- Firmware `.bin` files will work but devices start with no Product UID configured
-- You'll need to set the Product UID at runtime (server web dashboard, or push config to clients)
-
-This is the same behavior as building locally without a Config.h file.
-
----
-
-### What If I Don't Create One?
-
-The firmware compiles and runs fine — the Product UID defaults to an empty string. You'll need to set it another way:
-
-- **Server**: Web dashboard → Server Settings → Blues Notehub → Product UID
-- **Client**: Server pushes config via Config Generator (requires server to be configured first)
-- **Viewer**: Configuration JSON pushed from server
-
-### What If I Mess Up the Product UID?
-
-Symptoms of a Product UID mismatch:
-- Client sends telemetry but server never receives it
-- Server dashboard shows "No clients configured yet" forever
-- Notehub shows events going to the wrong project
-
-**Fix**: Check the Product UID on each device (serial monitor at boot) and ensure they all match exactly.
-
----
-
-## File Structure Overview
-
-After setup, your project tree should look like this:
-
-```
-TankAlarm-112025-Server-BluesOpta/
-├── TankAlarm-112025-Server-BluesOpta.ino
-├── ServerConfig.h.example      ← template (committed to Git)
-├── ServerConfig.h              ← YOUR config (gitignored)
-└── ...
-
-TankAlarm-112025-Client-BluesOpta/
-├── TankAlarm-112025-Client-BluesOpta.ino
-├── ClientConfig.h.example      ← template (committed to Git)
-├── ClientConfig.h              ← YOUR config (gitignored)
-└── ...
-
-TankAlarm-112025-Viewer-BluesOpta/
-├── TankAlarm-112025-Viewer-BluesOpta.ino
-├── ViewerConfig.h.example      ← template (committed to Git)
-├── ViewerConfig.h              ← YOUR config (gitignored)
-└── ...
-```
-
-The `.gitignore` entries that protect your configs:
-
-```gitignore
-**/ServerConfig.h
-**/ClientConfig.h
-**/ViewerConfig.h
-```
+The Product UID can be read out of a finished `.bin` file. It is no password, but whoever has it can sign a Notecard up to your project. Look at your project's device list in Notehub from time to time, and disable what is not yours.
 
 ---
 
 ## Troubleshooting
 
-### "WARNING: No Product UID configured!"
-
-**Cause**: No Config.h file found and no runtime config has been pushed.
-
-**Fix**: Either create the appropriate Config.h file (see steps above) or push the config from the server's Config Generator page.
-
-### Firmware Won't Compile After Creating Config.h
-
-**Check**:
-1. File is in the **same folder** as the `.ino` file (not a subfolder)
-2. File name is exact: `ServerConfig.h`, `ClientConfig.h`, or `ViewerConfig.h`
-3. File uses proper C syntax — check for missing quotes or semicolons
-4. The `#define` name matches what the firmware expects (see table above)
-
-### Client and Server Can't Communicate
-
-1. Verify Product UIDs match **exactly** (case-sensitive, including the `:project` suffix)
-2. Check serial monitor on both devices at boot — both print their Product UID
-3. In Notehub, verify both devices are in the **same project**
-4. Ensure the Route Relay is configured between fleets
-
-### Config.h Accidentally Committed to Git
-
-If you accidentally committed a Config.h file:
-
-```bash
-git rm --cached TankAlarm-112025-Server-BluesOpta/ServerConfig.h
-git commit -m "Remove ServerConfig.h from tracking"
-```
-
-The `.gitignore` will prevent it from being tracked again.
+| Problem | What to check |
+|---------|---------------|
+| `WARNING: No Product UID configured!` | The file is missing, or it lies in the wrong folder. It must be next to the `.ino` file. Windows hides endings: is it really `ClientConfig.h` and not `ClientConfig.h.txt`? |
+| The sketch does not compile since the file is there | Quotation marks around the value? A `#` before `define`? No `;` at the end? |
+| A device does not show up in Notehub | Compare the line `Product UID:` in the Serial Monitor with Notehub, letter for letter |
+| Client and Server are in Notehub, but the dashboard stays empty | The routes are missing or stopped: [Notehub Routes Setup](NOTEHUB_ROUTES_SETUP.md) |
+| Your file got into Git | `git rm --cached TankAlarm-112025-Client-BluesOpta/ClientConfig.h`, then commit |
 
 ---
 
-## Further Reading
+## See Also
 
-- [Quick Start Guide](QUICK_START_GUIDE.md) — Full setup walkthrough
-- [Server Installation Guide](SERVER_INSTALLATION_GUIDE.md) — Detailed server setup
-- [Client Installation Guide](CLIENT_INSTALLATION_GUIDE.md) — Detailed client setup
-- [Fleet Setup Guide](FLEET_SETUP_GUIDE.md) — Notehub fleet architecture
-- [Troubleshooting Guide](TROUBLESHOOTING_GUIDE.md) — Common issues and fixes
-
----
-
-*TankAlarm v1.1.3 — Config Files Guide*
+- [Quick Start Guide](QUICK_START_GUIDE.md)
+- [Client Installation Guide](CLIENT_INSTALLATION_GUIDE.md)
+- [Server Installation Guide](SERVER_INSTALLATION_GUIDE.md)

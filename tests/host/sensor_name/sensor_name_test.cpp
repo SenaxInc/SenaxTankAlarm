@@ -809,8 +809,7 @@ static void testSketchText() {
     CHECK(unloadRec != nullptr && unloadEnd != nullptr && unloadRec < unloadEnd);
     const char *unloadRecTail = findAfter(
         "    rec->userNumber = noteDisplayNumber(!un.isNull(), unValue, false, rec->userNumber);\n"
-        "    rec->currentValue = emptyInches;\n"
-        "    rec->lastUpdateEpoch = eventEpoch;\n", unloadRec);
+        "    rec->currentValue = emptyInches;\n", unloadRec);
     CHECK(unloadRecTail != nullptr && unloadRecTail < unloadEnd);
     const char *unloadDirty = findAfter("    gSensorRegistryDirty = true;\n  }\n}\n", unloadRecTail);
     CHECK(unloadDirty != nullptr && unloadDirty < unloadEnd);
@@ -972,11 +971,11 @@ static void testSketchText() {
   CHECK(!foundBetween("strlcpy(rec->label", alarm, alarmEnd));
   CHECK(!foundBetween("\n  strlcpy(rec->site, doc[\"s\"] | \"\", sizeof(rec->site));\n", alarm, alarmEnd));
   // checkAlarmReminders.
-  CHECK(foundBetween("      snprintf(tail, sizeof(tail), \" still in %s alarm (%s)\",\n"
-                     "               type, digitalStateText(rec.currentValue));\n", reminders, remindersEnd));
-  CHECK(foundBetween("      snprintf(tail, sizeof(tail), \" still in %s alarm (%.1f %s)\",\n"
+  CHECK(foundBetween("      snprintf(tail, sizeof(tail), \" still in %s alarm (%s, read at %s)\",\n"
+                     "               type, digitalStateText(rec.currentValue), readAt);\n", reminders, remindersEnd));
+  CHECK(foundBetween("      snprintf(tail, sizeof(tail), \" still in %s alarm (%.1f %s, read at %s)\",\n"
                      "               type, rec.currentValue,\n"
-                     "               rec.measurementUnit[0] ? rec.measurementUnit : \"in\");\n", reminders, remindersEnd));
+                     "               rec.measurementUnit[0] ? rec.measurementUnit : \"in\", readAt);\n", reminders, remindersEnd));
   CHECK(foundBetween("    char message[160];\n"
                      "    composeSensorText(message, sizeof(message), \"REMINDER: \", rec.site, rec.label, rec.userNumber, tail);\n",
                      reminders, remindersEnd));
@@ -1029,8 +1028,10 @@ static void testSketchText() {
                      "    if (label && strlen(label) > 0) {\n"
                      "      strlcpy(rec->label, label, sizeof(rec->label));\n"
                      "    }\n", sensorsLoop, unload));
-  // The contacts manager's alarm list names a sensor with no label "Sensor", as the dashboard does.
-  CHECK(countOf(text, "alarm.label||'Sensor'") == 3);
+  // The contacts manager names a sensor with no label "Sensor", as the dashboard does: in
+  // alarmName(), for the filter and the contacts' cards, and in the contact form's list.
+  CHECK(countOf(text, "${a.label||'Sensor'}") == 1);
+  CHECK(countOf(text, "${escapeHtml(alarm.label||'Sensor')}") == 1);
   CHECK(strstr(text, "${escapeHtml(alarm.label)}") == nullptr && strstr(text, "${alarm.label}") == nullptr);
   CHECK(foundBetween("  SensorRecord *rec = upsertSensorRecord(clientUid, sensorIndex);\n"
                      "  const char *tankLabel = noteLabel;\n"

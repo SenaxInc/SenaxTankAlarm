@@ -9,6 +9,7 @@ on:
       - 'TankAlarm-112025-FTPS_Server_Test/**'
       - 'TankAlarm-112025-Viewer-BluesOpta/**'
       - 'TankAlarm-112025-Common/**'
+      - 'OptaView/**'
       - 'tests/host/**'
       - '.github/workflows/arduino-ci-112025.yml'
   pull_request:
@@ -18,6 +19,7 @@ on:
       - 'TankAlarm-112025-FTPS_Server_Test/**'
       - 'TankAlarm-112025-Viewer-BluesOpta/**'
       - 'TankAlarm-112025-Common/**'
+      - 'OptaView/**'
       - 'tests/host/**'
       - '.github/workflows/arduino-ci-112025.yml'
   workflow_dispatch:
@@ -133,9 +135,11 @@ jobs:
 
             const sketchName = failedSketches.length === 1 ? failedSketches[0] : 
                                failedSketches.length > 1 ? 'Multiple Sketches (112025)' : 'Unknown';
-            const searchPattern = 'Arduino Compilation Error - 112025';
+            // Every title begins with this; the sketch and the date differ from
+            // failure to failure.
+            const titleStart = 'Arduino Compilation Error in';
 
-            const issueTitle = `Arduino Compilation Error in ${sketchName} (${date})`;
+            const issueTitle = `${titleStart} ${sketchName} (${date})`;
             const workflowUrl = '${{ github.server_url }}/' +
               '${{ github.repository }}/actions/runs/${{ github.run_id }}';
 
@@ -183,7 +187,7 @@ jobs:
             });
 
             const duplicateIssue = existingIssues.data.find(issue =>
-              issue.title.includes(searchPattern)
+              issue.title.startsWith(titleStart)
             );
 
             if (duplicateIssue) {
@@ -250,6 +254,12 @@ jobs:
       - name: Fetch ArduinoJson 7.4.3 headers (pinned for the host tests; the firmware jobs install the latest release)
         run: git clone --quiet --depth 1 --branch v7.4.3 https://github.com/bblanchon/ArduinoJson.git "$RUNNER_TEMP/ArduinoJson"
 
+      # tests/host/daily_email, panel_server, short_memory and viewer_notes build the String of
+      # ArduinoCore-API, which is the one the Opta's core brings. Pinned, like ArduinoJson above, to
+      # the release that their Makefiles name.
+      - name: Fetch ArduinoCore-API 1.5.2 (pinned for the host tests on the board's own String)
+        run: git clone --quiet --depth 1 --branch 1.5.2 https://github.com/arduino/ArduinoCore-API.git "$RUNNER_TEMP/arduino-host/ArduinoCore-API"
+
       - name: Build and run host unit tests (each tests/host/<suite>/Makefile)
         shell: bash
         run: |
@@ -263,9 +273,73 @@ jobs:
           for mk in "${suites[@]}"; do
             dir=$(dirname "$mk")
             echo "::group::$dir"
-            make -C "$dir" test ARDUINOJSON_DIR="$RUNNER_TEMP/ArduinoJson/src"
+            make -C "$dir" test ARDUINOJSON_DIR="$RUNNER_TEMP/ArduinoJson/src" ARDUINO_HOST_DIR="$RUNNER_TEMP/arduino-host"
             echo "::endgroup::"
           done
+
+  compile-optaview:
+    # OptaView is a bench tool, not part of the 112025 firmware. It has a job of its own so that
+    # a problem in it shows as its own failed check and never holds up build-firmware.
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Install Arduino CLI
+        shell: bash
+        run: |
+          ARDUINO_CLI_VERSION="1.4.1"
+          mkdir -p "$HOME/bin"
+          curl -fsSL "https://downloads.arduino.cc/arduino-cli/arduino-cli_${ARDUINO_CLI_VERSION}_Linux_64bit.tar.gz" | tar -xz -C /tmp
+          install -m 0755 /tmp/arduino-cli "$HOME/bin/arduino-cli"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/bin:$PATH"
+          arduino-cli version
+
+      - name: Install Arduino Mbed OS Opta Boards core
+        run: |
+          arduino-cli core update-index
+          arduino-cli core install arduino:mbed_opta
+
+      - name: Install the libraries OptaView uses
+        run: |
+          arduino-cli lib update-index
+          arduino-cli lib install "ArduinoJson"
+          arduino-cli lib install "ArduinoRS485"
+
+      - name: Compile OptaView
+        run: arduino-cli compile --fqbn arduino:mbed_opta:opta --warnings all OptaView/OptaView.ino
+
+  optaview-page:
+    # Drives OptaView's web page in Chromium. The page is served by the firmware's own web
+    # server, built for the runner with a simulated SunSaver behind it. Like compile-optaview
+    # this is a check of its own and never holds up build-firmware.
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Fetch ArduinoJson 7.4.3 headers (the version the host tests are pinned to)
+        run: git clone --quiet --depth 1 --branch v7.4.3 https://github.com/bblanchon/ArduinoJson.git "$RUNNER_TEMP/ArduinoJson"
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Playwright and its Chromium
+        run: |
+          npm install --no-save --no-audit --no-fund --ignore-scripts --prefix "$RUNNER_TEMP/playwright" playwright@1.63.0
+          "$RUNNER_TEMP/playwright/node_modules/.bin/playwright" install --with-deps chromium
+
+      - name: Drive the page in Chromium
+        env:
+          NODE_PATH: ${{ runner.temp }}/playwright/node_modules
+        run: make -C tests/host/optaview browser-test ARDUINOJSON_DIR="$RUNNER_TEMP/ArduinoJson/src"
 
   check-version:
     if: github.event_name == 'push'
@@ -417,6 +491,13 @@ jobs:
             --libraries "$LIB_ROOT" \
             --output-dir firmware/112025/server \
             TankAlarm-112025-Server-BluesOpta/TankAlarm-112025-Server-BluesOpta.ino
+
+      - name: Build viewer firmware (.bin)
+        run: |
+          arduino-cli compile --fqbn arduino:mbed_opta:opta \
+            --library TankAlarm-112025-Common \
+            --output-dir firmware/112025/viewer \
+            TankAlarm-112025-Viewer-BluesOpta/TankAlarm-112025-Viewer-BluesOpta.ino
 
       - name: Build FTPS test firmware (.bin)
         run: |

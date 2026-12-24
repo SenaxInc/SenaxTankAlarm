@@ -48,7 +48,8 @@
 // Default Daily Report Configuration
 // ============================================================================
 
-// Default daily report time (5:00 AM local time)
+// Default daily report time (5:00 UTC, which is midnight or 11 PM the evening before in the US
+// Central time zone)
 #ifndef DEFAULT_REPORT_HOUR
 #define DEFAULT_REPORT_HOUR 5
 #endif
@@ -98,11 +99,6 @@
 // Number of consecutive current-loop-only failures (all sensors) before bus recovery
 #ifndef I2C_SENSOR_ONLY_RECOVERY_THRESHOLD
 #define I2C_SENSOR_ONLY_RECOVERY_THRESHOLD 10
-#endif
-
-// Maximum number of I2C read retries per channel in readCurrentLoopMilliamps()
-#ifndef I2C_CURRENT_LOOP_MAX_RETRIES
-#define I2C_CURRENT_LOOP_MAX_RETRIES 3
 #endif
 
 // Number of startup I2C bus scan attempts when expected devices are missing
@@ -158,6 +154,44 @@
 // 24-hour I2C error count threshold that triggers an alarm note
 #ifndef I2C_ERROR_ALERT_THRESHOLD
 #define I2C_ERROR_ALERT_THRESHOLD 50
+#endif
+
+// ============================================================================
+// 4-20 mA Current Loops
+// ============================================================================
+
+// The currents that count as a reading. The client takes a current outside them for a fault, and
+// the server works a level out from every current inside them.
+
+// Below this current the loop is treated as broken or disconnected (live-zero fault). A healthy
+// transmitter never drives below ~3.8 mA; 3.6 mA leaves margin for sampling noise.
+#ifndef CURRENT_LOOP_FAULT_MA
+#define CURRENT_LOOP_FAULT_MA 3.6f
+#endif
+
+// Above this current a reading is rejected as a fault. A healthy transmitter goes little past its
+// 20 mA full scale; a value above ~21 mA (e.g. a raw 0xFFFF read that scales to 25 mA, or a
+// near-full-scale garbage frame) is an I2C or loop fault, not a real reading.
+#ifndef CURRENT_LOOP_OVER_RANGE_MA
+#define CURRENT_LOOP_OVER_RANGE_MA 21.0f
+#endif
+
+// ============================================================================
+// Opta Inputs I1 to I8 as Analog Inputs
+// ============================================================================
+
+// The voltage at the terminal that the highest reading stands for. The board divides the input
+// by 0.3034 and measures that against 3.3 V (Arduino's own figures for the Opta), so it is
+// 3.3 V / 0.3034 = 10.88 V, not the 10 V that the input is made for. The datasheet gives the
+// inputs an accuracy of 5 %: for a board that was measured, its own figure can be set here.
+#ifndef OPTA_ANALOG_FULL_SCALE_VOLTS
+#define OPTA_ANALOG_FULL_SCALE_VOLTS 10.877f
+#endif
+
+// The resistance of an input to minus in kOhm (datasheet). It matters as soon as a resistor
+// stands in front of the input: it is then in parallel with the lower resistor of a divider.
+#ifndef OPTA_ANALOG_INPUT_KOHM
+#define OPTA_ANALOG_INPUT_KOHM 8.9f
 #endif
 
 #endif // TANKALARM_CONFIG_H

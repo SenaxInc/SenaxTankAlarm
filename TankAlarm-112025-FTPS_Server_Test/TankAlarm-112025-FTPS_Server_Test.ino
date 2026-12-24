@@ -12,11 +12,11 @@
 //   5. The device will reboot into the selected sketch when flashing completes.
 //
 // This sketch preserves:
-//   - Same Ethernet IP / MAC (reads from hardware + saved config)
-//   - Same Notecard product UID / fleet (reads from saved config)
+//   - Same Ethernet IP (reads from saved config) and MAC (the board's own, as in any sketch)
+//   - Same Notecard product UID (reads from saved config; the fleet is assigned in Notehub)
 //   - DFU system (can update back to the regular server sketch)
 //   - Web UI on port 80 with serial log, DFU controls, FTPS test controls
-//   - LittleFS config (reads but does not modify server_config.json)
+//   - LittleFS config (reads but does not modify server_config.json, and never formats the flash)
 
 #include <Arduino.h>
 
@@ -31,6 +31,7 @@
 #include <Wire.h>
 #include <ArduinoJson.h>
 #include <FtpsClient.h>
+#include <FlashIAP.h>
 
 #include <netsocket/NetworkInterface.h>
 #include <netsocket/SocketAddress.h>
@@ -87,15 +88,15 @@ static char gServerUid[48] = {0};
 // ============================================================================
 // Ethernet
 // ============================================================================
-static byte gMacAddress[6] = {0};
 static EthernetServer gWebServer(ETHERNET_PORT);  // Port 80
 
-// Static IP defaults (match the regular server sketch)
-static IPAddress gStaticIp(192, 168, 7, 117);
-static IPAddress gStaticGateway(192, 168, 7, 1);
+// Without the server's saved settings: an address from the router, as the server
+// sketch does it, so that a bench board never takes the address of a server.
+static IPAddress gStaticIp(192, 168, 1, 200);
+static IPAddress gStaticGateway(192, 168, 1, 1);
 static IPAddress gStaticSubnet(255, 255, 255, 0);
 static IPAddress gStaticDns(8, 8, 8, 8);
-static bool gUseStaticIp = true;
+static bool gUseStaticIp = false;
 
 // ============================================================================
 // DFU State
@@ -1607,7 +1608,6 @@ static void finalizeFtpsTestRun() {
 // ============================================================================
 
 static char gProductUid[64] = {0};
-static char gServerFleet[32] = "tankalarm-server";
 
 static void loadConfigFromFilesystem() {
 #ifdef TANKALARM_POSIX_FILE_IO_AVAILABLE
@@ -1660,9 +1660,6 @@ static void loadConfigFromFilesystem() {
   // Read Notecard config
   if (doc["productUid"].is<const char *>()) {
     strlcpy(gProductUid, doc["productUid"].as<const char *>(), sizeof(gProductUid));
-  }
-  if (doc["serverFleet"].is<const char *>()) {
-    strlcpy(gServerFleet, doc["serverFleet"].as<const char *>(), sizeof(gServerFleet));
   }
 
   // Read IP config
@@ -1753,14 +1750,12 @@ static void initializeNotecard() {
   notecard.begin(NOTECARD_I2C_ADDRESS);
   addLog("Notecard initialized");
 
-  // Set product UID and fleet (same as server sketch)
+  // Set the Product UID (same as server sketch)
   J *req = notecard.newRequest("hub.set");
   if (req) {
     if (gProductUid[0] != '\0') {
       JAddStringToObject(req, "product", gProductUid);
       JAddStringToObject(req, "mode", "continuous");
-      const char *fleet = (gServerFleet[0] != '\0') ? gServerFleet : "tankalarm-server";
-      JAddStringToObject(req, "fleet", fleet);
       J *rsp = notecard.requestAndResponse(req);
       if (rsp) {
         const char *hubErr = JGetString(rsp, "err");
@@ -1880,19 +1875,20 @@ static void initializeEthernet() {
     return;
   }
 
-  if (gMacAddress[0] == 0 && gMacAddress[1] == 0 && gMacAddress[2] == 0 &&
-      gMacAddress[3] == 0 && gMacAddress[4] == 0 && gMacAddress[5] == 0) {
-    Ethernet.MACAddress(gMacAddress);
-  }
+  // No hardware (MAC) address is handed to Ethernet.begin(): the interface uses the board's own,
+  // which the Opta keeps from the factory, and its Ethernet driver takes no other. (The address
+  // cannot be asked for here either: Ethernet.MACAddress(bytes) before the first begin() hands
+  // back whatever was in memory.)
+  uint8_t *const boardsOwnAddress = nullptr;
 
   int status;
   if (gUseStaticIp) {
     Serial.print(F("Ethernet: static IP "));
     Serial.println(gStaticIp);
-    status = Ethernet.begin(gMacAddress, gStaticIp, gStaticDns, gStaticGateway, gStaticSubnet);
+    status = Ethernet.begin(boardsOwnAddress, gStaticIp, gStaticDns, gStaticGateway, gStaticSubnet);
   } else {
     Serial.println(F("Ethernet: DHCP..."));
-    status = Ethernet.begin(gMacAddress);
+    status = Ethernet.begin(boardsOwnAddress);
   }
   Serial.print(F("Ethernet.begin returned: "));
   Serial.println(status);
@@ -2475,9 +2471,9 @@ static void handleApiStatus(EthernetClient &client) {
   doc["ftpsPort"] = gFtpsPort;
   doc["ftpsUser"] = gFtpsUser;
 
-  char buf[2048];
-  serializeJson(doc, buf, sizeof(buf));
-  respondJson(client, buf);
+  String json;
+  serializeJson(doc, json);
+  respondJson(client, json.c_str());
 }
 
 static void handleApiLog(EthernetClient &client) {
@@ -2667,9 +2663,9 @@ static void handleApiDfuStatus(EthernetClient &client) {
   doc["selectedTargetInstallEnabled"] = selectedTargetInstallEnabled;
   doc["selectedTargetError"] = gSelectedFirmwareTargetState.error;
 
-  char buf[1024];
-  serializeJson(doc, buf, sizeof(buf));
-  respondJson(client, buf);
+  String json;
+  serializeJson(doc, json);
+  respondJson(client, json.c_str());
 }
 
 static void handleWebRequests() {
@@ -2732,13 +2728,18 @@ void setup() {
   addLog("Boot: FTPS Library Test starting");
 
 #ifdef TANKALARM_POSIX_FILE_IO_AVAILABLE
-  // Initialize LittleFS (same as server sketch)
+  // The server's own storage. A mount can fail while every file is still there, and
+  // these are the server's settings, contacts and history: nothing is formatted here.
   {
     static mbed::LittleFileSystem lfs("fs");
     static mbed::BlockDevice *bd = mbed::BlockDevice::get_default_instance();
-    if (bd && lfs.mount(bd) != 0) {
-      addLog("LittleFS mount failed — formatting", "warn");
-      lfs.reformat(bd);
+    const int mountError = bd ? lfs.mount(bd) : -1;
+    if (mountError != 0) {
+      char msg[96];
+      snprintf(msg, sizeof(msg),
+               "Storage did not mount (error %d); left as it is, nothing is read or saved",
+               mountError);
+      addLog(msg, "warn");
     }
   }
 #endif

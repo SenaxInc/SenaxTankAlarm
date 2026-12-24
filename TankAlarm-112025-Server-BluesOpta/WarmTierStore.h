@@ -377,6 +377,77 @@ static inline bool warmRingHasAcquisition(const TelemetrySnapshot *ring, uint16_
   return false;
 }
 
+// ============================================================================
+// A reading's change over a day, from the hot tier
+// ============================================================================
+
+#define WARM_DAY_SEC 86400.0          // The span that a "24 h change" is over
+// How far apart the two readings around the start of that day may be for the level between
+// them to be read off their line: a day and a half. A sensor that reports once a day leaves
+// them a day apart, give or take the hours by which its reading moves from one day to the
+// next. Two days apart, a report did not come or its reading was not filed (one out of a
+// current loop's range, a level of 0 in a daily report), and the line would give half of
+// whatever the level did in those two days as the day's change.
+#define WARM_DAY_GAP_MAX_SEC (36.0 * 3600.0)
+
+// The change of the reading (`epoch`, `level`) over the 24 hours before it: the reading
+// less the level the ring has for a day earlier. A snapshot taken in that second gives that
+// level. Otherwise it is read off the line between the nearest reading before that time and
+// the nearest one after it, where the reading itself counts as one more reading: the ring
+// may not hold it (a reused or faulted value is shown on the dashboard and never filed).
+//
+// The day is counted back from the reading and not from the clock, so the figure belongs to
+// the reading shown and does not shrink while that reading ages.
+//
+// False, with `change` left alone, when the ring cannot say what the level was a day
+// earlier: it has no snapshot at or before that time (a sensor's first day), or the two
+// readings around that time are more than WARM_DAY_GAP_MAX_SEC apart (the day after a
+// report that did not come, the first day after a silence); and when the reading has no
+// time or no level. The ring is not taken to be in time order, since copies arrive out of
+// order. A snapshot without a time (an older build could file one at 0) or without a level
+// is no reading, and of two snapshots with one time the one filed first counts, the one the
+// ring itself keeps (warmRingHasAcquisition()).
+//
+// The ring's `legacyCount` oldest entries are no readings here either (S-D03, as in
+// warmComputeRows()): older firmware saved them, and one of them can be a value sent again,
+// a stand-in (the 0 of a read that failed) or filed at the time it arrived. With such an
+// entry for the level of a day earlier, the day after an update could show a rise or a fall
+// that never was. So a ring of nothing but those has no figure, and the first one comes a
+// day after the first reading that this firmware filed.
+static inline bool warmRingChangeOverDay(const TelemetrySnapshot *ring, uint16_t cap, uint16_t count,
+                                         uint16_t writeIndex, uint16_t legacyCount, double epoch,
+                                         float level, float *change) {
+  if (!ring || !change || !isfinite(level)) return false;
+  const double when = epoch - WARM_DAY_SEC;  // not a time (0, NaN): no snapshot is at or before it
+  const WarmSeries s = {nullptr, 0, ring, cap, count, writeIndex, legacyCount};
+  const uint16_t cnt = (count > cap) ? cap : count;
+  double beforeTs = 0.0;   // the nearest snapshot at or before `when`; 0: none
+  float beforeLevel = 0.0f;
+  double afterTs = epoch;  // the nearest reading after `when`: the reading itself, or a snapshot
+  float afterLevel = level;
+  for (uint16_t j = s.legacyCount; j < cnt; ++j) {  // S-D03: not older firmware's entries
+    const TelemetrySnapshot &snap = ring[warmRingIndex(s, cnt, j)];
+    if (!(snap.timestamp > 0.0) || !isfinite(snap.level)) continue;  // also a NaN time
+    if (snap.timestamp <= when) {
+      if (snap.timestamp > beforeTs) {
+        beforeTs = snap.timestamp;
+        beforeLevel = snap.level;
+      }
+    } else if (snap.timestamp < afterTs) {
+      afterTs = snap.timestamp;
+      afterLevel = snap.level;
+    }
+  }
+  if (!(beforeTs > 0.0)) return false;
+  // `afterTs` is later than `when` and `beforeTs` is not, so they are apart. A snapshot of
+  // that very second is the line's start: its own level, and at most a day before `afterTs`.
+  if (afterTs - beforeTs > WARM_DAY_GAP_MAX_SEC) return false;
+  const double dayAgo = (double)beforeLevel +
+                        (when - beforeTs) / (afterTs - beforeTs) * ((double)afterLevel - (double)beforeLevel);
+  *change = (float)((double)level - dayAgo);
+  return true;
+}
+
 // True when a and b are on the same UTC day and at most maxDiffSec apart; false
 // when either is not a time (<= 0).
 static inline bool warmSameUtcDayWithin(double a, double b, double maxDiffSec) {
@@ -1229,20 +1300,63 @@ static inline bool warmSensorStatsVisitor(JsonObjectConst entry, const char *raw
   return true;
 }
 
-// Every sensor over a month (monthly FTP archive fallback when the hot tier
-// has no data for the month)
+// One sensor over a month, for the monthly FTP archive
 struct WarmMonthSensor {
   char clientUid[48];
   uint8_t sensorIndex;
   float minL, maxL, sumL, sumV;
   uint16_t count, voltCount;
+  uint32_t rowDays;  // bit 0 for the 1st: the days that were taken from their rows
 };
 
+// Every sensor over a month (S-D04). Each day of a sensor is taken from where there are more
+// readings of it: its row in the month's file, or the hot tier. The hot tier keeps only the last
+// few days of a sensor that reports every hour, so most days have a row and nothing else. But a day
+// whose rollup failed or has not come yet has no row, and one that got late readings has a row
+// without them.
 struct WarmMonthSummary {
-  WarmMonthSensor *sensors;
+  WarmMonthSensor *sensors;  // those of the hot tier first, in its order, then the others of the rows
   uint8_t cap, count;
+  bool full;                 // rows were left out: no place was left for their sensor
+  const WarmSeries *series;  // the hot tier
+  uint8_t seriesCount;
 };
 
+// A month without a reading yet
+static inline void warmMonthSensorInit(WarmMonthSensor &sensor, const char *clientUid, uint8_t sensorIndex) {
+  warmCopyStr(sensor.clientUid, sizeof(sensor.clientUid), clientUid);
+  sensor.sensorIndex = sensorIndex;
+  sensor.minL = 999999.0f; sensor.maxL = -999999.0f;
+  sensor.sumL = 0.0f; sensor.sumV = 0.0f;
+  sensor.count = 0; sensor.voltCount = 0;
+  sensor.rowDays = 0;
+}
+
+static inline void warmMonthSummaryInit(WarmMonthSummary &sum, WarmMonthSensor *sensors, uint8_t cap,
+                                        const WarmSeries *series, uint8_t seriesCount) {
+  sum.sensors = sensors;
+  sum.cap = cap;
+  sum.full = false;
+  sum.series = series;
+  sum.seriesCount = (seriesCount > cap) ? cap : seriesCount;
+  sum.count = sum.seriesCount;
+  for (uint8_t i = 0; i < sum.seriesCount; ++i) {
+    warmMonthSensorInit(sensors[i], series[i].uid, series[i].k);
+  }
+}
+
+// The readings that the hot tier has of a sensor's day, counted as for its row (warmComputeRows())
+static inline uint16_t warmRingReadings(const WarmSeries &s, int32_t dn) {
+  const uint16_t cnt = (s.count > s.cap) ? s.cap : s.count;
+  uint16_t n = 0;
+  for (uint16_t j = s.legacyCount; j < cnt; ++j) {
+    const TelemetrySnapshot &snap = s.ring[warmRingIndex(s, cnt, j)];
+    if (isfinite(snap.level) && warmEpochToDn(snap.timestamp) == dn) n++;
+  }
+  return n;
+}
+
+// The month's rows
 static inline bool warmMonthSummaryVisitor(JsonObjectConst de, const char *raw, size_t rawLen, void *ctx) {
   (void)raw;
   (void)rawLen;
@@ -1256,26 +1370,52 @@ static inline bool warmMonthSummaryVisitor(JsonObjectConst de, const char *raw, 
   uint16_t dN = de["n"] | (uint16_t)1;
 
   // Find or create the sensor's slot
-  WarmMonthSensor *ws = nullptr;
-  for (uint8_t w = 0; w < sum.count; ++w) {
-    if (strcmp(sum.sensors[w].clientUid, wUid) == 0 && sum.sensors[w].sensorIndex == wIdx) { ws = &sum.sensors[w]; break; }
+  uint8_t w = 0;
+  while (w < sum.count && !(sum.sensors[w].sensorIndex == wIdx && strcmp(sum.sensors[w].clientUid, wUid) == 0)) ++w;
+  if (w == sum.count) {
+    if (sum.count >= sum.cap) {
+      sum.full = true;
+      return true;
+    }
+    warmMonthSensorInit(sum.sensors[sum.count++], wUid, wIdx);
   }
-  if (!ws && sum.count < sum.cap) {
-    ws = &sum.sensors[sum.count++];
-    warmCopyStr(ws->clientUid, sizeof(ws->clientUid), wUid);
-    ws->sensorIndex = wIdx;
-    ws->minL = 999999.0f; ws->maxL = -999999.0f;
-    ws->sumL = 0.0f; ws->sumV = 0.0f;
-    ws->count = 0; ws->voltCount = 0;
-  }
-  if (!ws) return true;
+  WarmMonthSensor &ws = sum.sensors[w];
 
-  if (dMin < ws->minL) ws->minL = dMin;
-  if (dMax > ws->maxL) ws->maxL = dMax;
-  ws->sumL += dAvg * dN;
-  ws->count += dN;
-  if (dVt > 0.0f) { ws->sumV += dVt * dN; ws->voltCount += dN; }
+  const uint32_t ymd = de["d"] | (uint32_t)0;
+  int32_t dn = 0;
+  if (warmYmdToDn(ymd, &dn)) {
+    if (w < sum.seriesCount && warmRingReadings(sum.series[w], dn) > dN) return true;  // warmMonthSummaryAddRing()
+    ws.rowDays |= (uint32_t)1 << (ymd % 100u - 1u);
+  }
+
+  if (dMin < ws.minL) ws.minL = dMin;
+  if (dMax > ws.maxL) ws.maxL = dMax;
+  ws.sumL += dAvg * dN;
+  ws.count += dN;
+  if (dVt > 0.0f) { ws.sumV += dVt * dN; ws.voltCount += dN; }
   return true;
+}
+
+// After the rows: the hot tier's readings of the days that were not taken from one
+static inline void warmMonthSummaryAddRing(WarmMonthSummary &sum, int year, int month) {
+  const int32_t firstDn = warmCivilToDn(year, month, 1);
+  const int32_t lastDn = warmLastDnOfMonth(firstDn);
+  for (uint8_t i = 0; i < sum.seriesCount; ++i) {
+    const WarmSeries &s = sum.series[i];
+    WarmMonthSensor &ws = sum.sensors[i];
+    const uint16_t cnt = (s.count > s.cap) ? s.cap : s.count;
+    for (uint16_t j = s.legacyCount; j < cnt; ++j) {
+      const TelemetrySnapshot &snap = s.ring[warmRingIndex(s, cnt, j)];
+      const int32_t dn = warmEpochToDn(snap.timestamp);
+      if (!isfinite(snap.level) || dn < firstDn || dn > lastDn) continue;
+      if (ws.rowDays & ((uint32_t)1 << (dn - firstDn))) continue;
+      if (snap.level < ws.minL) ws.minL = snap.level;
+      if (snap.level > ws.maxL) ws.maxL = snap.level;
+      ws.sumL += snap.level;
+      ws.count++;
+      if (snap.voltage > 0.0f && isfinite(snap.voltage)) { ws.sumV += snap.voltage; ws.voltCount++; }
+    }
+  }
 }
 
 // ============================================================================
@@ -1344,19 +1484,33 @@ static inline WarmManifestStatus warmManifestSalvage(FILE *f, uint32_t size, uin
 
 // Loads the manifest into doc without a text buffer. OK and ABSENT leave
 // doc["archives"] an array; SALVAGED (allowSalvage only) leaves the entries
-// that could be read. Never writes.
+// that could be read. Never writes. A manifest that is only in its .tmp (a
+// commit() that could not put the moved-aside manifest back, or a rename that
+// failed while there was no manifest, and failed again at boot) is read from
+// there, as the rename would have made it: warmManifestAppend() puts it in
+// place before it writes.
 static inline WarmManifestStatus warmLoadManifest(const char *path, JsonDocument &doc, uint32_t maxBytes,
                                                   bool allowSalvage, uint32_t *salvaged, const WarmHooks &h) {
   if (salvaged) *salvaged = 0;
-  const int exists = warmStat(path);
+  const char *readPath = path;
+  char tmpPath[116];
+  int exists = warmStat(path);
+  if (exists == 0) {
+    const int tn = snprintf(tmpPath, sizeof(tmpPath), "%s.tmp", path);
+    if (tn > 0 && (size_t)tn < sizeof(tmpPath)) {
+      exists = warmStat(tmpPath);
+      readPath = tmpPath;
+    }
+  }
   if (exists < 0) return WARM_MAN_IO_ERROR;
   if (exists == 0) {
     doc.clear();
     doc["archives"].to<JsonArray>();
     return doc.overflowed() ? WARM_MAN_NO_MEMORY : WARM_MAN_ABSENT;
   }
+  if (readPath != path) warmLogf(h, "warn", "Archive manifest is only in its .tmp; read from there");
 
-  FILE *f = WARM_FOPEN(path, "rb");
+  FILE *f = WARM_FOPEN(readPath, "rb");
   if (!f) return WARM_MAN_IO_ERROR;
   WarmManifestStatus st;
   const long size = warmFileSize(f);
@@ -1429,13 +1583,20 @@ static inline WarmStatus warmManifestAppend(const char *path, const char *badPat
 
   // A commit() that could not put the moved-aside manifest back left the
   // complete new manifest in .tmp; finish that rename first, as
-  // recoverOrphanedTmpFiles() would at boot, instead of overwriting it.
+  // recoverOrphanedTmpFiles() would at boot, instead of overwriting it. The
+  // same for a .tmp whose rename failed while there was no manifest. Nothing
+  // is written while the manifest or its .tmp cannot be told to be there or
+  // not: the load below could then find no manifest and read the .tmp, and the
+  // write would start over that only copy before it took the manifest's place.
   char tmpPath[116];
   const int tn = snprintf(tmpPath, sizeof(tmpPath), "%s.tmp", path);
-  if (tn > 0 && (size_t)tn < sizeof(tmpPath) && warmStat(path) == 0 && warmStat(tmpPath) == 1 &&
-      WARM_RENAME(tmpPath, path) != 0) {
-    warmLogf(h, "warn", "Archive manifest not updated (io_error); archive is on FTP at %s", ftpFile);
-    return WARM_IO_ERROR;
+  if (tn > 0 && (size_t)tn < sizeof(tmpPath)) {
+    const int pathThere = warmStat(path);
+    const int tmpThere = (pathThere == 0) ? warmStat(tmpPath) : 0;
+    if (pathThere < 0 || tmpThere < 0 || (tmpThere == 1 && WARM_RENAME(tmpPath, path) != 0)) {
+      warmLogf(h, "warn", "Archive manifest not updated (io_error); archive is on FTP at %s", ftpFile);
+      return WARM_IO_ERROR;
+    }
   }
 
   JsonDocument man = warmMakeDoc(h);
