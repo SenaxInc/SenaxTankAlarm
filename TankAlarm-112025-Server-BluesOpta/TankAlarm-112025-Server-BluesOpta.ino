@@ -16099,9 +16099,10 @@ static double noteValueEpoch(JsonObjectConst note, bool alarmNote) {
 
 // Takes what a note says of its sensor's Display Number ("un") into the sensor's record.
 // alwaysCarriesUn: this kind of note has "un" whenever the client has a number, so one without it
-// says that there is none. epoch: when Notehub passed the note on (the handler's own argument).
+// says that there is none; one with a null, which is no number, says nothing. epoch: when Notehub
+// passed the note on (the handler's own argument).
 static void takeNoteDisplayNumber(SensorRecord &rec, JsonVariantConst un, bool alwaysCarriesUn, double epoch) {
-  if (takeDisplayNumber(!un.isNull(), un.is<int32_t>() ? un.as<int32_t>() : -1, alwaysCarriesUn,
+  if (takeDisplayNumber(!un.isUnbound(), un.is<int32_t>() ? un.as<int32_t>() : -1, alwaysCarriesUn,
                         (uint32_t)((epoch > 0.0) ? epoch : currentEpoch()), &rec.userNumber, &rec.userNumberEpoch)) {
     gSensorRegistryDirty = true;
   }
@@ -17340,11 +17341,12 @@ static void handleDaily(JsonDocument &doc, double epoch) {
                                                              &rec->dailyTimePending);
             // Nor has it a value (NaN) or a name, for long where the sensor has "daily" off. Until a
             // note brings them the emails call it what the client's stored configuration does, as
-            // the pages do, and a float is known as one.
+            // the pages do, and a float is known as one. The Display Number only where the client has
+            // taken that configuration: a wrong number would send someone to another tank.
             ConfiguredSensorDisplay known;
             getConfiguredSensorDisplay(clientUid, sensorIdx, known);
             strlcpy(rec->label, known.name, sizeof(rec->label));
-            rec->userNumber = known.userNumber;
+            if (clientHasTakenConfig(clientUid)) rec->userNumber = known.userNumber;
             if (isDigitalSensorType(effType)) strlcpy(rec->sensorType, effType, sizeof(rec->sensorType));
           }
           gSensorRegistryDirty = true;
@@ -21779,12 +21781,14 @@ static void oldReadingsMark(double now, char *out, size_t size) {
     if (name == nullptr) {
       continue;
     }
+    char whole[sizeof(SensorRecord::clientUid)];  // without a part of a character at its end, as in the list
+    utf8CompleteCopy(whole, sizeof(whole), name);
     const char *lead = used == 0 ? " - NO NEW READING: " : ", ";
-    if (used + strlen(lead) + strlen(name) + kRestSize > size) {
+    if (used + strlen(lead) + strlen(whole) + kRestSize > size) {
       ++rest;
       continue;
     }
-    used += snprintf(out + used, size - used, "%s%s", lead, name);
+    used += snprintf(out + used, size - used, "%s%s", lead, whole);
   }
   if (rest > 0) {
     snprintf(out + used, size - used, " +%u more", (unsigned)rest);

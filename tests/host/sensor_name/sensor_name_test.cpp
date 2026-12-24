@@ -819,7 +819,7 @@ static void testSketchText() {
   static const char kDailyCall[] = "\n    takeNoteDisplayNumber(*rec, t[\"un\"], true, epoch);\n"
                                    "    takeNoteNames(*rec, siteName, t[\"n\"] | \"\", epoch);\n";
   CHECK(countOf(text, "static void takeNoteDisplayNumber(SensorRecord &rec, JsonVariantConst un, bool alwaysCarriesUn, double epoch) {\n"
-                      "  if (takeDisplayNumber(!un.isNull(), un.is<int32_t>() ? un.as<int32_t>() : -1, alwaysCarriesUn,\n"
+                      "  if (takeDisplayNumber(!un.isUnbound(), un.is<int32_t>() ? un.as<int32_t>() : -1, alwaysCarriesUn,\n"
                       "                        (uint32_t)((epoch > 0.0) ? epoch : currentEpoch()), &rec.userNumber, &rec.userNumberEpoch)) {\n"
                       "    gSensorRegistryDirty = true;\n"
                       "  }\n"
@@ -867,7 +867,7 @@ static void testSketchText() {
                      "      strlcpy(rec->label, noteLabel, sizeof(rec->label));\n"
                      "    }\n", unload, unloadEnd));
   CHECK(foundBetween("            strlcpy(rec->label, known.name, sizeof(rec->label));\n"
-                     "            rec->userNumber = known.userNumber;\n", daily, sensorsLoop));
+                     "            if (clientHasTakenConfig(clientUid)) rec->userNumber = known.userNumber;\n", daily, sensorsLoop));
   CHECK(countOf(text, " noteDisplayNumber(") == 1);
   CHECK(countOf(text, "userNumber = displayNumber;") == 1);  // the unload log entry's
   CHECK(foundBetween("  JsonVariantConst un = doc[\"un\"];\n"

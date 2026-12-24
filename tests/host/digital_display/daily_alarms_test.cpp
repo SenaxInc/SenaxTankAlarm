@@ -510,6 +510,14 @@ static void testDisplayNumberInReports() {
     if (withRestart) restart();
     report(seven.c_str(), AM5);
     CHECK(sensor(1)->userNumber == 0 && sensor(1)->userNumberEpoch == AM5 + HOUR);
+    // What is there and is no number says nothing, not that there is none
+    report(seven.c_str(), AM5 + 2 * HOUR);
+    for (const char *no : {"null", "\"7\"", "300", "-1", "7.5", "true"}) {
+      std::string odd = seven;
+      odd.replace(odd.find("\"un\":7,"), 6, std::string("\"un\":") + no);
+      report(odd.c_str(), AM5 + 3 * HOUR);
+      CHECK(sensor(1)->userNumber == 7 && sensor(1)->userNumberEpoch == AM5 + 2 * HOUR);
+    }
   }
   // A sensor that the file holds twice: the time goes with the number
   start();
@@ -659,9 +667,21 @@ static void testWhatTheRecordHoldsWithoutANote() {
       {"{\"number\":2,\"name\":\"Wellhead\",\"userNumber\":300}", "Wellhead", "", "high", 0},
   };
   for (const auto &c : cases) {
+    // One that the client has not taken tells no Display Number, and all the rest
     start();
     gNow = T0 + 30.0;
     if (c.configuration[0] != '\0') gConfiguration.payload = std::string("{\"sensors\":[") + c.configuration + "]}";
+    gConfiguration.pendingDispatch = true;
+    report("{\"_sv\":2,\"p\":0,\"s\":\"Silas\",\"alarms\":[{\"k\":2,\"hi\":true}],\"sensors\":[]}", T0);
+    CHECK(sensor(2) != nullptr);
+    if (sensor(2) != nullptr) {
+      CHECK(strcmp(sensor(2)->label, c.label) == 0 && strcmp(sensor(2)->sensorType, c.type) == 0 && sensor(2)->userNumber == 0);
+    }
+
+    start();
+    gNow = T0 + 30.0;
+    if (c.configuration[0] != '\0') gConfiguration.payload = std::string("{\"sensors\":[") + c.configuration + "]}";
+    strlcpy(gConfiguration.lastAckStatus, "applied", sizeof(gConfiguration.lastAckStatus));
     report("{\"_sv\":2,\"p\":0,\"s\":\"Silas\",\"alarms\":[{\"k\":2,\"hi\":true}],\"sensors\":[]}", T0);
     for (int restarts = 0; restarts < 2; ++restarts) {
       const SensorRecord *rec = sensor(2);

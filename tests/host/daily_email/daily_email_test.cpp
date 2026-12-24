@@ -445,6 +445,13 @@ static void testTheSubjectsSites() {
   sensor("Silas", 1, old);  // another client's
   sensor("East", 1, 0.0, old);
   CHECK_TEXT(subjectOf(emailAt(at)), usual + " - NO NEW READING: Silas, West, East");
+  // A site that was cut within a character is named without the part that is left of it, as in the list
+  freshServer();
+  sensor("Norrk\xc3\xb6ping", 1, old);
+  sensor("Hall\xc3", 1, old);
+  sensor("Dock 5 \xe2\x82", 1, old);
+  sensor("Y\xc3\xa4", 1, old);
+  CHECK_TEXT(subjectOf(emailAt(at)), usual + " - NO NEW READING: Norrk\xc3\xb6ping, Hall, Dock 5 , Y\xc3\xa4");
   // A client that has sent no site name is named by its id
   freshServer();
   sensor("", 1, old);
