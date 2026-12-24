@@ -248,6 +248,7 @@
   - v2.2.16 adds the `host-tests` CI job (C++ suites with ASan/UBSan and -O2, plus a node suite for the email bridge). Still open: the firmware jobs install the core and libraries unpinned (the host tests pin ArduinoJson 7.4.3).
   - Optional (Copilot 2026-09-24 R15, refuted as a failure): suites that read a sketch as text could strip CR first, so a CRLF copy made outside git cannot make their negative "must not contain" checks pass without testing anything. `*.ino text eol=lf` already keeps real checkouts LF.
   - December 2026: 36 suites, each run by CI. A page's script is run with a small stand-in for a browser (`tests/host/server_pages/small_browser.js`). Still unpinned: the Opta core, the Arduino libraries, and FTPSclientOPTA, which the builds take from its `main`.
+  - **Done — December 2026 (L-63)**: the same files of the shared library always make the same `TankAlarm-112025-Common.zip`. Before, `zip` stored the times of the checkout, so each branch that took up `master` got a ZIP of its own, and the next merge stopped at it.
 - [~] **X-R02 (P3) (A)** Documentation, Published Artifacts, and Trust Model — _INDEPENDENT R-21/R-22; CLAUDE M-18, L-01, L-11, L-12, L-54; FULL documentation/security recommendations_
   - Also: the committed `firmware/112025/viewer/*.bin` dates from 2026-06-12 because `build-firmware` does not export the viewer (the release asset is current).
   - **Merged — PR #366 (2026-12-21)**: every document in use was checked against the code. The dated files in this folder stay as they were written.

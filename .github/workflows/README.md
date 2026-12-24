@@ -8,7 +8,7 @@ What runs on GitHub for this repository, when, and how to run the same thing on 
 | Auto-tag on version bump | `auto-tag-on-version-bump.yml` | Push to `master` that touches `TankAlarm_Common.h`; by hand | Tags a new `FIRMWARE_VERSION` and starts the release |
 | Release Firmware | `release-firmware-112025.yml` | A `v*` tag; by hand | Builds the four firmware files and publishes the release |
 | Update Website Screenshots | `update-screenshots.yml` | Push to `master` that touches the Server or Viewer sketch or the picture script; Mondays 2:00 UTC; by hand | Takes the pictures of the web pages with sample data |
-| Package Common Library | `package-tankalarm-common.yml` | Push to **any** branch that touches `TankAlarm-112025-Common/` | Rebuilds `TankAlarm-112025-Common.zip` and commits it |
+| Package Common Library | `package-tankalarm-common.yml` | Push to **any** branch that touches `TankAlarm-112025-Common/` | Rebuilds `TankAlarm-112025-Common.zip` and commits it if it changed |
 | Deploy GitHub Pages | `deploy-gh-pages.yml` | Push to `master`; by hand | Builds the site with Jekyll and publishes it |
 
 **A new `FIRMWARE_VERSION` on `master` publishes a release.** No other step is needed: see [VERSION_LOCATIONS.md](../../CODE%20REVIEW/VERSION_LOCATIONS.md) for what to change with it.
@@ -138,7 +138,9 @@ node .github/scripts/page_screenshots.js --serve
 
 ## Package Common Library
 
-Rebuilds `TankAlarm-112025-Common.zip`, which the Arduino IDE can import, whenever the library changes on any branch. A pull request that touches the library therefore gets an extra commit from the bot.
+Rebuilds `TankAlarm-112025-Common.zip`, which the Arduino IDE can import, whenever the library changes on any branch. A pull request that changes the library therefore gets an extra commit from the bot.
+
+The same files always make the same ZIP, byte for byte. So a branch that only takes up `master` ends with the ZIP of `master`, and a merge stops at the ZIP only when both sides changed the library. Take either one then: the bot replaces it after the push.
 
 ---
 
