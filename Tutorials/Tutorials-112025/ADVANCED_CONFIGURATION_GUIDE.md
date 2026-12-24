@@ -25,11 +25,13 @@ Every field of the pages is explained elsewhere: the Client's in the [Client Ins
 
 A Client takes up to **8 sensors**: up to six 4-20mA sensors on an A0602 expansion, and 0-10V sensors on the Opta's own inputs. Tanks and gas pressure can be mixed. If a site needs more, add a second Client with the **same Site Name**: the dashboard shows both together.
 
-**A sensor is known by its place on the configuration page.** The first is 1, the second 2, and so on. History, calibration, unloads and the choices under **Contacts** belong to the Client's UID and this place, not to the name. So:
+**A sensor is known by its number**, which stands in its heading on the configuration page (*Sensor #3*). The first sensor gets 1, and each new one the next number that this Client never had. History, calibration, unloads and the choices under **Contacts** belong to the Client's UID and this number, not to the name. So:
 
-- Add new sensors **at the end**.
-- Do not remove one from the middle: all sensors after it move up by one and take over the history and the calibration of their neighbour. If a sensor is gone for good, untick its alarms and let the entry stand, or replace it by the next new sensor and **Reset** its calibration.
+- You can remove any sensor. The others keep their numbers, and the number of the removed one is not given out again.
+- Going back to an old file with **Import JSON** can bring the number of a removed sensor back. The page then asks before it sends the configuration: the sensor with this number takes over the history, contacts and calibration of the removed one. That is right if it is the same sensor.
 - The **Display Number** is only a label. You can change it at any time.
+
+> **Up to v2.5.0** the number is the sensor's place on the page. Add new sensors at the end there, and do not remove one from the middle: all sensors after it move up by one and take over the history and the calibration of their neighbour.
 
 **One setup for many Clients:** set up the first one, press **Download JSON**, then open the page of the next Client, press **Import JSON**, correct **Device UID**, **Site Name** and the names, and save. There is no way to change several Clients at once.
 

@@ -151,6 +151,8 @@ curl -b jar.txt -H "Content-Type: application/json" \
   -d "{\"client\":\"dev:864475044123456\",\"config\":$(cat client.json)}" http://<server>/api/config
 ```
 
+Each sensor in the configuration's `sensors` list needs its own `number` from 1 to 255, and keeps it: its history, calibration and alarms are filed under it. Without the list, without a number or with one that is there twice, the answer is 400. It is 409 for a number that belonged to a sensor which was removed. So it is for a number that `newNumbers` names, a list beside `config` of the numbers that the sender has just given to new sensors, when the client has a sensor with it already. To give such a number to another sensor all the same, send `"reuseRetired": true` beside `config`. (Up to v2.5.0 the Server takes any numbers.)
+
 ## Stored Files
 
 The Server keeps these files in its flash memory, under `/fs`. They survive restarts and firmware updates.

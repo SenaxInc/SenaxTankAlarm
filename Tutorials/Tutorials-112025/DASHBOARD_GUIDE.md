@@ -104,7 +104,7 @@ A yellow banner at the top says when a newer version for the server waits in Not
 Every field is explained in the [Client Installation Guide, section 4](CLIENT_INSTALLATION_GUIDE.md#4-configure-it-from-the-dashboard). In short:
 
 1. Open the page with **Edit Config** or **Configure**, so that the Device UID is filled in and the stored configuration is loaded. **Load from Cloud** loads it again.
-2. Change what you need. A client has at most eight sensors.
+2. Change what you need. A client has at most eight sensors. The number in the heading, such as *Sensor #3*, stays with a sensor for good, also when another one is removed. (Up to v2.5.0 it is the place on the page: see [Several Sensors on One Client](ADVANCED_CONFIGURATION_GUIDE.md#several-sensors-on-one-client).)
 3. Press **Save to Device**. The server stores the configuration and sends it through Notehub. The client takes it at its next check for messages, within 10 minutes on grid power and within an hour on solar.
 4. The line under the buttons says when the client has confirmed it. **Retry Send to Notecard** sends it again if it did not leave the server. The server itself tries again every hour, five times at most.
 
