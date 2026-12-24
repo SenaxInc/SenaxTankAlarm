@@ -1384,6 +1384,20 @@ static unsigned long gServiceWindowUntil = 0;     // 0 = inactive; else millis()
 static bool gServiceWindowActive = false;
 #define SERVICE_WINDOW_DURATION_MS 1800000UL  // 30 minutes
 
+// Firmware update watch, started by a press of the USER button (startUpdateWatch()): loop() looks
+// for a firmware update at once, then once a minute for UPDATE_WATCH_MS and once more when that
+// is up, in any power state (runUpdateWatch(); in CRITICAL_HIBERNATE, where the client wakes every
+// 5 minutes, once at each wake), so an update assigned to the client in Notehub is applied as soon
+// as the Notecard has the image, which the press's hub.sync has it fetch, and not at the next
+// hourly check (daily in LOW_POWER and CRITICAL_HIBERNATE). The watch ends at the first update it
+// finds, whether that is applied or not, and at its last look. While it is on, loop()'s hourly and
+// daily checks wait. (Outside BTN_USER, for loop().)
+static bool gUpdateWatchOn = false;
+static unsigned long gUpdateWatchStart = 0;     // millis() of the press
+static unsigned long gUpdateWatchLastLook = 0;  // millis() of the last look
+#define UPDATE_WATCH_MS 1800000UL               // 30 minutes, as long as the service window
+#define UPDATE_WATCH_LOOK_MS 60000UL            // a look a minute
+
 // The intervals that the Notecard was last given on solar power, in minutes (hub.set "inbound"
 // and "outbound"), by a request that it answered without an error; 0 where that is not known: no
 // such answer since the start, the last request to set them (or to open a service window) failed,
@@ -1818,6 +1832,10 @@ static void initializeClearButton();
 static void checkClearButton(unsigned long now);
 static void initializeUserButton();
 static void checkUserButton(unsigned long now);
+#ifdef BTN_USER
+static void startUpdateWatch(unsigned long now);
+#endif
+static void runUpdateWatch(unsigned long now);
 static void openServiceWindow(unsigned long now);
 static void checkServiceWindowExpiry(unsigned long now);
 static void clearAllRelayAlarms();
@@ -2722,10 +2740,17 @@ void loop() {
   // ... and the Notecard's check-ins with it, on solar power.
   followPowerStateWithNotecard(now);
 
+  // The firmware update watch that a press of the USER button starts, in any power state. While
+  // it is on, it alone looks: the hourly and the daily check below wait (a change of power state
+  // between two of its looks would otherwise let the other state's check stage an update, and
+  // the watch try it again at its next look). A look that it makes counts for the check below
+  // that this power state makes (runUpdateWatch()).
+  runUpdateWatch(now);
+
   // Periodic firmware update check via Notecard host-pull MCUboot DFU
   // Interval matches inbound poll: 10 min (grid) / 1 hour (solar)
   // Skip in LOW_POWER and CRITICAL — firmware updates are not urgent
-  if (gPowerState <= POWER_STATE_ECO) {
+  if (gPowerState <= POWER_STATE_ECO && !gUpdateWatchOn) {
     unsigned long dfuInterval = gConfig.solarPowered
         ? (unsigned long)SOLAR_INBOUND_INTERVAL_MINUTES * 60000UL  // 1 hour (solar)
         : 600000UL;  // 10 minutes (grid)
@@ -2765,7 +2790,8 @@ void loop() {
   // voltage or power state, force a sync + DFU check and apply any pending update. The device
   // already wakes every POWER_CRITICAL_SLEEP_MS (5 min) even in hibernate, so this needs no RTC
   // alarm — it just runs on a normal loop iteration once the daily interval has elapsed.
-  if (gPowerState > POWER_STATE_ECO) {  // only LOW_POWER / CRITICAL_HIBERNATE (ECO/NORMAL handled above)
+  // It waits while the USER button's update watch is on, which looks in this state too.
+  if (gPowerState > POWER_STATE_ECO && !gUpdateWatchOn) {  // only LOW_POWER / CRITICAL_HIBERNATE (ECO/NORMAL handled above)
     bool dailyDfuDue = (gLastDailyDfuCheckMillis == 0)
         ? (now >= DAILY_DFU_BOOT_GRACE_MS)
         : (now - gLastDailyDfuCheckMillis >= DAILY_DFU_CHECK_INTERVAL_MS);
@@ -5368,6 +5394,15 @@ static void reportOtaOutcome() {
 #endif
 }
 
+// The Notecard hub mode that a staging of a firmware update puts back when it fails
+// (enableDfuMode(), tankalarm_performMcubootUpdate()): continuous on grid power, and on solar
+// power while a service window is open, so that the window keeps its continuous mode until
+// checkServiceWindowExpiry() ends it at its time (a press of the USER button opens one in the
+// pass in which its update watch can stage an update); periodic otherwise.
+static const char *dfuRestoreHubMode() {
+  return (!gConfig.solarPowered || gServiceWindowActive) ? "continuous" : "periodic";
+}
+
 static void enableDfuMode() {
   if (gDfuInProgress) {
     Serial.println(F("DFU already in progress"));
@@ -5393,7 +5428,7 @@ static void enableDfuMode() {
   // after that stands for no time, and starts a run of sun over.
   gPanelWatch.pollsStopped();
 
-  const char *restoreMode = gConfig.solarPowered ? "periodic" : "continuous";
+  const char *restoreMode = dfuRestoreHubMode();
 
   Serial.println(F("========================================"));
   Serial.println(F("MCUboot DFU: Staging update to QSPI..."));
@@ -12418,7 +12453,9 @@ static void checkClearButton(unsigned long now) {
 // so a field tech can pull pending config / relay commands from Notehub
 // without waiting for the next inbound polling interval (which can be
 // minutes-to-hours on solar/cellular). Throttled by USER_BUTTON_SYNC_COOLDOWN_MS
-// to prevent button-mashing from spamming Notehub.
+// to prevent button-mashing from spamming Notehub. The press also starts the
+// firmware update watch (startUpdateWatch()), so a firmware update that the
+// sync brings is applied within about a minute of the Notecard having it.
 
 static void initializeUserButton() {
 #ifdef BTN_USER
@@ -12427,7 +12464,7 @@ static void initializeUserButton() {
   gUserButtonLastState = false;
   gUserButtonChangeTime = 0;
   gUserButtonLastSyncTime = 0;
-  Serial.println(F("USER button enabled (press to force hub.sync)"));
+  Serial.println(F("USER button enabled (press to force hub.sync and look for a firmware update)"));
 #endif
 }
 
@@ -12466,6 +12503,9 @@ static void checkUserButton(unsigned long now) {
       Serial.println(F("USER button pressed - forcing hub.sync"));
       addSerialLog("USER button hub.sync triggered");
       gUserButtonLastSyncTime = now;
+      // Started before the Notecard is asked for anything: one that does not answer now can
+      // answer at a later look, and may already hold an update.
+      startUpdateWatch(now);
 
       if (!gNotecardAvailable) {
         Serial.println(F("  (Notecard unavailable - sync deferred)"));
@@ -12493,6 +12533,69 @@ static void checkUserButton(unsigned long now) {
 #else
   (void)now;
 #endif
+}
+
+#ifdef BTN_USER
+// Starts the firmware update watch (see gUpdateWatchOn), or starts it over when it is on, with
+// its first look due at once.
+static void startUpdateWatch(unsigned long now) {
+  gUpdateWatchOn = true;
+  gUpdateWatchStart = now;
+  gUpdateWatchLastLook = now - UPDATE_WATCH_LOOK_MS;  // as if the last look were a minute ago
+  Serial.print(F("  Looking for a firmware update now and each minute for "));
+  Serial.print(UPDATE_WATCH_MS / 60000UL);
+  Serial.println(F(" min"));
+}
+#endif
+
+// The firmware update watch, called by loop() in each pass, in any power state, ahead of the
+// hourly and the daily check. When a look is due, the Notecard answers and no update is being
+// staged, it looks, and applies an update that it finds (enableDfuMode(), which restarts the
+// client once the update is staged and comes back when that fails). The watch ends there either
+// way: a staging that fails is not tried again each minute. (It has told the Notecard to stop the
+// update, so as a rule Notehub has to send it again before another press or check finds it.)
+// A look is due a minute after the last one, and once more in the first pass after the watch's
+// time is up, its last look: that one finds an update that the Notecard got ready after the look
+// before, which in CRITICAL_HIBERNATE can be close to 5 minutes before it (the client wakes only
+// that often there, and the watch does not wake it more). The watch ends at its last look, and
+// without it when the Notecard does not answer in that pass.
+static void runUpdateWatch(unsigned long now) {
+  if (!gUpdateWatchOn) {
+    return;
+  }
+  const bool timeUp = (now - gUpdateWatchStart >= UPDATE_WATCH_MS);
+  if (!timeUp && now - gUpdateWatchLastLook < UPDATE_WATCH_LOOK_MS) {
+    return;
+  }
+  if (gDfuInProgress || !gNotecardAvailable) {
+    if (timeUp) {
+      gUpdateWatchOn = false;
+      Serial.println(F("USER button: update watch ended, no last look (Notecard unavailable)"));
+    }
+    return;  // tried again in the next pass
+  }
+  gUpdateWatchLastLook = now;
+  // The look stands for the check that loop() makes in this power state, which counts its time
+  // from it once the watch has ended: the hourly one in NORMAL and ECO, the daily one in LOW_POWER
+  // and CRITICAL_HIBERNATE. So that check does not look again in the pass in which the watch ends
+  // (after a staging that failed it would find the same update and try it a second time). While
+  // the watch is on, loop() holds both checks.
+  if (gPowerState <= POWER_STATE_ECO) {
+    gLastDfuCheckMillis = now;
+  } else {
+    gLastDailyDfuCheckMillis = now;
+  }
+  dfuKickWatchdog();  // QSPI blacklist mount + dfu.status query can be slow
+  checkForFirmwareUpdate();
+  if (gDfuUpdateAvailable) {
+    gUpdateWatchOn = false;
+    Serial.println(F("USER button: applying available firmware update (MCUboot)..."));
+    addSerialLog("USER button: applying firmware update");
+    enableDfuMode();
+  } else if (timeUp) {
+    gUpdateWatchOn = false;
+    Serial.println(F("USER button: no firmware update found, update watch ended"));
+  }
 }
 
 // ----------------------------------------------------------------------------

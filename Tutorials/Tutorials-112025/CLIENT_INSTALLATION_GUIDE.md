@@ -169,7 +169,9 @@ From v2.4.0 on the firmware also makes the Notecard connect less often in these 
 
 ### The USER Button
 
-Pressing the **USER** button on the Opta makes the Notecard connect at once. On a solar Client in its normal state it then stays connected for 30 minutes. Up to v2.4.0 the Client still reads new configurations at its usual times, so a change you send from the office can take up to an hour. A restart (the RESET button) makes it report at once.
+Pressing the **USER** button on the Opta makes the Notecard connect at once. On a solar Client in its normal state it then stays connected for 30 minutes. After v2.4.0 the press also makes the Client look for a firmware update, at once and for the next 30 minutes ([more](FIRMWARE_UPDATE_GUIDE.md#step-3-wait)). New configurations it still reads at its usual times, so a change you send from the office can take up to an hour. A restart (the RESET button) makes it report at once.
+
+The Client reads the button each time it wakes, and takes a press that it has seen twice in a row. So hold the button down for about a second on grid power and in the normal state, 10 seconds in ECO, a minute in LOW POWER, and up to 10 minutes in HIBERNATE. Another press within 30 seconds is ignored.
 
 ---
 
