@@ -3,7 +3,8 @@
 
     extract.py <repo> <out file>
 
-Whole functions by name, the per-client record, the table of panels, and the parts of loop(),
+Whole functions by name, the per-client record (with the solar charger's), the table of panels, and
+the parts of loop(),
 enableDfuMode(), handleAlarm(), handleDaily(), removeClientData(), sendDailyEmail(), the site
 page's JSON and handleConfigPost() (its answer to settings too large to keep) that the panel work
 touches, each wrapped in a function of its own. Every marker must be found exactly once, so a
@@ -77,6 +78,8 @@ assert 'panelday::' not in re.sub(r'//[^\n]*', '', parts[0]), 'the client metada
 # ... with what waits for the file, which is declared right after it.
 parts.append(between('struct PanelClient {\n', 'static panelday::Arrivals gPanelWaiting;\n', True))
 assert parts[-1].count('static uint8_t gPanelClientCount = 0;\n') == 1
+# What came of the solar chargers' own logs, and how long an asking for one stands.
+parts.append(between('struct ChargerLog {\n', 'static const uint32_t CHARGER_LOG_ASK_AGAIN_SEC = 24UL * 3600UL;\n', True))
 # The panel's globals, whole: the file's state, its tries, and the alert emails' retry and turn.
 # (up to the end of the lines that hold the turn, whatever they set the retry to: the harness tests
 # the time)
@@ -91,10 +94,13 @@ if s.startswith(KIND_TURN, _j):
 else:
     assert s.count('gPanelAlertFirstKind') == 0
     parts.append(s[_i:_j] + KIND_TURN)
+_panel_globals = parts[-1]
+# What the retry of the solar chargers' alarms goes by, which follows them.
+parts.append(between('#define CHARGER_ALARM_RETRY_MS ', '\n', True))
 for name in ['gPanelDaysTryMillis', 'PANEL_DAYS_RETRY_MS', 'gPanelDaysTaken', 'gPanelDaysLoadTries', 'gPanelDaysLoadMillis',
              'PANEL_DAYS_LOAD_TRIES', 'gPanelAlertRefused', 'gPanelAlertRefusedMillis', 'PANEL_ALERT_RETRY_MS',
              'gPanelDaysLackUntil']:
-    assert name in parts[-1], name
+    assert name in _panel_globals, name
 parts.append(between('#ifndef PANEL_DAYS_PATH\n', '#endif\n', True))
 # The file of panel estimates (PR 348), beside it.
 parts.append(between('#ifndef PANEL_ESTIMATES_PATH\n', '#endif\n', True))
@@ -118,6 +124,9 @@ parts.append('static void storeNoteLoad(uint8_t store, TankAlarmStored found);\n
 protos = between('static const char *panelSiteName(const char *clientUid);\n', 'static void retryPanelDaysLoad();\n', True)
 parts.append('static ClientMetadata *findClientMetadata(const char *clientUid);\n'
              'static ClientMetadata *findOrCreateClientMetadata(const char *clientUid);\n' + protos)
+parts.append(between('static ChargerLog *findChargerLog(const char *clientUid);\n',
+                     'static void handleChargerLogNote(JsonDocument &doc, double epoch);\n', True) +
+             'static void addChargerLogsToDailyEmail(JsonDocument &doc, double now);\n')
 # The contacts, as the email alert reads them (readContactsConfig(), master's since PR 344): the
 # declaration of the reader for callers that only read, and the functions themselves further down.
 parts.append(between('static bool loadContactsConfig(JsonDocument &doc);\n', '\n', True))
@@ -127,6 +136,15 @@ parts.append(function('posix_no_such_file'))
 parts.append(between('static uint8_t sendEmailAlert(const char *subject, const char *message, const char *alarmId = nullptr,\n',
                      'const char *listKey = "emailAlertRecipients");\n', True))
 parts.append(between('#ifndef MAX_EMAIL_ALERT_RECIPIENTS\n', '#endif\n', True))
+# The text of an alarm, whole, under a name of its own: the harness's sendSmsAlert() stands in for it,
+# but for the cases of a text that is not taken.
+parts.append(between('#ifndef MAX_SMS_RECIPIENTS_PER_ALERT\n', '"a text that is owed must know everybody who has it");\n', True))
+assert s.count('static uint8_t sendSmsAlert(const char *message, const char *alarmId = nullptr, '
+               'const char *listKey = "smsAlertRecipients",\n'
+               '                            bool *failed = nullptr, charger::Texted *texted = nullptr);\n') == 1, \
+    'the prototype of sendSmsAlert()'
+texts = function('sendSmsAlert')
+assert texts.startswith('static uint8_t sendSmsAlert(')
 # The Common library's rule for a weak signal (TankAlarm_Utils.h, which itself needs Arduino), by which
 # the signal is kept from a daily report and given to the pages.
 weak = re.findall(r'\nstatic inline bool tankalarm_signalIsWeak\(int bars\) \{\n(?:  [^\n]*\n)*\}\n',
@@ -136,16 +154,23 @@ parts.append(weak[0])
 # The kinds of alert email a panel can owe, in the order they are tried, with what each tells of.
 parts.append(between('static const uint8_t kPanelAlertOwed[PANEL_ALERT_KINDS] = {\n',
                      '"sendOwedPanelAlerts() writes both kinds of email into one buffer");\n', True))
-for name in ['isValidClientUid', 'findClientMetadata', 'findOrCreateClientMetadata', 'findPanelClient',
+for name in ['isValidClientUid', 'fnv1a32', 'findClientMetadata', 'findOrCreateClientMetadata', 'findPanelClient',
              'findOrCreatePanelClient', 'panelEstimateGone', 'notePanelEstimateGone', 'removePanelClient',
              'panelSiteName', 'panelSettingsFor',
              'panelOffsetMinutes', 'notePanelDay', 'holdPanelArrival',
              'takePanelArrival', 'sendOwedPanelAlerts',
              'learnServerUid', 'retryOwedPanelAlerts', 'notePanelAlarm', 'panelSaidOtherwiseSince',
-             'addPanelsToDailyEmail', 'savePanelDays', 'savePanelDaysIfDirty',
+             'noteChargerAlarm', 'tellNewChargerAlarm', 'tellHeldChargerAlarms', 'tellChargerAlarm',
+             'retryOwedChargerAlarms',
+             'addPanelsToDailyEmail', 'addPanelLine', 'savePanelDays', 'savePanelDaysIfDirty',
+             # The chargers' own logs: their notes, which come among the daily reports, and their line in
+             # the daily email. (tests/host/charger_log has the rest of them.)
+             'findChargerLog', 'findOrCreateChargerLog', 'removeChargerLog', 'askForChargerLog',
+             'handleChargerLogNote', 'addChargerLogsToDailyEmail', 'chargerLogLinesTold',
              'readPanelDays', 'settlePanelDays', 'loadPanelDays', 'retryPanelDaysLoad', 'storeNoteLoad', 'storeMaySave',
              'loadStoreJson', 'readContactsConfig', 'loadContactsConfig',
              'emailListHas', 'addToEmailList', 'sendEmailAlert', 'addPanelStatus', 'addPanelsToClientList',
+             'addChargersToClientList',
              'addEpochSeconds',  # (master's, since PR 345: the list's configurations give their times with it)
              # What the list writes for a client known only from its configuration
              # (master's, since the PR on clients without monitors): its metadata, its
@@ -153,6 +178,10 @@ for name in ['isValidClientUid', 'findClientMetadata', 'findOrCreateClientMetada
              # handleAlarm()'s system alarms call since that PR.
              'addClientMetadataFields', 'configuredMonitorCount', 'configuredOnSolar', 'addConfigOnlyClientFields',
              'noteClientHeard',
+             # The clients' metadata as flash keeps it, for a restart of the server.
+             'saveClientMetadataCache', 'fillClientMetadata', 'loadClientMetadataCache',
+             # Whether two texts are one phone number, for the recipients of an alarm's text.
+             'phoneDigits', 'samePhoneNumber',
              # What a daily report says of the client's signal and of its Notecard's link.
              'noteWrittenAt', 'noteClientSignal', 'logClientLinkGap',
              # The panel estimates (PR 348), whole.
@@ -161,6 +190,8 @@ for name in ['isValidClientUid', 'findClientMetadata', 'findOrCreateClientMetada
              'readPanelEstimates', 'settlePanelEstimates', 'loadPanelEstimates', 'retryPanelEstimatesLoad',
              'takeUpRestoredPanelEstimates']:
     parts.append(function(name))
+
+parts.append(texts.replace('static uint8_t sendSmsAlert(', 'static uint8_t sketchSendSmsAlert(', 1))
 
 # The answer to a client's settings that are too large to keep (handleConfigPost()), with the
 # kinds of outcome of their dispatch and the size that the answer's words give.
@@ -180,7 +211,8 @@ assert LOOSE or function('initializeNotecard').count('\n  learnServerUid(false);
 # setup() takes up the file of panel days, once.
 _i = s.index('\nvoid setup() {') + 1
 assert LOOSE or re.findall(r'\bloadPanelDays\(', code_of(s[_i:body_end(_i)])) == ['loadPanelDays(']
-# loop(): the file when it is still to be taken up, then its write, then the owed alerts. (all
+# loop(): the file when it is still to be taken up, then its write, then the owed alerts, the
+# panels' and the solar chargers'. (all
 # that lies between master's stale client check and its save of the config, so that the comments
 # and empty lines among them can change, and a planted mistake in one of them is still lifted,
 # and run)
@@ -188,15 +220,16 @@ stale_end = '    checkStaleClients();\n  }\n'
 assert s.count(stale_end) == 1, s.count(stale_end)
 _i = s.index(stale_end) + len(stale_end)
 _end = s.index('  if (gConfigDirty) {\n', _i)
-# The passes of the panel estimates (PR 348) follow those of the panel days in that stretch: they
-# begin on the line after retryOwedPanelAlerts().
-_owed = '  retryOwedPanelAlerts();\n'
+# The passes of the panel estimates (PR 348) follow those in that stretch: they begin on the line
+# after retryOwedChargerAlarms().
+_owed = '  retryOwedChargerAlarms();\n'
 assert s.count(_owed, _i, _end) == 1, s.count(_owed, _i, _end)
 _mid = s.index(_owed, _i, _end) + len(_owed)
 passes = s[_i:_mid]
 assert LOOSE or code_of(passes) == ('  retryPanelDaysLoad();\n'
                                     '  savePanelDaysIfDirty(false);\n'
-                                    '  retryOwedPanelAlerts();\n'), passes
+                                    '  retryOwedPanelAlerts();\n'
+                                    '  retryOwedChargerAlarms();\n'), passes
 assert s.index('\nvoid loop() {') < s.index(passes)
 parts.append('static void loopPanels() {\n' + passes + '}\n')
 est_passes = s[_mid:_end]
@@ -240,7 +273,8 @@ first = '  for (uint8_t i = 0; i < gClientMetadataCount; ++i) {\n'
 last = '  if (!storeUsable(STORE_CLIENT_CONFIGS)) {\n'
 assert whole.count(first) == 1 and whole.count(last) == 1 and whole.index(first) < whole.index(last)
 removal = whole[whole.index(first):whole.index(last)]
-assert LOOSE or ('removePanelClient(clientUid)' in removal and 'savePanelDaysIfDirty(true);' in removal)
+assert LOOSE or ('removePanelClient(clientUid)' in removal and 'savePanelDaysIfDirty(true);' in removal and
+                 'removeChargerLog(clientUid)' in removal)
 parts.append('static bool removeClientMetadata(const char *clientUid) {\n  bool removedAny = false;\n' + removal +
              '  return removedAny;\n}\n')
 
@@ -280,13 +314,19 @@ if not LOOSE:
         assert between_them == [], ('something stands between the badges and the answer', between_them)
     # Nothing is added to a client's entry before the check any more.
     assert 'pan' not in re.findall(r'clientObj\["(\w+)"\]', page_fn), 'a "pan" is written outside the pass'
+    # Nor are the chargers' readings: the pass calls the one function that writes them, at its end.
+    assert code.count('charger::writePage(') == 1 and function('addChargersToClientList').count('charger::writePage(') == 1
+    assert code.count('addChargersToClientList(') == 3, code.count('addChargersToClientList(')  # prototype, definition, the call
+    assert function('addPanelsToClientList').rstrip().endswith('addChargersToClientList(doc, clientsArr);\n}')
+    assert function('addChargersToClientList').count('doc.overflowed()') == 2  # not gone into after one, and its own
 
 # sendDailyEmail(): from the check of the document that holds the levels, over the panels' lines,
 # to what is left out when the email is too large.
 lines = between('  if (doc.overflowed()) {\n    Serial.println(F("Daily email JSON document overflowed"));\n',
                 '  buffer[len] = \'\\0\';\n\n  J *req = notecard.newRequest("note.add");\n')
 assert LOOSE or (lines.count('doc.remove("panels");') == 2 and 'doc.remove("id");' in lines and
-                 lines.count('addPanelsToDailyEmail(doc, now);') == 1 and lines.count('doc.overflowed()') == 2)
+                 lines.count('addPanelsToDailyEmail(doc, now);\n  addChargerLogsToDailyEmail(doc, now);') == 1 and
+                 lines.count('doc.overflowed()') == 2)
 # The levels' check comes before the panels' lines, and the panels' own after them.
 assert LOOSE or lines.index('doc.overflowed()') < lines.index('addPanelsToDailyEmail(doc, now);') < lines.rindex('doc.overflowed()')
 lines = lines.replace('    return;\n', '    return 0;\n')
@@ -299,6 +339,11 @@ parts.append('static size_t dailyEmailBody(JsonDocument &doc, double now, char *
              '  char messageId[80];\n'
              '  snprintf(messageId, sizeof(messageId), "%s", doc["id"] | "");\n' + lines +
              '  buffer[len] = \'\\0\';\n  if (len < outSize) memcpy(out, buffer, len + 1);\n  return len;\n}\n')
+# And its end, with the document as the above left it: what the server notes once the Notecard has the email.
+ending = between('  if (emailSent) {\n    gLastDailyEmailSentEpoch = now;\n', '}\n\nstatic void publishViewerSummary() {\n')
+assert LOOSE or function('sendDailyEmail').rstrip().endswith(ending + '}')
+parts.append('static double gLastDailyEmailSentEpoch = 0.0;\n'
+             'static void dailyEmailSent(JsonDocument &doc, double now, bool emailSent) {\n' + ending + '}\n')
 
 # The contacts' copy in memory is a std::string here (server_harness.cpp), which a String() is not.
 for i, part in enumerate(parts):

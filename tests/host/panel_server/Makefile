@@ -24,7 +24,9 @@
 # rules, its wait for the saved client settings while they are unread, the writes at once after
 # another count of panels and after a removal, and the lines of clients removed while it waited,
 # which its read drops), with memory, Strings and reads of the file that fail, a 32-bit clock that
-# wraps and a Notecard that refuses.
+# wraps and a Notecard that refuses; and what the same functions make of the solar charger's own
+# alarms and daily figures (TankAlarm_ChargerWatch.h): when a text and an email go out, the amp
+# hours of a day also over a restart, and the client's entry for the site page's badge.
 #
 # It runs the sketch's own sendEmailAlert() and loadContactsConfig() on Arduino's own String: the
 # String.h and String.cpp of ArduinoCore-API, which the Opta's core is built on, with String.cpp

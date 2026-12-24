@@ -469,7 +469,11 @@ static void testClientSketchText(const char *path) {
   const char *text = gSketchText;
 
   CHECK(countOf(text, "    doc[\"p\"] = part;  // 0-based part number\n") == 1);
-  CHECK(countOf(text, "doc[\"p\"] = ") == 1);
+  // The one other note in the reports' file is that of the solar charger's own log (sendChargerLog()). For
+  // a server that does not know it, it is a late part of a report with more to follow, and never a first one.
+  CHECK(countOf(text, "  doc[\"p\"] = 8;\n  doc[\"m\"] = true;\n") == 1);
+  CHECK(!dailyIsFirstPart(0, 8) && !dailyIsFirstPart(1, 8) && !dailyIsFirstPart(2, 8));
+  CHECK(countOf(text, "doc[\"p\"] = ") == 2);
   CHECK(strstr(text, "doc[\"part\"]") == nullptr);
   CHECK(countOf(text, "  doc[\"_sv\"] = NOTEFILE_SCHEMA_VERSION;\n") == 1);
 
@@ -482,7 +486,7 @@ static void testClientSketchText(const char *path) {
   const char *sig = block ? strstr(block, "        JsonObject sigObj = doc[\"sig\"].to<JsonObject>();\n") : nullptr;
   const char *alarms = sig ? strstr(sig, "        JsonArray alarmsArr = doc[\"alarms\"].to<JsonArray>();\n") : nullptr;
   const char *blockEnd = alarms ? strstr(alarms, "\n    }\n\n    JsonArray sensors = doc[\"sensors\"].to<JsonArray>();\n") : nullptr;
-  const char *publish = blockEnd ? strstr(blockEnd, "    publishNote(DAILY_FILE, doc, syncNow);\n") : nullptr;
+  const char *publish = blockEnd ? strstr(blockEnd, "    const bool safe = publishNote(DAILY_FILE, doc, syncNow, &sent);\n") : nullptr;
   const char *next = publish ? strstr(publish, "    ++part;\n") : nullptr;
   CHECK(init != nullptr && loop != nullptr && stamp != nullptr && block != nullptr &&
         sig != nullptr && alarms != nullptr && blockEnd != nullptr && publish != nullptr &&
@@ -493,7 +497,8 @@ static void testClientSketchText(const char *path) {
   const char *link = sig ? strstr(sig, "        JsonObject linkObj = doc[\"link\"].to<JsonObject>();\n") : nullptr;
   CHECK(link != nullptr && link < alarms && countOf(text, "doc[\"link\"].to<JsonObject>()") == 1);
   CHECK(countOf(text, "    if (part == 0 && vinVoltage > 0.0f) {\n      doc[\"v\"] = vinVoltage;\n") == 1);
-  CHECK(countOf(text, "publishNote(DAILY_FILE, ") == 1);
+  CHECK(countOf(text, "  const bool safe = publishNote(DAILY_FILE, doc, syncNow);\n") == 1);  // the log's
+  CHECK(countOf(text, "publishNote(DAILY_FILE, ") == 2);
 }
 
 int main(int argc, char **argv) {
