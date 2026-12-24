@@ -46,7 +46,8 @@
 // would take back a number, a site or a label that was set in between. The record therefore keeps
 // when Notehub passed on the note that last told them, and an older note changes nothing
 // (noteTellsNewest()). It keeps two such times: a whole alarm note tells the number, and has no
-// label. A reading's own time ("t") would not do: a note can bring a reading of hours before.
+// label. (The site that an alarm or an unload has goes only into a record without one.) A reading's
+// own time ("t") would not do: a note can bring a reading of hours before.
 // That is the order in which the notes left the client, and not always the one in which it made
 // them: a note that had waited in the client's flash while the Notecard was out of reach goes out
 // behind the next new one, and then its names count until the sensor's next note. The notes have

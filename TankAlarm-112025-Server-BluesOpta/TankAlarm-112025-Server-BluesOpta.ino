@@ -16107,17 +16107,13 @@ static void takeNoteDisplayNumber(SensorRecord &rec, JsonVariantConst un, bool a
   }
 }
 
-// The same for the site ("s") and the label ("n"). An empty label neither clears a stored one nor
-// writes a placeholder: a sensor without one is named by its site (and Display Number) alone.
-// tellsBoth: this kind of note always has both. One that has not (an unload's) changes what it has,
-// and does not count as the last to tell them: an older note can still bring the label.
-static void takeNoteNames(SensorRecord &rec, const char *site, const char *label, bool tellsBoth, double epoch) {
-  uint32_t toldAt = rec.nameEpoch;
-  if (!noteTellsNewest((uint32_t)((epoch > 0.0) ? epoch : currentEpoch()), &toldAt)) {
+// The same for the site ("s") and the label ("n") of a note that always has both: telemetry and a
+// daily report. An empty label neither clears a stored one nor writes a placeholder: a sensor without
+// one is named by its site (and Display Number) alone. Alarms and unloads have the site alone. They
+// name a record that has no name yet, and change none: the record has one time for the two names.
+static void takeNoteNames(SensorRecord &rec, const char *site, const char *label, double epoch) {
+  if (!noteTellsNewest((uint32_t)((epoch > 0.0) ? epoch : currentEpoch()), &rec.nameEpoch)) {
     return;
-  }
-  if (tellsBoth) {
-    rec.nameEpoch = toldAt;
   }
   strlcpy(rec.site, site, sizeof(rec.site));
   if (label[0] != '\0') {
@@ -16149,7 +16145,7 @@ static void handleTelemetry(JsonDocument &doc, double epoch) {
   // Optional user-assigned Display Number (0 = unset). Telemetry carries "un" whenever it is set,
   // so a note without it clears a number removed on the client config page (TankAlarm_SensorName.h).
   takeNoteDisplayNumber(*rec, doc["un"], true, epoch);
-  takeNoteNames(*rec, doc["s"] | "", doc["n"] | "", true, epoch);
+  takeNoteNames(*rec, doc["s"] | "", doc["n"] | "", epoch);
 
   // Track client firmware version and reconcile against any expected OTA target.
   noteClientFirmwareAndReconcile(clientUid, doc["fv"] | "", epoch);
@@ -17427,7 +17423,7 @@ static void handleDaily(JsonDocument &doc, double epoch) {
     // Optional user-assigned Display Number (0 = unset). Each daily sensors[] entry carries "un"
     // whenever it is set, so an entry without it clears a removed number (TankAlarm_SensorName.h).
     takeNoteDisplayNumber(*rec, t["un"], true, epoch);
-    takeNoteNames(*rec, siteName, t["n"] | "", true, epoch);
+    takeNoteNames(*rec, siteName, t["n"] | "", epoch);
 
     // Store contents if provided - optional field (not used for RPM/engine monitors)
     const char *contents = t["cn"] | "";
@@ -20173,7 +20169,14 @@ static void handleUnload(JsonDocument &doc, double epoch) {
   
   // Update sensor record with current level (the record resolved above)
   if (rec) {
-    takeNoteNames(*rec, siteName, noteLabel, false, epoch);  // it has no label ("n") today
+    // A record that this note made is named by it. One that has its names keeps them, as with an
+    // alarm (takeNoteNames()): a new site comes with the sensor's next telemetry or daily report.
+    if (rec->site[0] == '\0') {
+      strlcpy(rec->site, siteName, sizeof(rec->site));
+    }
+    if (rec->label[0] == '\0') {
+      strlcpy(rec->label, noteLabel, sizeof(rec->label));
+    }
     // A future note with a valid "un" sets the number; a missing or malformed one keeps the
     // record's own.
     takeNoteDisplayNumber(*rec, un, false, epoch);

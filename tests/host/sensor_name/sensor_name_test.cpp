@@ -815,9 +815,9 @@ static void testSketchText() {
   // while a number is set. The note's own time, the handler's epoch, says which note counts.
   // The site and the label go in by the same rule (takeNoteNames(), run in tests/host/digital_display).
   static const char kTelemetryCall[] = "\n  takeNoteDisplayNumber(*rec, doc[\"un\"], true, epoch);\n"
-                                       "  takeNoteNames(*rec, doc[\"s\"] | \"\", doc[\"n\"] | \"\", true, epoch);\n";
+                                       "  takeNoteNames(*rec, doc[\"s\"] | \"\", doc[\"n\"] | \"\", epoch);\n";
   static const char kDailyCall[] = "\n    takeNoteDisplayNumber(*rec, t[\"un\"], true, epoch);\n"
-                                   "    takeNoteNames(*rec, siteName, t[\"n\"] | \"\", true, epoch);\n";
+                                   "    takeNoteNames(*rec, siteName, t[\"n\"] | \"\", epoch);\n";
   CHECK(countOf(text, "static void takeNoteDisplayNumber(SensorRecord &rec, JsonVariantConst un, bool alwaysCarriesUn, double epoch) {\n"
                       "  if (takeDisplayNumber(!un.isNull(), un.is<int32_t>() ? un.as<int32_t>() : -1, alwaysCarriesUn,\n"
                       "                        (uint32_t)((epoch > 0.0) ? epoch : currentEpoch()), &rec.userNumber, &rec.userNumberEpoch)) {\n"
@@ -852,14 +852,20 @@ static void testSketchText() {
   // The unload's texts take the number that the note or the record has. Unload notes never carry
   // "un", so one without it keeps the number.
   CHECK(countOf(text, "takeNoteDisplayNumber(") == 5);  // with its definition
-  // Three write its site and label, by the other one: telemetry, daily and unload. Beside it there are
-  // only an alarm that finds a record without a site, a record that the report's list of alarms makes
-  // (the stored configuration's label), and the registry's load.
-  CHECK(countOf(text, "takeNoteNames(") == 4);
+  // Two write its site and label, by the other one: telemetry and daily. Beside it there are only an
+  // alarm and an unload that find a record without a name, a record that the report's list of alarms
+  // makes (the stored configuration's label), and the registry's load.
+  CHECK(countOf(text, "takeNoteNames(*rec") == 2);
   CHECK(countOf(text, "strlcpy(rec.site, site, sizeof(rec.site));") == 1);
   CHECK(countOf(text, "strlcpy(rec.label, label, sizeof(rec.label));") == 1);
-  CHECK(countOf(text, "strlcpy(rec->site, ") == 2);
-  CHECK(countOf(text, "strlcpy(rec->label, ") == 1);
+  CHECK(countOf(text, "strlcpy(rec->site, ") == 3);
+  CHECK(countOf(text, "strlcpy(rec->label, ") == 2);
+  CHECK(foundBetween("    if (rec->site[0] == '\\0') {\n"
+                     "      strlcpy(rec->site, siteName, sizeof(rec->site));\n"
+                     "    }\n"
+                     "    if (rec->label[0] == '\\0') {\n"
+                     "      strlcpy(rec->label, noteLabel, sizeof(rec->label));\n"
+                     "    }\n", unload, unloadEnd));
   CHECK(foundBetween("            strlcpy(rec->label, known.name, sizeof(rec->label));\n"
                      "            rec->userNumber = known.userNumber;\n", daily, sensorsLoop));
   CHECK(countOf(text, " noteDisplayNumber(") == 1);
@@ -875,8 +881,7 @@ static void testSketchText() {
   // not mark it, so without this the update was lost at the next reboot.
   {
     const char *unloadRec = findAfter("  // Update sensor record with current level (the record resolved above)\n"
-                                      "  if (rec) {\n"
-                                      "    takeNoteNames(*rec, siteName, noteLabel, false, epoch);", unload);
+                                      "  if (rec) {\n", unload);
     CHECK(unloadRec != nullptr && unloadEnd != nullptr && unloadRec < unloadEnd);
     const char *unloadRecTail = findAfter(
         "    takeNoteDisplayNumber(*rec, un, false, epoch);\n"
@@ -1091,7 +1096,7 @@ static void testSketchText() {
                      "  if (label[0] != '\\0') {\n"
                      "    strlcpy(rec.label, label, sizeof(rec.label));\n"
                      "  }\n",
-                     findAfter("static void takeNoteNames(SensorRecord &rec, const char *site, const char *label, bool tellsBoth, double epoch) {\n",
+                     findAfter("static void takeNoteNames(SensorRecord &rec, const char *site, const char *label, double epoch) {\n",
                                text), telemetry));
   // The contacts manager names a sensor with no label "Sensor", as the dashboard does: in
   // alarmName(), for the filter and the contacts' cards, and in the contact form's list.

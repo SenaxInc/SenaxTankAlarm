@@ -139,7 +139,8 @@ static bool flashMetadataSaveDue() { return false; }
 #include <daily_alarms_blocks.inc>  // the #defines and the structs
 static SensorRecord *upsertSensorRecord(const char *clientUid, uint8_t sensorIndex, bool *created = nullptr);
 #include <daily_alarms_lifted.inc>  // the registry's variables and functions, the sweep and the prune
-#include <daily_alarms_parts.inc>   // takeAlarmList(), takeReadings(), takeTelemetryType(), endStuckAlarm(), takeNoteType()
+#include <daily_alarms_parts.inc>   // takeAlarmList(), takeReadings(), takeTelemetryType(), endStuckAlarm(), takeNoteType(),
+                                    // nameByUnload()
 
 // ---------------------------------------------------------------------------------------------
 // A client, its reports, and the server's start
@@ -545,7 +546,7 @@ static void testNamesInReports() {
     report(entry("Silas", "Tank").c_str(), T0);
     CHECK(named("Silas", "Tank", T0));
     gSensorRegistryDirty = false;
-    takeNoteNames(*sensor(1), "Silas East", "Cox Wellhead", true, AM5);  // telemetry
+    takeNoteNames(*sensor(1), "Silas East", "Cox Wellhead", AM5);  // telemetry
     CHECK(named("Silas East", "Cox Wellhead", AM5) && gSensorRegistryDirty);
     if (withRestart) restart();
     report(entry("Silas", "Tank").c_str(), AM2);
@@ -556,12 +557,10 @@ static void testNamesInReports() {
     if (withRestart) restart();
     report(entry("Silas", "Tank 2").c_str(), AM5 + DAY);
     CHECK(named("Silas", "Tank 2", AM5 + DAY));
-    // An unload has a site alone: it goes in, unless it is the older word. Not the last to tell both,
-    // it leaves the label to a report from before it.
-    takeNoteNames(*sensor(1), "Elsewhere", "", false, AM5);
+    // An unload has a site alone, and does not say which of the two names is newer than the record's:
+    // it changes neither, and a report from before it still brings both
+    nameByUnload(sensor(1), "Silas North", "");
     CHECK(named("Silas", "Tank 2", AM5 + DAY));
-    takeNoteNames(*sensor(1), "Silas North", "", false, AM5 + DAY + 2 * HOUR);
-    CHECK(named("Silas North", "Tank 2", AM5 + DAY));
     report(entry("Silas North", "Tank 3").c_str(), AM5 + DAY + HOUR);
     CHECK(named("Silas North", "Tank 3", AM5 + DAY + HOUR));
     // An alarm note tells the number and no label: the two are ordered apart
@@ -570,6 +569,15 @@ static void testNamesInReports() {
     CHECK(named("Silas", "Tank 4", AM5 + 2 * DAY - HOUR));
     CHECK(sensor(1)->userNumberEpoch == (uint32_t)(AM5 + 2 * DAY));
   }
+  // It names the record that it made, and the next note that has both names changes that
+  start();
+  gNow = AM5;
+  nameByUnload(upsertSensorRecord(CLIENT, 1), "Silas", "");
+  CHECK(named("Silas", "", 0.0));
+  nameByUnload(sensor(1), "Elsewhere", "Tank");  // (should one ever have a label)
+  CHECK(named("Silas", "Tank", 0.0));
+  report(entry("Silas East", "Tank 5").c_str(), AM2);
+  CHECK(named("Silas East", "Tank 5", AM2));
   // Without a time from Notehub, the server's clock is the note's
   start();
   gNow = AM5;

@@ -18,6 +18,9 @@ Of handleTelemetry():
 Of handleAlarm():
   takeNoteType(rec, doc)
       what an alarm note says of its sensor's type ("st")
+Of handleUnload():
+  nameByUnload(rec, siteName, noteLabel)
+      what an unload names a sensor's record
 
 The handlers' other parts (of handleDaily() the voltage, the signal, the solar panel and its charger,
 lost parts) are not lifted: they do not touch what is tested here, and other pull requests change them.
@@ -54,6 +57,9 @@ PARTS = [
     ("handleAlarm",
      "static void takeNoteType(SensorRecord *rec, JsonDocument &doc)",
      '  const char *stField = doc["st"] | "";\n', "  if (stField && stField[0] != '\\0') {\n"),
+    ("handleUnload",
+     "static void nameByUnload(SensorRecord *rec, const char *siteName, const char *noteLabel)",
+     "    if (rec->site[0] == '\\0') {\n", "    if (rec->label[0] == '\\0') {\n"),
 ]
 
 
