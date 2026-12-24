@@ -138,11 +138,12 @@
 // Email buffer must accommodate all sensors. Per-sensor JSON: ~230 bytes worst-case
 // (48 clientUid + 32 site + 24 label + 24 alarmType + keys/floats ~100)
 // 32 sensors * 230 = 7360 + overhead. Using 16KB for ~70 sensors capacity with margin, and
-// what the subject says of old readings (oldReadingsMark()) beside it. When the readings were
-// taken is left out where it does not fit (sendDailyEmail()).
+// beside it what the subject says of old readings (oldReadingsMark()): twice its size, as a quote
+// or a backslash in a site's name takes two characters in the JSON. When the readings were taken
+// is left out where it does not fit (sendDailyEmail()).
 #define OLD_READINGS_MARK_SIZE 96
 #ifndef MAX_EMAIL_BUFFER
-#define MAX_EMAIL_BUFFER (16384 + OLD_READINGS_MARK_SIZE)
+#define MAX_EMAIL_BUFFER (16384 + 2 * OLD_READINGS_MARK_SIZE)
 #endif
 
 // The daily email calls a reading of this age old: the email of the day before had it already.

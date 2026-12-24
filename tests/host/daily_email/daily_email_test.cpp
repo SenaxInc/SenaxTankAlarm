@@ -458,14 +458,15 @@ static size_t lengthWithoutTimes(bool id, bool panels) {
 
 // 64 sensors with long names, the last `oldOnes` of them old. Their labels and alarm types add `pad`
 // characters, and the line under "Solar panels:" has `panel`. With 64 old ones the subject says as much
-// of their sites as it ever can: three that take all the room there is for names, and "+61 more".
+// of their sites as it ever can: three that take all the room there is for names, and "+61 more". These
+// names are made of quotes, each of which takes two characters in the JSON.
 static const size_t kLongestMark = 94;
 static void fillServer(double at, int oldOnes, size_t panel, size_t pad) {
   freshServer();
   panelText.assign(panel, 'p');
   for (int i = 0; i < 64; ++i) {
-    std::string site(sizeof(SensorRecord::site) - 1, 's');
-    if (oldOnes == 64 && i > 0) site = i == 1 ? "s" + site.substr(0, 27) + "1" : i == 2 ? "s2" : std::to_string(100 + i) + site.substr(3);
+    std::string site(sizeof(SensorRecord::site) - 1, oldOnes == 64 ? '"' : 's');
+    if (oldOnes == 64 && i > 0) site = i == 1 ? site.substr(2) : i == 2 ? site.substr(29) : std::to_string(100 + i) + site.substr(3);
     SensorRecord &rec = sensor(site.c_str(), (uint8_t)(200 + i % 40), i >= 64 - oldOnes ? at - 27 * HOUR : at - 2 * HOUR);
     strlcpy(rec.clientUid, std::string(sizeof(rec.clientUid) - 1, 'c').c_str(), sizeof(rec.clientUid));
     rec.userNumber = 100;
@@ -537,7 +538,7 @@ static void testAnEmailThatIsTooLarge() {
         if (!allOld) CHECK(newTimes == 0 && !id && (panel == 0 || !panels));
         // The subject says it whatever else goes
         const std::string mark = subjectOf(email).substr(strlen("Daily Sensor Summary"));
-        CHECK(oldOnes == 0 ? mark.empty() : mark.rfind(" - NO NEW READING: sssss", 0) == 0);
+        CHECK(oldOnes == 0 ? mark.empty() : mark.rfind(oldOnes == 64 ? " - NO NEW READING: \"\"\"" : " - NO NEW READING: sss", 0) == 0);
         CHECK(oldOnes != 64 || mark.size() == kLongestMark);
         // Nothing is said to be left out that was not there
         CHECK(Serial.printed.find("when the readings of the last day were taken") == std::string::npos || (newTimes == 0 && oldOnes < 64));
