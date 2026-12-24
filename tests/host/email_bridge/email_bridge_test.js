@@ -481,6 +481,33 @@ try {
   checkEq('(t) ten emails', br.sent.length, 10);
 }
 
+// (u) a reading says when it was taken, and one of a day or more says first of all that there is no new
+// one: the email has the last reading that came, also of a client that has gone quiet since. On Dec 24,
+// 2026 it gave the reading of the day before again, with nothing to tell it from a new one.
+{
+  const br = makeBridge(source);
+  const line = (sensor) => {
+    const n = br.sent.length;
+    checkEq('(u) daily ' + n + ' ok', br.post(routed('ev-160' + n, {
+      to: 'ops@example.com', subject: 'Daily Sensor Summary - 2026-12-24', id: 'dev:1-1798106400-' + n,
+      sensors: [Object.assign({ client: 'dev:2', site: 'Silas', label: 'Cox Wellhead', sensorIndex: 1, levelInches: 31.7,
+                                sensorMa: 8.23, alarm: false, alarmType: 'clear' }, sensor)],
+    })), 'ok');
+    return (br.sent[n] || {}).body;
+  };
+  checkEq('(u) a new reading', line({ readAt: '1:15 AM on Dec 23' }),
+          'Silas Cox Wellhead #1: 31.7 (8.23 mA), read at 1:15 AM on Dec 23');
+  checkEq('(u) an old reading', line({ readAt: '1:15 AM on Dec 23', oldFor: '26 h 45 min' }),
+          'Silas Cox Wellhead #1: NO NEW READING for 26 h 45 min. Last: 31.7 (8.23 mA), read at 1:15 AM on Dec 23');
+  checkEq('(u) with an alarm', line({ readAt: '1:15 AM on Dec 23', oldFor: '3 days', alarm: true, alarmType: 'low' }),
+          'Silas Cox Wellhead #1: NO NEW READING for 3 days. Last: 31.7 (8.23 mA), read at 1:15 AM on Dec 23  ** ALARM: low **');
+  checkEq('(u) no current and a time that is not known', line({ sensorMa: undefined, readAt: 'an unknown time' }),
+          'Silas Cox Wellhead #1: 31.7, read at an unknown time');
+  // A server leaves the times out of an email that is too large with them, and one of v2.4.0 or before has none
+  checkEq('(u) without a time', line({}), 'Silas Cox Wellhead #1: 31.7 (8.23 mA)');
+  checkEq('(u) five emails', br.sent.length, 5);
+}
+
 // (i) both body shapes render as before
 {
   const br = makeBridge(source);

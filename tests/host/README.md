@@ -6,7 +6,7 @@ Where that logic is in a sketch and in no header, a suite builds it from the ske
 
 Each suite lives in its own folder, `tests/host/<suite>/`, with a `Makefile` that has a `test` target. The `host-tests` job in `.github/workflows/arduino-ci-112025.yml` runs `make -C tests/host/<suite> test` for every suite and fails the workflow if any test fails. `build-firmware` waits for this job. All of them are listed [at the end](#all-suites).
 
-Suites that need ArduinoJson receive its `src` folder as `ARDUINOJSON_DIR`. The host tests pin ArduinoJson v7.4.3, which CI clones; the firmware jobs install the latest release. `panel_server`, `short_memory` and `viewer_notes` also need ArduinoCore-API (the Arduino API that the Opta's core is built on), which they receive in a folder as `ARDUINO_HOST_DIR` (see below).
+Suites that need ArduinoJson receive its `src` folder as `ARDUINOJSON_DIR`. The host tests pin ArduinoJson v7.4.3, which CI clones; the firmware jobs install the latest release. `daily_email`, `panel_server`, `short_memory` and `viewer_notes` also need ArduinoCore-API (the Arduino API that the Opta's core is built on), which they receive in a folder as `ARDUINO_HOST_DIR` (see below).
 
 A suite may use another tool the Ubuntu runner provides. `email_bridge` runs the Google Apps Script email bridge from the server's `/email-setup` page under node (18 or later), with stubs for the Apps Script services; run it with `node tests/host/email_bridge/email_bridge_test.js`. `optaview` runs the OptaView headers against a simulated SunSaver MPPT in two test programs, one for the Modbus core and the console and one for the web server, and first uses python3 to lint the register profile and to check that the copies of the profile and of the web page that are embedded in the sketch are current. Its `browser-test` target drives OptaView's web page in Chromium and needs Node.js and Playwright, so it is not part of `test`: the `optaview-page` job of the same workflow runs it (see `OptaView/README.md`).
 
@@ -31,7 +31,7 @@ git clone --depth 1 --branch v7.4.3 https://github.com/bblanchon/ArduinoJson.git
 make -C tests/host/<suite> test ARDUINOJSON_DIR=/tmp/ArduinoJson/src
 ```
 
-`panel_server` builds on Linux and WSL only, with glibc: its harness makes the files whose reads or seeks fail with glibc's `fopencookie()`, which macOS does not have. It also needs ArduinoCore-API, at the release that CI clones (its `String.h` and `String.cpp` are the ones the Opta's core brings), and so do `short_memory` and `viewer_notes`:
+`panel_server` builds on Linux and WSL only, with glibc: its harness makes the files whose reads or seeks fail with glibc's `fopencookie()`, which macOS does not have. It also needs ArduinoCore-API, at the release that CI clones (its `String.h` and `String.cpp` are the ones the Opta's core brings), and so do `daily_email`, `short_memory` and `viewer_notes`:
 
 ```bash
 git clone --depth 1 --branch 1.5.2 https://github.com/arduino/ArduinoCore-API.git /tmp/arduino-host/ArduinoCore-API
@@ -63,6 +63,7 @@ Most C++ suites test headers with no Arduino or mbed dependencies: the code unde
 | `client_readings` | What the client makes of a reading: a failed or stuck sensor, the Opta's own inputs, a battery behind a divider, a tank that was emptied; and the battery's alarms and power states, on 12 and 24 V |
 | `config_start` | What the client and the server do with their saved configuration at a start. Defaults never replace one that could not be read |
 | `config_time` | The time that a configuration is sent with, and which confirmation from a client counts; and that a configuration is kept and sent whole, or not at all when memory runs out |
+| `daily_email` | The daily email of the server: when each reading was taken, which ones it calls old, what its subject says of them, and what it leaves out when it is too large or memory runs out; and the time in an alarm's reminder |
 | `daily_parts` | Which note is the first part of a daily report (`TankAlarm_DailyParts.h`, server) |
 | `day_change` | A sensor's change in 24 hours, on the cards, in the viewer's summary and on the History page; and from when the 4-20 mA current is that its record holds |
 | `email_bridge` | The Google Apps Script of the server's `/email-setup` page |

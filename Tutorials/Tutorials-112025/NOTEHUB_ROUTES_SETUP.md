@@ -453,21 +453,37 @@ The server publishes **two body shapes** to `email.qo`:
   "serverName": "Tank Alarm Server",
   "sensors": [ { "client": "dev:...", "site": "Silas", "label": "Cox Wellhead",
                  "sensorIndex": 1, "levelInches": 43.8, "sensorMa": 8.2,
-                 "alarm": false, "alarmType": "clear" } ],
+                 "alarm": false, "alarmType": "clear", "readAt": "2:00 AM on Jul 8" } ],
   "fmt": { "groupBySite": true, "fieldLevelInches": true, "...": "..." }
 }
 ```
 
-The `subject` comes from the **/email-format** page (`{date}` token supported), and the
-page's field/summary toggles ride along in `fmt` so your route template can honor them.
+The `subject` comes from the **/email-format** page (`{date}` token supported: after v2.4.0 the
+date on the clock of the server's settings, before in UTC), and the page's field/summary toggles
+ride along in `fmt` so your route template can honor them.
+
+`levelInches` is the last reading that came, also of a client that has gone quiet since. After
+v2.4.0 `readAt` says when it was read, on the clock of the server's settings ("an unknown time"
+where no note told it). A reading of 24 hours or more also has `oldFor`, for how long there has
+been no other ("26 h 45 min", "3 days"), and the subject names its site behind your own text,
+whatever script or template lays out the email: "Daily Sensor Summary - 2026-07-08 - NO NEW
+READING: Silas". The Apps Script bridge (Option B) and the SendGrid template (Option A) below
+print both: "Silas Cox Wellhead #1: NO NEW READING for 26 h 45 min. Last: 43.8 (8.2 mA), read at
+1:15 AM on Jul 7". A bridge script or a template installed before (one without the text `NO NEW
+READING`) prints such a reading like a new one, and only the subject tells. For the script,
+paste the current version from the server's `/email-setup` page and deploy it as a new version,
+as "Retries and duplicates" under Option B says.
 
 When a client's solar panel needs a look, the daily report also carries `panels`, with one
 entry for each such panel and a line of text that is ready to print:
 
 ```json
 "panels": [ { "client": "dev:...", "site": "Silas",
-              "text": "no steady sun on the solar panel for 26 h" } ]
+              "text": "no steady sun on the solar panel for 26 h (as of 2:00 AM on Jul 8)" } ]
 ```
+
+(The time at the end, after v2.4.0, is the one that the line stands for: a client that has gone
+quiet since has the same line in the emails of two days.)
 
 A panel needs a look when its client's alarm is on (no steady sun for 26 hours), when its
 last day had under half an hour of sun (for a day of which the client's polls covered 20
@@ -526,7 +542,9 @@ is set.) The Apps Script bridge (Option B) uses it to skip repeats; other templa
 ignore the field. A note that would not fit the server's buffer with `id` (2,304 bytes for an
 alert, with its recipients' addresses, and 16 KB for a daily report) is sent without it,
 unless it is a daily report that does not fit without it either: its solar panel lines (above)
-are then left out, and `id` goes back in where the report then fits with it. Without `id` the
+are then left out, and `id` goes back in where the report then fits with it. (After v2.4.0
+`readAt` of the readings of the last day goes before all of these, and `readAt` and `oldFor` of
+the old ones go last. The subject names their sites all the same.) Without `id` the
 bridge still recognises Notehub's retries by event ID, but not the server's own `note.add`
 retry. An alert that does not fit even then is not sent: the server's serial monitor and its
 Transmission Log ("Alert payload too large") show it, and an alert about a solar panel or its
@@ -561,7 +579,7 @@ daily `sensors` array):
 
 ```jsonata
 {
-  "personalizations": [{ "to": $map($split(body.to, ","), function($e) { { "email": $trim($e) } }) }],
+  "personalizations": [{ "to": [$map($split(body.to, ","), function($e) { { "email": $trim($e) } })] }],
   "from": { "email": "alerts@yourdomain.com", "name": "TankAlarm" },
   "subject": body.subject,
   "content": [{
@@ -570,11 +588,17 @@ daily `sensors` array):
       ? body.message
       : $join($map(body.sensors, function($s) {
           $s.site & " " & $s.label & " #" & $string($s.sensorIndex) & ": " &
-          $string($s.levelInches) & ($s.alarm ? "  ** ALARM: " & $s.alarmType & " **" : "")
+          ($s.oldFor ? "NO NEW READING for " & $s.oldFor & ". Last: " : "") & $string($s.levelInches) &
+          ($s.readAt ? ", read at " & $s.readAt : "") &
+          ($s.alarm ? "  ** ALARM: " & $s.alarmType & " **" : "")
         }), "\n")
   }]
 }
 ```
+
+> **An older expression in your route?** Put this one in its place. It prints when a reading was
+> taken, and the `[ ]` around `$map(...)` keeps `to` a list where there is a single address, as
+> SendGrid asks for.
 
 > **Provider notes:** the `from` address must be a verified sender in SendGrid. For richer
 > formatting, point `content.type` at `text/html` and expand the template using the `fmt`

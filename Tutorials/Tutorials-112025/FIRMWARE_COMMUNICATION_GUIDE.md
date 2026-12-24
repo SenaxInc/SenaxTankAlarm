@@ -265,7 +265,7 @@ The summary goes over the route **ServerToViewerRelay**, the Viewer's two files 
 ## Texts and emails
 
 - **`sms.qo`**: `message` and `to`, one note for each number.
-- **`email.qo`**: `to`, `subject`, `message`, `type: "alarm"` and `id` for an alert. The daily report has `sensors` instead of a message. The formats are in the [routes guide](NOTEHUB_ROUTES_SETUP.md#what-the-server-sends-1).
+- **`email.qo`**: `to`, `subject`, `message`, `type: "alarm"` and `id` for an alert. The daily report has `sensors` instead of a message, after v2.4.0 each with the time at which it was read. The formats are in the [routes guide](NOTEHUB_ROUTES_SETUP.md#what-the-server-sends-1).
 - **`sms_inbound.qi`**, **`email_inbound.qi`**: an answer to a text or an email, `from` and `body`. Twilio or the Apps Script writes them to the Server through the Notehub API, so there is no `.qo` file for them.
 
 ## How a note is sent

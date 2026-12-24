@@ -63,7 +63,7 @@ The system is quiet by design, to save battery and data. These are normal:
 
 ## 3. A Client Does Not Report
 
-After 49 hours without a word the Server marks a Client as stale and sends one text.
+After 49 hours without a word the Server marks a Client as stale and sends one text. After v2.4.0 the daily email tells sooner: its subject names each site whose last reading is a day old or more, after **NO NEW READING**.
 
 1. **Notehub, Devices:** when was the Client there last?
    - *Never:* it does not know its project, or has no coverage. If its serial output says `WARNING: No Product UID configured!`, the firmware was built without one: [Config Files Guide](CONFIG_FILES_GUIDE.md).
@@ -167,6 +167,11 @@ A Client up to v2.3.1 with several of these sensors names the reason of the one 
 **Test it without an alarm:** **Send Test SMS** and **Send Test Email** on the Server Settings page.
 
 **The daily email is missing:** its time and recipients are on the **Contacts** page. The Server must have been running and online at that time. **Firmware up to v2.3.1 sends none at all when the Server started before its Notecard had the time**, as at its first start and after a long power failure: restart the Server once it is online, or save another time on the Contacts page.
+
+**The daily email shows the same reading as the day before:** it has the last reading that came, and there has been none since. After v2.4.0 the email says so: each reading with the time at which it was taken, one of a day or more marked **NO NEW READING**, and its site named in the subject. (Up to v2.4.0 nothing tells it from a new one: look at the time on the sensor's card.)
+   - Nothing comes from the Client any more: go on with [Section 3](#3-a-client-does-not-report).
+   - It comes every day, for a Client that reports: its **Client Data Send Time** is T-0:00, so its report reaches the Server after the email has gone. Set it to an hour or two.
+   - The subject says it and the lines of the email do not: the script that lays out the email is an older one. Take the one from the **Email Setup Guide** (`/email-setup`), and deploy it as a new version of the same deployment.
 
 ---
 
