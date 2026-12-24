@@ -91,7 +91,7 @@ The Client sends a report right after its start. The Server then lists it in the
 | Client Fleet, Server Fleet | Kept for reference. Fleets are assigned in Notehub, not by the firmware |
 | Sample Minutes | Minutes between readings, 1 to 1092. Default 30 |
 | Daily Report Contacts | Who gets the daily email. This is the same list as on the **Contacts** page |
-| Client Data Send Time | How long before the daily email the Client sends its daily report. Default two hours, so that slow Clients arrive in time |
+| Client Data Send Time | How long before the daily email the Client sends its daily report. Default two hours, so that slow Clients arrive in time. With **T-0:00** the report comes after the email, which then has the reading of the day before, every day |
 
 ### Power
 
@@ -167,9 +167,13 @@ A solar Client that knows its battery voltage saves power as the battery goes do
 
 From v2.4.0 on the firmware also makes the Notecard connect less often in these states: every 4 hours in ECO, every 12 hours below that. Up to v2.3.1 the Notecard connects every hour, but the Client reads new configurations only every 4 or 12 hours.
 
+When a Client goes into HIBERNATE, the Server sends a text and an email: "North Site: battery too low (11.4V), no tank readings until it recovers." With firmware up to v2.4.0 on the Server they were lost as a rule: the ones about the critical battery, a minute earlier, held them back. The other changes of state, and the way out of HIBERNATE, bring no text.
+
 ### The USER Button
 
-Pressing the **USER** button on the Opta makes the Notecard connect at once. On a solar Client in its normal state it then stays connected for 30 minutes. Up to v2.4.0 the Client still reads new configurations at its usual times, so a change you send from the office can take up to an hour. A restart (the RESET button) makes it report at once.
+Pressing the **USER** button on the Opta makes the Notecard connect at once. On a solar Client in its normal state it then stays connected for 30 minutes. After v2.4.0 the press also makes the Client look for a firmware update, at once and for the next 30 minutes ([more](FIRMWARE_UPDATE_GUIDE.md#step-3-wait)). New configurations it still reads at its usual times, so a change you send from the office can take up to an hour. A restart (the RESET button) makes it report at once.
+
+The Client reads the button each time it wakes, and takes a press that it has seen twice in a row. So hold the button down for about a second on grid power and in the normal state, 10 seconds in ECO, a minute in LOW POWER, and up to 10 minutes in HIBERNATE. Another press within 30 seconds is ignored.
 
 ---
 

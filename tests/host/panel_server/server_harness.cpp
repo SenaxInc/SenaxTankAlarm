@@ -100,7 +100,7 @@ static size_t harnessStrlcpy(char *dst, const char *src, size_t size) {
 #define MAX_CLIENT_METADATA 20
 #define TEMPERATURE_UNAVAILABLE -999.0f
 #define MIN_SMS_ALERT_INTERVAL_SECONDS 300
-#define MAX_EMAIL_BUFFER 700
+#define MAX_EMAIL_BUFFER 800
 #define FILESYSTEM_AVAILABLE
 #define ARDUINO_OPTA
 
@@ -732,6 +732,8 @@ static bool gClientMetadataLoaded = false;
 #define POSIX_FILE_IO_AVAILABLE
 // handleDaily() asks the sketch's own header which part of a daily report is its first (#328).
 #include "../../../TankAlarm-112025-Server-BluesOpta/TankAlarm_DailyParts.h"
+// The daily email's lines say what time they stand for in the words of the client's power alerts.
+#include "../../../TankAlarm-112025-Server-BluesOpta/TankAlarm_ClientPower.h"
 // What the server asked its clients for: "<client>: <request>" for each. (The sketch's own function runs
 // in tests/host/charger_log.)
 static std::vector<std::string> gRequests;
@@ -1070,9 +1072,31 @@ static void clientList(bool summaryOnly, const std::vector<std::string> &listed 
   pageTail(client, doc, clients, String(filter), summaryOnly);
   heapLeft(-1);
 }
+// The end of a line of the daily email about the panel of `uid`: the time that it stands for, on the
+// server's clock.
+static std::string asOf(const char *uid) {
+  const uint32_t said = panelday::statusAt(findPanelClient(uid)->panel);
+  if (said == 0) return " (as of an unknown time)";
+  const long local = (long)said + panelOffsetMinutes() * 60L;
+  const time_t at = (time_t)local;
+  char date[16], text[48];
+  strftime(date, sizeof(date), "%b", gmtime(&at));
+  const long minute = local % 86400L / 60L;
+  snprintf(text, sizeof(text), " (as of %ld:%02ld %s%s on %s %d)", (minute / 60 + 11) % 12 + 1, minute % 60,
+           minute < 720 ? "AM" : "PM", panelOffsetMinutes() == 0 ? " UTC" : "", date, gmtime(&at)->tm_mday);
+  return text;
+}
+// The panels' lines in the daily email, without the times that they end with: each has its own
+// (testEmailLinesSayWhen() has them in full).
 static std::string emailLines(double now) {
   JsonDocument doc;
   addPanelsToDailyEmail(doc, now);
+  for (JsonObject line : doc["panels"].as<JsonArray>()) {
+    const std::string text = line["text"] | "", end = asOf(line["client"] | "");
+    const bool ends = text.size() > end.size() && text.compare(text.size() - end.size(), end.size(), end) == 0;
+    CHECK(ends);
+    if (ends) line["text"] = text.substr(0, text.size() - end.size());
+  }
   std::string text;
   serializeJson(doc, text);
   return text;
@@ -1134,8 +1158,8 @@ static void testDarkAlarm() {
   // One text and one email, in words.
   CHECK(gSms.size() == 1 && gEmails.size() == 1);
   CHECK_TEXT(gSms.empty() ? "" : gSms[0],
-             "Silas: no sun on the solar panel for 26 h: it read 0.3V at most (battery 12.6V). Check for snow, then "
-             "its fuse, breaker and cable.");
+             "Silas: no sun on the solar panel for 26 h: it read 0.3V at most (battery 12.6V). Check its fuse, "
+             "breaker and cable.");
   CHECK(!gSms.empty() && gSms[0].size() < 160);
   CHECK_TEXT(gEmails.empty() ? "" : gEmails[0].subject, "TankAlarm Alert");
   CHECK_TEXT(gEmails.empty() ? "" : gEmails[0].message, gSms.empty() ? "?" : gSms[0]);
@@ -1181,8 +1205,8 @@ static void testDarkAlarm() {
             1796457660.0);
   CHECK(gSms.size() == 2);
   CHECK_TEXT(gSms.back(),
-             "Silas: no sun on the solar panel for 50 h: it read 10.4V at most (battery 12.2V). Part of it may have "
-             "failed, or snow covers it.");
+             "Silas: no sun on the solar panel for 50 h: it read 10.4V at most (battery 12.2V). Check the panel and "
+             "its connections.");
   CHECK(panelOf(kSilas).darkHours == 50 && panelOf(kSilas).saidAt == 1796457600UL);
 
   // The sun is back.
@@ -1203,6 +1227,7 @@ static void testDarkAlarm() {
 // ---------------------------------------------------------------------------------------------
 // Round 9: the panel's alarm has a five-minute limit of its own, apart from the one that the
 // client's other system alarms share, as each tank alarm has its own
+// (these have one each as well since then: testSystemAlarmsEachTold())
 // ---------------------------------------------------------------------------------------------
 static const char *const kBatteryNote =
     "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"battery\",\"alert\":\"critical\",\"v\":11.42,\"se\":true}";
@@ -1228,10 +1253,10 @@ static void testPanelAlarmOwnLimit() {
   if (!meta) return;
   CHECK(meta->lastSystemSmsEpoch == 1796371230.0 && meta->lastPanelSmsEpoch == 1796371290.0);
   CHECK_TEXT(meta->lastSystemAlarmType, "solar");
-  // Another system alarm within five minutes of the battery's: held back by the limit that the two
-  // share, text and email, as before.
+  // The battery's alarm again within five minutes of its first: held back by its own limit, text and
+  // email, as before.
   gNow = 1796371350.0;
-  alarmNote(kPowerNote, 1796371320.0);
+  alarmNote(kBatteryNote, 1796371320.0);
   CHECK(gSms.size() == 2 && gEmails.size() == 2);
   CHECK(gSerial.find("System alarm SMS suppressed by rate limit") != std::string::npos);
   CHECK(meta->lastSystemSmsEpoch == 1796371230.0 && meta->lastPanelSmsEpoch == 1796371290.0);
@@ -1307,7 +1332,7 @@ static void testPanelAlarmOwnLimit() {
   CHECK(meta && meta->lastSystemSmsEpoch == 0.0 && meta->lastPanelSmsEpoch == 0.0 && !meta->lastPanelSmsDark);
   // The order of the panel's alarms counts it all the same (round 9's third pass).
   CHECK(meta && meta->lastPanelAlarmAt == 1796371200UL && meta->lastPanelAlarmDark);
-  // A solar alarm that is not the panel's ("low_battery" of the charger) goes by the shared limit.
+  // A solar alarm that is not the panel's ("low_battery" of the charger) goes by the battery's limit.
   alarmNote("{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"alert\":\"low_battery\",\"bv\":11.6,\"se\":true}",
             burst);
   CHECK(gSms.size() == 1);
@@ -1321,6 +1346,166 @@ static void testPanelAlarmOwnLimit() {
   CHECK(gSms.size() == 2 && gEmails.size() == 2);
   CHECK(meta && meta->lastSystemSmsEpoch == burst + 30.0 && meta->lastPanelSmsEpoch == burst + 90.0);
   CHECK(meta && meta->lastPanelAlarmAt == 1796457600UL && meta->lastPanelAlarmDark);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The client's other system alarms: five minutes between two that say the same, and none takes the
+// text and the email of one that says something else
+// ---------------------------------------------------------------------------------------------
+static std::string newTexts();
+static const char *const kSystemLimitHeld = "System alarm SMS suppressed by rate limit";
+static const char *const kCriticalNote =
+    "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"alert\":\"battery_critical\",\"bv\":11.46,"
+    "\"av\":13.12,\"ic\":0,\"se\":true}";
+static const char *const kFailureNote =
+    "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"battery_failure\",\"v\":11.21,\"failCount\":10,\"se\":true}";
+static const char *const kBatteryText = "Silas Battery: critical (11.4V)\n";
+static const char *const kCriticalText = "Silas Solar: battery_critical (11.5V)\n";
+static const char *const kPowerText = "Silas: battery too low (11.4V), no tank readings until it recovers.\n";
+static const char *const kFailureText = "Silas Battery FAILURE - solar-only fallback (11.2V)\n";
+
+static void testSystemAlarmsEachTold() {
+  // A site on 2026-12-23, by its server's log: the battery is critical, and 64 seconds later the
+  // client goes into its lowest power state, from which on it is silent. Both are told.
+  freshServer();
+  gNow = 1798052096.0;
+  alarmNote(kCriticalNote, gNow - 2.0);
+  CHECK_TEXT(newTexts(), kCriticalText);
+  gNow += 64.0;
+  alarmNote(kPowerNote, gNow - 2.0);
+  CHECK_TEXT(newTexts(), kPowerText);
+  CHECK(gSerial.find(kSystemLimitHeld) == std::string::npos);
+
+  // The same alarm again, as of a client that restarts, or of a note that Notehub delivers twice:
+  // held back for five minutes from its own last text, not from the other's.
+  gNow = 1798052096.0 + 299.0;
+  alarmNote(kCriticalNote, gNow - 2.0);
+  CHECK_TEXT(newTexts(), "");
+  CHECK(gSerial.find(kSystemLimitHeld) != std::string::npos);
+  gNow += 1.0;
+  alarmNote(kCriticalNote, gNow - 2.0);
+  alarmNote(kPowerNote, gNow - 2.0);
+  CHECK_TEXT(newTexts(), kCriticalText);
+  gNow = 1798052096.0 + 64.0 + 299.0;
+  alarmNote(kPowerNote, gNow - 2.0);
+  CHECK_TEXT(newTexts(), "");
+  gNow += 1.0;
+  alarmNote(kPowerNote, gNow - 2.0);
+  CHECK_TEXT(newTexts(), kPowerText);
+
+  // All that such a client says, and its panel, in one second, as of one that was out of reach:
+  // whatever the order the notes come in, each is told once, and not again when it comes a second
+  // time. The charger's word of a critical battery and the battery monitor's are the same news: one
+  // of the two is told.
+  struct Said {
+    const char *note, *text;
+    int news;
+  };
+  const std::vector<Said> all = {
+      {kCriticalNote, kCriticalText, 0},
+      {kBatteryNote, kBatteryText, 0},
+      {kPowerNote, kPowerText, 1},
+      {kFailureNote, kFailureText, 2},
+      {kOkNote, "Silas: sun on the solar panel again after 31 h (panel 18.4V, battery 12.9V).\n", 3}};
+  std::vector<int> order = {0, 1, 2, 3, 4};
+  do {
+    freshServer();
+    gNow = 1796389290.0;
+    std::string expected;
+    std::set<int> told;
+    for (int i : order) {
+      alarmNote(all[i].note, gNow - 2.0);
+      if (told.insert(all[i].news).second) {
+        expected += all[i].text;
+      }
+    }
+    CHECK_TEXT(newTexts(), expected);
+    CHECK(told.size() == 4);
+    for (int i : order) {
+      alarmNote(all[i].note, gNow - 2.0);
+    }
+    CHECK_TEXT(newTexts(), "");
+  } while (std::next_permutation(order.begin(), order.end()));
+
+  // The panel's own limit goes on beside them: a newer panel_dark within its five minutes is held
+  // back, also after the text of another alarm.
+  freshServer();
+  gNow = 1796371290.0;
+  alarmNote(kDarkNote, gNow - 2.0);
+  CHECK(newTexts().rfind("Silas: no sun on the solar panel for 26 h", 0) == 0);
+  gNow += 60.0;
+  alarmNote(kPowerNote, gNow - 2.0);
+  CHECK_TEXT(newTexts(), kPowerText);
+  gNow += 60.0;
+  alarmNote("{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":1796371380,\"alert\":\"panel_dark\","
+            "\"h\":26,\"avMax\":0.3,\"bv\":12.64,\"av\":0.21,\"ic\":0,\"se\":true}",
+            gNow - 2.0);
+  CHECK_TEXT(newTexts(), "");
+  CHECK(gSerial.find("Solar panel alarm text and email suppressed by rate limit") != std::string::npos);
+
+  // Each client has limits of its own.
+  freshServer();
+  gNow = 1798052096.0;
+  alarmNote(kPowerNote, gNow - 2.0);
+  alarmNote("{\"c\":\"dev:860000000000002\",\"s\":\"North\",\"y\":\"power\",\"from\":\"ECO\",\"to\":\"CRITICAL_HIBERNATE\","
+            "\"v\":11.44,\"se\":true}",
+            gNow - 2.0);
+  CHECK_TEXT(newTexts(), std::string(kPowerText) + "North: battery too low (11.4V), no tank readings until it recovers.\n");
+
+  // A change of the power state that asks for no text starts no limit: the client goes into
+  // LOW_POWER, and a minute later into the lowest state.
+  freshServer();
+  gNow = 1798052096.0;
+  alarmNote("{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"power\",\"from\":\"ECO\",\"to\":\"LOW_POWER\",\"v\":11.7}",
+            gNow - 2.0);
+  CHECK_TEXT(newTexts(), "");
+  gNow += 60.0;
+  alarmNote(kPowerNote, gNow - 2.0);
+  CHECK_TEXT(newTexts(), kPowerText);
+
+  // While the server's clock is not set none of them is told, and no limit is started.
+  freshServer();
+  for (const Said &said : all) {
+    gNow = 0.0;
+    alarmNote(said.note, 0.0);
+  }
+  CHECK_TEXT(newTexts(), "");
+  gNow = 1798052096.0;
+  alarmNote(kPowerNote, gNow - 2.0);
+  alarmNote(kFailureNote, gNow - 2.0);
+  alarmNote(kBatteryNote, gNow - 2.0);
+  CHECK_TEXT(newTexts(), std::string(kPowerText) + kFailureText + kBatteryText);
+}
+
+// The words of the alarm that the client went into its lowest power state: what it means for the
+// site, and not the names that the states have in the code.
+static void testPowerAlarmWords() {
+  const auto textOf = [](const std::string &site, const char *from, const char *to, const char *volts) {
+    freshServer();
+    gNow = 1798052096.0;
+    const std::string note = "{\"c\":\"dev:860000000000001\"," + site + "\"y\":\"power\",\"from\":\"" + from +
+                             "\",\"to\":\"" + to + "\",\"v\":" + volts + ",\"se\":true}";
+    alarmNote(note.c_str(), gNow - 2.0);
+    return newTexts();
+  };
+  const std::string words = " no tank readings until it recovers.\n";
+  CHECK_TEXT(textOf("\"s\":\"Silas\",", "LOW_POWER", "CRITICAL_HIBERNATE", "11.46"),
+             "Silas: battery too low (11.5V)," + words);
+  CHECK_TEXT(textOf("\"s\":\"Silas\",", "NORMAL", "CRITICAL_HIBERNATE", "22.8"),
+             "Silas: battery too low (22.8V)," + words);
+  // The longest name that a client can have for its site: one text message all the same.
+  const std::string longest(31, 'S');
+  const std::string text = textOf("\"s\":\"" + longest + "\",", "ECO", "CRITICAL_HIBERNATE", "11.46");
+  CHECK_TEXT(text, longest + ": battery too low (11.5V)," + words);
+  CHECK(text.size() <= 160);
+  // A client that has no name for its site goes by its id.
+  for (const char *site : {"", "\"s\":\"\","}) {
+    CHECK_TEXT(textOf(site, "LOW_POWER", "CRITICAL_HIBERNATE", "11.46"),
+               "dev:860000000000001: battery too low (11.5V)," + words);
+  }
+  // Of another change no client asks for a text. One that did would have the states by their names.
+  CHECK_TEXT(textOf("\"s\":\"Silas\",", "CRITICAL_HIBERNATE", "LOW_POWER", "12.31"),
+             "Silas Power: CRITICAL_HIBERNATE->LOW_POWER (12.3V)\n");
 }
 
 // Round 9's second and third passes: the rules of the panel's alarm. It is told unless it is older
@@ -1958,7 +2143,7 @@ static void testAlarmOddNotes() {
   alarmNote(kDarkNote, 1796371260.0);
   CHECK(gSms.empty() && gEmails.empty());
   CHECK(gSerial.find("Solar panel alarm text and email suppressed by rate limit") != std::string::npos);
-  // ... and a battery alarm by the limit it shares with the others.
+  // ... and a battery alarm by its own limit.
   alarmNote(kBatteryNote, 1796371270.0);
   CHECK(gSms.empty() && gEmails.empty());
   CHECK(gSerial.find("System alarm SMS suppressed by rate limit") != std::string::npos);
@@ -4527,8 +4712,8 @@ static void testEmailLines() {
     if (c.length == 0 || len != c.length) continue;
     CHECK(strlen(body) == len);
     CHECK((strstr(body, "\"id\":\"srv-1796371200-1\"") != nullptr) == c.id);
-    CHECK((strstr(body, "\"panels\":[{\"client\":\"dev:2\",\"text\":\"no steady sun on the solar panel for 30 h\"},"
-                        "{\"client\":\"dev:3\"") != nullptr) == c.panels);
+    CHECK((strstr(body, "\"panels\":[{\"client\":\"dev:2\",\"text\":\"no steady sun on the solar panel for 30 h "
+                        "(as of 8:00 AM UTC on Dec 6)\"},{\"client\":\"dev:3\"") != nullptr) == c.panels);
     CHECK(strstr(body, "\"to\":\"ops@example.com\"") != nullptr);
     CHECK(strstr(body, "\"levelInches\":43.8") != nullptr);
     // The panels' lines come after the levels.
@@ -5364,8 +5549,8 @@ static void testFullTable() {
     CHECK_TEXT(fileText(), before);
     CHECK(gSms.size() == texts + 1 && gEmails.size() == 1);
     CHECK_TEXT(gSms.empty() ? "" : gSms.back(),
-               "Site: no sun on the solar panel for 26 h: it read 0.3V at most (battery 12.6V). Check for snow, then its "
-               "fuse, breaker and cable.");
+               "Site: no sun on the solar panel for 26 h: it read 0.3V at most (battery 12.6V). Check its fuse, breaker "
+               "and cable.");
     CHECK_TEXT(gEmails.empty() ? "" : gEmails.back().message, gSms.empty() ? "" : gSms.back());
     CHECK(logHas("Solar panel of dev:21: no steady sun for 26 h (it read 0.3 V at most)", "warn"));
   }
@@ -6814,6 +6999,52 @@ static void testAlarmNoteBeforeReportOfItsMinute() {
   }
 }
 
+// Each line of a panel ends with the time that it stands for: a client that went quiet has its last
+// line in the emails of two days, and nothing else there tells that it is an old one. (On Dec 24, 2026
+// the email of 4:00 AM gave the hours without sun that a client had told at 10:33 AM of the day
+// before. The client had said nothing since.)
+static void testEmailLinesSayWhen() {
+  const auto lines = [](double now) {
+    JsonDocument doc;
+    addPanelsToDailyEmail(doc, now);
+    std::string text;
+    for (JsonObjectConst line : doc["panels"].as<JsonArrayConst>()) text += (line["text"] | "") + std::string("; ");
+    return text;
+  };
+  const uint32_t third = kDay0 + 2UL * kDaySec;  // the end of the third day, Dec 6, 8:00 AM UTC
+  freshServer();
+  for (int d = 0; d < 3; ++d) {
+    dailyReport("dev:1", "North", kDay0 + (uint32_t)d * kDaySec, d == 2 ? 12 : 700);
+    dailyReport("dev:2", "East", kDay0 + (uint32_t)d * kDaySec, d == 2 ? 0 : 700, 1440, d == 2 ? ",\"dark\":30" : "");
+  }
+  const std::string dayLine = "only 12 min of sun on the solar panel in the last day (it read 19.2 V at most)";
+  const std::string said = dayLine + " (as of 8:00 AM UTC on Dec 6); no steady sun on the solar panel for 30 h (as of 8:00 AM UTC on Dec 6); ";
+  CHECK_TEXT(lines(third + 7200.0), said);
+  // The next email, with no word from either client since
+  CHECK_TEXT(lines(third + 7200.0 + kDaySec), said);
+  // On the server's clock, as the emails of the client's power have it
+  gConfig.dailyTzOffsetMinutes = -360;
+  CHECK_TEXT(lines(third + 7200.0),
+             dayLine + " (as of 2:00 AM on Dec 6); no steady sun on the solar panel for 30 h (as of 2:00 AM on Dec 6); ");
+  gConfig.dailyDstEnabled = true;
+  CHECK_TEXT(lines(third + 7200.0),
+             dayLine + " (as of 3:00 AM on Dec 6); no steady sun on the solar panel for 30 h (as of 3:00 AM on Dec 6); ");
+  gConfig.dailyDstEnabled = false;
+  gConfig.dailyTzOffsetMinutes = -600;
+  CHECK(lines(third + 7200.0).find("at most) (as of 10:00 PM on Dec 5); ") != std::string::npos);
+  gConfig.dailyTzOffsetMinutes = -360;
+  // An alarm that is on is as old as the client's last word of it, a day's line as old as the day: a
+  // panel_ok after the day makes that no newer.
+  panelNote("dev:2", third + 9000UL, 33);
+  panelNote("dev:1", third + 9000UL, 0);
+  CHECK_TEXT(lines(third + 10800.0),
+             dayLine + " (as of 2:00 AM on Dec 6); no steady sun on the solar panel for 33 h (as of 4:30 AM on Dec 6); ");
+  gConfig.dailyTzOffsetMinutes = 0;
+  // The time takes 31 characters at the most, for which a line's buffer has room behind any text
+  CHECK(strlen(" (as of 12:59 PM UTC on Dec 23)") == 31);
+  CHECK(panelday::ATTENTION_TEXT_MAX - 1 + 31 < panelday::ATTENTION_TEXT_MAX + 32);
+}
+
 
 // A server that reads its file of panel days late holds, once it has read it, what a server
 // that read the file at its start holds, whatever arrived meanwhile and in whatever order (the
@@ -7686,8 +7917,8 @@ static void testAlarmNoteAheadOfTheReportsThatWait() {
     // The alarm's text message and its email went out all the same.
     CHECK(gSms.size() == before + 1 && off.emails == 1);
     CHECK_TEXT(gSms.empty() ? "" : gSms.back(),
-               "Site: no sun on the solar panel for 26 h: it read 0.3V at most (battery 12.6V). Check for snow, then its "
-               "fuse, breaker and cable.");
+               "Site: no sun on the solar panel for 26 h: it read 0.3V at most (battery 12.6V). Check its fuse, breaker "
+               "and cable.");
   }
 
   // At the server that read its file, note by note: the alarm note changes nothing and writes
@@ -8218,8 +8449,8 @@ static void testAlarmWithoutPanelVoltage() {
             1796371260.0);
   CHECK(gSms.size() == 1);
   CHECK_TEXT(gSms.empty() ? "" : gSms[0],
-             "Silas: no sun on the solar panel for 26 h: it read 0.0V at most (battery 12.6V). Check for snow, then "
-             "its fuse, breaker and cable.");
+             "Silas: no sun on the solar panel for 26 h: it read 0.0V at most (battery 12.6V). Check its fuse, "
+             "breaker and cable.");
   CHECK(logHas("Solar panel of dev:860000000000001: no steady sun for 26 h (it read 0.0 V at most)", "warn"));
   // A highest that is no voltage leaves the note unread, as before.
   freshServer();
@@ -13082,8 +13313,8 @@ static void testChargerAlarms() {
   CHECK(gClientMetadataCount == 0);
 }
 
-// The charger's alarms and the five minutes that the client's other system alarms share: neither
-// holds the other back.
+// The charger's alarms and the five minutes of the client's other system alarms: neither holds the
+// other back.
 static void testChargerAlarmOwnLimit() {
   freshServer();
   gNow = (double)kDay0 + 30.0;
@@ -13095,8 +13326,10 @@ static void testChargerAlarmOwnLimit() {
   const ClientMetadata *meta = findClientMetadata(kSilas);
   CHECK(meta != nullptr && meta->lastSystemSmsEpoch == (double)kDay0 + 30.0);
   gNow = (double)kDay0 + 100.0;
+  alarmNote(kBatteryNote, gNow - 10.0);
+  CHECK_TEXT(newTexts(), "");  // within its own five minutes, as before
   alarmNote(kPowerNote, gNow - 10.0);
-  CHECK_TEXT(newTexts(), "");  // within the battery's five minutes, as before
+  CHECK_TEXT(newTexts(), kPowerText);
   gNow = (double)kDay0 + 331.0;
   chargerAlarm(310, "load_cut", ",\"lvd\":11.5", true, 21);
   alarmNote(kBatteryNote, gNow - 10.0);
@@ -17237,7 +17470,8 @@ static void testChargerLogInDailyEmail() {
   }
   dailyReport(kSilas, "", kDay0 + 6 * kDaySec, 700);
   logNote(logJson(1, 6, true), 6 * kDaySec);
-  const std::string lines = "\"panels\":[" + line(other, "no steady sun on the solar panel for 30 h") + "," + line(kSilas, fourDays) + "]";
+  const std::string lines = "\"panels\":[" + line(other, "no steady sun on the solar panel for 30 h (as of 8:00 AM UTC on Dec 10)") +
+                            "," + line(kSilas, fourDays) + "]";
   char body[MAX_EMAIL_BUFFER];
   size_t full = 0;
   {
@@ -17292,7 +17526,9 @@ static std::string outagesTold(int day, int hours, bool out = true, size_t pad =
     const std::string text = line["text"] | "";
     const char *const between = "no daily report told of the solar charger between ";
     told += strcmp(line["client"] | "", kSilas) == 0 ? "Silas " : "other ";
-    told += (text.rfind(between, 0) == 0 ? text.substr(strlen(between), text.find(". By") - strlen(between)) : text) + "; ";
+    // (A panel's line without its end, the time that it stands for.)
+    told += (text.rfind(between, 0) == 0 ? text.substr(strlen(between), text.find(". By") - strlen(between))
+                                         : text.substr(0, text.find(" (as of "))) + "; ";
   }
   return told;
 }
@@ -17422,6 +17658,8 @@ int main() {
   testAlarmWithoutText();
   testAlarmOddNotes();
   testPanelAlarmOwnLimit();
+  testSystemAlarmsEachTold();
+  testPowerAlarmWords();
   testPanelAlarmRules();
   testOldNoteAfterNewerWord();
   testDailyReport();
@@ -17440,6 +17678,7 @@ int main() {
   testEmailAlertId();
   testEmailRecipients();
   testEmailLines();
+  testEmailLinesSayWhen();
   testPageOfClientWithoutSensors();
   testClientListEnd();
   testFileAndRestart();

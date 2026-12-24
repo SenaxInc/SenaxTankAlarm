@@ -138,7 +138,7 @@ For the Client as a whole there is no `k`:
 | `solar_sunset` | A Client that runs only by day goes to sleep |
 | `i2c-error-rate` | Many errors on the way to the expansion module: `errs`, `recs`, `ok`, `or` |
 
-The last five of the solar alerts are the charger's own. Their `t` is to the second, as one of them can follow another within a minute; that of the Client's other alarms is of the full minute. When each is sent, and the three numbers of `flt`, are in the [Client's README](../../TankAlarm-112025-Client-BluesOpta/README.md#the-chargers-own-alarms-and-figures). A solar alert with `"se": true` asks for a text and an email.
+The last five of the solar alerts are the charger's own. Their `t` is to the second, as one of them can follow another within a minute; that of the Client's other alarms is of the full minute. When each is sent, and the three numbers of `flt`, are in the [Client's README](../../TankAlarm-112025-Client-BluesOpta/README.md#the-chargers-own-alarms-and-figures). An alarm with `"se": true` asks for a text and an email. Of the changes of the power state only the one into `CRITICAL_HIBERNATE` does.
 
 ### daily.qo
 
@@ -265,7 +265,7 @@ The summary goes over the route **ServerToViewerRelay**, the Viewer's two files 
 ## Texts and emails
 
 - **`sms.qo`**: `message` and `to`, one note for each number.
-- **`email.qo`**: `to`, `subject`, `message`, `type: "alarm"` and `id` for an alert. The daily report has `sensors` instead of a message. The formats are in the [routes guide](NOTEHUB_ROUTES_SETUP.md#what-the-server-sends-1).
+- **`email.qo`**: `to`, `subject`, `message`, `type: "alarm"` and `id` for an alert. The daily report has `sensors` instead of a message, after v2.4.0 each with the time at which it was read. The formats are in the [routes guide](NOTEHUB_ROUTES_SETUP.md#what-the-server-sends-1).
 - **`sms_inbound.qi`**, **`email_inbound.qi`**: an answer to a text or an email, `from` and `body`. Twilio or the Apps Script writes them to the Server through the Notehub API, so there is no `.qo` file for them.
 
 ## How a note is sent
