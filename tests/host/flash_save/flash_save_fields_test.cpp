@@ -192,7 +192,8 @@ static const char *const kRegistryReadings[] = {
   "sensorMa",            // what it was measured from
   "sensorVoltage",
   "lastUpdateEpoch",     // the time of the last report. One that ends a long silence does not
-                         // wait all the same: sensorRegistryBehind() looks at this field.
+                         // wait all the same: sensorRegistryBehind() looks at this field and at
+                         // alarmSeenEpoch (sensorHeardEpoch()).
   "readingEpoch",        // when the level was measured, where its note says so. A report
                          // brings it with the level it belongs to.
   "dailyTimePending",    // whether lastUpdateEpoch is a report's time still, and no reading's
@@ -200,7 +201,8 @@ static const char *const kRegistryReadings[] = {
                          // are in the hash). The next note tells them again.
   "userNumberEpoch",     // the same for the Display Number
   "alarmSeenEpoch",      // when a daily report last listed the sensor's alarm. The next one does so
-                         // again, and three days may go by before the record is in question.
+                         // again, and three days may go by before the record is in question. After a
+                         // long silence it does not wait either.
 };
 
 // Readings of a client (FLASH_METADATA_READINGS_SAVE_MS)

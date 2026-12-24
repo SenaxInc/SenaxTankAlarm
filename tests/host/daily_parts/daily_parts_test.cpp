@@ -432,7 +432,7 @@ static void testServerSketchText(const char *path) {
                       "  int dailySchema = doc[\"_sv\"] | 0;\n") == 1);
   // (a list of three days ago or more is left out as well: ../digital_display runs that)
   CHECK(countOf(text, "  bool runAlarmReconcile = isFirstPart && (dailyAlarms || dailySchema >= 2) &&\n"
-                      "                           currentEpoch() - listedAt < ORPHAN_SENSOR_PRUNE_SECONDS;\n"
+                      "                           fmax(currentEpoch(), epoch) - listedAt < ORPHAN_SENSOR_PRUNE_SECONDS;\n"
                       "  if (runAlarmReconcile) {\n") == 1);
 
   // The voltage terms decide() mirrors.

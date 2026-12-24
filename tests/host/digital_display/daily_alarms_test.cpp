@@ -37,6 +37,7 @@
 #include "Arduino.h"  // the day_change suite's stand-in: F() and a Serial that keeps what is printed
 
 #include "TankAlarm_DigitalDisplay.h"
+#include "TankAlarm_FlashSave.h"  // the gates that a save of the registry goes by
 #include "TankAlarm_SensorName.h"  // a note's sensor number and Display Number
 #include "TankAlarm_PanelDay.h"  // panelday::noteTime(), for noteWrittenAt()
 #include "WarmTierStore.h"  // warmAcquisitionEpoch() and the rules for a voltage's day
@@ -82,11 +83,14 @@ enum TankAlarmStored { TANKALARM_STORED_NONE, TANKALARM_STORED_READ };
 static TankAlarmStored gStored[STORE_COUNT] = {TANKALARM_STORED_READ};
 static bool storeFits(uint8_t, size_t) { return true; }
 static bool storeMaySave(uint8_t) { return true; }
+static void flashNoteRamImageSaved(const char *path);  // the sketch's: what is saved needs no save
 static bool posix_write_file(const char *path, const char *data, size_t len) {
   CHECK(strcmp(path, "/fs/sensor_registry.json") == 0);
   gFile.assign(data, len);
+  flashNoteRamImageSaved(path);
   return true;
 }
+static uint32_t clientMetadataKeyHash() { return 0; }
 
 // Of a client's own record the sweep reads and writes these alone
 struct ClientMetadata {
@@ -308,14 +312,17 @@ static void testStandingAlarmKeepsItsRecord() {
       CHECK(rec->lastUpdateEpoch == lastRead && rec->readingEpoch == lastRead && rec->currentValue == 1.0f);
       CHECK(rec->alarmSeenEpoch == reportTime);
     }
-    // The alarm is over, and its clearing note was lost: the report no longer lists it. From then
-    // on the record is kept by the sensor's own notes alone, and there has been none for 15 days.
-    gNow = T0 + 12 * DAY + 30.0;
-    const std::string json = "{\"_sv\":2,\"p\":0,\"s\":\"Silas\",\"sensors\":[" + sensorEntry(1, T0 + 12 * DAY - 60.0) + "]}";
-    report(json.c_str(), T0 + 12 * DAY);
-    CHECK(sensor(2) != nullptr && !sensor(2)->alarmActive);
-    checkStaleClients();
-    CHECK(sensor(2) == nullptr && sensor(1) != nullptr && gSensorRecordCount == 1);
+    // The alarm is over, and its clearing note was lost: the report no longer lists it. The sensor
+    // has sent nothing for 15 days, so its record goes, 72 hours after the last report that had it.
+    for (int day = 12; day <= 14; ++day) {
+      gNow = T0 + day * DAY + 30.0;
+      const std::string json = "{\"_sv\":2,\"p\":0,\"s\":\"Silas\",\"sensors\":[" + sensorEntry(1, T0 + day * DAY - 60.0) + "]}";
+      report(json.c_str(), T0 + day * DAY);
+      CHECK(sensor(2) != nullptr && !sensor(2)->alarmActive);
+      checkStaleClients();
+      CHECK((sensor(2) != nullptr) == (day < 14) && sensor(1) != nullptr);
+    }
+    CHECK(gSensorRecordCount == 1);
   }
 }
 
@@ -353,16 +360,72 @@ static void testAlarmWithoutReports() {
     checkStaleClients();
     CHECK((sensor(2) != nullptr) == (hour < 72));
   }
-  // The alarm's time does not keep the record of a sensor that is not in alarm
+  // The later of the two counts, whether the alarm stands or is over
   SensorRecord rec;
   memset(&rec, 0, sizeof(rec));
-  rec.lastUpdateEpoch = T0;
-  rec.alarmSeenEpoch = T0 + DAY;
-  CHECK(sensorHeardEpoch(rec) == T0);
-  rec.alarmActive = true;
-  CHECK(sensorHeardEpoch(rec) == T0 + DAY);
-  rec.lastUpdateEpoch = T0 + 2 * DAY;
-  CHECK(sensorHeardEpoch(rec) == T0 + 2 * DAY);
+  for (int active = 0; active < 2; ++active) {
+    rec.alarmActive = active != 0;
+    rec.lastUpdateEpoch = T0;
+    rec.alarmSeenEpoch = 0.0;
+    CHECK(sensorHeardEpoch(rec) == T0);
+    rec.alarmSeenEpoch = T0 + DAY;
+    CHECK(sensorHeardEpoch(rec) == T0 + DAY);
+    rec.lastUpdateEpoch = T0 + 2 * DAY;
+    CHECK(sensorHeardEpoch(rec) == T0 + 2 * DAY);
+  }
+}
+
+// The note that ends the alarm of a float with "daily" off was lost, so the next report does. The
+// client's other sensor was read last nearly two days before. The client was heard of with the report
+// that still listed the alarm: the text that it is silent comes 49 hours after that one.
+static void testAnAlarmThatAReportEnds() {
+  for (int withRestart = 0; withRestart < 2; ++withRestart) {
+    start();
+    gNow = T0 - DAY;
+    for (uint8_t k = 1; k <= 2; ++k) {
+      SensorRecord *rec = upsertSensorRecord(CLIENT, k);
+      CHECK(rec != nullptr);
+      if (rec == nullptr) return;
+      strlcpy(rec->site, "Silas", sizeof(rec->site));
+      rec->lastUpdateEpoch = k == 1 ? T0 - 23 * HOUR : T0 - 5 * DAY;
+    }
+    gNow = T0 + 30.0;
+    report("{\"_sv\":2,\"p\":0,\"s\":\"Silas\",\"alarms\":[{\"k\":2,\"hi\":true}],\"sensors\":[]}", T0);
+    gNow = T0 + DAY + 30.0;
+    report("{\"_sv\":2,\"p\":0,\"s\":\"Silas\",\"alarms\":[],\"sensors\":[]}", T0 + DAY);
+    CHECK(!sensor(2)->alarmActive);
+    if (withRestart) restart();
+    for (int hour = 25; hour <= 71; ++hour) {
+      gNow = T0 + hour * HOUR;
+      checkStaleClients();
+      CHECK(gTexts == (hour < 49 ? 0 : 1) && sensor(2) != nullptr);
+    }
+    CHECK(gText.find("no data for 49.0 hours") != std::string::npos);
+  }
+}
+
+// The registry's save may wait an hour for readings, but not where the file is many hours behind the
+// last word of a sensor: a note, or a report that lists its alarm. A restart in that hour would take
+// the record back to a time of days ago, and the next sweep would drop it with its alarm.
+static void testTheSaveAfterALongSilence() {
+  start();
+  gNow = T0 + 30.0;
+  static const char LIST[] = "{\"_sv\":2,\"p\":0,\"s\":\"Silas\",\"alarms\":[{\"k\":2,\"hi\":true}],\"sensors\":[]}";
+  report(LIST, T0);
+  sensor(2)->lastUpdateEpoch = T0 - 5 * DAY;
+  restart();
+  saveSensorRegistry();
+  CHECK(!sensorRegistryBehind());
+  report(LIST, T0 + 5 * HOUR);
+  CHECK(!sensorRegistryBehind());
+  report(LIST, T0 + DAY);
+  CHECK(sensorRegistryBehind() && sensor(2)->lastUpdateEpoch == T0 - 5 * DAY);
+  saveSensorRegistry();
+  CHECK(!sensorRegistryBehind());
+  sensor(2)->lastUpdateEpoch = T0 + 2 * DAY;
+  CHECK(sensorRegistryBehind());
+  saveSensorRegistry();
+  CHECK(!sensorRegistryBehind());
 }
 
 // The operator took sensor 2 out of the client's configuration. The client still has it, and its alarm,
@@ -391,6 +454,7 @@ static void testConfigurationNotTakenYet() {
     gNow = T0 + 30.0;
     const std::string json = "{\"_sv\":2,\"p\":0,\"s\":\"Silas\",\"alarms\":[{\"k\":2,\"hi\":true}],\"sensors\":[" +
                              sensorEntry(1, T0 - 60.0) + "]}";
+    upsertSensorRecord(CLIENT, 2);
     report(json.c_str(), T0);
     SensorRecord *silent = upsertSensorRecord(CLIENT, 3);
     CHECK(silent != nullptr && sensor(2) != nullptr);
@@ -399,6 +463,87 @@ static void testConfigurationNotTakenYet() {
     checkStaleClients();
     CHECK(gOrphanSearches == (c.taken ? 1 : 0));
     CHECK(sensor(3) == nullptr && sensor(1) != nullptr && sensor(2) != nullptr && sensor(2)->alarmActive);
+  }
+}
+
+// A report comes late: its client has taken a configuration without sensor 2 since, and the server has
+// dropped the record. The list brings neither the record nor the alarm back, and no one in a full
+// registry loses its place for it. While the client has not taken that configuration, or where it says
+// nothing of its sensors' numbers, the alarm counts; and so it does in a record that is there.
+static void testAnAlarmOfASensorThatIsGone() {
+  struct {
+    const char *payload, *status;
+    bool counts;
+  } const cases[] = {
+      {"{\"sensors\":[{\"number\":1},{\"number\":3}]}", "applied", false},
+      {"{\"sensors\":[{\"number\":255}]}", "applied", false},
+      {"{\"sensors\":[{\"number\":1},{\"number\":2}]}", "applied", true},
+      {"{\"sensors\":[{\"number\":1},{\"number\":3}]}", "", true},  // not taken yet
+      {"{\"sensors\":[{\"number\":1},{\"number\":3}]}", "failed", true},
+      {"{\"sensors\":[{},{}]}", "applied", true},  // the numbers are the places, as they used to be
+      {"{\"sensors\":[]}", "applied", true},
+      {"{\"site\":\"Silas\"}", "applied", true},
+      {"{\"sensors\":[{\"number\":1", "applied", true},  // damaged
+      {"", "applied", true},
+  };
+  static const char LIST[] = "{\"_sv\":2,\"p\":0,\"s\":\"Silas\",\"alarms\":[{\"k\":2,\"hi\":true}],\"sensors\":[]}";
+  for (const auto &c : cases) {
+    for (int full = 0; full < 2; ++full) {
+      start();
+      gNow = T0;
+      char uid[48] = "";
+      for (int i = 0; full && i < MAX_SENSOR_RECORDS; ++i) {
+        snprintf(uid, sizeof(uid), "dev:%d", 1000 + i);
+        upsertSensorRecord(uid, 1)->lastUpdateEpoch = T0 - i * 60.0;
+      }
+      gConfiguration.payload = c.payload;
+      strlcpy(gConfiguration.lastAckStatus, c.status, sizeof(gConfiguration.lastAckStatus));
+      report(LIST, T0 - HOUR);
+      CHECK((sensor(2) != nullptr) == c.counts);
+      CHECK(gSensorRecordCount == (full ? MAX_SENSOR_RECORDS : c.counts ? 1 : 0));
+      if (full) CHECK((findSensorByHash(uid, 1) == nullptr) == c.counts);
+    }
+    start();
+    gNow = T0;
+    gConfiguration.payload = c.payload;
+    strlcpy(gConfiguration.lastAckStatus, c.status, sizeof(gConfiguration.lastAckStatus));
+    upsertSensorRecord(CLIENT, 2);
+    report(LIST, T0 - HOUR);
+    CHECK(sensor(2) != nullptr && sensor(2)->alarmActive);
+  }
+}
+
+// The stored configuration gives sensor 2 another type, and the client has not taken it yet: its own
+// notes say what the sensor is. The configuration does once the client has taken it, or where no note
+// has named a type.
+static void testTheTypeBeforeTheConfigurationIsTaken() {
+  struct {
+    const char *record, *configured, *y;
+    const char *before, *after;  // the alarm's type before and after the client took the configuration
+  } const cases[] = {
+      {"digital", "current", "not_triggered", "not_triggered", "high"},
+      {"digital", "current", "", "triggered", "high"},
+      {"digital", "digital", "not_triggered", "not_triggered", "not_triggered"},
+      {"currentLoop", "digital", "", "high", "triggered"},
+      {"currentLoop", "digital", "triggered", "high", "triggered"},
+      {"digital", "", "", "triggered", "triggered"},  // it names none
+      {"", "digital", "", "triggered", "triggered"},
+      {"", "current", "triggered", "high", "high"},
+      {"", "", "not_triggered", "not_triggered", "not_triggered"},
+  };
+  for (const auto &c : cases) {
+    for (int taken = 0; taken < 2; ++taken) {
+      start();
+      gNow = T0 + 30.0;
+      gConfiguration.payload = std::string("{\"sensors\":[{\"number\":2,\"sensor\":\"") + c.configured + "\"}]}";
+      gConfiguration.pendingDispatch = taken == 0;
+      SensorRecord *rec = upsertSensorRecord(CLIENT, 2);
+      strlcpy(rec->sensorType, c.record, sizeof(rec->sensorType));
+      const std::string y = c.y[0] != '\0' ? std::string(",\"y\":\"") + c.y + "\"" : "";
+      report(("{\"_sv\":2,\"p\":0,\"s\":\"Silas\",\"alarms\":[{\"k\":2,\"hi\":true" + y + "}],\"sensors\":[]}").c_str(), T0);
+      CHECK(sensor(2)->alarmActive && strcmp(sensor(2)->alarmType, taken ? c.after : c.before) == 0);
+      CHECK(strcmp(sensor(2)->sensorType, c.record) == 0);
+    }
   }
 }
 
@@ -658,7 +803,7 @@ static void testWhatTheRecordHoldsWithoutANote() {
     uint8_t number;  // the Display Number
   } const cases[] = {
       {"", "", "", "high", 0},  // none is stored
-      {"{\"number\":1,\"name\":\"Other\",\"sensor\":\"digital\",\"userNumber\":3}", "", "", "high", 0},  // none of this sensor
+      {"{\"number\":1,\"name\":\"Other\",\"sensor\":\"digital\",\"userNumber\":3}", "", "", "high", 0},  // none of this sensor (nor taken)
       {"{\"number\":2,\"name\":\"High Float\",\"sensor\":\"digital\",\"digitalTrigger\":\"activated\"}", "High Float",
        "digital", "triggered", 0},
       {"{\"number\":2,\"name\":\"Low Float\",\"sensor\":\"digital\",\"digitalTrigger\":\"not_activated\",\"userNumber\":7}", "Low Float",
@@ -681,7 +826,7 @@ static void testWhatTheRecordHoldsWithoutANote() {
     start();
     gNow = T0 + 30.0;
     if (c.configuration[0] != '\0') gConfiguration.payload = std::string("{\"sensors\":[") + c.configuration + "]}";
-    strlcpy(gConfiguration.lastAckStatus, "applied", sizeof(gConfiguration.lastAckStatus));
+    gConfiguration.pendingDispatch = c.label[0] == '\0';
     report("{\"_sv\":2,\"p\":0,\"s\":\"Silas\",\"alarms\":[{\"k\":2,\"hi\":true}],\"sensors\":[]}", T0);
     for (int restarts = 0; restarts < 2; ++restarts) {
       const SensorRecord *rec = sensor(2);
@@ -841,7 +986,19 @@ static void testAListOfDaysAgo() {
     report(none, gNow);
     CHECK(sensor(2)->alarmActive == !counts && strcmp(sensor(2)->alarmType, counts ? "clear" : "low") == 0);
   }
-  // A server that has no time yet cannot tell, and takes a list as it comes, with a time or without
+  // The same where Notehub passed it on at once and it lay in the server's own Notecard since, or where
+  // the time of that is not known. A server that has no time yet goes by when Notehub passed it on.
+  for (int hours = 71; hours <= 73; ++hours) {
+    const double at = T0 + hours * HOUR;
+    const double cases[][2] = {{at, T0 + 60.0}, {at, 0.0}, {0.0, at}};  // the server's clock, Notehub's time
+    for (const auto &c : cases) {
+      start();
+      gNow = c[0];
+      report(listed, c[1]);
+      CHECK((sensor(2) != nullptr) == (hours < 72));
+    }
+  }
+  // Without that it cannot tell, and takes a list as it comes, with a time or without
   start();
   gNow = 0.0;
   report(listed, 0.0);
@@ -1016,6 +1173,10 @@ int main() {
   testMadeWithAnOldReading();
   testAlarmWithoutReports();
   testConfigurationNotTakenYet();
+  testAnAlarmThatAReportEnds();
+  testTheSaveAfterALongSilence();
+  testAnAlarmOfASensorThatIsGone();
+  testTheTypeBeforeTheConfigurationIsTaken();
   testOnlyAStandingAlarm();
   testFullRegistry();
   testDisplayNumberInReports();
