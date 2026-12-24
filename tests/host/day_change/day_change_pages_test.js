@@ -250,8 +250,8 @@ const NOW = 1797500000;
 const SITE = 'Wellsite';
 const UID = 'dev:860000000000001';
 
-// What /api/clients?summary=1 gives (sendClientDataJson()) for one client with six sensors. Each
-// reading is 10 minutes old.
+// What /api/clients?summary=1 gives (sendClientDataJson()) for one client with eight sensors. Each
+// reading is 10 minutes old; two sensors have given none yet.
 function sensor(fields) {
   return Object.assign({ a: false, at: '', u: NOW - 600, ot: 'tank', mu: 'inches' }, fields);
 }
@@ -274,6 +274,10 @@ function clientList() {
           // A faulted reading and a float switch have none either.
           sensor({ n: 'Tank D', k: 5, l: 0, st: 'currentLoop', flt: 'read_fail' }),
           sensor({ n: 'High Float', k: 6, l: 1, st: 'digital' }),
+          // Two that the server knows from the daily report's list of alarms alone: their level is
+          // null (a record's NaN), which is not an empty tank, and not a float that is OFF.
+          sensor({ n: 'New Tank', k: 7, l: null, a: true, at: 'high' }),
+          sensor({ n: 'New Float', k: 8, l: null, st: 'digital', a: true, at: 'triggered' }),
         ] },
     ],
   };
@@ -290,6 +294,8 @@ const WITHOUT_FIGURE = [
   ['Tank C', '4\' 7.5"', '55.5'],
   ['Tank D', 'FAULT', 'FAULT'],
   ['High Float', 'ON', 'ON'],
+  ['New Tank', '--', '--'],
+  ['New Float', '--', '--'],
 ];
 
 // ---------------------------------------------------------------------------
@@ -300,7 +306,7 @@ function testDashboard() {
   const page = loadPage('DASHBOARD_HTML', NOW, '');
   page.ev('applyServerData')(clientList());
   const cards = withClass(page.byId('siteContainer'), 'data-card');
-  checkEq('dashboard: a card for each sensor', cards.length, 6);
+  checkEq('dashboard: a card for each sensor', cards.length, 8);
   const card = name => {
     const found = cards.filter(c => c.innerHTML.indexOf('<div class="dc-name">' + name + '</div>') >= 0);
     check('dashboard: one card for ' + name, found.length === 1, found.length + ' cards');
@@ -315,6 +321,7 @@ function testDashboard() {
   WITHOUT_FIGURE.forEach(([name, shown]) => {
     const html = card(name);
     checkHas('dashboard: ' + name + ' shows its reading', html, shown);
+    if (shown === '--') ['0.0', 'OFF'].forEach(word => checkHasNot('dashboard: ' + name + ' shows none', html, word));
     checkHasNot('dashboard: ' + name + ' shows no change', html, '/24h');
     checkHasNot('dashboard: ' + name + ' has no place for one', html, 'dc-change');
     // Nothing stands in for the figure that is not there
@@ -334,8 +341,8 @@ async function testSitePage() {
   await page.ev('loadSiteData')();
   const cards = withClass(page.byId('clientGrid'), 'client-card');
   checkEq('site page: one card for the client', cards.length, 1);
-  const rows = (cards.length ? cards[0].innerHTML : '').split('<div class="sensor-row">').slice(1);
-  checkEq('site page: a row for each sensor', rows.length, 6);
+  const rows = (cards.length ? cards[0].innerHTML : '').split(/<div class="sensor-row(?: alarm)?">/).slice(1);
+  checkEq('site page: a row for each sensor', rows.length, 8);
   const row = name => {
     const found = rows.filter(r => r.indexOf('<strong>' + name + '</strong>') >= 0);
     check('site page: one row for ' + name, found.length === 1, found.length + ' rows');
@@ -350,6 +357,7 @@ async function testSitePage() {
   WITHOUT_FIGURE.forEach(([name, , shown]) => {
     const html = row(name);
     checkHas('site page: ' + name + ' shows its reading', html, '>' + shown + '</span>');
+    if (shown === '--') ['0.0', 'OFF'].forEach(word => checkHasNot('site page: ' + name + ' shows none', html, word));
     checkHasNot('site page: ' + name + ' shows no change', html, '/24h');
     ['undefined', 'NaN', 'null'].forEach(word => checkHasNot('site page: ' + name + ': no "' + word + '"', html, word));
   });

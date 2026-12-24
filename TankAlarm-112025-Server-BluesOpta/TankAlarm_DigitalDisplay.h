@@ -9,7 +9,9 @@
 #ifndef TANKALARM_DIGITAL_DISPLAY_H
 #define TANKALARM_DIGITAL_DISPLAY_H
 
+#include <math.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <ArduinoJson.h>
 
@@ -17,11 +19,24 @@ static inline bool isDigitalSensorType(const char *sensorType) {
   return sensorType != nullptr && strcmp(sensorType, "digital") == 0;
 }
 
-// Same threshold as the dashboard's formatSwitch() (value > 0.5). This is for SMS and email text,
-// where a NaN reads as OFF; the pages never get NaN (ArduinoJson writes it as null) and show '-'
-// for a missing value.
+// Same threshold as the dashboard's formatSwitch() (value > 0.5). For a value that is there: a
+// missing one (NaN) would read as OFF, so the texts go through sensorValueText().
 static inline const char *digitalStateText(float value) {
   return (value > 0.5f) ? "ON" : "OFF";
+}
+
+// What an SMS or an email says of a sensor's last value: "31.7 psi", a float's state ("ON" or
+// "OFF"), or "no reading yet" where no note has brought one. The record then holds a NaN; the pages
+// get it as null (ArduinoJson writes it so) and show '--'.
+static inline void sensorValueText(const char *sensorType, float value, const char *unit, char *out,
+                                   size_t size) {
+  if (!isfinite(value)) {
+    snprintf(out, size, "no reading yet");
+  } else if (isDigitalSensorType(sensorType)) {
+    snprintf(out, size, "%s", digitalStateText(value));
+  } else {
+    snprintf(out, size, "%.1f %s", value, (unit != nullptr && unit[0] != '\0') ? unit : "in");
+  }
 }
 
 // Sensor type to classify a missed alarm with in the daily reconcile: the first non-empty of
@@ -67,8 +82,9 @@ static inline const char *dailyReconcileAlarmType(const char *y, const char *sen
 // 0 rpm) is data and is admitted; a missing reading is a gap and stays out (history is never
 // filled). hasT: the entry carries its own acquisition time "t" (no fallback to the report time).
 // trustLevel: handleDaily's Fix 8 check (not a faulted/reused current-loop value). A current-loop
-// entry needs a raw mA ("ma"/"sensorMa") within 4-20 mA, as in handleTelemetry (a failed read
-// carries "fault" and no "ma"); any other type needs "lvl", "fl" or "rm". Re-filing an old value
+// entry needs a raw mA ("ma"/"sensorMa") that is a reading, 3.6 to 21 mA (maInRange, from the
+// sketch's loopCurrentIsReading(), as in handleTelemetry; a failed read carries "fault" and no
+// "ma"); any other type needs "lvl", "fl" or "rm". Re-filing an old value
 // is prevented by the per-sensor "t" and the history ring's acquisition-time dedupe.
 static inline bool dailyReadingAdmissible(const char *sensorType, bool hasT, bool trustLevel,
                                           bool maPresent, bool maInRange, bool valuePresent) {
@@ -104,12 +120,16 @@ static inline bool alarmNoteCarriesValue(JsonObjectConst note) {
          !note["ma"].isNull() || !note["sensorMa"].isNull();
 }
 
-// For the stale "sensor-stuck" self-clear: stuck detection counts as disabled for this config
-// sensor when it is a float (floats are exempt: a float that holds its state is normal) or when the
-// flag is off. A missing flag keeps today's meaning (disabled).
-static inline bool configSensorStuckDisabled(JsonObjectConst sensorCfg) {
+// For the stale "sensor-stuck" self-clear: whether stuck detection counts as disabled for this config
+// sensor. A float's does (floats are exempt: a float that holds its state is normal), but only where
+// the sensor reports as a float or names no type (reportedType): the stored configuration can be ahead
+// of the client, and until a sensor that reports as analog has become the float, its alarm is a real
+// one. Any other sensor's does when the flag is off; a missing flag keeps today's meaning (disabled).
+static inline bool configSensorStuckDisabled(JsonObjectConst sensorCfg, const char *reportedType) {
   const char *sensor = sensorCfg["sensor"] | "";
-  if (isDigitalSensorType(sensor)) return true;
+  if (isDigitalSensorType(sensor)) {
+    return reportedType == nullptr || reportedType[0] == '\0' || isDigitalSensorType(reportedType);
+  }
   return !(sensorCfg["stuckDetection"] | false);
 }
 

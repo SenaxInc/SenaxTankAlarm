@@ -785,13 +785,15 @@ static void reset() {
   Serial.printed.clear();
 }
 
-// A sensor's record as upsertSensorRecord() makes one: all of it 0, but for whose it is and
-// the server's clock in the place of a reading's time
+// A sensor's record as upsertSensorRecord() makes one: all of it 0, but for whose it is, the
+// server's clock in the place of a reading's time, and a level that is no number (none yet)
 static SensorRecord &newSensor(const char *uid, uint8_t sensorIndex) {
   SensorRecord &rec = gSensorRecords[gSensors++];
   memset(&rec, 0, sizeof(rec));
   hostStrlcpy(rec.clientUid, uid, sizeof(rec.clientUid));
   rec.sensorIndex = sensorIndex;
+  rec.currentValue = NAN;
+  newRecordValueTime(rec);
   rec.lastUpdateEpoch = hostNow;
   rec.firstSeenEpoch = hostNow;
   return rec;
@@ -1508,14 +1510,29 @@ static void moreThanTheRingHolds() {
 // beyond the sensors that the server keeps a history for
 static void noHistory() {
   reset();
-  // A record that no reading has reached yet: its level is the 0 it was made with. Asking
-  // does not make a history for it.
+  // A record that no reading has reached yet: it has no level. Asking does not make a history
+  // for it.
   hostNow = T0;
   SensorRecord &fresh = newSensor(CLIENT, 1);
   CHECK(!card(fresh).has);
   CHECK(gSensorHistoryCount == 0);
   CHECK(findSensorHistory(CLIENT, 1) == nullptr);
   CHECK(gSensorHistoryCount == 0);
+
+  // Nor has a new record of a sensor that the server has a history for (one that a full
+  // registry dropped, and that a note without a reading made again)
+  SensorRecord &known = newSensor(CLIENT, 9);
+  daily(known, T0 + HOUR, 12.0f);
+  daily(known, T0 + DAY + HOUR, 14.0f);
+  CHECK(card(known).has && card(known).change == 2.0f);
+  SensorRecord &again = newSensor(CLIENT, 9);
+  CHECK(historyOf(again) != nullptr && !card(again).has);
+  CHECK(isnan(again.currentValue) && again.readingEpoch == 0.0);
+  daily(again, T0 + 2 * DAY + HOUR, 15.0f);
+  CHECK(card(again).has && card(again).change == 1.0f);
+  reset();
+  hostNow = T0;
+  newSensor(CLIENT, 1);  // `fresh` again
 
   // Its first reading. The card showed the whole level as the day's change here ("+33.3").
   telemetry(fresh, T0 + HOUR, 33.3f);

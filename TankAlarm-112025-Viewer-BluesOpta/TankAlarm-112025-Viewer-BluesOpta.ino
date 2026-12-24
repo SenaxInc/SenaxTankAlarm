@@ -1780,7 +1780,7 @@ static void handleViewerSummary(JsonDocument &doc, double epoch) {
       strlcpy(rec.label, item["n"] | "", sizeof(rec.label));
       rec.sensorIndex = item["k"].is<uint8_t>() ? item["k"].as<uint8_t>() : gSensorRecordCount;
       rec.userNumber = item["un"].is<uint8_t>() ? item["un"].as<uint8_t>() : 0;
-      rec.currentValue = item["l"].as<float>();
+      rec.currentValue = item["l"] | (float)NAN;  // null: the sensor has given no reading yet
       rec.alarmActive = item["a"].as<bool>();
       strlcpy(rec.alarmType, item["at"] | (rec.alarmActive ? "alarm" : "clear"), sizeof(rec.alarmType));
       rec.lastUpdateEpoch = item["u"].as<double>();

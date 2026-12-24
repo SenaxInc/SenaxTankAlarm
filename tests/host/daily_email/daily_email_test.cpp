@@ -309,6 +309,31 @@ static void testAFloatSwitchInTheEmail() {
   CHECK_TEXT(said(email, 1, "sensorType"), "-");
 }
 
+// A sensor that the server knows from a list of alarms alone has given no reading: the email says so
+// in place of a level (null, not a 0), and has no time for it. After a day the subject names its site.
+static void testNoReadingYet() {
+  freshServer();
+  SensorRecord &rec = sensor("Silas", 1, 0.0, cst(12, 23, 5, 0));
+  rec.currentValue = NAN;
+  rec.sensorMa = 0.0f;
+  rec.alarmActive = true;
+  strlcpy(rec.alarmType, "high", sizeof(rec.alarmType));
+  std::string email = emailAt(cst(12, 24, 4, 0));
+  CHECK(email.find("\"levelInches\":null") != std::string::npos);
+  CHECK_TEXT(said(email, 0, "readAt"), "-");
+  CHECK_TEXT(said(email, 0, "oldFor"), "-");
+  CHECK_TEXT(subjectOf(email), "Daily Sensor Summary");
+  email = emailAt(cst(12, 25, 4, 0));
+  CHECK(email.find("\"levelInches\":null") != std::string::npos);
+  CHECK_TEXT(said(email, 0, "readAt"), "-");
+  CHECK_TEXT(subjectOf(email), "Daily Sensor Summary - NO NEW READING: Silas");
+  rec.currentValue = 0.0f;  // a 0 is a reading
+  rec.readingEpoch = rec.lastUpdateEpoch = cst(12, 26, 1, 15);
+  email = emailAt(cst(12, 26, 4, 0));
+  CHECK_TEXT(said(email, 0, "levelInches"), "0");
+  CHECK_TEXT(said(email, 0, "readAt"), "1:15 AM on Dec 26");
+}
+
 static void testWhenAReadingIsOld() {
   const double at = cst(12, 24, 4, 0);
   struct Case {
@@ -636,6 +661,18 @@ static void testTheRemindersReading() {
   checkAlarmReminders();
   CHECK(!alerts.empty() && alerts[0].find("(43.8 psi, read at an unknown time)") != std::string::npos);
 
+  // Nor has one come yet, of a float switch either
+  for (int i = 0; i < 2; ++i) {
+    alerts.clear();
+    strlcpy(rec.sensorType, i == 0 ? "" : "digital", sizeof(rec.sensorType));
+    rec.currentValue = NAN;
+    now += 6 * HOUR;
+    checkAlarmReminders();
+    CHECK_TEXT(alerts.empty() ? std::string() : alerts[0],
+               "sms dev:860000000000001_1: REMINDER: Silas sensor 1 still in high alarm (no reading yet)");
+  }
+  strlcpy(rec.sensorType, "", sizeof(rec.sensorType));
+
   // The longest one is whole, in one text message
   alerts.clear();
   gConfig.dailyTzOffsetMinutes = 0;
@@ -659,6 +696,7 @@ static void testTheRemindersReading() {
 int main() {
   testTheSameReadingInTwoEmails();
   testAFloatSwitchInTheEmail();
+  testNoReadingYet();
   testWhenAReadingIsOld();
   testTheServersClock();
   testTheSubjectsSites();

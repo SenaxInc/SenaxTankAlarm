@@ -33,10 +33,17 @@ static bool carries(const char *json) {
   return alarmNoteCarriesValue(doc.as<JsonObjectConst>());
 }
 
-static bool stuckOff(const char *json) {
+static bool stuckOff(const char *json, const char *reportedType = "") {
   JsonDocument doc;
   deserializeJson(doc, json);
-  return configSensorStuckDisabled(doc.as<JsonObjectConst>());
+  return configSensorStuckDisabled(doc.as<JsonObjectConst>(), reportedType);
+}
+
+static bool says(const char *sensorType, float value, const char *unit, const char *expected) {
+  char out[40];
+  sensorValueText(sensorType, value, unit, out, sizeof(out));
+  if (strcmp(out, expected) != 0) printf("  got \"%s\", expected \"%s\"\n", out, expected);
+  return strcmp(out, expected) == 0;
 }
 
 static void testState() {
@@ -44,12 +51,28 @@ static void testState() {
   CHECK(strcmp(digitalStateText(0.51f), "ON") == 0);
   CHECK(strcmp(digitalStateText(0.5f), "OFF") == 0);  // same threshold as formatSwitch (> 0.5)
   CHECK(strcmp(digitalStateText(0.0f), "OFF") == 0);
-  CHECK(strcmp(digitalStateText(NAN), "OFF") == 0);
   CHECK(isDigitalSensorType("digital"));
   CHECK(!isDigitalSensorType("Digital"));
   CHECK(!isDigitalSensorType("analog"));
   CHECK(!isDigitalSensorType(""));
   CHECK(!isDigitalSensorType(nullptr));
+}
+
+// The last value in a text. A record without a reading holds a NaN, whatever its type: that is
+// neither an empty tank nor a float that is OFF.
+static void testValueText() {
+  CHECK(says("currentLoop", 31.66f, "psi", "31.7 psi"));
+  CHECK(says("analog", 0.0f, "psi", "0.0 psi"));  // a real 0 is a reading
+  CHECK(says("", 12.0f, "", "12.0 in"));
+  CHECK(says(nullptr, 12.0f, nullptr, "12.0 in"));
+  CHECK(says("digital", 1.0f, "", "ON"));
+  CHECK(says("digital", 0.0f, "inches", "OFF"));  // no unit
+  CHECK(says("digital", NAN, "", "no reading yet"));
+  CHECK(says("currentLoop", NAN, "psi", "no reading yet"));
+  CHECK(says("", INFINITY, "psi", "no reading yet"));
+  char cut[8];  // never past its end
+  sensorValueText("analog", -3.0e9f, "psi", cut, sizeof(cut));
+  CHECK(strlen(cut) == sizeof(cut) - 1);
 }
 
 static void testReconcileType() {
@@ -130,7 +153,7 @@ static bool dailyAdmits(const char *json, const char *sensorType, bool trustLeve
   }
   const double sensorEpoch = t["t"] | 0.0;
   const bool dailyMaPresent = !t["ma"].isNull() || !t["sensorMa"].isNull();
-  const bool dailyMaInRange = (mA >= 4.0f && mA <= 20.0f);
+  const bool dailyMaInRange = (mA >= 3.6f && mA <= 21.0f);  // loopCurrentIsReading()
   const bool dailyValuePresent = !t["lvl"].isNull() || !t["fl"].isNull() || !t["rm"].isNull();
   return dailyReadingAdmissible(sensorType, sensorEpoch > 0.0, trustLevel, dailyMaPresent,
                                 dailyMaInRange, dailyValuePresent);
@@ -145,6 +168,8 @@ static void testDailyAdmission() {
   CHECK(dailyAdmits("{\"k\":1,\"st\":\"analog\",\"lvl\":0,\"t\":1758700000}", "analog"));             // 0 psi
   CHECK(dailyAdmits("{\"k\":1,\"st\":\"pulse\",\"rm\":0,\"lvl\":0,\"t\":1758700000}", "pulse"));     // engine stopped
   CHECK(dailyAdmits("{\"k\":1,\"sensorMa\":20.0,\"t\":1758700000}", "currentLoop"));
+  CHECK(dailyAdmits("{\"k\":1,\"ma\":3.8,\"t\":1758700000}", "currentLoop"));   // a sensor may go a little past
+  CHECK(dailyAdmits("{\"k\":1,\"ma\":20.5,\"t\":1758700000}", "currentLoop"));  // either end of its 4-20 mA
   CHECK(dailyAdmits("{\"k\":1,\"lvl\":0,\"t\":1758700000}", ""));                                    // st unknown yet
   CHECK(dailyAdmits("{\"k\":1,\"lvl\":12.5,\"t\":1758700000}", "analog"));
   // Missing readings.
@@ -154,8 +179,8 @@ static void testDailyAdmission() {
   CHECK(!dailyAdmits("{\"k\":1,\"st\":\"currentLoop\",\"fault\":\"loop_open\",\"ma_raw\":0.2,\"t\":1758700000}",
                      "currentLoop"));                                                                // failed read
   CHECK(!dailyAdmits("{\"k\":1,\"st\":\"currentLoop\",\"lvl\":0,\"t\":1758700000}", "currentLoop"));  // lvl without ma
-  CHECK(!dailyAdmits("{\"k\":1,\"ma\":3.8,\"t\":1758700000}", "currentLoop"));                        // under range
-  CHECK(!dailyAdmits("{\"k\":1,\"ma\":20.5,\"t\":1758700000}", "currentLoop"));                       // over range
+  CHECK(!dailyAdmits("{\"k\":1,\"ma\":3.5,\"t\":1758700000}", "currentLoop"));                        // under range
+  CHECK(!dailyAdmits("{\"k\":1,\"ma\":21.1,\"t\":1758700000}", "currentLoop"));                       // over range
   CHECK(!dailyAdmits("{\"k\":1,\"st\":\"analog\",\"vt\":4.9,\"t\":1758700000}", "analog"));           // no value
   CHECK(!dailyAdmits("{\"k\":1,\"st\":\"analog\",\"lvl\":null,\"t\":1758700000}", "analog"));
   CHECK(!dailyAdmits("{\"k\":1,\"ma\":12.0,\"t\":1758700000}", "currentLoop", false));             // Fix 8 distrust
@@ -256,6 +281,16 @@ static void testStuckDisabled() {
   CHECK(stuckOff("{\"sensor\":\"analog\",\"stuckDetection\":false}"));
   CHECK(stuckOff("{\"sensor\":\"current\"}"));  // missing flag: unchanged meaning (disabled)
   CHECK(!stuckOff("{\"stuckDetection\":true}"));
+  // The configuration makes the sensor a float, and is ahead of the client while that reports it as
+  // something else: it says nothing of that sensor's alarm.
+  CHECK(!stuckOff("{\"sensor\":\"digital\"}", "currentLoop"));
+  CHECK(!stuckOff("{\"sensor\":\"digital\",\"stuckDetection\":false}", "analog"));
+  CHECK(!stuckOff("{\"sensor\":\"digital\"}", "pulse"));
+  CHECK(stuckOff("{\"sensor\":\"digital\"}", "digital"));
+  CHECK(stuckOff("{\"sensor\":\"digital\"}", nullptr));
+  // The flag counts whatever the type is that is reported
+  CHECK(stuckOff("{\"sensor\":\"analog\",\"stuckDetection\":false}", "currentLoop"));
+  CHECK(!stuckOff("{\"sensor\":\"analog\",\"stuckDetection\":true}", "digital"));
 }
 
 // The server sketch uses the helpers where it decides (B4, B5, B6, B8) and where it writes the
@@ -270,14 +305,10 @@ static void testSketchText() {
   text[n] = '\0';
   CHECK(n > 500000 && n < sizeof(text) - 1);
   CHECK(strstr(text, "#include \"TankAlarm_DigitalDisplay.h\"") != nullptr);
-  CHECK(strstr(text, "stuckDisabledInConfig = configSensorStuckDisabled(ct);") != nullptr);
-  // A float is exempt even with no cached config snapshot.
-  CHECK(strstr(text, "bool stuckDisabledInConfig = isDigitalSensorType(rec->sensorType);") != nullptr);
   // The value and the time that it was read at are kept, or replaced, together.
   CHECK(strstr(text, "  if (alarmNoteCarriesValue(doc.as<JsonObjectConst>())) {\n    rec->currentValue = level;\n"
                      "    rec->readingEpoch = noteValueEpoch(doc.as<JsonObjectConst>(), true);") != nullptr);
-  // The missed-alarm reconcile classifies by the effective type (report st, config, record) and
-  // never stores it in the record.
+  // The missed-alarm reconcile classifies by the effective type (report st, config, record).
   CHECK(strstr(text, "dailyReconcileAlarmType(a[\"y\"] | \"\", effType, hiAlarm, cfgTrigger)") != nullptr);
   CHECK(strstr(text, "dailyReconcileAlarmType(a[\"y\"] | \"\", rec->sensorType,") == nullptr);
   CHECK(strstr(text, "const char *effType = dailyReconcileSensorType(reportSt, cfgSensor, rec->sensorType);") != nullptr);
@@ -290,14 +321,22 @@ static void testSketchText() {
   CHECK(strstr(text, "strlcpy(triggerOut, ct[\"digitalTrigger\"] | \"\", triggerLen);") != nullptr);
   CHECK(strstr(text, "obj[\"sensorType\"] = \"digital\";") != nullptr);
   CHECK(strstr(text, "Float Switch clear (%s)") != nullptr);
-  CHECK(strstr(text, "type, digitalStateText(rec.currentValue), readAt);") != nullptr);  // reminder
-  CHECK(strstr(text, "Still in %s alarm (%s).%s") != nullptr);                  // snooze/resume notice
-  CHECK(strstr(text, "rec.alarmType, digitalStateText(rec.currentValue),") != nullptr);
+  // Every text goes through sensorValueText(): the alarm's own, the reminder, and the notice that
+  // the reminders are paused or active again.
+  CHECK(strstr(text, "digitalStateText(") == nullptr);
+  CHECK(strstr(text, "sensorValueText(rec->sensorType, rec->currentValue, rec->measurementUnit, value, sizeof(value));") != nullptr);
+  {
+    size_t texts = 0;
+    static const char kValue[] = "sensorValueText(rec.sensorType, rec.currentValue, rec.measurementUnit, value, sizeof(value));";
+    for (const char *p = strstr(text, kValue); p != nullptr; p = strstr(p + 1, kValue)) ++texts;
+    CHECK(texts == 2);
+  }
+  CHECK(strstr(text, "Still in %s alarm (%s).%s") != nullptr);
   CHECK(strstr(text, "  rec->currentValue = level;\n  // S-D03") == nullptr);  // the unconditional write is gone
   // R03: handleDaily admits a daily reading by value presence (the helper above), never by value.
   CHECK(strstr(text, "newLevel > 0.0f") == nullptr);
   CHECK(strstr(text, "    const bool dailyMaPresent = !t[\"ma\"].isNull() || !t[\"sensorMa\"].isNull();\n"
-                     "    const bool dailyMaInRange = (mA >= 4.0f && mA <= 20.0f);\n"
+                     "    const bool dailyMaInRange = loopCurrentIsReading(mA);\n"
                      "    const bool dailyValuePresent = !t[\"lvl\"].isNull() || !t[\"fl\"].isNull() || !t[\"rm\"].isNull();\n"
                      "    if (dailyReadingAdmissible(rec->sensorType, sensorEpoch > 0.0, trustLevel, dailyMaPresent,\n"
                      "                               dailyMaInRange, dailyValuePresent)) {") != nullptr);
@@ -337,10 +376,8 @@ static void testSketchText() {
   CHECK(strstr(text, "\n          rec->lastUpdateEpoch = (epoch > 0.0) ? epoch : currentEpoch();\n") == nullptr);
   CHECK(strstr(text, "              reportSensorEpoch = t[\"t\"] | 0.0;\n") != nullptr);
   CHECK(strstr(text, "          if (recCreated) {\n"
-                     "            rec->lastUpdateEpoch = dailyReconcileCreatedTime(reportSensorEpoch,\n"
-                     "                                                             (epoch > 0.0) ? epoch : currentEpoch(),\n"
-                     "                                                             &rec->dailyTimePending);\n"
-                     "          }\n") != nullptr);
+                     "            rec->lastUpdateEpoch = dailyReconcileCreatedTime(reportSensorEpoch, listedAt,\n"
+                     "                                                             &rec->dailyTimePending);\n") != nullptr);
   // ...and the pending mark it can set is cleared by every other writer of the time: telemetry,
   // alarm notes and unload events (a reading newer than the daily part's t). That it is saved with
   // the time, for a restart between two parts, daily_alarms_test.cpp shows with the sketch's code.
@@ -389,6 +426,7 @@ static void testSketchText() {
 
 int main() {
   testState();
+  testValueText();
   testReconcileType();
   testReconcileSensorType();
   testNoteValue();
