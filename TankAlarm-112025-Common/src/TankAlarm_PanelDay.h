@@ -54,10 +54,10 @@
  *
  * What the alarm cannot tell apart: a dead panel, an open fuse, breaker or cable, and a panel
  * under snow all show no sun. So its text says what the panel's input read and where to look, and
- * names no cause that nobody has checked: not a failed panel, nor snow, as no weather is known
- * here. The reading narrows it down: close to 0 V is an open circuit or a covered panel, some
- * volts below the battery suggest a panel that has lost part of its cells, and short bursts of
- * sun suggest a loose connection.
+ * names no cause that nobody has checked: not a failed panel, and snow only where the forecast
+ * for the site had some (AlertWeather, which the server fills in). The reading narrows it down:
+ * close to 0 V is an open circuit or a covered panel, some volts below the battery suggest a panel
+ * that has lost part of its cells, and short bursts of sun suggest a loose connection.
  * Sun at a poll of the time that the text is about is told as a burst, of a minute at the least
  * (sunMinutesOf()): the text says "no sun" only when no poll of that time showed sun. That time
  * begins DARK_SETTLE_SEC into the time without steady sun, or with the alarm before: sun in the
@@ -4603,8 +4603,143 @@ inline bool readAlert(JsonObjectConst in, Alert *alert) {
   return true;
 }
 
+// What the weather forecast says of the time that an alarm without steady sun is about, for its
+// text (describeAlert()). The server fills it in from the forecasts it keeps for the site
+// (TankAlarm_PanelWeather.h). Zeroed, it says nothing. Snow is what was forecast for the time
+// since the last sun and could still be there.
+static const uint8_t WEATHER_NOT_KNOWN = 0;  // no forecast, or none that says if there was snow
+static const uint8_t WEATHER_NO_SNOW = 1;    // none was forecast
+static const uint8_t WEATHER_SNOW = 2;       // some was, the first of it for the day after the last sun
+static const uint8_t WEATHER_LATE_SNOW = 3;  // some was, all of it for later: not why the sun was lost
+struct AlertWeather {
+  uint8_t snow;         // one of the four above
+  uint16_t snowTenths;  // with snow: how much was forecast, in tenths of an inch
+  char snowDays[17];    // with snow: for when: "Dec 19", "Dec 19 to 21", "Dec 31 to Jan 2"
+  const char *sky;      // WEATHER_NO_SNOW: "mostly cloudy"; a null pointer where it is not known
+};
+
 // Whether snprintf() wrote all of its text into a buffer of `size`.
 inline bool fits(int written, size_t size) { return written >= 0 && (size_t)written < size; }
+
+// How much snow, for a text: "0.3 in", and whole inches from one on: "4 in".
+inline void describeSnow(uint16_t tenths, char *out, size_t size) {
+  if (tenths < 10) {
+    snprintf(out, size, "0.%u in", (unsigned)tenths);
+  } else {
+    snprintf(out, size, "%u in", ((unsigned)tenths + 5U) / 10U);
+  }
+}
+
+// describeAlert()'s text for an alarm of a time in which no poll showed sun: the reading, what the
+// forecast says and where to look, in the longest of its wordings that fits `out`. Returns what
+// snprintf() did for the last one it tried, which does not fit when none of them does.
+inline int writeNoSun(const Alert &alert, const char *site, float batteryVolts, const AlertWeather *weather, char *out,
+                      size_t size) {
+  char reading[64] = "";
+  // What stands before the forecast's words and after them, and the latter in fewer words.
+  const char *before = "";
+  const char *after = "";
+  const char *brief = "";
+  if (!alert.voltsRead) {
+    before = " Its voltage was not read, only its charge current.";
+  } else {
+    if (!fits(snprintf(reading, sizeof(reading), ": it read %.1fV at most", (double)alert.panelMaxV),
+              sizeof(reading))) {
+      reading[0] = '\0';
+    }
+    if (alert.panelMaxV < OPEN_INPUT_V) {
+      after = " Check its fuse, breaker and cable.";
+      brief = " Check its fuse and cable.";
+    } else {
+      after = " Check the panel and its connections.";
+      brief = " Check the panel and its wiring.";
+    }
+  }
+  // The forecast's words, the longest first. An empty one is passed over, but the last.
+  char words[4][96] = {"", "", "", ""};
+  const char *closing[4] = {after, after, brief, after};
+  if (weather != nullptr && weather->snow == WEATHER_NO_SNOW) {
+    if (weather->sky != nullptr) {
+      snprintf(words[0], sizeof(words[0]), " Forecast there: %s, no snow.", weather->sky);
+    }
+    snprintf(words[1], sizeof(words[1]), " No snow was forecast there.");
+    snprintf(words[2], sizeof(words[2]), " No snow forecast.");
+  } else if (weather != nullptr && weather->snow == WEATHER_SNOW) {
+    char much[12];
+    describeSnow(weather->snowTenths, much, sizeof(much));
+    snprintf(words[0], sizeof(words[0]), " %s of snow was forecast there for %s: check for snow first.", much,
+             weather->snowDays);
+    snprintf(words[1], sizeof(words[1]), " Snow was forecast for %s: check for snow first.", weather->snowDays);
+    snprintf(words[2], sizeof(words[2]), " Snow was forecast there: check for snow first.");
+    closing[0] = closing[1] = closing[2] = "";  // the words say where to look
+  } else if (weather != nullptr && weather->snow == WEATHER_LATE_SNOW) {
+    // Told as it was forecast: where to look stays what the reading says. Its day is what
+    // shows that it came late, so it is not told without.
+    char much[12];
+    describeSnow(weather->snowTenths, much, sizeof(much));
+    snprintf(words[0], sizeof(words[0]), " %s of snow was forecast for %s.", much, weather->snowDays);
+    snprintf(words[1], sizeof(words[1]), " %s of snow was forecast for %s.", much, weather->snowDays);
+    snprintf(words[2], sizeof(words[2]), " Snow was forecast for %s.", weather->snowDays);
+    closing[1] = brief;
+  }
+  int written = -1;
+  for (int i = 0; i < 4; ++i) {
+    if (words[i][0] == '\0' && i < 3) {
+      continue;
+    }
+    written = snprintf(out, size, "%s: no sun on the solar panel for %u h%s (battery %.1fV).%s%s%s", site,
+                       (unsigned)alert.hours, reading, (double)batteryVolts, before, words[i], closing[i]);
+    if (fits(written, size)) {
+      break;
+    }
+  }
+  return written;
+}
+
+// describeAlert()'s text for an alarm of a time with sun in bursts: how little sun there was, what
+// snow the forecast had and where to look, in the longest of its wordings that fits `out`. Returns
+// what snprintf() did for the last one it tried, which does not fit when none of them does.
+//
+// Snow is told as it was forecast, with its day, whenever it came (WEATHER_SNOW as
+// WEATHER_LATE_SNOW): snow on a panel does not come and go by the minute, so where to look stays
+// what the bursts say, in fewer words to make room. Of a forecast without snow the text says
+// nothing, and without one it is the text that there was before there were forecasts.
+inline int writeBursts(const Alert &alert, const char *site, float batteryVolts, const AlertWeather *weather,
+                       char *out, size_t size) {
+  const unsigned hours = alert.hours;
+  const unsigned minutes = alert.sunMin;
+  int written = -1;
+  if (weather != nullptr && (weather->snow == WEATHER_SNOW || weather->snow == WEATHER_LATE_SNOW)) {
+    char much[12];
+    describeSnow(weather->snowTenths, much, sizeof(much));
+    written = snprintf(out, size,
+                       "%s: no steady sun on the solar panel for %u h, only %u min in bursts (battery %.1fV). "
+                       "%s of snow was forecast for %s. Look for a loose connection.",
+                       site, hours, minutes, (double)batteryVolts, much, weather->snowDays);
+    if (fits(written, size)) {
+      return written;
+    }
+    // Without how much.
+    written = snprintf(out, size,
+                       "%s: no steady sun on the solar panel for %u h, only %u min in bursts (battery %.1fV). "
+                       "Snow was forecast for %s. Look for a loose connection.",
+                       site, hours, minutes, (double)batteryVolts, weather->snowDays);
+    if (fits(written, size)) {
+      return written;
+    }
+  }
+  written = snprintf(out, size,
+                     "%s: no steady sun on the solar panel for %u h, only %u min in bursts (battery %.1fV). "
+                     "Look for a loose or corroded connection.",
+                     site, hours, minutes, (double)batteryVolts);
+  if (!fits(written, size)) {
+    // Without the advice. It still says that there was sun, and how little.
+    written = snprintf(out, size,
+                       "%s: no steady sun on the solar panel for %u h, only %u min in bursts (battery %.1fV)", site,
+                       hours, minutes, (double)batteryVolts);
+  }
+  return written;
+}
 
 // The text message and email for a panel alarm, with the battery and panel voltage the note
 // carries ("bv", "av"). `panelVolts` is not a number for a note without "av", and the text then
@@ -4621,8 +4756,19 @@ inline bool fits(int written, size_t size) { return written >= 0 && (size_t)writ
 // would tell of the panel's input: it says that only the charge current was read, and its
 // shorter wording goes without a voltage. In plain ASCII, so that a text message holds all 160
 // of them.
+//
+// `weather` is what the forecast says of the alarm's time, or a null pointer. Snow is named only
+// where it was forecast, with how much and for when. Where some of it was forecast for the day
+// after the last sun, it can be why the sun was lost, and the text says to look for it first
+// (WEATHER_SNOW). Snow that was all forecast for later than that came to a panel that had been
+// without sun for a day: it is told as it was forecast, and where to look stays what the
+// reading says (WEATHER_LATE_SNOW). Where none was forecast the text says so, with the clouds
+// that were. An alarm with sun in bursts tells of snow of either kind as it was forecast, and
+// keeps its own advice, as snow does not come and go by the minute; of a forecast without snow
+// it says nothing (writeBursts()). Where there is no room for all of it, what the forecast says
+// is put more briefly, and goes before the advice does.
 inline void describeAlert(const Alert &alert, const char *site, float batteryVolts, float panelVolts, char *out,
-                          size_t size) {
+                          size_t size, const AlertWeather *weather = nullptr) {
   if (size == 0) {
     return;
   }
@@ -4640,31 +4786,9 @@ inline void describeAlert(const Alert &alert, const char *site, float batteryVol
       written = snprintf(out, size, "%s: sun on the solar panel again", site);
     }
   } else if (alert.sunMin > 0) {
-    written = snprintf(out, size,
-                       "%s: no steady sun on the solar panel for %u h, only %u min in bursts (battery %.1fV). "
-                       "Look for a loose or corroded connection.",
-                       site, hours, (unsigned)alert.sunMin, (double)batteryVolts);
-    if (!fits(written, size)) {
-      // Without the advice. It still says that there was sun, and how little.
-      written = snprintf(out, size,
-                         "%s: no steady sun on the solar panel for %u h, only %u min in bursts (battery %.1fV)", site,
-                         hours, (unsigned)alert.sunMin, (double)batteryVolts);
-    }
-  } else if (!alert.voltsRead) {
-    written = snprintf(out, size,
-                       "%s: no sun on the solar panel for %u h (battery %.1fV). Its voltage was not read, only "
-                       "its charge current.",
-                       site, hours, (double)batteryVolts);
-  } else if (alert.panelMaxV < OPEN_INPUT_V) {
-    written = snprintf(out, size,
-                       "%s: no sun on the solar panel for %u h: it read %.1fV at most (battery %.1fV). "
-                       "Check its fuse, breaker and cable.",
-                       site, hours, (double)alert.panelMaxV, (double)batteryVolts);
+    written = writeBursts(alert, site, batteryVolts, weather, out, size);
   } else {
-    written = snprintf(out, size,
-                       "%s: no sun on the solar panel for %u h: it read %.1fV at most (battery %.1fV). "
-                       "Check the panel and its connections.",
-                       site, hours, (double)alert.panelMaxV, (double)batteryVolts);
+    written = writeNoSun(alert, site, batteryVolts, weather, out, size);
   }
   if (alert.dark && alert.sunMin == 0 && !fits(written, size)) {
     if (alert.voltsRead) {

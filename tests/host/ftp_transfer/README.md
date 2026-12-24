@@ -77,11 +77,14 @@ This suite tests the code that now does it:
   client, a server that has gone on for days since its backup (its later readings, opt-outs, last
   archive), lists of opt-outs that are full, a file that does not come, one of another kind, own
   contacts that do not read, own sensors and clients that do not read, and more sensors than the
-  registry holds. Each file is written once, with what the server knows better already in it, so a
-  restart right after the restore finds what memory had. A file is taken whole or not at all: the
-  restore runs once for each request for memory that it makes, with that one refused, and once more
-  with all those after it refused too, and once for each file that cannot be written. A file that is
-  named as failed has then left the server's own file and what memory holds as they were.
+  registry holds. What was forecast for a client's site goes with its place: the server's own
+  forecasts stay for a place that it keeps, the backup's come with a later place more than a quarter
+  of a degree away, or where the server has none. Each file is written once, with what the server
+  knows better already in it, so a restart right after the restore finds what memory had. A file is
+  taken whole or not at all: the restore runs once for each request for memory that it makes, with
+  that one refused, and once more with all those after it refused too, and once for each file that
+  cannot be written. A file that is named as failed has then left the server's own file and what
+  memory holds as they were.
 - **`noteClientSignal()`** beside it: a weak signal in the backup, or in a daily report that comes
   late, is no news to a server that has a later report of the client, whatever that one said, and
   also when the server has restarted since.

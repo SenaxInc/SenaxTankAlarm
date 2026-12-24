@@ -7634,8 +7634,8 @@ static void testAlertTexts() {
   CHECK(strstr(text, "it read 2.9V at most") != nullptr && strstr(text, "Check its fuse") != nullptr);
   describeAlert(alertOf(true, 26, 3.0f, 0), "S", 12.6f, 0.0f, text, sizeof(text));
   CHECK(strstr(text, "it read 3.0V at most") != nullptr && strstr(text, "Check the panel and its") != nullptr);
-  // No text names a cause that nobody has checked: snow, of which nothing is known here, or a
-  // panel that failed.
+  // No text names a cause that nobody has checked: a panel that failed, or snow where no weather
+  // is given (testAlertWeather() has the texts with it).
   const Alert kEvery[] = {
       alertOf(true, 26, 0.2f, 0),  alertOf(true, 26, 12.7f, 0), alertOf(true, 26, 18.5f, 19),
       alertOf(false, 26, 0.0f, 0), unreadAlertOf(26),           unreadAlertOf(26, 19),
@@ -7862,6 +7862,395 @@ static void testAlertTexts() {
   char one[1] = {'x'};
   describeAlert(alertOf(true, 26, 0.2f, 0), "Silas", 12.6f, 0.1f, one, 0);
   CHECK(one[0] == 'x');
+}
+
+static AlertWeather noSnowUnder(const char *sky) {
+  AlertWeather weather;
+  memset(&weather, 0, sizeof(weather));
+  weather.snow = WEATHER_NO_SNOW;
+  weather.sky = sky;
+  return weather;
+}
+
+static AlertWeather snowOf(uint16_t tenths, const char *days, uint8_t kind = WEATHER_SNOW) {
+  AlertWeather weather;
+  memset(&weather, 0, sizeof(weather));
+  weather.snow = kind;
+  weather.snowTenths = tenths;
+  snprintf(weather.snowDays, sizeof(weather.snowDays), "%s", days);
+  return weather;
+}
+
+// The alarm's text with what the forecast said of its time.
+static void testAlertWeather() {
+  char text[SMS_TEXT_MAX];
+  const Alert covered = alertOf(true, 26, 12.7f, 0);  // the panel's input reads something
+  const Alert open = alertOf(true, 26, 0.2f, 0);      // ... and next to nothing
+  const Alert unread = unreadAlertOf(26);
+  const AlertWeather cloudy = noSnowUnder("mostly cloudy");
+  const AlertWeather noSnow = noSnowUnder(nullptr);
+  const AlertWeather snow = snowOf(40, "Dec 19");
+  const AlertWeather later = snowOf(40, "Dec 19", WEATHER_LATE_SNOW);
+  AlertWeather unknown;
+  memset(&unknown, 0, sizeof(unknown));
+
+  // Issue 360: a mostly cloudy day, and no snow forecast.
+  describeAlert(covered, "Silas", 11.9f, 12.4f, text, sizeof(text), &cloudy);
+  CHECK_TEXT(text, "Silas: no sun on the solar panel for 26 h: it read 12.7V at most (battery 11.9V). "
+                   "Forecast there: mostly cloudy, no snow. Check the panel and its connections.");
+  describeAlert(open, "Silas", 11.9f, 0.1f, text, sizeof(text), &cloudy);
+  CHECK_TEXT(text, "Silas: no sun on the solar panel for 26 h: it read 0.2V at most (battery 11.9V). "
+                   "Forecast there: mostly cloudy, no snow. Check its fuse, breaker and cable.");
+  describeAlert(unread, "Silas", 11.9f, NAN, text, sizeof(text), &cloudy);
+  CHECK_TEXT(text, "Silas: no sun on the solar panel for 26 h (battery 11.9V). Its voltage was not read, only its "
+                   "charge current. Forecast there: mostly cloudy, no snow.");
+  // The sky is not known.
+  describeAlert(covered, "Silas", 11.9f, 12.4f, text, sizeof(text), &noSnow);
+  CHECK_TEXT(text, "Silas: no sun on the solar panel for 26 h: it read 12.7V at most (battery 11.9V). "
+                   "No snow was forecast there. Check the panel and its connections.");
+  // Snow was forecast: that is where to look first, whatever the panel's input read.
+  describeAlert(covered, "Silas", 11.9f, 12.4f, text, sizeof(text), &snow);
+  CHECK_TEXT(text, "Silas: no sun on the solar panel for 26 h: it read 12.7V at most (battery 11.9V). "
+                   "4 in of snow was forecast there for Dec 19: check for snow first.");
+  describeAlert(open, "Silas", 11.9f, 0.1f, text, sizeof(text), &snow);
+  CHECK_TEXT(text, "Silas: no sun on the solar panel for 26 h: it read 0.2V at most (battery 11.9V). "
+                   "4 in of snow was forecast there for Dec 19: check for snow first.");
+  describeAlert(unread, "Silas", 11.9f, NAN, text, sizeof(text), &snow);
+  CHECK_TEXT(text, "Silas: no sun on the solar panel for 26 h (battery 11.9V). Its voltage was not read, only its "
+                   "charge current. Snow was forecast there: check for snow first.");
+  const AlertWeather twoDays = snowOf(3, "Dec 31 to Jan 2");
+  describeAlert(covered, "Silas", 11.9f, 12.4f, text, sizeof(text), &twoDays);
+  CHECK_TEXT(text, "Silas: no sun on the solar panel for 26 h: it read 12.7V at most (battery 11.9V). "
+                   "0.3 in of snow was forecast there for Dec 31 to Jan 2: check for snow first.");
+  // Snow that came when the panel had been without sun for a day is not why the sun was lost. It is
+  // told as it was forecast, and where to look is what the panel's input read.
+  const Alert days = alertOf(true, 74, 12.7f, 0);
+  describeAlert(days, "Silas", 11.6f, 12.4f, text, sizeof(text), &later);
+  CHECK_TEXT(text, "Silas: no sun on the solar panel for 74 h: it read 12.7V at most (battery 11.6V). "
+                   "4 in of snow was forecast for Dec 19. Check the panel and its connections.");
+  describeAlert(alertOf(true, 74, 0.2f, 0), "Silas", 11.6f, 0.1f, text, sizeof(text), &later);
+  CHECK_TEXT(text, "Silas: no sun on the solar panel for 74 h: it read 0.2V at most (battery 11.6V). "
+                   "4 in of snow was forecast for Dec 19. Check its fuse, breaker and cable.");
+  describeAlert(unreadAlertOf(74), "Silas", 11.6f, NAN, text, sizeof(text), &later);
+  CHECK_TEXT(text, "Silas: no sun on the solar panel for 74 h (battery 11.6V). Its voltage was not read, only its "
+                   "charge current. 4 in of snow was forecast for Dec 19.");
+  // The snow of 23 December 2026 at Silas, three days after its last sun: all of it in 158 characters.
+  const AlertWeather dusting = snowOf(1, "Dec 23", WEATHER_LATE_SNOW);
+  describeAlert(days, "Silas", 11.6f, 12.4f, text, sizeof(text), &dusting);
+  CHECK_TEXT(text, "Silas: no sun on the solar panel for 74 h: it read 12.7V at most (battery 11.6V). "
+                   "0.1 in of snow was forecast for Dec 23. Check the panel and its connections.");
+  CHECK(strlen(text) == 158);
+  // Of two days, with the advice in fewer words.
+  const AlertWeather laterDays = snowOf(3, "Dec 31 to Jan 2", WEATHER_LATE_SNOW);
+  describeAlert(days, "Silas", 11.6f, 12.4f, text, sizeof(text), &laterDays);
+  CHECK_TEXT(text, "Silas: no sun on the solar panel for 74 h: it read 12.7V at most (battery 11.6V). "
+                   "Snow was forecast for Dec 31 to Jan 2. Check the panel and its wiring.");
+
+  // How much: tenths below an inch, and whole inches from there.
+  const struct {
+    uint16_t tenths;
+    const char *text;
+  } kMuch[] = {{1, "0.1 in"},  {9, "0.9 in"},   {10, "1 in"},     {14, "1 in"},        {15, "2 in"},
+               {24, "2 in"},   {25, "3 in"},    {99, "10 in"},    {1708, "171 in"},    {65535, "6554 in"}};
+  for (size_t i = 0; i < sizeof(kMuch) / sizeof(kMuch[0]); ++i) {
+    char much[12];
+    describeSnow(kMuch[i].tenths, much, sizeof(much));
+    CHECK_TEXT(much, kMuch[i].text);
+  }
+
+  // Sun in bursts, and snow in the forecast. Snow does not come and go by the minute, so it is not
+  // what to look for first, whenever it came: it is told as it was forecast, and the advice stays
+  // the bursts' own, in fewer words. The panel's reading has no part in this text.
+  const Alert bursts = alertOf(true, 26, 18.5f, 19);
+  for (const AlertWeather *weather : {&snow, &later}) {
+    for (const Alert &alert : {bursts, unreadAlertOf(26, 19)}) {
+      describeAlert(alert, "Silas", 12.4f, 0.3f, text, sizeof(text), weather);
+      CHECK_TEXT(text, "Silas: no steady sun on the solar panel for 26 h, only 19 min in bursts (battery 12.4V). "
+                       "4 in of snow was forecast for Dec 19. Look for a loose connection.");
+    }
+  }
+  // The alarm of 23 December 2026 at Silas, which came on the morning of that snow: 157 characters.
+  const Alert morningOf = alertOf(true, 74, 14.3f, 12);
+  const AlertWeather morning = snowOf(2, "Dec 23", WEATHER_LATE_SNOW);
+  describeAlert(morningOf, "Silas", 11.5f, NAN, text, sizeof(text), &morning);
+  CHECK_TEXT(text, "Silas: no steady sun on the solar panel for 74 h, only 12 min in bursts (battery 11.5V). "
+                   "0.2 in of snow was forecast for Dec 23. Look for a loose connection.");
+  CHECK(strlen(text) == 157);
+  // Of two days, without how much. And a longer name leaves room for the advice alone.
+  for (const AlertWeather *weather : {&twoDays, &laterDays}) {
+    describeAlert(morningOf, "Silas", 11.5f, NAN, text, sizeof(text), weather);
+    CHECK_TEXT(text, "Silas: no steady sun on the solar panel for 74 h, only 12 min in bursts (battery 11.5V). "
+                     "Snow was forecast for Dec 31 to Jan 2. Look for a loose connection.");
+    describeAlert(morningOf, "Silas County Line Road", 11.5f, NAN, text, sizeof(text), weather);
+    CHECK_TEXT(text, "Silas County Line Road: no steady sun on the solar panel for 74 h, only 12 min in bursts "
+                     "(battery 11.5V). Look for a loose or corroded connection.");
+  }
+
+  // Weather that is not known and sun that is back: the text is the one without. So is that of an
+  // alarm with sun in bursts for which no snow was forecast: it says nothing of the weather.
+  const Alert kWithout[] = {bursts, unreadAlertOf(26, 19), alertOf(false, 74, 0.0f, 0)};
+  const AlertWeather *const kWeathers[] = {&unknown, &cloudy, &noSnow, &snow, &later};
+  for (size_t w = 0; w < sizeof(kWeathers) / sizeof(kWeathers[0]); ++w) {
+    const Alert kAlerts[] = {covered, open, unread, kWithout[0], kWithout[1], kWithout[2]};
+    for (size_t i = 0; i < sizeof(kAlerts) / sizeof(kAlerts[0]); ++i) {
+      if ((w > 0 && i < 3) || (w > 2 && (i == 3 || i == 4))) {
+        continue;
+      }
+      char plain[SMS_TEXT_MAX];
+      describeAlert(kAlerts[i], "Silas", 12.4f, 0.3f, plain, sizeof(plain));
+      describeAlert(kAlerts[i], "Silas", 12.4f, 0.3f, text, sizeof(text), kWeathers[w]);
+      CHECK_TEXT(text, plain);
+    }
+  }
+
+  // The wordings of each text, the longest first, as they give way to the length of a site's name.
+  const std::string kReadSome = ": no sun on the solar panel for 26 h: it read 12.7V at most (battery 11.9V).";
+  const std::string kReadNone = ": no sun on the solar panel for 26 h: it read 0.2V at most (battery 11.9V).";
+  const std::string kNotRead =
+      ": no sun on the solar panel for 26 h (battery 11.9V). Its voltage was not read, only its charge current.";
+  const std::string kShortSome = ": no sun on the solar panel for 26 h (12.7V at most, battery 11.9V)";
+  const std::string kShortNone = ": no sun on the solar panel for 26 h (0.2V at most, battery 11.9V)";
+  const std::string kShortNotRead = ": no sun on the solar panel for 26 h (battery 11.9V)";
+  const std::string kBursts = ": no steady sun on the solar panel for 26 h, only 19 min in bursts (battery 11.9V)";
+  const struct {
+    Alert alert;
+    const AlertWeather *weather;
+    std::vector<std::string> wordings;
+  } kTexts[] = {
+      {covered, &cloudy,
+       {kReadSome + " Forecast there: mostly cloudy, no snow. Check the panel and its connections.",
+        kReadSome + " No snow was forecast there. Check the panel and its connections.",
+        kReadSome + " No snow forecast. Check the panel and its wiring.",
+        kReadSome + " Check the panel and its connections.", kShortSome}},
+      {covered, &noSnow,
+       {kReadSome + " No snow was forecast there. Check the panel and its connections.",
+        kReadSome + " No snow forecast. Check the panel and its wiring.",
+        kReadSome + " Check the panel and its connections.", kShortSome}},
+      {covered, &snow,
+       {kReadSome + " 4 in of snow was forecast there for Dec 19: check for snow first.",
+        kReadSome + " Snow was forecast for Dec 19: check for snow first.",
+        kReadSome + " Snow was forecast there: check for snow first.",
+        kReadSome + " Check the panel and its connections.", kShortSome}},
+      {covered, &later,
+       {kReadSome + " 4 in of snow was forecast for Dec 19. Check the panel and its connections.",
+        kReadSome + " 4 in of snow was forecast for Dec 19. Check the panel and its wiring.",
+        kReadSome + " Snow was forecast for Dec 19. Check the panel and its wiring.",
+        kReadSome + " Check the panel and its connections.", kShortSome}},
+      {covered, nullptr, {kReadSome + " Check the panel and its connections.", kShortSome}},
+      {open, &cloudy,
+       {kReadNone + " Forecast there: mostly cloudy, no snow. Check its fuse, breaker and cable.",
+        kReadNone + " No snow was forecast there. Check its fuse, breaker and cable.",
+        kReadNone + " No snow forecast. Check its fuse and cable.",
+        kReadNone + " Check its fuse, breaker and cable.", kShortNone}},
+      {open, &snow,
+       {kReadNone + " 4 in of snow was forecast there for Dec 19: check for snow first.",
+        kReadNone + " Snow was forecast for Dec 19: check for snow first.",
+        kReadNone + " Snow was forecast there: check for snow first.",
+        kReadNone + " Check its fuse, breaker and cable.", kShortNone}},
+      {open, &later,
+       {kReadNone + " 4 in of snow was forecast for Dec 19. Check its fuse, breaker and cable.",
+        kReadNone + " 4 in of snow was forecast for Dec 19. Check its fuse and cable.",
+        kReadNone + " Snow was forecast for Dec 19. Check its fuse and cable.",
+        kReadNone + " Check its fuse, breaker and cable.", kShortNone}},
+      {unread, &cloudy,
+       {kNotRead + " Forecast there: mostly cloudy, no snow.", kNotRead + " No snow was forecast there.",
+        kNotRead + " No snow forecast.", kNotRead, kShortNotRead}},
+      {unread, &later,
+       {kNotRead + " 4 in of snow was forecast for Dec 19.", kNotRead + " Snow was forecast for Dec 19.", kNotRead,
+        kShortNotRead}},
+      {unread, &snow,
+       {kNotRead + " 4 in of snow was forecast there for Dec 19: check for snow first.",
+        kNotRead + " Snow was forecast for Dec 19: check for snow first.",
+        kNotRead + " Snow was forecast there: check for snow first.", kNotRead, kShortNotRead}},
+      {bursts, &snow,
+       {kBursts + ". 4 in of snow was forecast for Dec 19. Look for a loose connection.",
+        kBursts + ". Snow was forecast for Dec 19. Look for a loose connection.",
+        kBursts + ". Look for a loose or corroded connection.", kBursts}},
+      {bursts, &later,
+       {kBursts + ". 4 in of snow was forecast for Dec 19. Look for a loose connection.",
+        kBursts + ". Snow was forecast for Dec 19. Look for a loose connection.",
+        kBursts + ". Look for a loose or corroded connection.", kBursts}},
+      {bursts, &cloudy, {kBursts + ". Look for a loose or corroded connection.", kBursts}},
+      {bursts, nullptr, {kBursts + ". Look for a loose or corroded connection.", kBursts}},
+  };
+  for (size_t i = 0; i < sizeof(kTexts) / sizeof(kTexts[0]); ++i) {
+    const std::vector<std::string> &wordings = kTexts[i].wordings;
+    std::vector<unsigned> used(wordings.size() + 1, 0);
+    for (size_t nameLength = 0; nameLength <= 120; ++nameLength) {
+      const std::string name(nameLength, 'W');
+      size_t fitting = 0;
+      while (fitting < wordings.size() && nameLength + wordings[fitting].size() >= SMS_TEXT_MAX) {
+        ++fitting;
+      }
+      ++used[fitting];
+      memset(text, 0x7F, sizeof(text));
+      describeAlert(kTexts[i].alert, name.c_str(), 11.9f, 12.4f, text, sizeof(text), kTexts[i].weather);
+      CHECK_TEXT(text, fitting < wordings.size() ? (name + wordings[fitting]).c_str()
+                                                 : (kTexts[i].alert.sunMin > 0 ? "Solar panel: no steady sun"
+                                                                               : "Solar panel: no sun"));
+    }
+    // Each of them is some site's text, but for the unread voltage's longest one of snow, of 170
+    // characters without a name.
+    for (size_t n = 0; n < used.size(); ++n) {
+      CHECK(used[n] > 0 || (kTexts[i].alert.voltsRead == false && kTexts[i].weather == &snow && n == 0));
+    }
+  }
+
+  // Up to 31 characters of a site's name, 999 hours and voltages under 100 V: a text that has room
+  // for its advice has room for what the forecast says of snow too, in some wording. But for snow
+  // that came later: that is told with its day and before the advice, or not at all, and with the
+  // longest names the advice is all that there is room for.
+  const AlertWeather widest = snowOf(65535, "Dec 31 to Jan 2");
+  const AlertWeather widestLater = snowOf(65535, "Dec 31 to Jan 2", WEATHER_LATE_SNOW);
+  const AlertWeather widestSky = noSnowUnder("mostly cloudy");
+  const std::string longName(31, 'W');
+  const float kVolts[] = {2.9f, 99.9f};
+  for (size_t v = 0; v < 2; ++v) {
+    describeAlert(alertOf(true, 999, kVolts[v], 0), longName.c_str(), 99.9f, 99.9f, text, sizeof(text), &widest);
+    CHECK(strstr(text, " Snow was forecast there: check for snow first.") != nullptr);
+    describeAlert(alertOf(true, 999, kVolts[v], 0), longName.c_str(), 99.9f, 99.9f, text, sizeof(text), &widestSky);
+    CHECK(strstr(text, v == 0 ? " No snow forecast. Check its fuse and cable."
+                              : " No snow forecast. Check the panel and its wiring.") != nullptr);
+    for (const AlertWeather *weather : {&later, &widestLater}) {
+      describeAlert(alertOf(true, 999, kVolts[v], 0), longName.c_str(), 99.9f, 99.9f, text, sizeof(text), weather);
+      CHECK(strstr(text, "now") == nullptr);
+      CHECK(strstr(text, v == 0 ? "V). Check its fuse, breaker and cable."
+                                : "V). Check the panel and its connections.") != nullptr);
+    }
+  }
+  // With sun in bursts and the widest figures, the longest name has room for the advice, as it had
+  // before there were forecasts, and for no snow beside it.
+  for (const AlertWeather *weather : {&snow, &later, &widest, &widestLater, &widestSky}) {
+    describeAlert(alertOf(true, 999, 99.9f, 65535), longName.c_str(), 99.9f, 99.9f, text, sizeof(text), weather);
+    CHECK_TEXT(text, (longName + ": no steady sun on the solar panel for 999 h, only 65535 min in bursts "
+                                 "(battery 99.9V). Look for a loose or corroded connection.")
+                         .c_str());
+    CHECK(strlen(text) == SMS_TEXT_MAX - 1);
+  }
+  // There a name of up to 7 characters has room for how much snow, where it is of one day, and one
+  // of up to 17 for its day.
+  for (size_t nameLength = 0; nameLength <= 31; ++nameLength) {
+    const std::string name(nameLength, 'W');
+    for (uint16_t hours : {(uint16_t)74, (uint16_t)999}) {
+      describeAlert(alertOf(true, hours, 14.3f, 12), name.c_str(), 11.5f, 12.4f, text, sizeof(text), &morning);
+      const size_t wide = nameLength + (hours > 99 ? 1 : 0);
+      const bool much =
+          strstr(text, "V). 0.2 in of snow was forecast for Dec 23. Look for a loose connection.") != nullptr;
+      const bool day = strstr(text, "V). Snow was forecast for Dec 23. Look for a loose connection.") != nullptr;
+      CHECK(much == (wide <= 7) && day == (wide > 7 && wide <= 17));
+      CHECK(much || day || strstr(text, "V). Look for a loose or corroded connection.") != nullptr);
+    }
+  }
+  // A name of up to 20 characters has room for the day of such snow, where it is one day.
+  for (size_t nameLength = 0; nameLength <= 31; ++nameLength) {
+    const std::string name(nameLength, 'W');
+    for (uint16_t hours : {(uint16_t)26, (uint16_t)999}) {
+      describeAlert(alertOf(true, hours, 12.7f, 0), name.c_str(), 11.6f, 12.4f, text, sizeof(text), &dusting);
+      const bool toldOf = strstr(text, " for Dec 23. Check the panel and its ") != nullptr;
+      CHECK(toldOf == (nameLength + (hours > 99 ? 1 : 0) <= 21));
+      CHECK(toldOf || strstr(text, "V). Check the panel and its connections.") != nullptr);
+    }
+  }
+  // Any name, any figures: the text fits, in plain ASCII, and names snow only as the forecast does.
+  const AlertWeather *const kEvery[] = {&unknown, &cloudy, &noSnow, &snow, &twoDays, &widest, &later, &laterDays,
+                                        &widestLater};
+  const float kReadings[] = {0.0f, 2.9f, 12.7f, 199.9f, 1e30f, -1e30f};
+  const uint16_t kHours[] = {26, 999, 65535};
+  for (size_t nameLength = 0; nameLength <= 120; ++nameLength) {
+    const std::string name(nameLength, 'W');
+    for (size_t w = 0; w < sizeof(kEvery) / sizeof(kEvery[0]); ++w) {
+      for (size_t r = 0; r < sizeof(kReadings) / sizeof(kReadings[0]); ++r) {
+        for (size_t h = 0; h < sizeof(kHours) / sizeof(kHours[0]); ++h) {
+          for (int read = 0; read < 2; ++read) {
+            memset(text, 0x7F, sizeof(text));
+            describeAlert(alertOf(true, kHours[h], kReadings[r], 0, read == 1), name.c_str(), kReadings[r], NAN, text,
+                          sizeof(text), kEvery[w]);
+            const size_t length = strnlen(text, sizeof(text));
+            CHECK(length > 0 && length < SMS_TEXT_MAX && plainAscii(text));
+            CHECK(strstr(text, "no sun") != nullptr && strstr(text, "nan") == nullptr);
+            const bool names = strstr(text, "now") != nullptr;  // "snow", "Snow"
+            const bool none = strstr(text, "o snow") != nullptr;  // "No snow", "no snow"
+            const bool first = strstr(text, ": check for snow first.") != nullptr;
+            const uint8_t kind = kEvery[w]->snow;
+            CHECK(kind == WEATHER_SNOW || kind == WEATHER_LATE_SNOW ? !none : (names == none));
+            CHECK(kind != WEATHER_NOT_KNOWN || !names);
+            // To look for snow first is said of all snow of the first day that is told, and of no other.
+            CHECK(first == (kind == WEATHER_SNOW && names));
+            // Later snow is told with its day and with where to look, but for a text whose voltage
+            // was not read, which has no such advice.
+            if (kind == WEATHER_LATE_SNOW && names) {
+              CHECK(strstr(text, (std::string(" for ") + kEvery[w]->snowDays + ".").c_str()) != nullptr);
+              CHECK((strstr(text, ". Check ") != nullptr) == (read == 1));
+            }
+          }
+        }
+      }
+    }
+  }
+  // The same with sun in bursts: the text fits, says "no steady sun", and names snow only where it
+  // was forecast, with its day and the bursts' own advice. It never says to look for snow first,
+  // nor that there was none.
+  const uint16_t kMinutes[] = {1, 19, 65535};
+  for (size_t nameLength = 0; nameLength <= 120; ++nameLength) {
+    const std::string name(nameLength, 'W');
+    for (size_t w = 0; w < sizeof(kEvery) / sizeof(kEvery[0]); ++w) {
+      for (size_t r = 0; r < sizeof(kReadings) / sizeof(kReadings[0]); ++r) {
+        for (size_t h = 0; h < sizeof(kHours) / sizeof(kHours[0]); ++h) {
+          for (size_t m = 0; m < sizeof(kMinutes) / sizeof(kMinutes[0]); ++m) {
+            memset(text, 0x7F, sizeof(text));
+            describeAlert(alertOf(true, kHours[h], 18.5f, kMinutes[m], r % 2 == 0), name.c_str(), kReadings[r], NAN,
+                          text, sizeof(text), kEvery[w]);
+            const size_t length = strnlen(text, sizeof(text));
+            CHECK(length > 0 && length < SMS_TEXT_MAX && plainAscii(text));
+            CHECK(strstr(text, "no steady sun") != nullptr && strstr(text, "nan") == nullptr);
+            const bool names = strstr(text, "now") != nullptr;  // "snow", "Snow"
+            const uint8_t kind = kEvery[w]->snow;
+            CHECK(!names || kind == WEATHER_SNOW || kind == WEATHER_LATE_SNOW);
+            CHECK(strstr(text, "o snow") == nullptr && strstr(text, "snow first") == nullptr);
+            CHECK((strstr(text, "orecast") != nullptr) == names);
+            if (names) {
+              const std::string end = std::string(" for ") + kEvery[w]->snowDays + ". Look for a loose connection.";
+              CHECK(length > end.size() && strcmp(text + length - end.size(), end.c_str()) == 0);
+            }
+          }
+        }
+      }
+    }
+  }
+  // A buffer of any size: a whole wording, or a piece of the shortest where that needs more room.
+  for (size_t size = 1; size <= sizeof(text); ++size) {
+    char small[SMS_TEXT_MAX + 1];
+    memset(small, 0x7F, sizeof(small));
+    describeAlert(morningOf, "Silas", 11.5f, NAN, small, size, &morning);
+    CHECK(small[size] == 0x7F);  // nothing written past the buffer
+    const char *const kMorning[] = {
+        "Silas: no steady sun on the solar panel for 74 h, only 12 min in bursts (battery 11.5V). "
+        "0.2 in of snow was forecast for Dec 23. Look for a loose connection.",
+        "Silas: no steady sun on the solar panel for 74 h, only 12 min in bursts (battery 11.5V). "
+        "Snow was forecast for Dec 23. Look for a loose connection.",
+        "Silas: no steady sun on the solar panel for 74 h, only 12 min in bursts (battery 11.5V). "
+        "Look for a loose or corroded connection.",
+        "Silas: no steady sun on the solar panel for 74 h, only 12 min in bursts (battery 11.5V)",
+        "Solar panel: no steady sun"};
+    size_t fitting = 0;
+    while (fitting < 4 && strlen(kMorning[fitting]) >= size) {
+      ++fitting;
+    }
+    CHECK_TEXT(small, std::string(kMorning[fitting]).substr(0, size - 1).c_str());
+  }
+  for (size_t size = 1; size <= sizeof(text); ++size) {
+    char small[SMS_TEXT_MAX + 1];
+    memset(small, 0x7F, sizeof(small));
+    describeAlert(covered, "Silas", 11.9f, 12.4f, small, size, &cloudy);
+    CHECK(small[size] == 0x7F);  // nothing written past the buffer
+    const std::vector<std::string> &wordings = kTexts[0].wordings;
+    size_t fitting = 0;
+    while (fitting < wordings.size() && 5 + wordings[fitting].size() >= size) {
+      ++fitting;
+    }
+    const std::string whole = fitting < wordings.size() ? "Silas" + wordings[fitting] : "Solar panel: no sun";
+    CHECK_TEXT(small, whole.substr(0, size - 1).c_str());
+  }
 }
 
 static void testAttentionTexts() {
@@ -13631,6 +14020,7 @@ int main() {
   testWriteStatus();
   testReadAlert();
   testAlertTexts();
+  testAlertWeather();
   testAttentionTexts();
   testDeadPanelEndToEnd();
   testReadingsNotTakenEndToEnd();

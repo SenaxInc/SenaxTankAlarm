@@ -74,6 +74,7 @@ static void *hostRealloc(void *held, size_t size) {
 #include "FtpsErrors.h"  // the suite's stand-in for the FTPS library's error codes
 #include <WarmTierStore.h>  // the server's own: the readings kept in memory, and the daily summaries' rows
 #include <TankAlarm_ChargerWatch.h>  // and what a client's record has of its solar charger
+#include <TankAlarm_PanelWeather.h>  // the server's own: the forecasts that a client's entry holds
 
 static int failures = 0, checks = 0;
 static std::string gScenario;  // the run that is under way, for a failed check's line
@@ -4217,6 +4218,134 @@ static void leaveOnFlash() {
   gStored[STORE_HISTORY_SETTINGS] = TANKALARM_STORED_UNREAD;
   gStoreNoMemory[STORE_HISTORY_SETTINGS] = true;
 }
+
+// What was forecast for a client's site is the weather of its place (TankAlarm_PanelWeather.h): through
+// a restore it goes with the place. The time that the server last asked a client for its place is
+// the later of the two.
+static void testTakenUpWeather() {
+  // The backup's place for every client, and the server's own ones: near it, at the edge of what is
+  // the same place (PANEL_WEATHER_SAME_DEGREES), just past that in one direction, and far away. (All
+  // are numbers that a float holds exactly: ArduinoJson reads 40.6 back a bit off.)
+  static const float kLatitude = 40.5f, kLongitude = -89.75f;
+  static const float kNone[2] = {0.0f, 0.0f};
+  static const float kNear[2] = {40.625f, -89.6875f};
+  static const float kEdge[2] = {40.75f, -89.5f};
+  static const float kNorth[2] = {40.875f, -89.75f};
+  static const float kEast[2] = {40.5f, -89.375f};
+  static const float kFar[2] = {36.125f, -96.0f};
+  static const char *const kOwn = "81750:.3.T";     // the server's own forecasts,
+  static const char *const kSaved = "81700:1D.0";   // and the backup's
+  static const double kEarly = 1764000000.0, kLate = 1766000000.0;  // the backup's times lie between
+  static const struct {
+    const char *uid;
+    // The server's own entry: its place (nullptr for a client that the backup alone knows) and when
+    // it heard of it, its forecasts, when it asked the client for its place, and when it asked for a
+    // forecast, which lives in memory alone
+    const float *place;
+    double locatedAt;
+    const char *weather;
+    double askedAt;
+    unsigned long triedMs;
+    // The backup's entry: when it heard of the place, its forecasts (nullptr for none) and when it asked
+    double savedLocatedAt;
+    const char *savedWeather;
+    double savedAskedAt;
+    // After the restore: whether the place is the backup's, the forecasts, and the two times
+    bool placeTaken;
+    const char *weatherAfter;
+    double askedAfter;
+    unsigned long triedAfter;
+  } kClients[] = {
+      // A client that the backup alone knows: its entry as it was saved.
+      {"dev:111", nullptr, 0.0, "", 0.0, 0, 1765000001.0, kSaved, 1765000101.0, true, kSaved, 1765000101.0, 0},
+      // One whose place the server does not know yet: place and forecasts are the backup's, and the
+      // next forecast is due at once.
+      {"dev:222", kNone, 0.0, "", 0.0, 5000, 1765000002.0, kSaved, 1765000102.0, true, kSaved, 1765000102.0, 0},
+      // The same place: the server's own forecasts for it are the later ones, and stay,
+      {"dev:331", kNear, kLate, kOwn, kLate, 5000, 1765000003.0, kSaved, 1765000103.0, false, kOwn, kLate, 5000},
+      // ... also where the backup heard of the place later,
+      {"dev:332", kNear, kEarly, kOwn, 0.0, 5000, 1765000004.0, kSaved, 1765000104.0, true, kOwn, 1765000104.0, 5000},
+      // ... but a server that has none for it takes the backup's.
+      {"dev:333", kNear, kLate, "", kLate, 5000, 1765000005.0, kSaved, 1765000105.0, false, kSaved, kLate, 5000},
+      {"dev:334", kNear, kEarly, "", kEarly, 5000, 1765000006.0, kSaved, 0.0, true, kSaved, kEarly, 5000},
+      // Another place that the server heard of later: nothing of the backup's place is taken.
+      {"dev:441", kFar, kLate, kOwn, 0.0, 5000, 1765000007.0, kSaved, 0.0, false, kOwn, 0.0, 5000},
+      {"dev:442", kFar, kLate, "", 0.0, 5000, 1765000008.0, kSaved, 0.0, false, "", 0.0, 5000},
+      // ... nor at the same time (a place is taken where it is the later one).
+      {"dev:443", kFar, 1765000009.0, kOwn, 0.0, 5000, 1765000009.0, kSaved, 0.0, false, kOwn, 0.0, 5000},
+      // Another place that the backup heard of later: the server's forecasts were for the old one, and
+      // go, also where the backup has none for the new one. The new one's forecast is due at once.
+      {"dev:551", kFar, kEarly, kOwn, 0.0, 5000, 1765000010.0, kSaved, 0.0, true, kSaved, 0.0, 0},
+      {"dev:552", kFar, kEarly, kOwn, 0.0, 5000, 1765000011.0, nullptr, 0.0, true, "", 0.0, 0},
+      {"dev:553", kFar, kEarly, "", 0.0, 5000, 1765000012.0, kSaved, 0.0, true, kSaved, 0.0, 0},
+      // A quarter of a degree away is the same place still, and more, to the north or to the east, is not.
+      {"dev:661", kEdge, kEarly, kOwn, 0.0, 5000, 1765000013.0, kSaved, 0.0, true, kOwn, 0.0, 5000},
+      {"dev:662", kNorth, kEarly, kOwn, 0.0, 5000, 1765000014.0, kSaved, 0.0, true, kSaved, 0.0, 0},
+      {"dev:663", kEast, kEarly, kOwn, 0.0, 5000, 1765000015.0, kSaved, 0.0, true, kSaved, 0.0, 0},
+  };
+  gScenario = "a client's forecasts through a restore";
+  std::map<std::string, std::string> backup = recordsBackup();
+  std::string saved = "[";
+  for (const auto &client : kClients) {
+    char entry[160];
+    snprintf(entry, sizeof(entry),  // (kLatitude, kLongitude)
+             "%s{\"c\":\"%s\",\"lat\":40.5,\"lon\":-89.75,\"le\":%.0f,\"go\":\"ILX\",\"gx\":30,\"gy\":40",
+             saved.size() > 1 ? "," : "", client.uid, client.savedLocatedAt);
+    saved += entry;
+    if (client.savedWeather) {
+      saved += std::string(",\"wx\":\"") + client.savedWeather + "\"";
+    }
+    if (client.savedAskedAt > 0.0) {
+      snprintf(entry, sizeof(entry), ",\"la\":%.0f", client.savedAskedAt);
+      saved += entry;
+    }
+    saved += "}";
+  }
+  backup["client_metadata.json"] = saved + "]";
+
+  resetWorld();
+  putBackupOnServer(backup);
+  for (const auto &client : kClients) {
+    if (!client.place) {
+      continue;
+    }
+    ClientMetadata *meta = findOrCreateClientMetadata(client.uid);
+    CHECK(meta != nullptr);
+    if (!meta) {
+      return;
+    }
+    meta->latitude = client.place[0];
+    meta->longitude = client.place[1];
+    meta->locationEpoch = client.locatedAt;
+    strlcpy(meta->weather, client.weather, sizeof(meta->weather));
+    meta->locationAskedEpoch = client.askedAt;
+    meta->weatherTriedMs = client.triedMs;
+  }
+  gSensorRegistryDirty = gClientMetadataDirty = false;
+  const FtpResult result = performFtpRestoreDetailed();
+  CHECK(result.success && result.filesFailed == 0 && !gClientMetadataDirty);
+  for (int restarted = 0; restarted < 2; ++restarted) {
+    if (restarted) restartServer();
+    CHECK(gClientMetadataCount == sizeof(kClients) / sizeof(kClients[0]));
+    for (const auto &client : kClients) {
+      gScenario = std::string("the forecasts of ") + client.uid + (restarted ? " after a restart" : " after a restore");
+      const ClientMetadata *meta = findClientMetadata(client.uid);
+      CHECK(meta != nullptr);
+      if (!meta) {
+        continue;
+      }
+      CHECK(meta->latitude == (client.placeTaken ? kLatitude : client.place[0]));
+      CHECK(meta->longitude == (client.placeTaken ? kLongitude : client.place[1]));
+      CHECK(meta->locationEpoch == (client.placeTaken ? client.savedLocatedAt : client.locatedAt));
+      CHECK(strcmp(meta->weather, client.weatherAfter) == 0);
+      CHECK(meta->locationAskedEpoch == client.askedAfter);
+      // (When a forecast was last asked for is not saved.)
+      CHECK(meta->weatherTriedMs == (restarted ? 0 : client.triedAfter));
+    }
+  }
+  gScenario.clear();
+}
+
 static void testTakenUpShortOfMemory(bool fromFlash) {
   const std::map<std::string, std::string> backup = recordsBackup();
   const std::string onFlash = fromFlash ? "from flash: " : "";
@@ -5331,6 +5460,7 @@ int main() {
   testRestore();
   testClientConfigRestore();
   testTakenUp();
+  testTakenUpWeather();
   testSignalBesideTheBackup();
   testTakenUpShortOfMemory(false);
   testTakenUpShortOfMemory(true);
