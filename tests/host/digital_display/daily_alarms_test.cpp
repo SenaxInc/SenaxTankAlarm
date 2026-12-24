@@ -804,6 +804,7 @@ static void testWhatTheRecordHoldsWithoutANote() {
   } const cases[] = {
       {"", "", "", "high", 0},  // none is stored
       {"{\"number\":1,\"name\":\"Other\",\"sensor\":\"digital\",\"userNumber\":3}", "", "", "high", 0},  // none of this sensor (nor taken)
+      {"{\"name\":\"Other\",\"sensor\":\"digital\",\"userNumber\":3}", "", "", "high", 0},  // one of no sensor's number
       {"{\"number\":2,\"name\":\"High Float\",\"sensor\":\"digital\",\"digitalTrigger\":\"activated\"}", "High Float",
        "digital", "triggered", 0},
       {"{\"number\":2,\"name\":\"Low Float\",\"sensor\":\"digital\",\"digitalTrigger\":\"not_activated\",\"userNumber\":7}", "Low Float",
@@ -826,7 +827,7 @@ static void testWhatTheRecordHoldsWithoutANote() {
     start();
     gNow = T0 + 30.0;
     if (c.configuration[0] != '\0') gConfiguration.payload = std::string("{\"sensors\":[") + c.configuration + "]}";
-    gConfiguration.pendingDispatch = c.label[0] == '\0';
+    gConfiguration.pendingDispatch = strstr(c.configuration, "\"number\":1,") != nullptr;
     report("{\"_sv\":2,\"p\":0,\"s\":\"Silas\",\"alarms\":[{\"k\":2,\"hi\":true}],\"sensors\":[]}", T0);
     for (int restarts = 0; restarts < 2; ++restarts) {
       const SensorRecord *rec = sensor(2);
