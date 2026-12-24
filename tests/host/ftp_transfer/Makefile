@@ -93,7 +93,8 @@ FUNCTIONS := safeSleep \
              fnv1a32 populateHistorySettingsJson applyHistorySettingsFromJson \
              saveHistorySettings loadHistorySettings restoreHistorySettings \
              hashSensorKey initSensorHashTable insertSensorIntoHash rebuildSensorHashTable \
-             findSensorByHash upsertSensorRecord saveSensorRegistry fillSensorRegistry loadSensorRegistry \
+             findSensorByHash sensorHeardEpoch upsertSensorRecord saveSensorRegistry fillSensorRegistry \
+             loadSensorRegistry \
              restoreSensorRegistry \
              findClientMetadata findOrCreateClientMetadata saveClientMetadataCache fillClientMetadata \
              loadClientMetadataCache \
