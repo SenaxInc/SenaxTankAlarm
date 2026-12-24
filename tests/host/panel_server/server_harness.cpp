@@ -100,7 +100,7 @@ static size_t harnessStrlcpy(char *dst, const char *src, size_t size) {
 #define MAX_CLIENT_METADATA 20
 #define TEMPERATURE_UNAVAILABLE -999.0f
 #define MIN_SMS_ALERT_INTERVAL_SECONDS 300
-#define MAX_EMAIL_BUFFER 700
+#define MAX_EMAIL_BUFFER 800
 #define FILESYSTEM_AVAILABLE
 #define ARDUINO_OPTA
 
@@ -718,6 +718,8 @@ static int harnessRename(const char *from, const char *to) {
 #define POSIX_FILE_IO_AVAILABLE
 // handleDaily() asks the sketch's own header which part of a daily report is its first (#328).
 #include "../../../TankAlarm-112025-Server-BluesOpta/TankAlarm_DailyParts.h"
+// The daily email's lines say what time they stand for in the words of the client's power alerts.
+#include "../../../TankAlarm-112025-Server-BluesOpta/TankAlarm_ClientPower.h"
 // What the server asked its clients for: "<client>: <request>" for each. (The sketch's own function runs
 // in tests/host/charger_log.)
 static std::vector<std::string> gRequests;
@@ -1056,9 +1058,31 @@ static void clientList(bool summaryOnly, const std::vector<std::string> &listed 
   pageTail(client, doc, clients, String(filter), summaryOnly);
   heapLeft(-1);
 }
+// The end of a line of the daily email about the panel of `uid`: the time that it stands for, on the
+// server's clock.
+static std::string asOf(const char *uid) {
+  const uint32_t said = panelday::statusAt(findPanelClient(uid)->panel);
+  if (said == 0) return " (as of an unknown time)";
+  const long local = (long)said + panelOffsetMinutes() * 60L;
+  const time_t at = (time_t)local;
+  char date[16], text[48];
+  strftime(date, sizeof(date), "%b", gmtime(&at));
+  const long minute = local % 86400L / 60L;
+  snprintf(text, sizeof(text), " (as of %ld:%02ld %s%s on %s %d)", (minute / 60 + 11) % 12 + 1, minute % 60,
+           minute < 720 ? "AM" : "PM", panelOffsetMinutes() == 0 ? " UTC" : "", date, gmtime(&at)->tm_mday);
+  return text;
+}
+// The panels' lines in the daily email, without the times that they end with: each has its own
+// (testEmailLinesSayWhen() has them in full).
 static std::string emailLines(double now) {
   JsonDocument doc;
   addPanelsToDailyEmail(doc, now);
+  for (JsonObject line : doc["panels"].as<JsonArray>()) {
+    const std::string text = line["text"] | "", end = asOf(line["client"] | "");
+    const bool ends = text.size() > end.size() && text.compare(text.size() - end.size(), end.size(), end) == 0;
+    CHECK(ends);
+    if (ends) line["text"] = text.substr(0, text.size() - end.size());
+  }
   std::string text;
   serializeJson(doc, text);
   return text;
@@ -4674,8 +4698,8 @@ static void testEmailLines() {
     if (c.length == 0 || len != c.length) continue;
     CHECK(strlen(body) == len);
     CHECK((strstr(body, "\"id\":\"srv-1796371200-1\"") != nullptr) == c.id);
-    CHECK((strstr(body, "\"panels\":[{\"client\":\"dev:2\",\"text\":\"no steady sun on the solar panel for 30 h\"},"
-                        "{\"client\":\"dev:3\"") != nullptr) == c.panels);
+    CHECK((strstr(body, "\"panels\":[{\"client\":\"dev:2\",\"text\":\"no steady sun on the solar panel for 30 h "
+                        "(as of 8:00 AM UTC on Dec 6)\"},{\"client\":\"dev:3\"") != nullptr) == c.panels);
     CHECK(strstr(body, "\"to\":\"ops@example.com\"") != nullptr);
     CHECK(strstr(body, "\"levelInches\":43.8") != nullptr);
     // The panels' lines come after the levels.
@@ -6959,6 +6983,52 @@ static void testAlarmNoteBeforeReportOfItsMinute() {
     }
     CHECK(sameOutcome(got[0], got[1]));
   }
+}
+
+// Each line of a panel ends with the time that it stands for: a client that went quiet has its last
+// line in the emails of two days, and nothing else there tells that it is an old one. (On Dec 24, 2026
+// the email of 4:00 AM gave the hours without sun that a client had told at 10:33 AM of the day
+// before. The client had said nothing since.)
+static void testEmailLinesSayWhen() {
+  const auto lines = [](double now) {
+    JsonDocument doc;
+    addPanelsToDailyEmail(doc, now);
+    std::string text;
+    for (JsonObjectConst line : doc["panels"].as<JsonArrayConst>()) text += (line["text"] | "") + std::string("; ");
+    return text;
+  };
+  const uint32_t third = kDay0 + 2UL * kDaySec;  // the end of the third day, Dec 6, 8:00 AM UTC
+  freshServer();
+  for (int d = 0; d < 3; ++d) {
+    dailyReport("dev:1", "North", kDay0 + (uint32_t)d * kDaySec, d == 2 ? 12 : 700);
+    dailyReport("dev:2", "East", kDay0 + (uint32_t)d * kDaySec, d == 2 ? 0 : 700, 1440, d == 2 ? ",\"dark\":30" : "");
+  }
+  const std::string dayLine = "only 12 min of sun on the solar panel in the last day (it read 19.2 V at most)";
+  const std::string said = dayLine + " (as of 8:00 AM UTC on Dec 6); no steady sun on the solar panel for 30 h (as of 8:00 AM UTC on Dec 6); ";
+  CHECK_TEXT(lines(third + 7200.0), said);
+  // The next email, with no word from either client since
+  CHECK_TEXT(lines(third + 7200.0 + kDaySec), said);
+  // On the server's clock, as the emails of the client's power have it
+  gConfig.dailyTzOffsetMinutes = -360;
+  CHECK_TEXT(lines(third + 7200.0),
+             dayLine + " (as of 2:00 AM on Dec 6); no steady sun on the solar panel for 30 h (as of 2:00 AM on Dec 6); ");
+  gConfig.dailyDstEnabled = true;
+  CHECK_TEXT(lines(third + 7200.0),
+             dayLine + " (as of 3:00 AM on Dec 6); no steady sun on the solar panel for 30 h (as of 3:00 AM on Dec 6); ");
+  gConfig.dailyDstEnabled = false;
+  gConfig.dailyTzOffsetMinutes = -600;
+  CHECK(lines(third + 7200.0).find("at most) (as of 10:00 PM on Dec 5); ") != std::string::npos);
+  gConfig.dailyTzOffsetMinutes = -360;
+  // An alarm that is on is as old as the client's last word of it, a day's line as old as the day: a
+  // panel_ok after the day makes that no newer.
+  panelNote("dev:2", third + 9000UL, 33);
+  panelNote("dev:1", third + 9000UL, 0);
+  CHECK_TEXT(lines(third + 10800.0),
+             dayLine + " (as of 2:00 AM on Dec 6); no steady sun on the solar panel for 33 h (as of 4:30 AM on Dec 6); ");
+  gConfig.dailyTzOffsetMinutes = 0;
+  // The time takes 31 characters at the most, for which a line's buffer has room behind any text
+  CHECK(strlen(" (as of 12:59 PM UTC on Dec 23)") == 31);
+  CHECK(panelday::ATTENTION_TEXT_MAX - 1 + 31 < panelday::ATTENTION_TEXT_MAX + 32);
 }
 
 
@@ -17386,7 +17456,8 @@ static void testChargerLogInDailyEmail() {
   }
   dailyReport(kSilas, "", kDay0 + 6 * kDaySec, 700);
   logNote(logJson(1, 6, true), 6 * kDaySec);
-  const std::string lines = "\"panels\":[" + line(other, "no steady sun on the solar panel for 30 h") + "," + line(kSilas, fourDays) + "]";
+  const std::string lines = "\"panels\":[" + line(other, "no steady sun on the solar panel for 30 h (as of 8:00 AM UTC on Dec 10)") +
+                            "," + line(kSilas, fourDays) + "]";
   char body[MAX_EMAIL_BUFFER];
   size_t full = 0;
   {
@@ -17441,7 +17512,9 @@ static std::string outagesTold(int day, int hours, bool out = true, size_t pad =
     const std::string text = line["text"] | "";
     const char *const between = "no daily report told of the solar charger between ";
     told += strcmp(line["client"] | "", kSilas) == 0 ? "Silas " : "other ";
-    told += (text.rfind(between, 0) == 0 ? text.substr(strlen(between), text.find(". By") - strlen(between)) : text) + "; ";
+    // (A panel's line without its end, the time that it stands for.)
+    told += (text.rfind(between, 0) == 0 ? text.substr(strlen(between), text.find(". By") - strlen(between))
+                                         : text.substr(0, text.find(" (as of "))) + "; ";
   }
   return told;
 }
@@ -17591,6 +17664,7 @@ int main() {
   testEmailAlertId();
   testEmailRecipients();
   testEmailLines();
+  testEmailLinesSayWhen();
   testPageOfClientWithoutSensors();
   testClientListEnd();
   testFileAndRestart();

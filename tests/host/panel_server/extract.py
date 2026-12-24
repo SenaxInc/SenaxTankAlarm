@@ -163,6 +163,8 @@ for name in ['isValidClientUid', 'fnv1a32', 'findClientMetadata', 'findOrCreateC
              'noteChargerAlarm', 'tellNewChargerAlarm', 'tellHeldChargerAlarms', 'tellChargerAlarm',
              'retryOwedChargerAlarms',
              'addPanelsToDailyEmail', 'addPanelLine', 'savePanelDays', 'savePanelDaysIfDirty',
+             # What a daily email that is too large leaves out first (tests/host/daily_email has its cases).
+             'dropReadingTimes',
              # The chargers' own logs: their notes, which come among the daily reports, and their line in
              # the daily email. (tests/host/charger_log has the rest of them.)
              'findChargerLog', 'findOrCreateChargerLog', 'removeChargerLog', 'askForChargerLog',
