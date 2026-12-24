@@ -8,8 +8,9 @@
 # fopencookie(), which macOS does not have.
 #
 # server_harness is built from the server sketch's own functions, which extract.py copies out of the
-# .ino by their text (python3): the panel's alarm notes and their texts, the days the server keeps
-# for each client and the drop email, a daily report that reaches the server twice, the email that
+# .ino by their text (python3): the panel's alarm notes and their texts, those of the client's other
+# system alarms (none holds back another's), the days the server keeps for each client and the drop
+# email, a daily report that reaches the server twice, the email that
 # is owed when the Notecard does not take it and its retries (each client's by the time of its own
 # last try, the turn after a refusal and after a removal, the email sent from loop() once the report
 # is handled, a restart on the way to it, which sends it once), the file of panel days (written with
