@@ -16612,7 +16612,14 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
           const char *from = doc["from"] | "?";
           const char *to = doc["to"] | "?";
           float v = doc["v"] | 0.0f;
-          written = snprintf(message, sizeof(message), "%s Power: %s->%s (%.1fV)", siteName, from, to, v);
+          if (strcmp(to, "CRITICAL_HIBERNATE") == 0) {
+            // The only change that a client asks a text for: in words, what it means for the site
+            written = snprintf(message, sizeof(message),
+                               "%s: battery too low (%.1fV), no tank readings until it recovers.",
+                               siteName[0] != '\0' ? siteName : clientUid, v);
+          } else {
+            written = snprintf(message, sizeof(message), "%s Power: %s->%s (%.1fV)", siteName, from, to, v);
+          }
         } else if (strcmp(type, "battery_failure") == 0) {
           // SMS-2 fix: client escalates this with se:true — battery failed persistently,
           // solar-only fallback behaviors are now active on the client.

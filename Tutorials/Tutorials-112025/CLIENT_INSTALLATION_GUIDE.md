@@ -167,7 +167,7 @@ A solar Client that knows its battery voltage saves power as the battery goes do
 
 From v2.4.0 on the firmware also makes the Notecard connect less often in these states: every 4 hours in ECO, every 12 hours below that. Up to v2.3.1 the Notecard connects every hour, but the Client reads new configurations only every 4 or 12 hours.
 
-When a Client goes into HIBERNATE, the Server sends a text and an email that end in `->CRITICAL_HIBERNATE (11.4V)`. With firmware up to v2.4.0 on the Server they were lost as a rule: the ones about the critical battery, a minute earlier, held them back. The other changes of state, and the way out of HIBERNATE, bring no text.
+When a Client goes into HIBERNATE, the Server sends a text and an email: "North Site: battery too low (11.4V), no tank readings until it recovers." With firmware up to v2.4.0 on the Server they were lost as a rule: the ones about the critical battery, a minute earlier, held them back. The other changes of state, and the way out of HIBERNATE, bring no text.
 
 ### The USER Button
 

@@ -1323,7 +1323,7 @@ static const char *const kFailureNote =
     "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"battery_failure\",\"v\":11.21,\"failCount\":10,\"se\":true}";
 static const char *const kBatteryText = "Silas Battery: critical (11.4V)\n";
 static const char *const kCriticalText = "Silas Solar: battery_critical (11.5V)\n";
-static const char *const kPowerText = "Silas Power: LOW_POWER->CRITICAL_HIBERNATE (11.4V)\n";
+static const char *const kPowerText = "Silas: battery too low (11.4V), no tank readings until it recovers.\n";
 static const char *const kFailureText = "Silas Battery FAILURE - solar-only fallback (11.2V)\n";
 
 static void testSystemAlarmsEachTold() {
@@ -1412,7 +1412,7 @@ static void testSystemAlarmsEachTold() {
   alarmNote("{\"c\":\"dev:860000000000002\",\"s\":\"North\",\"y\":\"power\",\"from\":\"ECO\",\"to\":\"CRITICAL_HIBERNATE\","
             "\"v\":11.44,\"se\":true}",
             gNow - 2.0);
-  CHECK_TEXT(newTexts(), std::string(kPowerText) + "North Power: ECO->CRITICAL_HIBERNATE (11.4V)\n");
+  CHECK_TEXT(newTexts(), std::string(kPowerText) + "North: battery too low (11.4V), no tank readings until it recovers.\n");
 
   // A change of the power state that asks for no text starts no limit: the client goes into
   // LOW_POWER, and a minute later into the lowest state.
@@ -1437,6 +1437,37 @@ static void testSystemAlarmsEachTold() {
   alarmNote(kFailureNote, gNow - 2.0);
   alarmNote(kBatteryNote, gNow - 2.0);
   CHECK_TEXT(newTexts(), std::string(kPowerText) + kFailureText + kBatteryText);
+}
+
+// The words of the alarm that the client went into its lowest power state: what it means for the
+// site, and not the names that the states have in the code.
+static void testPowerAlarmWords() {
+  const auto textOf = [](const std::string &site, const char *from, const char *to, const char *volts) {
+    freshServer();
+    gNow = 1798052096.0;
+    const std::string note = "{\"c\":\"dev:860000000000001\"," + site + "\"y\":\"power\",\"from\":\"" + from +
+                             "\",\"to\":\"" + to + "\",\"v\":" + volts + ",\"se\":true}";
+    alarmNote(note.c_str(), gNow - 2.0);
+    return newTexts();
+  };
+  const std::string words = " no tank readings until it recovers.\n";
+  CHECK_TEXT(textOf("\"s\":\"Silas\",", "LOW_POWER", "CRITICAL_HIBERNATE", "11.46"),
+             "Silas: battery too low (11.5V)," + words);
+  CHECK_TEXT(textOf("\"s\":\"Silas\",", "NORMAL", "CRITICAL_HIBERNATE", "22.8"),
+             "Silas: battery too low (22.8V)," + words);
+  // The longest name that a client can have for its site: one text message all the same.
+  const std::string longest(31, 'S');
+  const std::string text = textOf("\"s\":\"" + longest + "\",", "ECO", "CRITICAL_HIBERNATE", "11.46");
+  CHECK_TEXT(text, longest + ": battery too low (11.5V)," + words);
+  CHECK(text.size() <= 160);
+  // A client that has no name for its site goes by its id.
+  for (const char *site : {"", "\"s\":\"\","}) {
+    CHECK_TEXT(textOf(site, "LOW_POWER", "CRITICAL_HIBERNATE", "11.46"),
+               "dev:860000000000001: battery too low (11.5V)," + words);
+  }
+  // Of another change no client asks for a text. One that did would have the states by their names.
+  CHECK_TEXT(textOf("\"s\":\"Silas\",", "CRITICAL_HIBERNATE", "LOW_POWER", "12.31"),
+             "Silas Power: CRITICAL_HIBERNATE->LOW_POWER (12.3V)\n");
 }
 
 // Round 9's second and third passes: the rules of the panel's alarm. It is told unless it is older
@@ -17541,6 +17572,7 @@ int main() {
   testAlarmOddNotes();
   testPanelAlarmOwnLimit();
   testSystemAlarmsEachTold();
+  testPowerAlarmWords();
   testPanelAlarmRules();
   testOldNoteAfterNewerWord();
   testDailyReport();
