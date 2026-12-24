@@ -345,6 +345,11 @@ let flowTests = null;
   ctx.__setCards = (list) => { cards = list.map((n) => fakeCard(n, false)); };
   ctx.retryBtn = { style: {} };
   ctx.syncBtn = { style: {} };
+  // The line that says what became of the configuration (server_pages holds what it shows): which
+  // client it was asked for.
+  const dispatchLines = [];
+  ctx.dispatchUid = '';
+  ctx.refreshDispatch = () => { dispatchLines.push(ctx.dispatchUid); };
   vm.runInContext(extractAsyncFunction(page, 'cachedSensorHigh'), ctx);
   for (const n of ['currentClientUid', 'raiseSensorHighFor']) vm.runInContext(extractFunction(page, n), ctx);
   vm.runInContext(extractAsyncFunction(page, 'submitConfig'), ctx);
@@ -365,7 +370,7 @@ let flowTests = null;
   const reset = () => {
     stored = {}; getFails = false; postStatus = 200; postText = 'OK'; onGet = null; onPost = null;
     postReply = null; confirmAnswer = false; confirms.length = 0;
-    gets.length = 0; posts.length = 0; toasts.length = 0;
+    gets.length = 0; posts.length = 0; toasts.length = 0; dispatchLines.length = 0;
     cards = []; setHigh(0); ctx.els.clientUid.value = 'dev:A';
   };
   // Client dev:A once used #1, #2, #4 and #5; #3 and #5 were removed (the server's mark is 5).
@@ -450,6 +455,7 @@ let flowTests = null;
       checkEq('submit ' + status + ' ' + text.slice(0, 7) + ': sends to the client', [posts.length, posts[0] && posts[0].client], [1, 'dev:A']);
       checkEq('submit ' + status + ' ' + text.slice(0, 7) + ': reads the server\'s mark', gets, ['/api/client?uid=dev%3AA']);
       checkEq('submit ' + status + ' ' + text.slice(0, 7) + ': raises the mark', high(), 5);
+      checkEq('submit ' + status + ' ' + text.slice(0, 7) + ': the line below the buttons is this client\'s', dispatchLines, ['dev:A']);
       ctx.addSensor();
       checkEq('submit ' + status + ' ' + text.slice(0, 7) + ' then Add Sensor passes the server\'s mark', nums(), [1, 2, 6]);
     }
@@ -461,7 +467,7 @@ let flowTests = null;
     postStatus = 400;
     postText = 'Sensor numbers must be unique';
     await submit();
-    checkEq('refused submit leaves the mark', [high(), gets.length], [2, 0]);
+    checkEq('refused submit leaves the mark', [high(), gets.length, dispatchLines.length], [2, 0, 0]);
     // 404 or an unreachable server after a good send: the sent mark, as before.
     for (const [label, setup] of [['404', () => { stored = {}; }], ['server unreachable', () => { getFails = true; }]]) {
       reset();
@@ -762,7 +768,8 @@ check('submitConfig captures the client before its awaits',
     'function submitConfig(e){e.preventDefault();try{const clientUid=currentClientUid();if(!clientUid){'));
 check('submitConfig raises the mark after 200 or 202, for the client it sent to',
   extractFunction(page, 'submitConfig').includes(
-    'if(res.status===200||res.status===202){const h=await cachedSensorHigh(clientUid);raiseSensorHighFor(clientUid,Math.max(cfg.snh,h));}'));
+    'if(res.status===200||res.status===202){dispatchUid=clientUid;refreshDispatch();' +
+    'const h=await cachedSensorHigh(clientUid);raiseSensorHighFor(clientUid,Math.max(cfg.snh,h));}'));
 check('Device UID change raises the mark, for the client it read',
   page.includes("if(els.clientUid)els.clientUid.addEventListener('change',async()=>{const uid=currentClientUid();const h=await cachedSensorHigh(uid);raiseSensorHighFor(uid,h);});"));
 check('the loader sets the Device UID with the mark (the import reads the file UID\'s mark)',
@@ -771,7 +778,11 @@ check('every read of the server\'s mark is applied through the guard or with its
   page.split('await cachedSensorHigh(').length === 4 &&
   page.split('raiseSensorHighFor(').length === 4);
 check('loading from the server passes no floor',
-  page.includes('if(c&&c.config)loadConfig(c.config);else startCommissioning(uid);') && page.split('loadConfig(').length === 3);
+  page.includes('if(c&&c.config){loadConfig(c.config);showDispatch(uid,c.dispatch);}else startCommissioning(uid);') &&
+  page.split('loadConfig(').length === 3);
+check('a message about one sensor names it by its number, as its heading does',
+  page.includes("else if(!noRelayTarget)noRelayTarget=cardSensorNumber(card);") &&
+  page.includes("showToast('Sensor #'+noRelayTarget+': ") && page.split('noRelayTarget=').length === 3);
 // Every place the mark is set: only the declaration and commissioning can lower it; a new one
 // must be added here after checking that it never reuses a number.
 checkEq('every assignment of the mark',
@@ -811,12 +822,17 @@ check('commissioning restarts numbering at 1',
   const checkAt = post.indexOf('if (sensorNumbersCheck(doc["config"]["sensors"], numbersMsg, sizeof(numbersMsg)) != SENSOR_NUMBERS_OK) {');
   // C323: one parse of the snapshot gives the mark and the numbers in use; with a usable snapshot
   // and no top-level "reuseRetired": true, a retired number is refused (409) before dispatch.
+  // What it does while the snapshot is not known is run in ../server_pages and ../short_memory.
   const stateAt = post.indexOf(
-    '      if (doc["config"].is<JsonObject>()) {\n' +
+    '      ConfigDispatchStatus status = ConfigDispatchStatus::Ok;\n' +
+    '      if (!storeUsable(STORE_CLIENT_CONFIGS)) {\n' +
+    '        status = ConfigDispatchStatus::StorageUnread;\n' +
+    '      } else if (doc["config"].is<JsonObject>()) {\n' +
     '        const ClientConfigSnapshot *prevSnap = findClientConfigSnapshot(clientUid);\n' +
     '        uint8_t cachedHigh = 0;\n' +
     '        uint8_t cachedActive[32] = {0};\n' +
-    '        const bool cachedKnown = prevSnap && sensorNumbersCachedState(prevSnap->payload, cachedHigh, cachedActive);\n');
+    '        bool noMemory = false;\n' +
+    '        const bool cachedKnown = prevSnap && sensorNumbersCachedState(prevSnap->payload, cachedHigh, cachedActive, &noMemory);\n');
   const guardAt = post.indexOf(
     '        const bool reuseRetired = doc["reuseRetired"].is<bool>() && doc["reuseRetired"].as<bool>();\n' +
     '        if (cachedKnown && !reuseRetired) {\n' +
@@ -832,8 +848,13 @@ check('commissioning restarts numbering at 1',
     '        if (highMark > 0) {\n' +
     '          doc["config"]["snh"] = highMark;\n' +
     '        }\n' +
+    '        if (noMemory || doc.overflowed()) {  // overflowed(): the mark did not fit into the config\n' +
+    '          status = ConfigDispatchStatus::OutOfMemory;\n' +
+    '        }\n' +
     '      }\n' +
-    '      ConfigDispatchStatus status = dispatchClientConfig(clientUid, doc["config"]);');
+    '      if (status == ConfigDispatchStatus::Ok) {\n' +
+    '        status = dispatchClientConfig(clientUid, doc["config"]);\n' +
+    '      }\n');
   check('config post refuses a retired number, after the number check and before dispatch',
     checkAt >= 0 && stateAt > checkAt && guardAt > stateAt && post.split('dispatchClientConfig(').length === 2);
   check('config post keeps the high mark from the same snapshot parse',

@@ -3,9 +3,12 @@
   Version: see FIRMWARE_VERSION in TankAlarm_Common.h
 
   Purpose:
-  - Read-only kiosk that renders the server dashboard without exposing control paths
-  - Fetches a summarized notefile produced by the server every 6 hours starting at 6 AM
-  - Suitable for remote sites that cannot talk to the server over LAN
+  - Shows the readings of all clients on a web page in its own network, for places that cannot
+    reach the server's
+  - Gets them in a summary that the server sends through Notehub: every 6 hours (at 0, 6, 12 and
+    18 h UTC), and when the page asks for one
+  - Controls nothing. Two things go back to the server: the alarm contacts entered here, and the
+    request for a fresh summary. The pages have no login
 
   Hardware:
   - Arduino Opta Lite (Ethernet)
@@ -22,6 +25,8 @@
 #include <Arduino.h>
 #include <Wire.h>
 #include <ArduinoJson.h>
+// The text of an answer to a browser (host-tested in tests/host/web_answer)
+#include <TankAlarm_WebAnswer.h>
 #include <memory>
 #include <new>
 #if defined(ARDUINO_OPTA) || defined(ARDUINO_PORTENTA_H7_M7) || defined(ARDUINO_PORTENTA_H7_M4)
@@ -32,6 +37,7 @@
 #endif
 #include <math.h>
 #include <string.h>
+#include "TankAlarm_ViewerPrint.h"  // daily report value lines (same rules as the dashboard)
 
 // Debug mode - controls Serial output and Notecard debug logging
 // For PRODUCTION: Leave commented out (default) to save power consumption
@@ -45,23 +51,19 @@
   #include <IWatchdog.h>
 #endif
 
-// Optional: Create a "ViewerConfig.h" file in this sketch folder to set
-// compile-time defaults (e.g. #define DEFAULT_VIEWER_PRODUCT_UID "com.company.product:project").
-// If the file does not exist, the product UID must be set via the viewer's config JSON.
+// The viewer's settings are those of its build: a "ViewerConfig.h" in this sketch folder
+// (ViewerConfig.h.example is the pattern). Its Product UID can be set nowhere else, and without one
+// the Notecard keeps the one it has. The network address alone can also come from the server.
 #if __has_include("ViewerConfig.h")
   #include "ViewerConfig.h"
 #endif
 
 #ifndef DEFAULT_VIEWER_PRODUCT_UID
-#define DEFAULT_VIEWER_PRODUCT_UID ""  // Set via ViewerConfig.h or config JSON
+#define DEFAULT_VIEWER_PRODUCT_UID ""  // Set in ViewerConfig.h
 #endif
 
 #ifndef VIEWER_SUMMARY_FILE
 #define VIEWER_SUMMARY_FILE VIEWER_SUMMARY_INBOX_FILE  // "viewer_summary.qi" — viewer reads inbound
-#endif
-
-#ifndef VIEWER_CONFIG_PATH
-#define VIEWER_CONFIG_PATH "/viewer_config.json"
 #endif
 
 #ifndef VIEWER_NAME
@@ -76,14 +78,11 @@
 #define WEB_REFRESH_MINUTES (WEB_REFRESH_SECONDS / 60)
 #endif
 
-// VIEWER_SUMMARY_INTERVAL_SECONDS and VIEWER_SUMMARY_BASE_HOUR are defined in TankAlarm_Common.h
-// Local aliases for backward compatibility (used in this file)
-#ifndef SUMMARY_FETCH_INTERVAL_SECONDS
-#define SUMMARY_FETCH_INTERVAL_SECONDS VIEWER_SUMMARY_INTERVAL_SECONDS
-#endif
-
-#ifndef SUMMARY_FETCH_BASE_HOUR
-#define SUMMARY_FETCH_BASE_HOUR VIEWER_SUMMARY_BASE_HOUR
+// How often the viewer looks whether a summary has come in. The look asks the Notecard over I2C and
+// uses no radio time: the Notecard itself takes a summary in as soon as Notehub has it
+// (initializeNotecard()).
+#ifndef SUMMARY_LOOK_INTERVAL_MS
+#define SUMMARY_LOOK_INTERVAL_MS 30000UL
 #endif
 
 // The viewer accepts small POSTs (contact management, update requests); cap request
@@ -123,9 +122,10 @@
 // ---- Network configuration defaults (override in ViewerConfig.h for a custom build) ----
 // #313 follow-up: the viewer tries DHCP first. If the router's DHCP pool is
 // unavailable (or the site router hands out no lease), it falls back to the
-// static profile below. Defaults follow the Starlink router convention:
-// gateway 192.168.1.1, subnet /24, DHCP pool 192.168.1.20-254 - so addresses
-// .2-.19 are never auto-assigned and 192.168.1.15 is a safe manual choice.
+// static profile below (see "The network address"). Defaults follow the Starlink
+// router convention: gateway 192.168.1.1, subnet /24, DHCP pool
+// 192.168.1.20-254 - so addresses .2-.19 are never auto-assigned and
+// 192.168.1.15 is a safe manual choice.
 // The server can also push a network profile over Notehub (viewer summary
 // "net" object); a pushed profile overrides these compile-time defaults and
 // persists across reboots when QSPI storage is available.
@@ -160,12 +160,47 @@
 #define STR_HELPER(x) #x
 #define STR(x) STR_HELPER(x)
 
-// Viewer configuration - supports DHCP by default or static IP via config file
+// ---- The network address ----
+// With DHCP the network stack asks the router by itself, again and again, and takes the address
+// whenever the answer comes, also long after the start. The viewer looks how it stands with every
+// pass of loop() (serviceEthernet()) and waits for nothing there:
+//  - An address has come: it is printed.
+//  - The router has given none for ETH_ROUTER_PATIENCE_MS: the viewer takes the fixed fallback
+//    address, at which its page can then be reached. Where that does not come up within
+//    ETH_FALLBACK_LOOK_MS there is no link either (no cable, the switch off), and it goes back to
+//    asking the router.
+//  - On the fallback address it asks the router again after ETH_ROUTER_RETRY_MS, then after twice
+//    that, and so on up to ETH_ROUTER_RETRY_MAX_MS: a router that was only slow to start after a
+//    power cut gives it its usual address again. The page cannot be reached during such a try,
+//    ETH_ROUTER_TRY_MS at most.
+//  - The interface's hardware did not start, so that nothing waits for a link: it is started again
+//    after ETH_HARDWARE_RETRY_MS, then after twice that, and so on up to ETH_HARDWARE_RETRY_MAX_MS,
+//    for a fixed address as well as for the router's. Such a try holds loop() for some seconds.
+// Ethernet.begin() changes nothing while the interface is up or the stack still waits for the
+// router. (That is why, up to v2.3.1, the fallback never took effect, and a network profile from
+// the server only after the next restart.) So Ethernet.end() comes before it: askForAddress().
+#define ETH_START_WAIT_MS 15000UL                 // setup() waits as long for the address, to print it
+#define ETH_POLL_MS 100UL                         // between two looks in that wait
+#define ETH_LOOK_INTERVAL_MS 1000UL               // between two looks of loop()
+#define ETH_ROUTER_PATIENCE_MS (5UL * 60000UL)
+#define ETH_FALLBACK_LOOK_MS 10000UL
+#define ETH_ROUTER_RETRY_MS (5UL * 60000UL)
+#define ETH_ROUTER_RETRY_MAX_MS (60UL * 60000UL)
+#define ETH_ROUTER_TRY_MS 30000UL
+#define ETH_HARDWARE_RETRY_MS 30000UL
+#define ETH_HARDWARE_RETRY_MAX_MS (60UL * 60000UL)
+
+enum EthernetAddress : uint8_t {
+  ETH_FROM_ROUTER,  // DHCP
+  ETH_FALLBACK,     // the fixed address, because the router gave none
+  ETH_FIXED         // the fixed address, because the settings say so
+};
+
+// The settings: those of the build, and the network profile that the server may have sent
 struct ViewerConfig {
-  char viewerName[32];           // Display name for this viewer
-  char productUid[64];           // Notehub product UID (can be customized per fleet)
-  bool useStaticIp;              // false = DHCP (default), true = use static settings below
-  uint8_t macAddress[6];         // MAC address for Ethernet
+  char viewerName[32];           // Name on the printed page
+  char productUid[64];           // Notehub product UID
+  bool useStaticIp;              // false = DHCP with the settings below as fallback (default)
   uint8_t staticIp[4];           // Static IP address
   uint8_t staticGateway[4];      // Gateway IP
   uint8_t staticSubnet[4];       // Subnet mask
@@ -195,6 +230,10 @@ struct SensorRecord {
   char measurementUnit[16];  // e.g. "inches", "psi"
   float change24h;           // 24-hour level change
   bool hasChange24h;         // true if change24h was present in data
+  float sensorMa;            // Raw current-loop reading in mA (0 = not reported)
+  char contents[24];         // e.g. "Diesel", "Water" (empty = not configured)
+  char fault[16];            // Transient current-loop fault tag (empty = none)
+  uint32_t snoozeEpoch;      // Alarm reminders snoozed since (0 = not snoozed)
 };
 
 // Default network configuration lives in gConfig initializer below
@@ -204,7 +243,6 @@ static ViewerConfig gConfig = {
   VIEWER_NAME,                   // viewerName
   DEFAULT_VIEWER_PRODUCT_UID,    // productUid - default, can be overridden
   VIEWER_USE_STATIC_IP,          // useStaticIp - DHCP by default (override in ViewerConfig.h)
-  { 0x02, 0x00, 0x01, 0x11, 0x20, 0x25 },  // macAddress
   { VIEWER_STATIC_IP_1, VIEWER_STATIC_IP_2, VIEWER_STATIC_IP_3, VIEWER_STATIC_IP_4 },  // staticIp (Starlink-safe default)
   { VIEWER_GATEWAY_1, VIEWER_GATEWAY_2, VIEWER_GATEWAY_3, VIEWER_GATEWAY_4 },  // staticGateway
   { VIEWER_SUBNET_1, VIEWER_SUBNET_2, VIEWER_SUBNET_3, VIEWER_SUBNET_4 },  // staticSubnet
@@ -237,21 +275,32 @@ static EthernetServer gWebServer(ETHERNET_PORT);
 static char gViewerUid[48] = {0};
 static char gSourceServerName[32] = {0};
 static char gSourceServerUid[48] = {0};
-static uint32_t gSourceRefreshSeconds = SUMMARY_FETCH_INTERVAL_SECONDS;
-static uint8_t gSourceBaseHour = SUMMARY_FETCH_BASE_HOUR;
+static uint32_t gSourceRefreshSeconds = VIEWER_SUMMARY_INTERVAL_SECONDS;
+static uint8_t gSourceBaseHour = VIEWER_SUMMARY_BASE_HOUR;
 static double gLastSummaryGeneratedEpoch = 0.0;
-static double gLastSummaryFetchEpoch = 0.0;
-static double gNextSummaryFetchEpoch = 0.0;
+static double gLastSummaryFetchEpoch = 0.0;    // when the last summary was taken up
+static unsigned long gLastSummaryLookMs = 0;   // millis() of the last look for one
 static double gLastSyncedEpoch = 0.0;
 static unsigned long gLastSyncMillis = 0;
 
+// The network address (see the note above ViewerConfig)
+static EthernetAddress gEthernetAddress = ETH_FROM_ROUTER;  // what the network stack was asked for
+static unsigned long gEthernetAskedMs = 0;                  // when; the router's: when it was last held
+static unsigned long gRouterPatienceMs = ETH_ROUTER_PATIENCE_MS;  // how long the router is waited for
+static unsigned long gRouterRetryMs = ETH_ROUTER_RETRY_MS;  // on the fallback: when to ask it again
+static unsigned long gHardwareRetryMs = ETH_HARDWARE_RETRY_MS;  // when to start the interface's hardware again
+static unsigned long gLastEthernetLookMs = 0;
+static bool gEthernetTold = false;                          // the address in force was printed
+
 // DFU State
 static unsigned long gLastDfuCheckMillis = 0;
+static bool gDfuInProgress = false;
+#if defined(TANKALARM_DFU_MCUBOOT)
 static bool gDfuUpdateAvailable = false;
 static char gDfuVersion[32] = {0};
-static bool gDfuInProgress = false;
 static uint32_t gDfuFirmwareLength = 0;  // Firmware size in bytes (from dfu.status body)
 static TankAlarmDfuStatus gDfuStatus;
+#endif
 
 // GitHub release check state
 static bool gGitHubUpdateAvailable = false;
@@ -280,37 +329,174 @@ static unsigned long gLastSuccessfulNotecardComm = 0;
 
 // ---- Viewer-managed contacts (auxiliary contact management) ----
 // Contacts added here are sent to the MAIN SERVER via viewer_contacts.qo, stored in the
-// server's contact directory with category "viewer", and automatically enrolled as SMS
-// alert recipients. The server pushes the authoritative list back inside every viewer
+// server's contact directory with category "viewer", and enrolled as recipients of its alarm
+// texts and emails. The server pushes the authoritative list back inside every viewer
 // summary (field "vc"), so admin-side edits show up here too.
-struct ViewerContact {
-  char id[28];
-  char name[32];
-  char phone[20];
-  char email[48];
-};
 #define MAX_VIEWER_CONTACTS 12
-static ViewerContact gViewerContacts[MAX_VIEWER_CONTACTS];
-static uint8_t gViewerContactCount = 0;
+// The list as the server sent it, or as it was last sent there: a JSON array of {id, name, phone,
+// email}, empty until there is one. Kept as text, so that nothing in it is ever cut: what this
+// viewer sends back takes the place of the server's list.
+static String gViewerContacts;
 static double gViewerContactsSyncedEpoch = 0.0;
-
-// After a manual "Request Update", poll the summary inbox aggressively for a few minutes
-// so the server's reply is applied promptly instead of waiting for the next 6-hour slot.
-static uint8_t gSummaryFastPolls = 0;
-static unsigned long gLastFastPollMillis = 0;
+// Whether that is the server's list. From a start until the first summary it is not (it is held in
+// memory only), nor when the newest list found no memory here or the server could not read its own.
+// Nothing is changed then: the change would go out with a list that lacks contacts, and take them
+// from the server's.
+static bool gViewerContactsKnown = false;
 
 // ============================================================================
 // Server-styled web pages (v2.2.0) — visual language mirrors the main server
 // dashboard (same palette/card classes). Status-display focused: no config or
 // settings pages; auxiliary contact management lives at /contacts.
+// The dashboard follows the server's DASHBOARD_HTML: same header pills, stat
+// cards, site sections with client status dots, and sensor cards (Float Switch
+// ON/OFF, FAULT, mA, contents, stale badge, snoozed reminders). It has no
+// server-side actions (Update/Snooze/Clear Relay): the viewer is read-only.
 // ============================================================================
 
-static const char VIEWER_DASHBOARD_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Tank Alarm Viewer</title><style> :root{--primary:#0066cc;--primary-hover:#004c99;--bg:#f2f2f2;--card-bg:#ffffff;--text:#333333;--muted:#666666;--border:#cccccc;--danger:#cc0000;--success:#28a745;--warning:#ffc107;--card-border:#d7d7d7} body{font-family:system-ui,-apple-system,sans-serif;margin:0;background:var(--bg);color:var(--text);line-height:1.5} *{box-sizing:border-box} header{background:var(--card-bg);border-bottom:1px solid var(--border);position:sticky;top:0;z-index:100} .bar{max-width:1200px;margin:0 auto;padding:0.75rem 1rem;display:flex;align-items:center;gap:1.25rem;flex-wrap:wrap} .brand{font-weight:700;font-size:1.1rem;white-space:nowrap;color:#201442} nav{display:flex;gap:12px;align-items:center;flex:1} nav a{color:var(--muted);text-decoration:none;font-size:0.95rem;padding:4px 8px} nav a.active{color:var(--primary);font-weight:600;border-bottom:2px solid var(--primary)} .btn{background:var(--primary);color:#fff;border:none;padding:8px 16px;font-size:0.9rem;cursor:pointer;border-radius:4px} .btn:hover{background:var(--primary-hover)} .btn:disabled{opacity:0.5;cursor:default} main{max-width:1200px;margin:0 auto;padding:1rem} .stats-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin-bottom:20px} .stat-card{background:var(--card-bg);border:1px solid var(--card-border);border-radius:8px;padding:14px;text-align:center} .stat-card span{font-size:0.8rem;color:var(--muted)} .stat-card strong{display:block;font-size:1.6rem;margin-top:4px} .stat-card.alarm strong{color:var(--danger)} #alarmSection{display:none;background:var(--card-bg);border:1px solid var(--danger);border-left:6px solid var(--danger);border-radius:10px;margin-bottom:16px;overflow:hidden} #alarmSection.visible{display:block} #alarmSection .site-head{background:rgba(204,0,0,0.06)} #alarmSection .site-name{color:var(--danger)} .site-section{background:var(--card-bg);border:1px solid var(--card-border);border-radius:10px;margin-bottom:16px;overflow:hidden} .site-head{display:flex;justify-content:space-between;align-items:center;padding:14px 18px;border-bottom:1px solid var(--card-border);flex-wrap:wrap;gap:8px} .site-name{font-size:1.15rem;font-weight:700} .data-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px;padding:14px 18px} .data-card{background:var(--bg);border:1px solid var(--card-border);border-radius:8px;padding:14px;position:relative} .data-card.alarm-card{border-left:4px solid var(--danger)} .dc-type{font-size:0.7rem;text-transform:uppercase;font-weight:600;color:var(--muted);letter-spacing:0.5px;margin-bottom:6px} .dc-name{font-weight:600;font-size:0.95rem;margin-bottom:2px} .dc-value{font-size:1.5rem;font-weight:700;line-height:1.2} .dc-value small{font-size:0.55em;font-weight:400;color:var(--muted)} .dc-meta{font-size:0.8rem;color:var(--muted);margin-top:6px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:4px} .dc-change{font-size:0.8rem;font-weight:500} .dc-change.pos{color:#10b981} .dc-change.neg{color:#ef4444} .dc-alarm{font-size:0.8rem;font-weight:600;color:var(--danger);margin-top:4px} .meta-line{font-size:0.85rem;color:var(--muted);margin:14px 4px;display:flex;gap:16px;flex-wrap:wrap} #updBanner{display:none;background:rgba(255,193,7,0.15);border:1px solid var(--warning);border-radius:8px;padding:10px 14px;margin-bottom:14px;font-size:0.9rem} #toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#333;color:#fff;padding:10px 20px;border-radius:6px;font-size:0.9rem;opacity:0;transition:opacity 0.3s;pointer-events:none;z-index:200} #toast.show{opacity:1} .empty-state{color:var(--muted);padding:24px;text-align:center} footer{max-width:1200px;margin:0 auto;padding:0 1rem 1.5rem;color:var(--muted);font-size:0.85rem;text-align:center} </style></head><body> <header><div class="bar"><span class="brand">Tank Alarm Viewer</span><nav><a href="/" class="active">Dashboard</a><a href="/contacts">Contacts</a></nav><button class="btn" id="requestUpdateBtn">Request Update</button></div></header> <main> <div id="updBanner"></div> <div id="alarmSection"><div class="site-head"><span class="site-name">&#9888; Active Alarms</span><span id="alarmCount" style="font-size:0.9rem;color:var(--danger);font-weight:600;"></span></div><div class="data-grid" id="alarmGrid"></div></div> <div class="stats-grid"><div class="stat-card"><span>Sensors</span><strong id="statSensors">-</strong></div><div class="stat-card" id="statAlarmCard"><span>Active Alarms</span><strong id="statAlarms">-</strong></div><div class="stat-card"><span>Summary Age</span><strong id="statAge" style="font-size:1.1rem;">-</strong></div><div class="stat-card"><span>Next Fetch</span><strong id="statNext" style="font-size:1.1rem;">-</strong></div></div> <div id="siteSections"><div class="empty-state">Loading&hellip;</div></div> <div class="meta-line"><span id="metaViewer"></span><span id="metaServer"></span></div> </main> <footer>Viewer node &mdash; status display mirror of the Tank Alarm server. Contact changes made here sync to the server.</footer> <div id="toast"></div> <script> function escapeHtml(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));} function showToast(msg,isErr){const t=document.getElementById('toast');t.textContent=msg;t.style.background=isErr?'#b91c1c':'#333';t.classList.add('show');setTimeout(()=>t.classList.remove('show'),3500);} function timeAgo(epoch){if(!epoch)return'never';const s=Math.max(0,Date.now()/1000-epoch);if(s<120)return'just now';if(s<3600)return Math.floor(s/60)+'m ago';return Math.floor(s/3600)+'h ago';} function timeUntil(epoch){if(!epoch)return'-';const s=epoch-Date.now()/1000;if(s<=0)return'due now';if(s<3600)return'in '+Math.ceil(s/60)+'m';return'in '+Math.floor(s/3600)+'h '+Math.round((s%3600)/60)+'m';} function typeLabel(ot){const m={tank:'Tank Level',gas:'Gas Pressure',rpm:'Engine RPM',engine:'Engine',flow:'Flow Rate',pump:'Pump'};return m[ot]||'Sensor';} function unitLabel(mu,ot){if(mu){return mu==='inches'?'in':mu;}const d={tank:'in',gas:'psi',rpm:'rpm',engine:'rpm',flow:'gpm'};return d[ot]||'';} function renderCard(t,withSite){const card=document.createElement('div');card.className='data-card';if(t.a)card.classList.add('alarm-card');const ot=t.ot||'tank';const mu=unitLabel(t.mu,ot);const val=(typeof t.l==='number')?t.l.toFixed(1):'-';let changeHtml='';if(typeof t.d==='number'){const cls=t.d>=0?'pos':'neg';const sign=t.d>=0?'+':'';changeHtml='<span class="dc-change '+cls+'">'+sign+t.d.toFixed(1)+' '+mu+'/24h</span>';} const numLabel=t.un?(' #'+t.un):'';const nameLine=(withSite?escapeHtml(t.s)+' &mdash; ':'')+escapeHtml(t.n||'Sensor')+numLabel; card.innerHTML='<div class="dc-type">'+escapeHtml(typeLabel(ot))+'</div>'+'<div class="dc-name">'+nameLine+'</div>'+'<div class="dc-value">'+val+' <small>'+escapeHtml(mu)+'</small></div>'+(t.a?'<div class="dc-alarm">ALARM: '+escapeHtml(t.at||'active')+'</div>':'')+'<div class="dc-meta"><span>'+(t.u?'Updated '+timeAgo(t.u):'No data yet')+'</span>'+changeHtml+'</div>'; return card;} function applyData(d){document.getElementById('metaViewer').textContent='Viewer: '+(d.vn||'')+' ('+(d.vi||'?')+')';document.getElementById('metaServer').textContent='Server: '+(d.sn||'?')+' ('+(d.si||'?')+')';document.getElementById('statSensors').textContent=(d.sensors||[]).length;document.getElementById('statAge').textContent=d.ge?timeAgo(d.ge):'-';document.getElementById('statNext').textContent=timeUntil(d.nf); const sensors=d.sensors||[];const alarms=sensors.filter(t=>t.a);document.getElementById('statAlarms').textContent=alarms.length;document.getElementById('statAlarmCard').classList.toggle('alarm',alarms.length>0); const alarmSection=document.getElementById('alarmSection');const alarmGrid=document.getElementById('alarmGrid');alarmGrid.innerHTML='';if(alarms.length>0){alarms.forEach(t=>alarmGrid.appendChild(renderCard(t,true)));document.getElementById('alarmCount').textContent=alarms.length+' alarm'+(alarms.length>1?'s':'');alarmSection.classList.add('visible');}else{alarmSection.classList.remove('visible');} const host=document.getElementById('siteSections');host.innerHTML='';if(sensors.length===0){host.innerHTML='<div class="empty-state">No sensor data yet. The server publishes a summary on its schedule &mdash; use Request Update to ask for one now.</div>';return;} const yourSites={};sensors.forEach(t=>{const s=t.s||'Unknown Site';(yourSites[s]=yourSites[s]||[]).push(t);}); Object.keys(yourSites).sort().forEach(site=>{const sec=document.createElement('div');sec.className='site-section';const head=document.createElement('div');head.className='site-head';head.innerHTML='<span class="site-name">'+escapeHtml(site)+'</span>';sec.appendChild(head);const grid=document.createElement('div');grid.className='data-grid';yourSites[site].forEach(t=>grid.appendChild(renderCard(t,false)));sec.appendChild(grid);host.appendChild(sec);});} function fetchData(){fetch('/api/sensors').then(r=>r.json()).then(applyData).catch(e=>console.error('fetch failed',e));} function fetchUpdateBanner(){fetch('/api/github/update').then(r=>r.json()).then(d=>{const b=document.getElementById('updBanner');if(d&&d.available){b.innerHTML='Firmware update available: <strong>'+escapeHtml(d.latestVersion||'')+'</strong>';b.style.display='block';}else{b.style.display='none';}}).catch(()=>{});} document.getElementById('requestUpdateBtn').addEventListener('click',function(){const btn=this;btn.disabled=true;fetch('/api/request-update',{method:'POST'}).then(r=>r.json()).then(d=>{if(d.success){showToast('Update requested — the server will push fresh data shortly.');}else{showToast(d.message||'Request failed',true);}}).catch(e=>showToast('Request failed: '+e.message,true)).finally(()=>{setTimeout(()=>{btn.disabled=false;},5000);});}); fetchData();fetchUpdateBanner();setInterval(fetchData,60000);setInterval(fetchUpdateBanner,3600000); </script></body></html>)HTML";
+static const char VIEWER_DASHBOARD_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Dashboard - TankAlarm Viewer</title><style>
+:root{--primary:#0066cc;--primary-hover:#004c99;--bg:#f2f2f2;--card:#ffffff;--card-bg:var(--card);--text:#333333;--muted:#666666;--border:#cccccc;--danger:#cc0000;--warning:#ffc107;--card-border:#d7d7d7;--focus:#1d4ed8}
+*{box-sizing:border-box}
+body{font-family:system-ui,-apple-system,sans-serif;margin:0;background:var(--bg);color:var(--text);line-height:1.5}
+header{background:var(--card);border-bottom:1px solid var(--border);position:sticky;top:0;z-index:100}
+.bar{max-width:1200px;margin:0 auto;padding:0.75rem 1rem;display:flex;align-items:center;gap:1.75rem}
+.brand{font-weight:700;font-size:1.1rem;white-space:nowrap;color:#201442}
+.header-actions{display:flex;flex-wrap:wrap;gap:0.75rem;row-gap:0.4rem;margin-left:auto}
+.pill{text-decoration:none;color:var(--text);padding:0.5rem 1rem;font-size:0.875rem;font-weight:600;background:var(--card);border:1px solid var(--border);white-space:nowrap;transition:all 0.2s;margin:0.25rem;font-family:inherit;line-height:1.5;cursor:pointer}
+.pill:hover{background:#f0f0f0}
+.pill.secondary{color:var(--muted)}
+.pill.secondary:hover{background:#f7f7f7;color:var(--text)}
+.pill:disabled{opacity:0.5;cursor:default}
+button:focus-visible,a:focus-visible,.cdot:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+main{max-width:1200px;margin:2.25rem auto;padding:0 1rem}
+h2{font-size:1.25rem;font-weight:600}
+#loading-overlay{position:fixed;inset:0;background:rgba(255,255,255,0.8);backdrop-filter:blur(4px);z-index:9999;display:flex;align-items:center;justify-content:center}
+.spinner{width:32px;height:32px;border:3px solid var(--border);border-top-color:var(--primary);border-radius:50%;animation:spin 1s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+#updBanner{display:none;background:#fef9c3;border-bottom:2px solid #ca8a04;padding:10px 20px;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px}
+#updBanner button{background:none;border:none;cursor:pointer;font-size:1.2rem;line-height:1;padding:0 4px}
+.stats-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin-bottom:20px}
+.stat-card{background:var(--card-bg);border:1px solid var(--card-border);border-radius:8px;padding:14px;text-align:center}
+.stat-card span{font-size:0.8rem;color:var(--muted)}
+.stat-card strong{display:block;font-size:1.6rem;margin-top:4px}
+.stat-card strong.small{font-size:1.1rem;padding-top:0.3rem}
+.stat-card.alarm strong{color:var(--danger)}
+.stat-card.warn strong{color:#92400e}
+#alarmSection{display:none;background:var(--card-bg);border:1px solid var(--danger);border-left:6px solid var(--danger);border-radius:10px;margin-bottom:16px;overflow:hidden}
+#alarmSection.visible{display:block}
+#alarmSection .site-head{background:rgba(204,0,0,0.06)}
+#alarmSection .site-name{color:var(--danger)}
+.site-section{background:var(--card-bg);border:1px solid var(--card-border);border-radius:10px;margin-bottom:16px;overflow:hidden}
+.site-head{display:flex;justify-content:space-between;align-items:center;padding:14px 18px;border-bottom:1px solid var(--card-border);flex-wrap:wrap;gap:8px}
+.site-name{font-size:1.15rem;font-weight:700}
+.client-dots{display:flex;gap:6px;align-items:center}
+.cdot{width:12px;height:12px;border-radius:50%;cursor:pointer;border:2px solid transparent;padding:0;transition:transform 0.15s}
+.cdot:hover{transform:scale(1.4)}
+.cdot.green{background:#10b981}
+.cdot.yellow{background:#f59e0b}
+.cdot.red{background:#ef4444}
+.cdot-info{background:var(--bg);border:1px solid var(--card-border);border-radius:6px;padding:10px 14px;margin:8px 18px 0;font-size:0.85rem;animation:slideDown 0.15s ease-out}
+@keyframes slideDown{from{opacity:0;transform:translateY(-6px)}to{opacity:1;transform:translateY(0)}}
+.data-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px;padding:14px 18px}
+.data-card{background:var(--bg);border:1px solid var(--card-border);border-radius:8px;padding:14px;position:relative}
+.data-card.alarm-card{border-left:4px solid var(--danger)}
+.dc-type{font-size:0.7rem;text-transform:uppercase;font-weight:600;color:var(--muted);letter-spacing:0.5px;margin-bottom:6px}
+.dc-name{font-weight:600;font-size:0.95rem;margin-bottom:2px}
+.dc-contents{font-size:0.78rem;color:var(--muted);font-style:italic}
+.dc-value{font-size:1.5rem;font-weight:700;line-height:1.2}
+.dc-value small{font-size:0.55em;font-weight:400;color:var(--muted)}
+.dc-value.fault,.dc-value.fault small{color:var(--danger)}
+.dc-ma{font-size:0.75rem;color:var(--muted);margin-top:-2px}
+.dc-meta{font-size:0.8rem;color:var(--muted);margin-top:6px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:4px}
+.dc-change{font-size:0.8rem;font-weight:500}
+.dc-change.pos{color:#10b981}
+.dc-change.neg{color:#ef4444}
+.dc-alarm{font-size:0.8rem;font-weight:600;color:var(--danger);margin-top:4px}
+.status-pill{font-size:0.75rem;padding:2px 8px;border-radius:10px;font-weight:600}
+.status-pill.ok{background:#dcfce7;color:#166534}
+.status-pill.alarm{background:#fee2e2;color:#991b1b}
+.status-pill.stale{background:#fef3c7;color:#92400e}
+.no-data{padding:40px 18px;text-align:center;color:var(--muted);background:var(--card-bg);border:1px solid var(--card-border);border-radius:10px}
+.no-data.error{color:#dc2626}
+.section-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:6px}
+.section-head h2{margin:0}
+.section-head span{font-size:0.85rem;color:var(--muted)}
+.meta-line{font-size:0.85rem;color:var(--muted);margin:14px 4px;display:flex;gap:16px;flex-wrap:wrap}
+#toast{position:fixed;bottom:2.25rem;right:2.25rem;background:var(--primary);color:#fff;padding:0.75rem 1.5rem;border:1px solid var(--border);opacity:0;visibility:hidden;transform:translateY(12px);pointer-events:none;transition:opacity 0.3s,transform 0.3s,visibility 0s 0.3s;z-index:200;max-width:min(420px,calc(100vw - 4.5rem))}
+#toast.show{opacity:1;visibility:visible;transform:none;transition:opacity 0.3s,transform 0.3s}
+footer{max-width:1200px;margin:0 auto;padding:0 1rem 1.5rem;color:var(--muted);font-size:0.85rem;text-align:center}
+@media (max-width:900px){.bar{flex-direction:column;align-items:flex-start;gap:0.75rem}.header-actions{width:100%;flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;margin-left:0}.header-actions::-webkit-scrollbar{display:none}.header-actions .pill{flex:0 0 auto}}
+@media (max-width:600px){main{margin:1.75rem auto;padding:0 0.75rem}#toast{right:1rem;left:1rem;bottom:1rem;max-width:none}}
+</style></head><body><div id="loading-overlay"><div class="spinner"></div></div><script>setTimeout(function(){var o=document.getElementById('loading-overlay');if(o)o.style.display='none'},8000)</script><header><div class="bar"><div class="brand">TankAlarm Viewer</div><div class="header-actions"><a class="pill" href="/">Dashboard</a><a class="pill secondary" href="/contacts">Contacts</a><button class="pill secondary" id="requestUpdateBtn" title="Ask the server to publish a fresh summary now">Request Update</button></div></div></header><div id="updBanner" role="status"><span>&#x26A0; Viewer firmware update on GitHub: <strong id="updVersion"></strong><span id="updLinkWrap"> &mdash; <a id="updLink" href="#" target="_blank" rel="noopener noreferrer">View release notes</a></span></span><button type="button" aria-label="Dismiss" id="updDismiss">&times;</button></div><main><div id="alarmSection"><div class="site-head"><span class="site-name">&#9888; Active Alarms</span><span id="alarmCount" style="font-size:0.9rem;color:var(--danger);font-weight:600;"></span></div><div class="data-grid" id="alarmGrid"></div></div><div class="stats-grid"><div class="stat-card"><span>Total Clients</span><strong id="statClients">-</strong></div><div class="stat-card"><span>Active Sensors</span><strong id="statSensors">-</strong></div><div class="stat-card" id="statAlarmCard"><span>Active Alarms</span><strong id="statAlarms">-</strong></div><div class="stat-card"><span id="statStaleLabel">Stale</span><strong id="statStale">-</strong></div><div class="stat-card" id="statAgeCard"><span>Summary Age</span><strong class="small" id="statAge">-</strong></div><div class="stat-card"><span>Next Summary</span><strong class="small" id="statNext">-</strong></div></div><section><div class="section-head"><h2>Fleet Telemetry</h2><span>Mirrors the server's latest summary &middot; auto-refreshes while this page is open</span></div><div id="siteSections"><div class="no-data">Loading&hellip;</div></div></section><div class="meta-line"><span id="metaViewer"></span><span id="metaServer"></span></div></main><footer>Viewer node &mdash; read-only status display mirroring the TankAlarm server. Contact changes made here sync to the server.</footer><div id="toast" role="status" aria-live="polite"></div><script>
+(()=>{
+const STALE_MIN=2940;const REFRESH_S=60;const TYPE_ORDER=['tank','gas','rpm','flow','engine','pump'];
+{const _sl=document.getElementById('statStaleLabel');if(_sl)_sl.textContent='Stale (>'+Math.round(STALE_MIN/60)+'h)';}
+const els={sites:document.getElementById('siteSections'),alarmSection:document.getElementById('alarmSection'),alarmGrid:document.getElementById('alarmGrid'),alarmCount:document.getElementById('alarmCount'),toast:document.getElementById('toast')};
+const state={sites:{},expandedDot:null,toastTimer:null};
+function escapeHtml(u){if(u==null)return'';return String(u).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');}
+function isNum(v){return typeof v==='number'&&isFinite(v);}
+function formatLevel(inches){if(!isNum(inches)||inches<0)return'--';const tenths=Math.round(inches*10);const ft=Math.floor(tenths/120);const rem=(tenths%120)/10;return ft>0?`${ft}' ${rem.toFixed(1)}"`:`${rem.toFixed(1)}"`;}
+function formatEpoch(e){if(!e)return'--';const d=new Date(e*1000);if(isNaN(d.getTime()))return'--';return d.toLocaleString(undefined,{month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit',hour12:true});}
+function formatVoltage(v){return(isNum(v)&&v>0)?v.toFixed(2)+' V':'--';}
+function timeAgo(epoch){if(!epoch)return'never';const s=Math.max(0,Date.now()/1000-epoch);if(s<120)return'just now';if(s<3600)return Math.floor(s/60)+'m ago';return Math.floor(s/3600)+'h ago';}
+function timeUntil(epoch){if(!epoch)return'-';const s=epoch-Date.now()/1000;if(s<=0)return'due now';if(s<3600)return'in '+Math.ceil(s/60)+'m';const h=Math.floor(s/3600);const m=Math.floor((s%3600)/60);return'in '+h+'h '+m+'m';}
+function isStale(epoch){return!epoch||(epoch*1000)<(Date.now()-STALE_MIN*60*1000);}
+function hideLoading(){const ov=document.getElementById('loading-overlay');if(ov)ov.style.display='none';}
+function showToast(m,err){if(!els.toast)return;els.toast.textContent=m;els.toast.style.background=err?'#dc2626':'#0284c7';els.toast.classList.add('show');clearTimeout(state.toastTimer);state.toastTimer=setTimeout(()=>els.toast.classList.remove('show'),Math.max(3500,String(m).split(' ').length*300));}
+function objectTypeLabel(ot){const map={tank:'Tank Level',gas:'Gas Pressure',rpm:'RPM',flow:'Flow Rate',engine:'Engine',pump:'Pump'};return map[ot]||'Sensor';}
+function unitLabel(mu,ot){const abr={inches:'in',psi:'psi',rpm:'rpm',gpm:'gpm'};if(mu){const k=mu.toLowerCase();return abr[k]||mu;}if(ot==='gas')return'psi';if(ot==='rpm')return'rpm';if(ot==='flow')return'gpm';return'in';}
+function formatSwitch(v){if(!isNum(v))return'--';return v>0.5?'ON':'OFF';}
+function inFeet(mu,ot){return(!ot||ot==='tank')&&(!mu||/^in(ches)?$/i.test(mu));}
+function formatValue(val,mu,ot){if(!isNum(val))return'--';return inFeet(mu,ot)?formatLevel(val):val.toFixed(1);}
+// One record per sensor in /api/sensors; group them into site -> client -> sensors like the
+// server dashboard does with its /api/clients rows.
+function buildSiteModel(rows){const sites={};rows.forEach(r=>{const uid=r.c||'';const site=r.s||'Unknown Site';if(!sites[site])sites[site]={name:site,clients:{}};if(!sites[site].clients[uid])sites[site].clients[uid]={uid:uid,alarm:false,lastUpdate:0,vinVoltage:0,sensors:[]};const cl=sites[site].clients[uid];if(r.a)cl.alarm=true;if((r.u||0)>cl.lastUpdate)cl.lastUpdate=r.u;if(isNum(r.v)&&r.v>0)cl.vinVoltage=r.v;cl.sensors.push({site:site,label:r.n||'',userNumber:r.un||0,currentValue:r.l,sensorMa:r.ma,sensorType:r.st||'',objectType:r.ot||'tank',measurementUnit:r.mu||'',contents:r.ct||'',alarm:!!r.a,alarmType:r.at||'',snoozeEpoch:r.sz||0,lastUpdate:r.u||0,change24h:r.d,fault:r.flt||'',_clientUid:uid});});Object.values(sites).forEach(s=>Object.values(s.clients).forEach(cl=>cl.sensors.forEach(t=>{t._vinVoltage=cl.vinVoltage;})));return sites;}
+function clientStatusColor(cl){if(cl.alarm)return'red';if(!cl.lastUpdate||isStale(cl.lastUpdate))return'yellow';return'green';}
+function sortByType(list){const rank=ot=>{const i=TYPE_ORDER.indexOf(ot);return i<0?TYPE_ORDER.length:i;};return list.slice().sort((a,b)=>rank(a.objectType)-rank(b.objectType));}
+function renderDataCard(t,withSite){const card=document.createElement('div');card.className='data-card';if(t.alarm)card.classList.add('alarm-card');
+const ot=t.objectType||'tank';const isDigital=t.sensorType==='digital';const mu=isDigital?'':unitLabel(t.measurementUnit,ot);const val=isDigital?formatSwitch(t.currentValue):formatValue(t.currentValue,t.measurementUnit,ot);const feetInches=!isDigital&&inFeet(t.measurementUnit,ot);
+let changeHtml='';if(!isDigital&&isNum(t.change24h)){const cls=t.change24h>=0?'pos':'neg';const sign=t.change24h>=0?'+':'';changeHtml=`<span class="dc-change ${cls}">${sign}${t.change24h.toFixed(1)} ${escapeHtml(mu)}/24h</span>`;}
+const alarmHtml=t.alarm?`<div class="dc-alarm">ALARM: ${escapeHtml(t.alarmType||'active')}${t.snoozeEpoch?' - reminders snoozed'+(t.snoozeEpoch>1e9?' '+timeAgo(t.snoozeEpoch):''):''}</div>`:'';
+const contentsHtml=t.contents?`<div class="dc-contents">${escapeHtml(t.contents)}</div>`:'';
+const staleBadge=isStale(t.lastUpdate)&&t.lastUpdate?' <span class="status-pill stale">Stale</span>':'';
+const name=(withSite?escapeHtml(t.site)+' &mdash; ':'')+escapeHtml(t.label||'Sensor')+(t.userNumber?' #'+escapeHtml(t.userNumber):'');
+const valueHtml=t.fault?`<div class="dc-value fault">FAULT <small>${escapeHtml(t.fault)}</small></div>`:`<div class="dc-value">${val} <small>${feetInches?'':escapeHtml(mu)}</small></div>${(!isDigital&&isNum(t.sensorMa)&&t.sensorMa>0)?`<div class="dc-ma">${t.sensorMa.toFixed(2)} mA</div>`:''}`;
+card.innerHTML=`<div class="dc-type">${isDigital?'Float Switch':escapeHtml(objectTypeLabel(ot))}${staleBadge}</div><div class="dc-name">${name}</div>${contentsHtml}${valueHtml}${changeHtml}${alarmHtml}<div class="dc-meta"><span>${t.lastUpdate?'Updated '+timeAgo(t.lastUpdate):'No data yet'}</span>${t._vinVoltage>0?'<span>VIN: '+t._vinVoltage.toFixed(2)+'V</span>':''}</div>`;return card;}
+function dotInfoHtml(cl){const color=clientStatusColor(cl);const statusText=cl.alarm?'ALARM':isStale(cl.lastUpdate)?'Stale / No Data':'Online';const n=cl.sensors.length;return `<div class="cdot-info"><strong>${escapeHtml(cl.uid||'Unknown client')}</strong><span class="status-pill ${color==='red'?'alarm':color==='yellow'?'stale':'ok'}" style="margin-left:8px;">${statusText}</span><div style="margin-top:6px;color:var(--muted);">${n} sensor${n!==1?'s':''} &middot; Last update: ${formatEpoch(cl.lastUpdate)} &middot; VIN: ${formatVoltage(cl.vinVoltage)}</div></div>`;}
+// Re-rendering replaces every status dot, so focus moves to the new dot with the same key: the
+// one just clicked (focusKey), or the one that had focus when the 60 s refresh re-rendered.
+function renderSites(focusKey){const host=els.sites;const active=document.activeElement;if(!focusKey&&active&&active.classList&&active.classList.contains('cdot')&&host.contains(active))focusKey=active.dataset.key;host.innerHTML='';const names=Object.keys(state.sites).sort();if(!names.length){host.innerHTML='<div class="no-data">No sensor data yet. The server publishes a summary on its schedule &mdash; use Request Update to ask for one now.</div>';return;}
+names.forEach(siteName=>{const site=state.sites[siteName];const clients=Object.values(site.clients);const section=document.createElement('div');section.className='site-section';const head=document.createElement('div');head.className='site-head';if(clients.some(c=>c.alarm))head.style.borderLeft='4px solid var(--danger)';const title=document.createElement('div');title.className='site-name';title.textContent=siteName;const dots=document.createElement('div');dots.className='client-dots';const infoSlot=document.createElement('div');
+clients.forEach(cl=>{const dot=document.createElement('button');dot.type='button';dot.className='cdot '+clientStatusColor(cl);dot.title=cl.uid+' - click for details';dot.setAttribute('aria-label','Client '+cl.uid);const key=siteName+'|'+cl.uid;dot.setAttribute('aria-expanded',state.expandedDot===key?'true':'false');dot.dataset.key=key;dot.addEventListener('click',()=>{state.expandedDot=state.expandedDot===key?null:key;renderSites(key);});dots.appendChild(dot);if(state.expandedDot===key)infoSlot.innerHTML=dotInfoHtml(cl);});
+head.appendChild(title);head.appendChild(dots);section.appendChild(head);section.appendChild(infoSlot);const grid=document.createElement('div');grid.className='data-grid';sortByType(clients.flatMap(c=>c.sensors)).forEach(t=>grid.appendChild(renderDataCard(t,false)));section.appendChild(grid);host.appendChild(section);});
+if(focusKey){const again=[...host.querySelectorAll('.cdot')].find(d=>d.dataset.key===focusKey);if(again)again.focus();}}
+function renderAlarms(all){const alarms=all.filter(t=>t.alarm);els.alarmGrid.innerHTML='';if(!alarms.length){els.alarmSection.classList.remove('visible');return;}alarms.forEach(t=>els.alarmGrid.appendChild(renderDataCard(t,true)));els.alarmCount.textContent=alarms.length+' alarm'+(alarms.length>1?'s':'');els.alarmSection.classList.add('visible');}
+function setText(id,v){const e=document.getElementById(id);if(e)e.textContent=v;}
+function applyData(d){state.sites=buildSiteModel(Array.isArray(d.sensors)?d.sensors:[]);const clients=Object.values(state.sites).flatMap(s=>Object.values(s.clients));const all=clients.flatMap(c=>c.sensors);const alarmCount=all.filter(t=>t.alarm).length;
+setText('statClients',new Set(clients.map(c=>c.uid)).size);setText('statSensors',all.length);setText('statAlarms',alarmCount);setText('statStale',all.filter(t=>isStale(t.lastUpdate)).length);setText('statAge',d.ge?timeAgo(d.ge):'-');setText('statNext',timeUntil(d.nf));
+document.getElementById('statAlarmCard').classList.toggle('alarm',alarmCount>0);
+// The server publishes every rs seconds; a summary older than two periods means the viewer has missed one.
+document.getElementById('statAgeCard').classList.toggle('warn',!!(d.ge&&d.rs&&(Date.now()/1000-d.ge)>2*d.rs));
+setText('metaViewer','Viewer: '+(d.vn||'?')+' ('+(d.vi||'?')+')');setText('metaServer','Server: '+(d.sn||'?')+' ('+(d.si||'?')+')');
+const dotKeys=new Set(Object.values(state.sites).flatMap(s=>Object.keys(s.clients).map(u=>s.name+'|'+u)));if(!dotKeys.has(state.expandedDot))state.expandedDot=null;
+renderAlarms(all);renderSites();}
+async function refreshData(){try{const ac=new AbortController();const tid=setTimeout(()=>ac.abort(),10000);const res=await fetch('/api/sensors',{signal:ac.signal,cache:'no-store'});clearTimeout(tid);if(!res.ok)throw new Error('HTTP '+res.status);applyData(await res.json());}catch(err){const msg=err.name==='AbortError'?'Request timed out (viewer busy)':err.message||'Refresh failed';showToast(msg,true);if(!Object.keys(state.sites).length)els.sites.innerHTML='<div class="no-data error">Failed to load: '+escapeHtml(msg)+'<br><small>Retrying shortly...</small></div>';}finally{hideLoading();}}
+async function refreshUpdateBanner(){try{const r=await fetch('/api/github/update');if(!r.ok)return;const d=await r.json();const b=document.getElementById('updBanner');if(!d||!d.available){b.style.display='none';return;}setText('updVersion','v'+(d.latestVersion||''));const l=document.getElementById('updLink');if(d.releaseUrl&&/^https:\/\//.test(d.releaseUrl)){l.href=d.releaseUrl;document.getElementById('updLinkWrap').style.display='';}else{document.getElementById('updLinkWrap').style.display='none';}if(!state.bannerDismissed)b.style.display='flex';}catch(e){}}
+document.getElementById('updDismiss').addEventListener('click',()=>{state.bannerDismissed=true;document.getElementById('updBanner').style.display='none';});
+document.getElementById('requestUpdateBtn').addEventListener('click',async function(){const btn=this;btn.disabled=true;try{const r=await fetch('/api/request-update',{method:'POST'});const d=await r.json();if(d.success)showToast('Update requested. The server will push fresh data shortly.');else showToast(d.message||'Request failed',true);}catch(e){showToast('Request failed: '+e.message,true);}finally{setTimeout(()=>{btn.disabled=false;},5000);}});
+refreshData();refreshUpdateBanner();setInterval(refreshData,REFRESH_S*1000);setInterval(refreshUpdateBanner,3600000);
+})();
+</script></body></html>)HTML";
 
-static const char VIEWER_CONTACTS_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Viewer Contacts</title><style> :root{--primary:#0066cc;--primary-hover:#004c99;--bg:#f2f2f2;--card-bg:#ffffff;--text:#333333;--muted:#666666;--border:#cccccc;--danger:#cc0000;--card-border:#d7d7d7} body{font-family:system-ui,-apple-system,sans-serif;margin:0;background:var(--bg);color:var(--text);line-height:1.5} *{box-sizing:border-box} header{background:var(--card-bg);border-bottom:1px solid var(--border);position:sticky;top:0;z-index:100} .bar{max-width:1200px;margin:0 auto;padding:0.75rem 1rem;display:flex;align-items:center;gap:1.25rem;flex-wrap:wrap} .brand{font-weight:700;font-size:1.1rem;white-space:nowrap;color:#201442} nav{display:flex;gap:12px;align-items:center;flex:1} nav a{color:var(--muted);text-decoration:none;font-size:0.95rem;padding:4px 8px} nav a.active{color:var(--primary);font-weight:600;border-bottom:2px solid var(--primary)} main{max-width:800px;margin:0 auto;padding:1rem} .card{background:var(--card-bg);border:1px solid var(--card-border);border-radius:10px;padding:18px;margin-bottom:16px} .card h2{margin:0 0 6px;font-size:1.15rem} .note{font-size:0.85rem;color:var(--muted);margin-bottom:12px} .contact-row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 12px;border:1px solid var(--card-border);border-radius:8px;background:var(--bg);margin-bottom:8px;flex-wrap:wrap} .contact-name{font-weight:600} .contact-details{font-size:0.85rem;color:var(--muted)} .btn{background:var(--primary);color:#fff;border:none;padding:8px 16px;font-size:0.9rem;cursor:pointer;border-radius:4px} .btn:hover{background:var(--primary-hover)} .btn.danger{background:var(--danger)} .btn:disabled{opacity:0.5;cursor:default} .form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;margin-bottom:10px} .field span{display:block;font-size:0.8rem;color:var(--muted);margin-bottom:2px} .field input{width:100%;padding:8px;border:1px solid var(--border);border-radius:4px;font-size:0.95rem} .empty-state{color:var(--muted);padding:16px;text-align:center} #toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#333;color:#fff;padding:10px 20px;border-radius:6px;font-size:0.9rem;opacity:0;transition:opacity 0.3s;pointer-events:none;z-index:200} #toast.show{opacity:1} .sync-line{font-size:0.8rem;color:var(--muted);margin-top:8px} </style></head><body> <header><div class="bar"><span class="brand">Tank Alarm Viewer</span><nav><a href="/">Dashboard</a><a href="/contacts" class="active">Contacts</a></nav></div></header> <main> <div class="card"><h2>Alarm Notification Contacts</h2><div class="note">Contacts added here are sent to the main server, stored as <strong>viewer contacts</strong> in its directory, and automatically enrolled to receive SMS alarm alerts. The server administrator can also view and edit these contacts. Changes may take a moment to sync.</div> <div id="contactList"><div class="empty-state">Loading&hellip;</div></div> <div class="sync-line" id="syncLine"></div></div> <div class="card"><h2>Add Contact</h2><div class="form-grid"><label class="field"><span>Name *</span><input id="cName" maxlength="31"></label><label class="field"><span>Phone (E.164, e.g. +15551234567)</span><input id="cPhone" maxlength="19"></label><label class="field"><span>Email</span><input id="cEmail" maxlength="47" type="email"></label></div><button class="btn" id="addBtn">+ Add Contact</button><div class="note" style="margin-top:8px;">Provide at least a phone number (for SMS alerts) or an email address. Maximum 12 viewer contacts.</div></div> </main> <div id="toast"></div> <script> function escapeHtml(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));} function showToast(msg,isErr){const t=document.getElementById('toast');t.textContent=msg;t.style.background=isErr?'#b91c1c':'#333';t.classList.add('show');setTimeout(()=>t.classList.remove('show'),3500);} function timeAgo(epoch){if(!epoch)return'never';const s=Math.max(0,Date.now()/1000-epoch);if(s<120)return'just now';if(s<3600)return Math.floor(s/60)+'m ago';return Math.floor(s/3600)+'h ago';} let contacts=[]; function render(){const host=document.getElementById('contactList');if(contacts.length===0){host.innerHTML='<div class="empty-state">No viewer contacts yet.</div>';return;}host.innerHTML=contacts.map((c,i)=>'<div class="contact-row"><div><div class="contact-name">'+escapeHtml(c.name)+'</div><div class="contact-details">'+(c.phone?escapeHtml(c.phone):'')+(c.phone&&c.email?' &middot; ':'')+(c.email?escapeHtml(c.email):'')+'</div></div><button class="btn danger" data-i="'+i+'">Remove</button></div>').join('');host.querySelectorAll('button[data-i]').forEach(b=>b.addEventListener('click',()=>removeContact(parseInt(b.dataset.i,10))));} function load(){fetch('/api/contacts').then(r=>r.json()).then(d=>{contacts=d.contacts||[];render();document.getElementById('syncLine').textContent=d.synced?('Last synced from server '+timeAgo(d.synced)):'Not yet synced from server.';}).catch(e=>showToast('Load failed: '+e.message,true));} function save(){return fetch('/api/contacts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({contacts:contacts})}).then(r=>r.json()).then(d=>{if(d.success){showToast('Saved — syncing to server.');}else{showToast(d.message||'Save failed',true);load();}return d.success;});} function removeContact(i){if(!confirm('Remove '+contacts[i].name+' from alarm notifications?'))return;contacts.splice(i,1);render();save();} document.getElementById('addBtn').addEventListener('click',()=>{const name=document.getElementById('cName').value.trim();const phone=document.getElementById('cPhone').value.trim();const email=document.getElementById('cEmail').value.trim(); if(!name){showToast('Name is required',true);return;} if(!phone&&!email){showToast('Provide a phone number or email',true);return;} if(phone&&!/^\+[0-9]{7,15}$/.test(phone)){showToast('Phone must be E.164 format, e.g. +15551234567',true);return;} if(contacts.length>=12){showToast('Maximum 12 viewer contacts',true);return;} contacts.push({name:name,phone:phone,email:email});render();save().then(ok=>{if(ok){document.getElementById('cName').value='';document.getElementById('cPhone').value='';document.getElementById('cEmail').value='';}});}); load();setInterval(load,120000); </script></body></html>)HTML";
+static const char VIEWER_CONTACTS_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Contacts - TankAlarm Viewer</title><style> :root{--primary:#0066cc;--primary-hover:#004c99;--bg:#f2f2f2;--card-bg:#ffffff;--text:#333333;--muted:#666666;--border:#cccccc;--danger:#cc0000;--card-border:#d7d7d7} body{font-family:system-ui,-apple-system,sans-serif;margin:0;background:var(--bg);color:var(--text);line-height:1.5} *{box-sizing:border-box} header{background:var(--card-bg);border-bottom:1px solid var(--border);position:sticky;top:0;z-index:100} .bar{max-width:1200px;margin:0 auto;padding:0.75rem 1rem;display:flex;align-items:center;gap:1.75rem} .brand{font-weight:700;font-size:1.1rem;white-space:nowrap;color:#201442} .header-actions{display:flex;flex-wrap:wrap;gap:0.75rem;row-gap:0.4rem;margin-left:auto} .pill{text-decoration:none;color:var(--text);padding:0.5rem 1rem;font-size:0.875rem;font-weight:600;background:var(--card-bg);border:1px solid var(--border);white-space:nowrap;transition:all 0.2s;margin:0.25rem} .pill:hover{background:#f0f0f0} .pill.secondary{color:var(--muted)} .pill.secondary:hover{background:#f7f7f7;color:var(--text)} button:focus-visible,a:focus-visible,input:focus-visible{outline:2px solid #1d4ed8;outline-offset:2px} @media (max-width:900px){.bar{flex-direction:column;align-items:flex-start;gap:0.75rem}.header-actions{width:100%;margin-left:0}} main{max-width:800px;margin:2.25rem auto;padding:0 1rem} .card{background:var(--card-bg);border:1px solid var(--card-border);border-radius:10px;padding:18px;margin-bottom:16px} .card h2{margin:0 0 6px;font-size:1.15rem} .note{font-size:0.85rem;color:var(--muted);margin-bottom:12px} .contact-row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 12px;border:1px solid var(--card-border);border-radius:8px;background:var(--bg);margin-bottom:8px;flex-wrap:wrap} .contact-name{font-weight:600} .contact-details{font-size:0.85rem;color:var(--muted)} .btn{background:var(--primary);color:#fff;border:none;padding:8px 16px;font-size:0.9rem;cursor:pointer;border-radius:4px} .btn:hover{background:var(--primary-hover)} .btn.danger{background:var(--danger)} .btn:disabled{opacity:0.5;cursor:default} .form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;margin-bottom:10px} .field span{display:block;font-size:0.8rem;color:var(--muted);margin-bottom:2px} .field input{width:100%;padding:8px;border:1px solid var(--border);border-radius:4px;font-size:0.95rem} .empty-state{color:var(--muted);padding:16px;text-align:center} #toast{position:fixed;bottom:2.25rem;right:2.25rem;background:var(--primary);color:#fff;padding:0.75rem 1.5rem;border:1px solid var(--border);opacity:0;visibility:hidden;transform:translateY(12px);pointer-events:none;transition:opacity 0.3s,transform 0.3s,visibility 0s 0.3s;z-index:200;max-width:min(420px,calc(100vw - 4.5rem))} #toast.show{opacity:1;visibility:visible;transform:none;transition:opacity 0.3s,transform 0.3s} @media (max-width:600px){#toast{right:1rem;left:1rem;bottom:1rem;max-width:none}} .sync-line{font-size:0.8rem;color:var(--muted);margin-top:8px} </style></head><body> <header><div class="bar"><div class="brand">TankAlarm Viewer</div><div class="header-actions"><a class="pill secondary" href="/">Dashboard</a><a class="pill" href="/contacts">Contacts</a></div></div></header> <main> <div class="card"><h2>Alarm Notification Contacts</h2><div class="note">Contacts added here are sent to the main server, stored as <strong>viewer contacts</strong> in its directory, and automatically enrolled to receive its alarm texts and emails. The server administrator can also view and edit these contacts. Changes may take a moment to sync.</div> <div id="contactList"><div class="empty-state">Loading&hellip;</div></div> <div class="sync-line" id="lockLine"></div><div class="sync-line" id="syncLine"></div></div> <div class="card"><h2>Add Contact</h2><div class="form-grid"><label class="field"><span>Name *</span><input id="cName" maxlength="60"></label><label class="field"><span>Phone (E.164, e.g. +15551234567)</span><input id="cPhone" maxlength="19"></label><label class="field"><span>Email</span><input id="cEmail" maxlength="254" type="email"></label></div><button class="btn" id="addBtn">+ Add Contact</button><div class="note" style="margin-top:8px;">Provide at least a phone number (for SMS alerts) or an email address. Maximum 12 viewer contacts.</div></div> </main> <div id="toast"></div> <script> function escapeHtml(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));} function showToast(msg,isErr){const t=document.getElementById('toast');t.textContent=msg;t.style.background=isErr?'#dc2626':'#0284c7';t.classList.add('show');clearTimeout(t._t);t._t=setTimeout(()=>t.classList.remove('show'),Math.max(3500,String(msg).split(' ').length*300));} function timeAgo(epoch){if(!epoch)return'never';const s=Math.max(0,Date.now()/1000-epoch);if(s<120)return'just now';if(s<3600)return Math.floor(s/60)+'m ago';return Math.floor(s/3600)+'h ago';} let contacts=[];let locked='The contacts are not loaded yet.'; function render(){const host=document.getElementById('contactList');document.getElementById('lockLine').textContent=contacts.length?locked:'';if(contacts.length===0){host.innerHTML='<div class="empty-state">'+escapeHtml(locked||'No viewer contacts yet.')+'</div>';return;}host.innerHTML=contacts.map((c,i)=>'<div class="contact-row"><div><div class="contact-name">'+escapeHtml(c.name)+'</div><div class="contact-details">'+(c.phone?escapeHtml(c.phone):'')+(c.phone&&c.email?' &middot; ':'')+(c.email?escapeHtml(c.email):'')+'</div></div><button class="btn danger" data-i="'+i+'">Remove</button></div>').join('');host.querySelectorAll('button[data-i]').forEach(b=>b.addEventListener('click',()=>removeContact(parseInt(b.dataset.i,10))));} function load(){return fetch('/api/contacts').then(r=>{if(!r.ok)throw new Error('the viewer answered '+r.status);return r.json();}).then(d=>{contacts=d.contacts||[];locked=d.known?'':'This viewer does not have the server\'s newest contacts yet, so they cannot be changed here. Press Request Update on the dashboard and look again in a few minutes.';render();document.getElementById('syncLine').textContent=d.synced?('Last synced from server '+timeAgo(d.synced)):'Not yet synced from server.';}).catch(e=>{locked='The contacts could not be loaded, so they cannot be changed. Reload the page and try again.';render();showToast('Load failed: '+e.message,true);});} function save(){return fetch('/api/contacts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({contacts:contacts})}).then(r=>r.ok?r.json():r.text().then(t=>({success:false,message:t||('The viewer answered '+r.status)}))).catch(e=>({success:false,message:'Save failed: '+e.message})).then(d=>{if(d.success)showToast('Saved — syncing to server.');else showToast(d.message||'Save failed',true);return load().then(()=>!!d.success);});} /* A change goes out with the whole list, and the server drops the contacts that it lacks. */ function mayChange(){if(locked)showToast(locked,true);return !locked;} function removeContact(i){if(!mayChange())return;if(!confirm('Remove '+contacts[i].name+' from alarm notifications?'))return;contacts.splice(i,1);render();save();} document.getElementById('addBtn').addEventListener('click',()=>{if(!mayChange())return;const name=document.getElementById('cName').value.trim();const phone=document.getElementById('cPhone').value.trim();const email=document.getElementById('cEmail').value.trim(); if(!name){showToast('Name is required',true);return;} if(!phone&&!email){showToast('Provide a phone number or email',true);return;} if(phone&&!/^\+[0-9]{7,15}$/.test(phone)){showToast('Phone must be E.164 format, e.g. +15551234567',true);return;}if(email&&!document.getElementById('cEmail').checkValidity()){showToast('This is no email address: '+email,true);return;} if(contacts.length>=12){showToast('Maximum 12 viewer contacts',true);return;} contacts.push({name:name,phone:phone,email:email});render();save().then(ok=>{if(ok){document.getElementById('cName').value='';document.getElementById('cPhone').value='';document.getElementById('cEmail').value='';}});}); load();setInterval(load,120000); </script></body></html>)HTML";
 
 static void initializeNotecard();
 static void initializeEthernet();
+static void beginEthernet();
+static void askForAddress(EthernetAddress from);
+static bool ethernetHasAddress();
+static void printEthernetAddress();
+static void serviceEthernet();
 static void initializeNetConfigStorage();
 static bool loadNetConfig();
 static bool saveNetConfig();
@@ -326,21 +512,25 @@ static void sendSensorJson(EthernetClient &client);
 static void handleContactsGet(EthernetClient &client);
 static void handleContactsPost(EthernetClient &client, const String &body);
 static void handleRequestUpdatePost(EthernetClient &client);
+static bool wholeText(JsonVariantConst source, String &out);
 static bool viewerSendNote(const char *file, JsonDocument &doc);
 static void ensureTimeSync();
 static double currentEpoch();
-static double computeNextAlignedEpoch(double epoch, uint8_t baseHour, uint32_t intervalSeconds);
-static bool deriveMacFromUid();
-static void scheduleNextSummaryFetch();
+static double nextSummaryEpoch();
+static void serviceSummaryInbox();
 static void fetchViewerSummary();
 static void handleViewerSummary(JsonDocument &doc, double epoch);
 static void checkForFirmwareUpdate();
+#if defined(TANKALARM_DFU_MCUBOOT)
 static void enableDfuMode();
+#endif
 static void checkGitHubForUpdate();
 static void handleGitHubUpdateGet(EthernetClient &client);
 static bool attemptGitHubDirectInstall(String &statusMessage);
 static void epochToDateStr(double epoch, char *buf, size_t bufLen);
 static void checkDailyPrint();
+static void printGuardTick();
+static bool connectPrinter(EthernetClient &printer, const IPAddress &address, uint16_t port);
 static bool sendDailyPrintJob();
 
 // ============================================================================
@@ -374,12 +564,6 @@ static void safeSleep(unsigned long ms) {
     remaining -= chunk;
   }
 }
-
-/**
- * Get current free heap bytes for field diagnostics.
- * Delegates to the shared tankalarm_freeRam() implementation.
- */
-static uint32_t freeRam() { return tankalarm_freeRam(); }
 
 // ============================================================================
 // Network profile persistence (QSPI partition 4, LittleFS)
@@ -417,16 +601,22 @@ static void initializeNetConfigStorage() {
     return;
   }
   gNetCfgFS = new LittleFileSystem("vcfg");
-  int err = gNetCfgFS->mount(gNetCfgPart);
-  if (err) {
-    Serial.println(F("Net config: mount failed, formatting partition 4..."));
-    err = gNetCfgFS->reformat(gNetCfgPart);
-    if (err) {
-      Serial.println(F("Net config: format failed - profile will not persist"));
-      delete gNetCfgFS;
-      gNetCfgFS = nullptr;
-      return;
-    }
+  // Only a partition that holds no file system is formatted (tankalarm_mount_or_format()).
+  // A mount that fails for another reason leaves the partition, and the profile on it, as
+  // they are: the profile does not persist until the next start.
+  int err = 0;
+  const TankAlarmMount mounted = tankalarm_mount_or_format(*gNetCfgFS, gNetCfgPart, &err);
+  if (mounted == TANKALARM_MOUNT_FORMATTED) {
+    Serial.println(F("Net config: no file system on partition 4, a new one was formatted"));
+  } else if (mounted != TANKALARM_MOUNT_MOUNTED) {
+    Serial.print(mounted == TANKALARM_MOUNT_FORMAT_FAILED
+                     ? F("Net config: format failed (error ")
+                     : F("Net config: mount failed, partition 4 left as it is (error "));
+    Serial.print(err);
+    Serial.println(F(") - profile will not persist"));
+    delete gNetCfgFS;
+    gNetCfgFS = nullptr;
+    return;
   }
   gNetCfgStorageOk = true;
   Serial.println(F("Net config storage ready (QSPI p4)"));
@@ -436,7 +626,8 @@ static void initializeNetConfigStorage() {
 static bool loadNetConfig() {
 #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
   if (!gNetCfgStorageOk) return false;
-  FILE *f = fopen(VIEWER_NET_CONFIG_PATH, "r");
+  // Also the .tmp of a save that did not reach its place
+  FILE *f = tankalarm_posix_fopen_saved(VIEWER_NET_CONFIG_PATH, "r");
   if (!f) return false;
   char buf[256];
   size_t n = fread(buf, 1, sizeof(buf) - 1, f);
@@ -481,20 +672,13 @@ static bool saveNetConfig() {
     sn.add(gConfig.staticSubnet[i]);
     dns.add(gConfig.staticDns[i]);
   }
-  doc["rev"] = gConfig.netConfigRev;
+  // Whole seconds: a double that fits a float would be written with only 7 digits, and a profile
+  // whose time reads back as an earlier one is applied again after every restart.
+  doc["rev"] = (uint32_t)gConfig.netConfigRev;
   char buf[256];
   size_t len = serializeJson(doc, buf, sizeof(buf));
-  if (len == 0 || len >= sizeof(buf)) return false;
-  FILE *f = fopen(VIEWER_NET_CONFIG_PATH ".tmp", "w");
-  if (!f) return false;
-  size_t written = fwrite(buf, 1, len, f);
-  fclose(f);
-  if (written != len) {
-    remove(VIEWER_NET_CONFIG_PATH ".tmp");
-    return false;
-  }
-  remove(VIEWER_NET_CONFIG_PATH);
-  if (rename(VIEWER_NET_CONFIG_PATH ".tmp", VIEWER_NET_CONFIG_PATH) != 0) return false;
+  if (doc.overflowed() || len == 0 || len >= sizeof(buf)) return false;
+  if (!tankalarm_posix_write_file_atomic(VIEWER_NET_CONFIG_PATH, buf, len)) return false;
   Serial.println(F("Net profile saved"));
   return true;
 #else
@@ -555,13 +739,12 @@ static void applyServerNetConfig(JsonObjectConst net) {
   Serial.print(gConfig.staticIp[3]);
   Serial.println(wantStatic ? F("") : F(")"));
 
-  // Re-initialize the network with the new profile. Only after the first
-  // bring-up: during boot the summary is fetched before Ethernet starts and
-  // initializeEthernet() will use the freshly applied profile anyway.
+  // Go over to the new profile. Only after the first bring-up: during boot the
+  // summary is fetched before Ethernet starts and initializeEthernet() will use
+  // the freshly applied profile anyway. serviceEthernet() prints the address.
   if (gEthernetStarted) {
-    Serial.println(F("Re-initializing Ethernet with new profile..."));
-    initializeEthernet();
-    gWebServer.begin();
+    Serial.println(F("Going over to the new network profile..."));
+    beginEthernet();
   }
 }
 
@@ -598,7 +781,6 @@ void setup() {
 #endif
   ensureTimeSync();
   fetchViewerSummary();  // Drain any queued summaries before serving UI
-  scheduleNextSummaryFetch();
   initializeEthernet();
   gWebServer.begin();
 
@@ -643,7 +825,7 @@ void loop() {
   #endif
 #endif
 
-  Ethernet.maintain();  // Renew DHCP lease if needed
+  serviceEthernet();  // The address: the router's, or the fallback while it gives none
 
   handleWebRequests();
   ensureTimeSync();
@@ -695,18 +877,7 @@ void loop() {
     }
   }
 
-  if (gNextSummaryFetchEpoch > 0.0 && currentEpoch() >= gNextSummaryFetchEpoch) {
-    fetchViewerSummary();
-    scheduleNextSummaryFetch();
-  }
-
-  // v2.2.0: after a manual Request Update, poll the inbox every 30 s (up to 10 times) so
-  // the server's fresh summary is applied within seconds-to-minutes instead of hours.
-  if (gSummaryFastPolls > 0 && (millis() - gLastFastPollMillis) >= 30000UL) {
-    gLastFastPollMillis = millis();
-    gSummaryFastPolls--;
-    fetchViewerSummary();
-  }
+  serviceSummaryInbox();
 
   // Daily report printing (if printer is configured)
   checkDailyPrint();
@@ -754,15 +925,16 @@ static void initializeNotecard() {
 
   J *req = notecard.newRequest("hub.set");
   if (req) {
-    // Use configurable product UID (allows fleet-specific deployments without recompilation)
-    JAddStringToObject(req, "product", gConfig.productUid);
+    // The build's Product UID. Without one the Notecard keeps the one it has.
+    if (gConfig.productUid[0] != '\0') {
+      JAddStringToObject(req, "product", gConfig.productUid);
+    }
     JAddStringToObject(req, "mode", "continuous");
     // v2.2.0: sync:true so inbound viewer_summary.qi notes are pushed to the Notecard the
     // moment Notehub queues them — required for the Request Update round-trip to be prompt
     // (same fix as the server's v1.9.17 real-time inbound sync).
     JAddBoolToObject(req, "sync", true);
-    // Join the viewer fleet for fleet-scoped DFU, route filtering, and device management
-    JAddStringToObject(req, "fleet", "tankalarm-viewer");
+    // Its fleet (tankalarm-viewer, which the routes ask for) is set in Notehub: hub.set takes none.
     J *hubRsp = notecard.requestAndResponse(req);
     if (hubRsp) {
       const char *hubErr = JGetString(hubRsp, "err");
@@ -810,144 +982,177 @@ static double currentEpoch() {
   return tankalarm_currentEpoch(gLastSyncedEpoch, gLastSyncMillis);
 }
 
-static double computeNextAlignedEpoch(double epoch, uint8_t baseHour, uint32_t intervalSeconds) {
-  return tankalarm_computeNextAlignedEpoch(epoch, baseHour, intervalSeconds);
+// When the server sends its next summary by its own clock, for the dashboard to show (0 = not known).
+static double nextSummaryEpoch() {
+  return tankalarm_computeNextAlignedEpoch(currentEpoch(), gSourceBaseHour, gSourceRefreshSeconds);
 }
 
-static void scheduleNextSummaryFetch() {
-  double epoch = currentEpoch();
-  uint32_t interval = (gSourceRefreshSeconds > 0) ? gSourceRefreshSeconds : SUMMARY_FETCH_INTERVAL_SECONDS;
-  uint8_t baseHour = gSourceBaseHour;
-  gNextSummaryFetchEpoch = computeNextAlignedEpoch(epoch, baseHour, interval);
+// Takes a summary up soon after it came in. (Up to v2.3.1 the viewer looked at the hours at which
+// the server sends, and found the summary before: the new one was still on its way, and waited for
+// the next look, 6 hours later.)
+static void serviceSummaryInbox() {
+  // While the Notecard does not answer, its health check in loop() asks for it.
+  if (!gNotecardAvailable || (millis() - gLastSummaryLookMs) < SUMMARY_LOOK_INTERVAL_MS) {
+    return;
+  }
+  gLastSummaryLookMs = millis();
+  fetchViewerSummary();
 }
 
-/**
- * Derive a unique MAC address from the Notecard device UID.
- * Uses a simple hash of the UID string to populate the last 4 bytes.
- * Byte 0 is 0x02 (locally administered, unicast).
- * Byte 1 is 0x00 (vendor padding).
- * Returns true when a UID-derived MAC is written, false if UID is unavailable.
- */
-static bool deriveMacFromUid() {
-  if (gViewerUid[0] == '\0') return false;  // No UID available
-
-  // DJB2 hash of UID string
-  uint32_t hash = 5381;
-  for (const char *p = gViewerUid; *p; p++) {
-    hash = ((hash << 5) + hash) + (uint8_t)*p;
+// The hardware (MAC) address of the Ethernet interface as text in capitals, such as
+// "A8:61:0A:50:0B:07", or "" where the network stack has none to tell.
+//
+// It is the board's own, which the Opta keeps from the factory. A sketch cannot set another: the
+// Opta's Ethernet driver does nothing with an address that Ethernet.begin() is given. (The
+// viewer used to work one out, from its settings, the Notecard's UID or a default, and to hand
+// it over. The network never had it.)
+//
+// The stack can tell the address once the interface is there, and the first Ethernet.begin() of
+// a start makes it. Before that the library's text is "ff:ff:ff:ff:ff:ff". Its other form,
+// Ethernet.MACAddress(bytes), is not to be called before that at all: it reads the text through
+// a pointer that is null then, and hands back whatever was in memory.
+static void ethernetHardwareAddress(char *out, size_t outSize) {
+  if (outSize == 0) {
+    return;
   }
-
-  gConfig.macAddress[0] = 0x02;  // Locally administered, unicast
-  gConfig.macAddress[1] = 0x00;
-  gConfig.macAddress[2] = (uint8_t)(hash >> 24);
-  gConfig.macAddress[3] = (uint8_t)(hash >> 16);
-  gConfig.macAddress[4] = (uint8_t)(hash >> 8);
-  gConfig.macAddress[5] = (uint8_t)(hash);
-
-  Serial.print(F("MAC derived from UID: "));
-  for (uint8_t i = 0; i < 6; i++) {
-    if (i > 0) Serial.print(':');
-    if (gConfig.macAddress[i] < 0x10) Serial.print('0');
-    Serial.print(gConfig.macAddress[i], HEX);
+  const String text = Ethernet.macAddress();
+  const bool none = text.equalsIgnoreCase("ff:ff:ff:ff:ff:ff");
+  strlcpy(out, none ? "" : text.c_str(), outSize);
+  for (char *p = out; *p != '\0'; ++p) {
+    *p = (char)toupper((unsigned char)*p);
   }
-  Serial.println();
-  return true;
+}
+
+// The interface is up and holds an address. (linkStatus() alone also says so while a link that came
+// back still waits for the router's new answer.)
+static bool ethernetHasAddress() {
+  return Ethernet.linkStatus() == LinkON && !(Ethernet.localIP() == IPAddress(0, 0, 0, 0));
+}
+
+// The first Ethernet.begin() of a start makes the interface, which starts its hardware. Where that
+// has failed there is no interface, and so no hardware address to tell.
+static bool ethernetInterfaceMade() {
+  char hardwareAddress[18];  // "A8:61:0A:50:0B:07" and its end
+  ethernetHardwareAddress(hardwareAddress, sizeof(hardwareAddress));
+  return hardwareAddress[0] != '\0';
+}
+
+// Asks the network stack for an address anew, and waits for nothing: ethernetHasAddress() tells
+// when it is there.
+static void askForAddress(EthernetAddress from) {
+  const unsigned long noWait = 0UL;
+  // No hardware address is handed to Ethernet.begin(): the interface uses the board's own.
+  uint8_t *const boardsOwnAddress = nullptr;
+  gEthernetAddress = from;
+  dfuKickWatchdog();  // the first begin() of a start sets the hardware up, which takes a while
+  Ethernet.end();     // what was asked for before: begin() would change nothing of it
+  if (from == ETH_FROM_ROUTER) {
+    Ethernet.begin(boardsOwnAddress, noWait);
+  } else {
+    const IPAddress ip(gConfig.staticIp[0], gConfig.staticIp[1], gConfig.staticIp[2], gConfig.staticIp[3]);
+    const IPAddress gateway(gConfig.staticGateway[0], gConfig.staticGateway[1], gConfig.staticGateway[2], gConfig.staticGateway[3]);
+    const IPAddress subnet(gConfig.staticSubnet[0], gConfig.staticSubnet[1], gConfig.staticSubnet[2], gConfig.staticSubnet[3]);
+    const IPAddress dns(gConfig.staticDns[0], gConfig.staticDns[1], gConfig.staticDns[2], gConfig.staticDns[3]);
+    Ethernet.begin(boardsOwnAddress, ip, dns, gateway, subnet, noWait);
+  }
+  dfuKickWatchdog();
+  gEthernetTold = false;
+  gEthernetAskedMs = millis();
+}
+
+// Asks for the address that the settings name: at a start, and with a new network profile.
+static void beginEthernet() {
+  gRouterPatienceMs = ETH_ROUTER_PATIENCE_MS;
+  gRouterRetryMs = ETH_ROUTER_RETRY_MS;
+  gHardwareRetryMs = ETH_HARDWARE_RETRY_MS;
+  askForAddress(gConfig.useStaticIp ? ETH_FIXED : ETH_FROM_ROUTER);
+}
+
+static void printEthernetAddress() {
+  char hardwareAddress[18];  // "A8:61:0A:50:0B:07" and its end
+  ethernetHardwareAddress(hardwareAddress, sizeof(hardwareAddress));
+  Serial.print(F("Using MAC: "));
+  Serial.println(hardwareAddress);
+  Serial.print(F("IP Address: "));
+  Serial.println(Ethernet.localIP());
+  Serial.print(F("Gateway: "));
+  Serial.println(Ethernet.gatewayIP());
+  gEthernetTold = true;
 }
 
 static void initializeEthernet() {
   Serial.print(F("Initializing Ethernet..."));
-
-  const uint8_t defaultViewerMac[6] = { 0x02, 0x00, 0x01, 0x11, 0x20, 0x25 };
-  const bool macAllZero =
-      (gConfig.macAddress[0] == 0 && gConfig.macAddress[1] == 0 && gConfig.macAddress[2] == 0 &&
-       gConfig.macAddress[3] == 0 && gConfig.macAddress[4] == 0 && gConfig.macAddress[5] == 0);
-  const bool macIsDefault = (memcmp(gConfig.macAddress, defaultViewerMac, sizeof(defaultViewerMac)) == 0);
-  const bool hasConfiguredMacOverride = (!macAllZero && !macIsDefault);
-
-  const char *macSource = "Configured";
-  if (!hasConfiguredMacOverride) {
-    uint8_t hwMac[6] = {0};
-    Ethernet.MACAddress(hwMac);
-    const bool hwMacAllZero =
-        (hwMac[0] == 0 && hwMac[1] == 0 && hwMac[2] == 0 && hwMac[3] == 0 && hwMac[4] == 0 && hwMac[5] == 0);
-    if (!hwMacAllZero) {
-      memcpy(gConfig.macAddress, hwMac, sizeof(hwMac));
-      macSource = "Hardware";
-    } else if (deriveMacFromUid()) {
-      macSource = "UID-derived";
-    } else {
-      memcpy(gConfig.macAddress, defaultViewerMac, sizeof(defaultViewerMac));
-      macSource = "Default";
-    }
+  Serial.print(gConfig.useStaticIp ? F(" (static) ") : F(" (DHCP) "));
+  beginEthernet();
+  // As a rule the address is there within seconds. Where it is not, serviceEthernet() goes on.
+  while (!ethernetHasAddress() && (millis() - gEthernetAskedMs) < ETH_START_WAIT_MS) {
+    safeSleep(ETH_POLL_MS);
   }
-  
-  // Prepare IP addresses from config
-  IPAddress staticIp(gConfig.staticIp[0], gConfig.staticIp[1], gConfig.staticIp[2], gConfig.staticIp[3]);
-  IPAddress staticGateway(gConfig.staticGateway[0], gConfig.staticGateway[1], gConfig.staticGateway[2], gConfig.staticGateway[3]);
-  IPAddress staticSubnet(gConfig.staticSubnet[0], gConfig.staticSubnet[1], gConfig.staticSubnet[2], gConfig.staticSubnet[3]);
-  IPAddress staticDns(gConfig.staticDns[0], gConfig.staticDns[1], gConfig.staticDns[2], gConfig.staticDns[3]);
-  
-  int status;
-  if (gConfig.useStaticIp) {
-    Serial.print(F(" (static) "));
-    status = Ethernet.begin(gConfig.macAddress, staticIp, staticDns, staticGateway, staticSubnet);
-  } else {
-    Serial.print(F(" (DHCP) "));
-    status = Ethernet.begin(gConfig.macAddress);
-  }
-  
-  if (status == 0) {
-    Serial.println(F(" FAILED"));
-    if (!gConfig.useStaticIp) {
-      Serial.println(F("DHCP failed - retrying..."));
-    }
-    // Retry up to 3 times with increasing delays
-    for (uint8_t attempt = 1; attempt <= 3 && status == 0; attempt++) {
-      unsigned long retryDelay = (unsigned long)attempt * 5000UL;
-      Serial.print(F("Ethernet retry "));
-      Serial.print(attempt);
-      Serial.print(F("/3 in "));
-      Serial.print(retryDelay / 1000);
-      Serial.println(F("s..."));
-      safeSleep(retryDelay);
-      if (gConfig.useStaticIp) {
-        status = Ethernet.begin(gConfig.macAddress, staticIp, staticDns, staticGateway, staticSubnet);
-      } else {
-        status = Ethernet.begin(gConfig.macAddress);
-      }
-    }
-    if (status == 0) {
-      Serial.println(F("Ethernet initialization failed after retries"));
-    }
-    // #313 follow-up: DHCP unavailable (no router lease). Fall back to the
-    // static profile so the dashboard stays reachable at a predictable address
-    // (default 192.168.1.15 - inside the Starlink router's never-auto-assigned
-    // .2-.19 range; override via ViewerConfig.h or a server-pushed profile).
-    if (status == 0 && !gConfig.useStaticIp) {
-      Serial.print(F("Falling back to static IP "));
-      Serial.print(staticIp);
-      Serial.println(F(" ..."));
-      status = Ethernet.begin(gConfig.macAddress, staticIp, staticDns, staticGateway, staticSubnet);
-    }
-  }
-
-  if (status != 0) {
+  if (ethernetHasAddress()) {
     Serial.println(F(" ok"));
-    Serial.print(F("Using MAC: "));
-    for (uint8_t i = 0; i < 6; i++) {
-      if (i > 0) Serial.print(':');
-      if (gConfig.macAddress[i] < 0x10) Serial.print('0');
-      Serial.print(gConfig.macAddress[i], HEX);
-    }
-    Serial.print(F(" ("));
-    Serial.print(macSource);
-    Serial.println(F(")"));
-    Serial.print(F("IP Address: "));
-    Serial.println(Ethernet.localIP());
-    Serial.print(F("Gateway: "));
-    Serial.println(Ethernet.gatewayIP());
+    printEthernetAddress();
+  } else {
+    Serial.println(F(" no address yet: is the cable in, and the router on? The viewer goes on asking."));
   }
   gEthernetStarted = true;
+}
+
+// The network address, from every pass of loop(): see the note above ViewerConfig. It waits for
+// nothing.
+static void serviceEthernet() {
+  const unsigned long now = millis();
+  if ((now - gLastEthernetLookMs) < ETH_LOOK_INTERVAL_MS) {
+    return;
+  }
+  gLastEthernetLookMs = now;
+
+  const bool up = ethernetHasAddress();
+  if (up && !gEthernetTold) {
+    Serial.println(gEthernetAddress == ETH_FALLBACK ? F("Ethernet up on the fallback address")
+                                                    : F("Ethernet up"));
+    printEthernetAddress();
+  } else if (!up && gEthernetTold) {
+    Serial.println(F("Ethernet lost its link or its address"));
+    gEthernetTold = false;
+  }
+
+  if (!up && !ethernetInterfaceMade()) {
+    if ((now - gEthernetAskedMs) >= gHardwareRetryMs) {
+      Serial.println(F("The network hardware did not start: trying again"));
+      gHardwareRetryMs = (gHardwareRetryMs < ETH_HARDWARE_RETRY_MAX_MS / 2) ? gHardwareRetryMs * 2 : ETH_HARDWARE_RETRY_MAX_MS;
+      askForAddress(gEthernetAddress);
+    }
+    return;
+  }
+
+  switch (gEthernetAddress) {
+    case ETH_FROM_ROUTER:
+      if (up) {
+        gEthernetAskedMs = now;
+        gRouterPatienceMs = ETH_ROUTER_PATIENCE_MS;
+        gRouterRetryMs = ETH_ROUTER_RETRY_MS;
+      } else if ((now - gEthernetAskedMs) >= gRouterPatienceMs) {
+        Serial.println(F("No address from the router: trying the fallback address"));
+        askForAddress(ETH_FALLBACK);
+      }
+      break;
+    case ETH_FALLBACK:
+      if (!up) {
+        if ((now - gEthernetAskedMs) >= ETH_FALLBACK_LOOK_MS) {
+          Serial.println(F("No link: asking the router again, whenever the link comes"));
+          gRouterPatienceMs = ETH_ROUTER_PATIENCE_MS;
+          askForAddress(ETH_FROM_ROUTER);
+        }
+      } else if ((now - gEthernetAskedMs) >= gRouterRetryMs) {
+        Serial.println(F("On the fallback address: asking the router again"));
+        gRouterRetryMs = (gRouterRetryMs < ETH_ROUTER_RETRY_MAX_MS / 2) ? gRouterRetryMs * 2 : ETH_ROUTER_RETRY_MAX_MS;
+        gRouterPatienceMs = ETH_ROUTER_TRY_MS;
+        askForAddress(ETH_FROM_ROUTER);
+      }
+      break;
+    case ETH_FIXED:
+      break;  // nothing to ask for: the stack takes the address with the link, whenever that comes
+  }
 }
 
 static void handleWebRequests() {
@@ -1081,6 +1286,10 @@ static bool readHttpRequest(EthernetClient &client, String &method, String &path
         safeSleep(1);  // Yield CPU + kick watchdog while waiting for more data
       }
     }
+    // A character that found no memory is missing, and what is left may still be read as JSON.
+    if (body.length() != readBytes) {
+      return false;
+    }
   }
 
   return true;
@@ -1094,18 +1303,10 @@ static void respondJson(EthernetClient &client, const String &body) {
   client.println(body.length());
   client.println(F("Cache-Control: no-cache, no-store, must-revalidate"));
   client.println();
-  
-  // Send in chunks to avoid memory issues with large strings
-  const size_t chunkSize = 512;
-  size_t remaining = body.length();
-  size_t offset = 0;
-  
-  while (remaining > 0) {
-    size_t toSend = (remaining < chunkSize) ? remaining : chunkSize;
-    client.write((const uint8_t*)body.c_str() + offset, toSend);
-    offset += toSend;
-    remaining -= toSend;
-  }
+
+  TankAlarmWebAnswer<EthernetClient> answer(client);
+  answer.text(body.c_str(), body.length());
+  answer.end();
 }
 
 static void respondStatus(EthernetClient &client, int status, const char *message) {
@@ -1121,6 +1322,7 @@ static void respondStatus(EthernetClient &client, int status, const char *messag
     case 404: client.println(F("Not Found")); break;
     case 413: client.println(F("Payload Too Large")); break;
     case 500: client.println(F("Internal Server Error")); break;
+    case 503: client.println(F("Service Unavailable")); break;
     default: client.println(F("Error")); break;
   }
   client.println(F("Content-Type: text/plain"));
@@ -1149,19 +1351,9 @@ static void sendHtmlPage(EthernetClient &client, const char *html) {
   client.println(F("Cache-Control: no-cache, no-store, must-revalidate"));
   client.println();
 
-  const size_t bufSize = 128;
-  uint8_t buffer[bufSize];
-  size_t remaining = htmlLen;
-  const char* ptr = html;
-
-  while (remaining > 0) {
-    size_t chunk = (remaining < bufSize) ? remaining : bufSize;
-    for (size_t i = 0; i < chunk; i++) {
-        buffer[i] = pgm_read_byte_near(ptr++);
-    }
-    client.write(buffer, chunk);
-    remaining -= chunk;
-  }
+  TankAlarmWebAnswer<EthernetClient> answer(client);
+  answer.text(html, htmlLen);
+  answer.end();
 }
 
 static void sendSensorJson(EthernetClient &client) {
@@ -1176,14 +1368,15 @@ static void sendSensorJson(EthernetClient &client) {
   doc["vi"] = gViewerUid;
   doc["sn"] = gSourceServerName;
   doc["si"] = gSourceServerUid;
-  doc["ge"] = gLastSummaryGeneratedEpoch;
-  doc["lf"] = gLastSummaryFetchEpoch;
-  doc["nf"] = gNextSummaryFetchEpoch;
+  // Integer epochs: a double that fits a float would be written with only 7 digits.
+  doc["ge"] = (uint32_t)gLastSummaryGeneratedEpoch;
+  doc["lf"] = (uint32_t)gLastSummaryFetchEpoch;
+  doc["nf"] = (uint32_t)nextSummaryEpoch();
   doc["rs"] = gSourceRefreshSeconds;
   doc["bh"] = gSourceBaseHour;
   doc["sf"] = VIEWER_SUMMARY_FILE;
   doc["rc"] = gSensorRecordCount;
-  doc["ls"] = gLastSyncedEpoch;
+  doc["ls"] = (uint32_t)gLastSyncedEpoch;
 
   JsonArray arr = doc["sensors"].to<JsonArray>();
   for (uint8_t i = 0; i < gSensorRecordCount; ++i) {
@@ -1198,7 +1391,6 @@ static void sendSensorJson(EthernetClient &client) {
     obj["l"] = gSensorRecords[i].currentValue;
     obj["a"] = gSensorRecords[i].alarmActive;
     obj["at"] = gSensorRecords[i].alarmType;
-    // Integer epoch: a double that fits a float would be written with only 7 digits.
     obj["u"] = (uint32_t)gSensorRecords[i].lastUpdateEpoch;
     if (gSensorRecords[i].vinVoltage > 0.0f) {
       obj["v"] = gSensorRecords[i].vinVoltage;
@@ -1215,11 +1407,22 @@ static void sendSensorJson(EthernetClient &client) {
     if (gSensorRecords[i].hasChange24h) {
       obj["d"] = gSensorRecords[i].change24h;
     }
+    if (gSensorRecords[i].sensorMa > 0.0f) {
+      obj["ma"] = gSensorRecords[i].sensorMa;
+    }
+    if (gSensorRecords[i].contents[0] != '\0') {
+      obj["ct"] = gSensorRecords[i].contents;
+    }
+    if (gSensorRecords[i].fault[0] != '\0') {
+      obj["flt"] = gSensorRecords[i].fault;
+    }
+    if (gSensorRecords[i].snoozeEpoch > 0) {
+      obj["sz"] = gSensorRecords[i].snoozeEpoch;
+    }
   }
 
-  // BugFix v1.6.2 (M-14): Stream JSON directly to client instead of materializing
-  // the entire response in a String. measureJson() provides Content-Length, then
-  // serializeJson() writes directly to the EthernetClient socket.
+  // BugFix v1.6.2 (M-14): the document goes out without a String of the whole answer.
+  // measureJson() gives the Content-Length.
   size_t jsonLen = measureJson(doc);
   client.println(F("HTTP/1.1 200 OK"));
   client.println(F("Content-Type: application/json"));
@@ -1228,12 +1431,26 @@ static void sendSensorJson(EthernetClient &client) {
   client.println(jsonLen);
   client.println(F("Cache-Control: no-cache, no-store, must-revalidate"));
   client.println();
-  serializeJson(doc, client);
+  TankAlarmWebAnswer<EthernetClient> answer(client);
+  serializeJson(doc, answer);
+  answer.end();
 }
 
 // ============================================================================
 // Outbound notes + contact management (v2.2.0)
 // ============================================================================
+
+// The JSON of `source` in `out`, or false with `out` as it was. What finds no memory is missing from
+// a String, and serializeJson() does not tell: its count is the same.
+static bool wholeText(JsonVariantConst source, String &out) {
+  String text;
+  serializeJson(source, text);
+  if (text.length() == 0 || text.length() != measureJson(source)) {
+    return false;
+  }
+  out = std::move(text);
+  return true;
+}
 
 // Queue a note to Notehub with sync:true. Returns true when the Notecard accepted it.
 // No offline buffering: callers surface failures to the UI so the user can retry.
@@ -1243,7 +1460,8 @@ static bool viewerSendNote(const char *file, JsonDocument &doc) {
   }
   doc["_sv"] = NOTEFILE_SCHEMA_VERSION;
   String payload;
-  if (serializeJson(doc, payload) == 0) {
+  if (doc.overflowed() || !wholeText(doc, payload)) {
+    Serial.println(F("viewerSendNote: no memory for the note"));
     return false;
   }
   J *req = notecard.newRequest("note.add");
@@ -1281,34 +1499,45 @@ static bool viewerSendNote(const char *file, JsonDocument &doc) {
   return ok;
 }
 
-// GET /api/contacts — the viewer's copy of its server-stored contacts.
+// GET /api/contacts — the viewer's copy of its server-stored contacts, and whether it is the
+// server's list ("known"). The page sends back all that it gets here, so it gets all or an error.
 static void handleContactsGet(EthernetClient &client) {
   JsonDocument doc;
-  doc["synced"] = gViewerContactsSyncedEpoch;
-  JsonArray arr = doc["contacts"].to<JsonArray>();
-  for (uint8_t i = 0; i < gViewerContactCount; ++i) {
-    JsonObject o = arr.add<JsonObject>();
-    o["id"] = gViewerContacts[i].id;
-    o["name"] = gViewerContacts[i].name;
-    if (gViewerContacts[i].phone[0] != '\0') o["phone"] = gViewerContacts[i].phone;
-    if (gViewerContacts[i].email[0] != '\0') o["email"] = gViewerContacts[i].email;
+  doc["synced"] = (uint32_t)gViewerContactsSyncedEpoch;
+  doc["known"] = gViewerContactsKnown;
+  if (gViewerContacts.length() > 0) {
+    doc["contacts"] = serialized(gViewerContacts.c_str());
+  } else {
+    doc["contacts"].to<JsonArray>();
   }
   String out;
-  serializeJson(doc, out);
+  if (doc.overflowed() || !wholeText(doc, out)) {
+    respondStatus(client, 503, "The viewer is short of memory. Try again in a minute.");
+    return;
+  }
   respondJson(client, out);
 }
 
 // POST /api/contacts — full-list replace. Validates, updates the local copy, and queues
 // the list to the server (viewer_contacts.qo). The server stores these with category
-// "viewer" and enrolls phones as SMS alert recipients; the authoritative list returns in
-// the next viewer summary (field "vc").
+// "viewer" and enrolls them as recipients of its alarm texts and emails; the authoritative
+// list returns in the next viewer summary (field "vc").
 static void handleContactsPost(EthernetClient &client, const String &body) {
-  JsonDocument doc;
-  if (deserializeJson(doc, body)) {
-    respondStatus(client, 400, "Invalid JSON");
+  static const char SHORT_OF_MEMORY[] = "The viewer is short of memory, so nothing was saved. Try again in a minute.";
+  if (!gViewerContactsKnown) {
+    respondStatus(client, 503,
+                  "This viewer does not have the server's newest contacts, so nothing was saved. "
+                  "Press Request Update on the dashboard and try again in a few minutes.");
     return;
   }
-  JsonArray incoming = doc["contacts"].as<JsonArray>();
+  JsonDocument doc;
+  const DeserializationError err = deserializeJson(doc, body);
+  if (err) {
+    const bool noMemory = (err == DeserializationError::NoMemory);
+    respondStatus(client, noMemory ? 503 : 400, noMemory ? SHORT_OF_MEMORY : "Invalid JSON");
+    return;
+  }
+  JsonArrayConst incoming = doc["contacts"];
   if (incoming.isNull()) {
     respondStatus(client, 400, "Missing contacts array");
     return;
@@ -1318,10 +1547,12 @@ static void handleContactsPost(EthernetClient &client, const String &body) {
     return;
   }
 
-  ViewerContact staged[MAX_VIEWER_CONTACTS];
-  uint8_t stagedCount = 0;
-  double now = currentEpoch();
-  for (JsonVariant v : incoming) {
+  const double now = currentEpoch();
+  JsonDocument note;
+  note["vi"] = gViewerUid;
+  note["t"] = (uint32_t)now;
+  JsonArray arr = note["contacts"].to<JsonArray>();
+  for (JsonVariantConst v : incoming) {
     const char *name = v["name"] | "";
     const char *phone = v["phone"] | "";
     const char *email = v["email"] | "";
@@ -1329,46 +1560,40 @@ static void handleContactsPost(EthernetClient &client, const String &body) {
       respondStatus(client, 400, "Each contact needs a name and a phone or email");
       return;
     }
-    ViewerContact &c = staged[stagedCount];
-    memset(&c, 0, sizeof(c));
     const char *id = v["id"] | "";
-    if (id[0] != '\0') {
-      strlcpy(c.id, id, sizeof(c.id));
-    } else {
-      snprintf(c.id, sizeof(c.id), "vc_%lu_%u", (unsigned long)(now > 0.0 ? now : millis()), stagedCount);
+    char newId[28];
+    if (id[0] == '\0') {
+      snprintf(newId, sizeof(newId), "vc_%lu_%u", (unsigned long)(now > 0.0 ? now : millis()),
+               (unsigned)arr.size());
+      id = newId;
     }
-    strlcpy(c.name, name, sizeof(c.name));
-    strlcpy(c.phone, phone, sizeof(c.phone));
-    strlcpy(c.email, email, sizeof(c.email));
-    stagedCount++;
+    JsonObject o = arr.add<JsonObject>();
+    o["id"] = id;
+    o["name"] = name;
+    if (phone[0] != '\0') o["phone"] = phone;
+    if (email[0] != '\0') o["email"] = email;
+  }
+
+  // The note and this viewer's own copy have to be whole before anything goes out: the server takes
+  // away the contacts that a list lacks.
+  String list;
+  if (note.overflowed() || !wholeText(arr, list)) {
+    respondStatus(client, 503, SHORT_OF_MEMORY);
+    return;
   }
 
   // Queue to the server first — only adopt locally when the note was accepted, so the
   // local view never silently diverges from what the server will store.
-  JsonDocument note;
-  note["vi"] = gViewerUid;
-  note["t"] = now;
-  JsonArray arr = note["contacts"].to<JsonArray>();
-  for (uint8_t i = 0; i < stagedCount; ++i) {
-    JsonObject o = arr.add<JsonObject>();
-    o["id"] = staged[i].id;
-    o["name"] = staged[i].name;
-    if (staged[i].phone[0] != '\0') o["phone"] = staged[i].phone;
-    if (staged[i].email[0] != '\0') o["email"] = staged[i].email;
-  }
   bool queued = viewerSendNote(VIEWER_CONTACTS_OUTBOX_FILE, note);
 
   JsonDocument response;
   response["success"] = queued;
   response["queued"] = queued;
   if (queued) {
-    for (uint8_t i = 0; i < stagedCount; ++i) {
-      gViewerContacts[i] = staged[i];
-    }
-    gViewerContactCount = stagedCount;
+    gViewerContacts = std::move(list);
     response["message"] = "Contacts queued to server";
     Serial.print(F("Viewer contacts queued to server ("));
-    Serial.print(stagedCount);
+    Serial.print((unsigned)arr.size());
     Serial.println(F(" contacts)"));
   } else {
     response["message"] = "Notecard unavailable - changes not saved, try again";
@@ -1382,12 +1607,10 @@ static void handleContactsPost(EthernetClient &client, const String &body) {
 static void handleRequestUpdatePost(EthernetClient &client) {
   JsonDocument note;
   note["vi"] = gViewerUid;
-  note["t"] = currentEpoch();
+  note["t"] = (uint32_t)currentEpoch();
   bool queued = viewerSendNote(VIEWER_REQUEST_OUTBOX_FILE, note);
   if (queued) {
-    // Poll the summary inbox every 30 s for the next ~5 min to catch the reply promptly.
-    gSummaryFastPolls = 10;
-    gLastFastPollMillis = millis();
+    // serviceSummaryInbox() finds the answer within half a minute of its arrival.
     Serial.println(F("Update request queued to server"));
   }
   JsonDocument response;
@@ -1462,7 +1685,7 @@ static void fetchViewerSummary() {
           processedOk = true;
         } else {
           Serial.print(F("Summary parse failed: "));
-          Serial.println(err.f_str());
+          Serial.println(err.c_str());
         }
       } else {
         NoteFree(json);
@@ -1482,6 +1705,7 @@ static void fetchViewerSummary() {
         if (delRsp) notecard.deleteResponse(delRsp);
       }
     } else {
+      gViewerContactsKnown = false;  // the note may have held a newer list than this viewer has
       Serial.println(F("Deleting malformed summary note"));
       J *delReq = notecard.newRequest("note.get");
       if (delReq) {
@@ -1497,7 +1721,7 @@ static void fetchViewerSummary() {
 
 static void handleViewerSummary(JsonDocument &doc, double epoch) {
   // Schema version check — warn if unexpected version
-  if (doc.containsKey("_sv")) {
+  if (!doc["_sv"].isNull()) {
     uint8_t sv = doc["_sv"].as<uint8_t>();
     if (sv != NOTEFILE_SCHEMA_VERSION) {
       Serial.print(F("WARNING: Viewer summary schema version "));
@@ -1513,29 +1737,29 @@ static void handleViewerSummary(JsonDocument &doc, double epoch) {
   strlcpy(gSourceServerName, serverName, sizeof(gSourceServerName));
   strlcpy(gSourceServerUid, serverUid, sizeof(gSourceServerUid));
 
-  if (doc.containsKey("rs")) {
+  if (!doc["rs"].isNull()) {
     gSourceRefreshSeconds = doc["rs"].as<uint32_t>();
-  } else if (doc.containsKey("refreshSeconds")) {
+  } else if (!doc["refreshSeconds"].isNull()) {
     gSourceRefreshSeconds = doc["refreshSeconds"].as<uint32_t>();
   }
   if (gSourceRefreshSeconds == 0) {
-    gSourceRefreshSeconds = SUMMARY_FETCH_INTERVAL_SECONDS;
+    gSourceRefreshSeconds = VIEWER_SUMMARY_INTERVAL_SECONDS;
   }
   // Clamp refresh interval to sane bounds (1 hour to 24 hours)
   if (gSourceRefreshSeconds < 3600UL) gSourceRefreshSeconds = 3600UL;
   if (gSourceRefreshSeconds > 86400UL) gSourceRefreshSeconds = 86400UL;
 
-  if (doc.containsKey("bh")) {
+  if (!doc["bh"].isNull()) {
     gSourceBaseHour = doc["bh"].as<uint8_t>();
-  } else if (doc.containsKey("baseHour")) {
+  } else if (!doc["baseHour"].isNull()) {
     gSourceBaseHour = doc["baseHour"].as<uint8_t>();
   }
   // Clamp base hour to valid range (0–23)
   if (gSourceBaseHour > 23) gSourceBaseHour = 6;
 
-  if (doc.containsKey("ge")) {
+  if (!doc["ge"].isNull()) {
     gLastSummaryGeneratedEpoch = doc["ge"].as<double>();
-  } else if (doc.containsKey("generatedEpoch")) {
+  } else if (!doc["generatedEpoch"].isNull()) {
     gLastSummaryGeneratedEpoch = doc["generatedEpoch"].as<double>();
   } else {
     gLastSummaryGeneratedEpoch = (epoch > 0.0) ? epoch : currentEpoch();
@@ -1552,7 +1776,8 @@ static void handleViewerSummary(JsonDocument &doc, double epoch) {
       memset(&rec, 0, sizeof(SensorRecord));
       strlcpy(rec.clientUid, item["c"] | "", sizeof(rec.clientUid));
       strlcpy(rec.site, item["s"] | "", sizeof(rec.site));
-      strlcpy(rec.label, item["n"] | "Tank", sizeof(rec.label));
+      // No "Tank" placeholder: the dashboard shows an unlabelled sensor as "Sensor".
+      strlcpy(rec.label, item["n"] | "", sizeof(rec.label));
       rec.sensorIndex = item["k"].is<uint8_t>() ? item["k"].as<uint8_t>() : gSensorRecordCount;
       rec.userNumber = item["un"].is<uint8_t>() ? item["un"].as<uint8_t>() : 0;
       rec.currentValue = item["l"].as<float>();
@@ -1567,6 +1792,10 @@ static void handleViewerSummary(JsonDocument &doc, double epoch) {
         rec.change24h = item["d"].as<float>();
         rec.hasChange24h = true;
       }
+      rec.sensorMa = item["ma"].as<float>();
+      strlcpy(rec.contents, item["ct"] | "", sizeof(rec.contents));
+      strlcpy(rec.fault, item["flt"] | "", sizeof(rec.fault));
+      rec.snoozeEpoch = item["sz"].as<uint32_t>();
     }
   }
 
@@ -1578,25 +1807,20 @@ static void handleViewerSummary(JsonDocument &doc, double epoch) {
   if (doc["net"].is<JsonObjectConst>()) {
     applyServerNetConfig(doc["net"].as<JsonObjectConst>());
   }
-  gSummaryFastPolls = 0;  // summary received — stop any post-request fast polling
 
   // v2.2.0: viewer-managed contacts echoed back by the server (authoritative list,
   // including any admin-side edits made on the server's contact directory).
   if (doc["vc"].is<JsonArray>()) {
-    gViewerContactCount = 0;
-    for (JsonVariantConst item : doc["vc"].as<JsonArrayConst>()) {
-      if (gViewerContactCount >= MAX_VIEWER_CONTACTS) break;
-      ViewerContact &c = gViewerContacts[gViewerContactCount];
-      memset(&c, 0, sizeof(c));
-      strlcpy(c.id, item["id"] | "", sizeof(c.id));
-      strlcpy(c.name, item["name"] | "", sizeof(c.name));
-      strlcpy(c.phone, item["phone"] | "", sizeof(c.phone));
-      strlcpy(c.email, item["email"] | "", sizeof(c.email));
-      if (c.name[0] != '\0') {
-        gViewerContactCount++;
-      }
+    gViewerContactsKnown = wholeText(doc["vc"], gViewerContacts);
+    if (gViewerContactsKnown) {
+      gViewerContactsSyncedEpoch = gLastSummaryFetchEpoch;
+    } else {
+      Serial.println(F("Viewer contacts: no memory for the server's list, the one before stays"));
     }
-    gViewerContactsSyncedEpoch = gLastSummaryFetchEpoch;
+  } else {
+    // With "vcu" the server could not read its contacts, and some can be newer than this list. With
+    // neither it has none: it is one up to v2.3.1, which sends no empty list, or they are damaged.
+    gViewerContactsKnown = !(doc["vcu"] | false);
   }
 
   Serial.print(F("Viewer summary applied ("));
@@ -1724,7 +1948,9 @@ static void handleGitHubUpdateGet(EthernetClient &client) {
  * @brief Check for firmware updates via Blues Notecard IAP DFU
  *
  * Queries the Notecard for available firmware updates. If an update is found
- * and ready, auto-applies it (headless device with no UI).
+ * and ready, a build with MCUboot applies it by itself (headless device with
+ * no UI). The released builds have none and are updated over USB: they say that
+ * an update waits, and leave it in the Notecard.
  */
 static void checkForFirmwareUpdate() {
   Serial.println(F("Checking for firmware update..."));
@@ -1742,25 +1968,24 @@ static void checkForFirmwareUpdate() {
   }
 
   if (status.downloading) {
+    // The Notecard's work, not this board's: the next check looks again.
     Serial.println(F("DFU download in progress..."));
-    gDfuInProgress = true;
     return;
   }
 
+#if defined(TANKALARM_DFU_MCUBOOT)
   if (status.firmwareLength > 0) {
     gDfuFirmwareLength = status.firmwareLength;
   }
 
   if (status.updateAvailable && status.version[0] != '\0') {
     // Check blacklist first
-#if defined(TANKALARM_DFU_MCUBOOT)
     if (tankalarm_isVersionBlacklisted(status.version)) {
       Serial.print(F("DFU: Version "));
       Serial.print(status.version);
       Serial.println(F(" is locally blacklisted. Skipping download."));
       return;
     }
-#endif
 
     gDfuStatus = status;
 
@@ -1779,8 +2004,18 @@ static void checkForFirmwareUpdate() {
     gDfuFirmwareLength = 0;
     memset(&gDfuStatus, 0, sizeof(gDfuStatus));
   }
+#else
+  if (status.updateAvailable && status.version[0] != '\0') {
+    Serial.print(F("Firmware v"));
+    Serial.print(status.version);
+    Serial.println(F(" waits in the Notecard, but this build is updated over USB only"));
+  } else {
+    Serial.println(F("No firmware update available"));
+  }
+#endif
 }
 
+#if defined(TANKALARM_DFU_MCUBOOT)
 static void enableDfuMode() {
   if (!gDfuUpdateAvailable) {
     Serial.println(F("No DFU update available to enable"));
@@ -1798,24 +2033,8 @@ static void enableDfuMode() {
   gDfuInProgress = true;
 
   // Viewer always uses "continuous" mode (Ethernet / High Power)
-#if defined(TANKALARM_DFU_MCUBOOT)
   bool success = tankalarm_performMcubootUpdate(
       notecard, gDfuStatus, "continuous", DEVICE_ROLE, dfuKickWatchdog);
-#else
-  bool success = false;
-  // MCUboot DFU support is not compiled in — stop the pending update so the
-  // Viewer does not repeatedly attempt to apply it on every DFU check cycle.
-  {
-    J *req = notecard.newRequest("dfu.status");
-    if (req) {
-      JAddBoolToObject(req, "stop", true);
-      JAddStringToObject(req, "status", "MCUboot DFU not supported in this build");
-      JAddStringToObject(req, "name", "user");
-      J *rsp = notecard.requestAndResponse(req);
-      if (rsp) notecard.deleteResponse(rsp);
-    }
-  }
-#endif
 
   // If we get here, update failed (success path reboots via NVIC_SystemReset)
   if (!success) {
@@ -1823,6 +2042,7 @@ static void enableDfuMode() {
     gDfuInProgress = false;
   }
 }
+#endif
 
 // ============================================================================
 // Network Printing (JetDirect / Raw socket, port 9100)
@@ -1929,6 +2149,49 @@ static void checkDailyPrint() {
   }
 }
 
+// A connect to a host that does not answer waits inside the network stack, with nothing of this
+// sketch running: for about 31 s when a printer in this network is switched off (no ARP answer; the
+// figure is from the stack's code run on a PC, not from an Opta). The watchdog's 30 s end before
+// that. Up to v2.3.1 the viewer then restarted, tried the printer again at once, and so restarted
+// for as long as the printer was off. So while the connect runs, a ticker kicks the watchdog from
+// its interrupt, PRINT_GUARD_KICKS times at most: a connect that never returns is still ended.
+#define PRINT_GUARD_TICK_SECONDS 10
+#define PRINT_GUARD_KICKS 3
+static volatile uint8_t gPrintGuardKicksLeft = 0;
+
+static void printGuardTick() {
+  if (gPrintGuardKicksLeft > 0) {
+    gPrintGuardKicksLeft = gPrintGuardKicksLeft - 1;
+    dfuKickWatchdog();
+  }
+}
+
+static bool connectPrinter(EthernetClient &printer, const IPAddress &address, uint16_t port) {
+  static mbed::Ticker ticker;
+  dfuKickWatchdog();
+  gPrintGuardKicksLeft = PRINT_GUARD_KICKS;
+  ticker.attach(mbed::callback(printGuardTick), std::chrono::seconds(PRINT_GUARD_TICK_SECONDS));
+  const bool connected = printer.connect(address, port) != 0;
+  ticker.detach();
+  dfuKickWatchdog();
+  return connected;
+}
+
+// The report on its way to the printer: in blocks, by the rules of an answer to a browser
+// (TankAlarm_WebAnswer.h). A printer that takes nothing more in the middle of it (out of paper,
+// switched off) is given up after a few tries. Written straight into the connection, every further
+// piece of the page would wait 1.5 s for it.
+struct PrinterText : public Print {
+  explicit PrinterText(EthernetClient &printer) : text_(printer) {}
+  size_t write(uint8_t c) override { return text_.write(c); }
+  size_t write(const uint8_t *data, size_t length) override { return text_.write(data, length); }
+  // Sends the rest. False when the printer did not take everything.
+  bool end() { return text_.end(); }
+
+ private:
+  TankAlarmWebAnswer<EthernetClient> text_;
+};
+
 /**
  * Connect to the configured network printer and transmit a plain-text daily
  * fleet-snapshot report via Raw / JetDirect printing (TCP port 9100).
@@ -1938,10 +2201,9 @@ static void checkDailyPrint() {
  * character (0x0C) is appended so that the page is automatically ejected.
  *
  * The function is intentionally synchronous: it blocks until the job is
- * transmitted or the connection fails.  Watchdog kicks are inserted around
- * the potentially slow connect() call to prevent a hardware reset.
+ * transmitted, the connection fails, or the printer takes nothing more.
  *
- * @return true on successful send, false on connection failure.
+ * @return true when the printer took the whole page.
  */
 static bool sendDailyPrintJob() {
   IPAddress printerAddr(gConfig.printerIp[0], gConfig.printerIp[1],
@@ -1952,18 +2214,12 @@ static bool sendDailyPrintJob() {
   Serial.print(':');
   Serial.println(gConfig.printerPort);
 
-  // Kick watchdog before the blocking connect() call
-#ifdef TANKALARM_WATCHDOG_AVAILABLE
-  #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-    mbedWatchdog.kick();
-  #endif
-#endif
-
-  EthernetClient printer;
-  if (!printer.connect(printerAddr, gConfig.printerPort)) {
+  EthernetClient connection;
+  if (!connectPrinter(connection, printerAddr, gConfig.printerPort)) {
     Serial.println(F("Daily print: could not connect to printer — will retry in 15 min"));
     return false;
   }
+  PrinterText printer(connection);
 
   // ---- Report header ----
   char dateBuf[28];
@@ -2003,34 +2259,37 @@ static bool sendDailyPrintJob() {
       }
       printer.println();
 
-      // Level in feet and inches
-      if (rec.currentValue >= 0.0f && isfinite(rec.currentValue)) {
-        int feet = (int)(rec.currentValue / 12.0f);
-        float remIn = rec.currentValue - (float)(feet * 12);
-        char levelBuf[16];
-        snprintf(levelBuf, sizeof(levelBuf), "%d' %.1f\"", feet, remIn);
-        printer.print(F("   Level:  "));
-        printer.println(levelBuf);
-      } else {
-        printer.println(F("   Level:  --"));
+      // Contents (e.g. Diesel), when configured
+      if (rec.contents[0]) {
+        printer.print(F("   "));
+        printer.println(rec.contents);
       }
 
+      // Reading, by the dashboard's card rules (TankAlarm_ViewerPrint.h): FAULT, float
+      // switch ON/OFF, tank level in feet and inches, or value and unit.
+      char valueLabel[12];
+      char valueBuf[40];
+      viewerPrintValueLine(rec.objectType, rec.sensorType, rec.measurementUnit, rec.currentValue,
+                           rec.fault, valueLabel, sizeof(valueLabel), valueBuf, sizeof(valueBuf));
+      printer.print(F("   "));
+      printer.print(valueLabel);
+      printer.println(valueBuf);
+
       // 24-hour change
-      if (rec.hasChange24h) {
-        char changeBuf[16];
-        snprintf(changeBuf, sizeof(changeBuf), "%+.1f\"", rec.change24h);
+      char changeBuf[32];
+      if (rec.hasChange24h &&
+          viewerPrintChangeLine(rec.objectType, rec.sensorType, rec.measurementUnit, rec.change24h,
+                                changeBuf, sizeof(changeBuf))) {
         printer.print(F("   Change: "));
         printer.println(changeBuf);
       }
 
-      // Alarm status
+      // Alarm status ("Sensor fault" while the reading is a fault and no alarm is active)
+      char statusBuf[64];
+      viewerPrintStatusLine(rec.alarmActive, rec.alarmType, rec.snoozeEpoch > 0, rec.fault,
+                            statusBuf, sizeof(statusBuf));
       printer.print(F("   Status: "));
-      if (rec.alarmActive) {
-        printer.print(rec.alarmType[0] ? rec.alarmType : "ALARM");
-        printer.println(F("  *ALARM*"));
-      } else {
-        printer.println(F("Normal"));
-      }
+      printer.println(statusBuf);
 
       // Last updated
       char updBuf[28];
@@ -2051,18 +2310,17 @@ static bool sendDailyPrintJob() {
   printer.println(F("================================"));
   printer.println('\f');  // Form-feed — ejects the page on most printers
 
-  printer.flush();
-  // Check that the connection is still alive after all data has been flushed.
-  // A disconnected socket here means the printer closed the connection mid-job;
-  // returning false causes checkDailyPrint() to retry rather than marking today done.
-  if (!printer.connected()) {
+  // The printer has to have taken every block, and to be there still: one that closed the
+  // connection in the middle of the job did not print it.  Returning false causes
+  // checkDailyPrint() to retry rather than marking today done.
+  if (!printer.end() || !connection.connected()) {
     safeSleep(100);
-    printer.stop();
-    Serial.println(F("Daily print: connection lost during transfer — will retry in 15 min"));
+    connection.stop();
+    Serial.println(F("Daily print: the printer did not take the whole page — will retry in 15 min"));
     return false;
   }
   safeSleep(500);
-  printer.stop();
+  connection.stop();
 
   Serial.println(F("Daily print job sent successfully"));
   return true;

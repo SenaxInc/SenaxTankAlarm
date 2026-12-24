@@ -41,7 +41,7 @@
   
   <!-- Title -->
   <text x="550" y="35" text-anchor="middle" font-size="20" font-weight="bold" fill="#222">TankAlarm 112025 — Complete System Wiring Overview</text>
-  <text x="550" y="55" text-anchor="middle" font-size="12" fill="#666">Arduino Opta Lite + Blues Wireless for Opta + Opta Ext A0602</text>
+  <text x="550" y="55" text-anchor="middle" font-size="12" fill="#666">Arduino Opta + Blues Wireless for Opta + Opta Ext A0602</text>
 
   <!-- DIN Rail -->
   <rect x="60" y="710" width="980" height="18" rx="3" fill="#b0b0b0" stroke="#888" stroke-width="1"/>
@@ -68,7 +68,7 @@
   </g>
 
   <!-- ======================== -->
-  <!-- ARDUINO OPTA LITE        -->
+  <!-- ARDUINO OPTA             -->
   <!-- ======================== -->
   <g transform="translate(310, 80)" filter="url(#shadow)">
     <!-- Main body -->
@@ -76,10 +76,10 @@
     
     <!-- Arduino branding -->
     <rect x="10" y="10" width="260" height="30" rx="4" fill="#00979D" opacity="0.9"/>
-    <text x="140" y="30" text-anchor="middle" font-size="13" font-weight="bold" fill="white">ARDUINO OPTA LITE</text>
-    <text x="140" y="55" text-anchor="middle" font-size="9" fill="#aaa">AFX00003 | STM32H747XI</text>
+    <text x="140" y="30" text-anchor="middle" font-size="13" font-weight="bold" fill="white">ARDUINO OPTA</text>
+    <text x="140" y="55" text-anchor="middle" font-size="9" fill="#aaa">RS485, WiFi or Lite | STM32H747XI</text>
 
-    <!-- ---- RELAY OUTPUT TERMINALS (top) ---- -->
+    <!-- RELAY OUTPUT TERMINALS (top) -->
     <rect x="10" y="70" width="260" height="90" rx="4" fill="#3a3a3a" stroke="#555" stroke-width="1"/>
     <text x="140" y="87" text-anchor="middle" font-size="10" font-weight="bold" fill="#f39c12">RELAY OUTPUTS (250V AC / 10A)</text>
     
@@ -107,9 +107,9 @@
     <circle cx="224" cy="125" r="4" fill="#2ecc71" opacity="0.8"/>
     <text x="224" y="140" text-anchor="middle" font-size="7" fill="#888">NO/COM</text>
 
-    <!-- ---- DIGITAL INPUT TERMINALS ---- -->
+    <!-- DIGITAL INPUT TERMINALS -->
     <rect x="10" y="155" width="260" height="110" rx="4" fill="#3a3a3a" stroke="#555" stroke-width="1"/>
-    <text x="140" y="172" text-anchor="middle" font-size="10" font-weight="bold" fill="#3498db">DIGITAL INPUTS (8x) — 0-10V / DIGITAL</text>
+    <text x="140" y="172" text-anchor="middle" font-size="10" font-weight="bold" fill="#3498db">INPUTS I1-I8 — 0-10V SENSORS</text>
 
     <!-- Input terminals I1-I8 -->
     <g>
@@ -142,17 +142,17 @@
     <rect x="100" y="210" width="80" height="18" rx="3" fill="#2c3e50"/>
     <text x="140" y="223" text-anchor="middle" font-size="8" font-weight="bold" fill="white">GND</text>
     
-    <text x="140" y="250" text-anchor="middle" font-size="8" fill="#999">INPUT_PULLUP mode</text>
-    <text x="140" y="260" text-anchor="middle" font-size="8" fill="#999">Float switches, Hall Effect RPM</text>
+    <text x="140" y="250" text-anchor="middle" font-size="8" fill="#999">Read as 0-10V signals</text>
+    <text x="140" y="260" text-anchor="middle" font-size="8" fill="#999">8.9 kΩ to minus at each input</text>
 
-    <!-- ---- I2C BUS ---- -->
+    <!-- I2C BUS -->
     <rect x="10" y="275" width="260" height="55" rx="4" fill="#1a3355" stroke="#2980b9" stroke-width="1"/>
     <text x="140" y="293" text-anchor="middle" font-size="10" font-weight="bold" fill="#5dade2">I2C BUS (Wire) — 400 kHz</text>
     <text x="140" y="310" text-anchor="middle" font-size="9" fill="#85c1e9">SDA / SCL shared bus</text>
     <text x="80" y="324" text-anchor="middle" font-size="8" fill="#aed6f1">Notecard: 0x17</text>
-    <text x="200" y="324" text-anchor="middle" font-size="8" fill="#aed6f1">A0602: 0x64</text>
+    <text x="200" y="324" text-anchor="middle" font-size="8" fill="#aed6f1">A0602: from 0x0B</text>
 
-    <!-- ---- BLUES WIRELESS FOR OPTA CARRIER ---- -->
+    <!-- BLUES WIRELESS FOR OPTA CARRIER -->
     <rect x="15" y="345" width="250" height="100" rx="4" fill="url(#bluesBody)" stroke="#2471a3" stroke-width="1.5"/>
     <!-- Blues logo -->
     <circle cx="55" cy="385" r="7" fill="none" stroke="#85c1e9" stroke-width="1.5"/>
@@ -160,8 +160,8 @@
     <text x="70" y="389" font-size="10" font-weight="bold" fill="#85c1e9">blues</text>
     <text x="200" y="389" text-anchor="middle" font-size="7" fill="#5dade2">Wireless For Opta</text>
     <!-- Notecard details -->
-    <text x="140" y="405" text-anchor="middle" font-size="8" fill="#5dade2">Notecard NOTE-NBGL | I2C: 0x17</text>
-    <text x="140" y="418" text-anchor="middle" font-size="8" fill="#5dade2">LTE-M / NB-IoT Cellular</text>
+    <text x="140" y="405" text-anchor="middle" font-size="8" fill="#5dade2">Built-in Notecard | I2C: 0x17</text>
+    <text x="140" y="418" text-anchor="middle" font-size="8" fill="#5dade2">LTE Cat 1 Cellular</text>
     <!-- Two V-antennas (LTE + GPS) -->
     <line x1="195" y1="365" x2="230" y2="340" stroke="#333" stroke-width="3" stroke-linecap="round"/>
     <line x1="215" y1="365" x2="250" y2="340" stroke="#333" stroke-width="3" stroke-linecap="round"/>
@@ -184,7 +184,7 @@
     <text x="122" y="440" text-anchor="middle" font-size="6" fill="#aaa">SIM</text>
     <text x="140" y="452" text-anchor="middle" font-size="7" fill="#7fb3d8">Plugs onto Opta expansion connector</text>
 
-    <!-- ---- POWER INPUT ---- -->
+    <!-- POWER INPUT -->
     <rect x="10" y="460" width="260" height="55" rx="4" fill="#3a3a3a" stroke="#555" stroke-width="1"/>
     <text x="140" y="478" text-anchor="middle" font-size="10" font-weight="bold" fill="#e74c3c">POWER INPUT</text>
     <rect x="50" y="486" width="50" height="18" rx="3" fill="#c0392b"/>
@@ -193,7 +193,7 @@
     <text x="145" y="499" text-anchor="middle" font-size="8" font-weight="bold" fill="white">GND</text>
     <text x="230" y="498" text-anchor="middle" font-size="8" fill="#999">12-24V DC</text>
 
-    <!-- ---- BOTTOM PORTS ---- -->
+    <!-- BOTTOM PORTS -->
     <rect x="10" y="530" width="260" height="65" rx="4" fill="#3a3a3a" stroke="#555" stroke-width="1"/>
     <!-- Ethernet -->
     <rect x="25" y="542" width="60" height="22" rx="3" fill="#2c3e50" stroke="#34495e" stroke-width="1"/>
@@ -219,77 +219,77 @@
     <rect x="10" y="10" width="180" height="30" rx="4" fill="#00979D" opacity="0.9"/>
     <text x="100" y="30" text-anchor="middle" font-size="12" font-weight="bold" fill="white">OPTA EXT A0602</text>
     <text x="100" y="55" text-anchor="middle" font-size="9" fill="#aaa">AFX00007 | Analog Expansion</text>
-    <text x="100" y="68" text-anchor="middle" font-size="8" fill="#888">I2C: 0x64 | 8 Channels</text>
+    <text x="100" y="68" text-anchor="middle" font-size="8" fill="#888">I2C: from 0x0B | 8 Channels</text>
 
     <!-- Channel header -->
     <rect x="10" y="80" width="180" height="22" rx="3" fill="#1a3355"/>
-    <text x="100" y="95" text-anchor="middle" font-size="9" font-weight="bold" fill="#f39c12">ANALOG INPUTS (0-10V / 4-20mA)</text>
+    <text x="100" y="95" text-anchor="middle" font-size="9" font-weight="bold" fill="#f39c12">4-20mA SENSOR CHANNELS</text>
 
     <!-- Channel terminals CH0-CH7 -->
     <g>
       <!-- CH0 -->
       <rect x="15" y="110" width="170" height="34" rx="3" fill="#3a3a3a" stroke="#555" stroke-width="0.5"/>
       <rect x="20" y="115" width="38" height="22" rx="3" fill="#d4a017" stroke="#b8860b" stroke-width="1"/>
-      <text x="39" y="130" text-anchor="middle" font-size="8" font-weight="bold" fill="#333">CH0 +</text>
+      <text x="39" y="130" text-anchor="middle" font-size="8" font-weight="bold" fill="#333">I1 +</text>
       <rect x="62" y="115" width="38" height="22" rx="3" fill="#2c3e50"/>
-      <text x="81" y="130" text-anchor="middle" font-size="8" font-weight="bold" fill="white">CH0 -</text>
+      <text x="81" y="130" text-anchor="middle" font-size="8" font-weight="bold" fill="white">I1 −</text>
       <text x="150" y="130" text-anchor="middle" font-size="7" fill="#aaa">Tank A</text>
 
       <!-- CH1 -->
       <rect x="15" y="148" width="170" height="34" rx="3" fill="#3a3a3a" stroke="#555" stroke-width="0.5"/>
       <rect x="20" y="153" width="38" height="22" rx="3" fill="#d4a017" stroke="#b8860b" stroke-width="1"/>
-      <text x="39" y="168" text-anchor="middle" font-size="8" font-weight="bold" fill="#333">CH1 +</text>
+      <text x="39" y="168" text-anchor="middle" font-size="8" font-weight="bold" fill="#333">I2 +</text>
       <rect x="62" y="153" width="38" height="22" rx="3" fill="#2c3e50"/>
-      <text x="81" y="168" text-anchor="middle" font-size="8" font-weight="bold" fill="white">CH1 -</text>
+      <text x="81" y="168" text-anchor="middle" font-size="8" font-weight="bold" fill="white">I2 −</text>
       <text x="150" y="168" text-anchor="middle" font-size="7" fill="#aaa">Tank B</text>
 
       <!-- CH2 -->
       <rect x="15" y="186" width="170" height="34" rx="3" fill="#3a3a3a" stroke="#555" stroke-width="0.5"/>
       <rect x="20" y="191" width="38" height="22" rx="3" fill="#d4a017" stroke="#b8860b" stroke-width="1"/>
-      <text x="39" y="206" text-anchor="middle" font-size="8" font-weight="bold" fill="#333">CH2 +</text>
+      <text x="39" y="206" text-anchor="middle" font-size="8" font-weight="bold" fill="#333">I3 +</text>
       <rect x="62" y="191" width="38" height="22" rx="3" fill="#2c3e50"/>
-      <text x="81" y="206" text-anchor="middle" font-size="8" font-weight="bold" fill="white">CH2 -</text>
+      <text x="81" y="206" text-anchor="middle" font-size="8" font-weight="bold" fill="white">I3 −</text>
       <text x="150" y="206" text-anchor="middle" font-size="7" fill="#aaa">Tank C</text>
 
       <!-- CH3 -->
       <rect x="15" y="224" width="170" height="34" rx="3" fill="#3a3a3a" stroke="#555" stroke-width="0.5"/>
       <rect x="20" y="229" width="38" height="22" rx="3" fill="#d4a017" stroke="#b8860b" stroke-width="1"/>
-      <text x="39" y="244" text-anchor="middle" font-size="8" font-weight="bold" fill="#333">CH3 +</text>
+      <text x="39" y="244" text-anchor="middle" font-size="8" font-weight="bold" fill="#333">I4 +</text>
       <rect x="62" y="229" width="38" height="22" rx="3" fill="#2c3e50"/>
-      <text x="81" y="244" text-anchor="middle" font-size="8" font-weight="bold" fill="white">CH3 -</text>
+      <text x="81" y="244" text-anchor="middle" font-size="8" font-weight="bold" fill="white">I4 −</text>
       <text x="150" y="244" text-anchor="middle" font-size="7" fill="#aaa">Tank D</text>
 
       <!-- CH4 -->
       <rect x="15" y="262" width="170" height="34" rx="3" fill="#3a3a3a" stroke="#555" stroke-width="0.5"/>
       <rect x="20" y="267" width="38" height="22" rx="3" fill="#d4a017" stroke="#b8860b" stroke-width="1"/>
-      <text x="39" y="282" text-anchor="middle" font-size="8" font-weight="bold" fill="#333">CH4 +</text>
+      <text x="39" y="282" text-anchor="middle" font-size="8" font-weight="bold" fill="#333">I5 +</text>
       <rect x="62" y="267" width="38" height="22" rx="3" fill="#2c3e50"/>
-      <text x="81" y="282" text-anchor="middle" font-size="8" font-weight="bold" fill="white">CH4 -</text>
+      <text x="81" y="282" text-anchor="middle" font-size="8" font-weight="bold" fill="white">I5 −</text>
       <text x="150" y="282" text-anchor="middle" font-size="7" fill="#aaa">Tank E</text>
 
       <!-- CH5 -->
       <rect x="15" y="300" width="170" height="34" rx="3" fill="#3a3a3a" stroke="#555" stroke-width="0.5"/>
       <rect x="20" y="305" width="38" height="22" rx="3" fill="#d4a017" stroke="#b8860b" stroke-width="1"/>
-      <text x="39" y="320" text-anchor="middle" font-size="8" font-weight="bold" fill="#333">CH5 +</text>
+      <text x="39" y="320" text-anchor="middle" font-size="8" font-weight="bold" fill="#333">I6 +</text>
       <rect x="62" y="305" width="38" height="22" rx="3" fill="#2c3e50"/>
-      <text x="81" y="320" text-anchor="middle" font-size="8" font-weight="bold" fill="white">CH5 -</text>
+      <text x="81" y="320" text-anchor="middle" font-size="8" font-weight="bold" fill="white">I6 −</text>
       <text x="150" y="320" text-anchor="middle" font-size="7" fill="#aaa">Tank F</text>
 
       <!-- CH6 -->
       <rect x="15" y="338" width="170" height="34" rx="3" fill="#3a3a3a" stroke="#555" stroke-width="0.5"/>
       <rect x="20" y="343" width="38" height="22" rx="3" fill="#d4a017" stroke="#b8860b" stroke-width="1"/>
-      <text x="39" y="358" text-anchor="middle" font-size="8" font-weight="bold" fill="#333">CH6 +</text>
+      <text x="39" y="358" text-anchor="middle" font-size="8" font-weight="bold" fill="#333">O1 +</text>
       <rect x="62" y="343" width="38" height="22" rx="3" fill="#2c3e50"/>
-      <text x="81" y="358" text-anchor="middle" font-size="8" font-weight="bold" fill="white">CH6 -</text>
-      <text x="150" y="358" text-anchor="middle" font-size="7" fill="#aaa">Tank G</text>
+      <text x="81" y="358" text-anchor="middle" font-size="8" font-weight="bold" fill="white">O1 −</text>
+      <text x="150" y="358" text-anchor="middle" font-size="7" fill="#aaa">not used</text>
 
       <!-- CH7 -->
       <rect x="15" y="376" width="170" height="34" rx="3" fill="#3a3a3a" stroke="#555" stroke-width="0.5"/>
       <rect x="20" y="381" width="38" height="22" rx="3" fill="#d4a017" stroke="#b8860b" stroke-width="1"/>
-      <text x="39" y="396" text-anchor="middle" font-size="8" font-weight="bold" fill="#333">CH7 +</text>
+      <text x="39" y="396" text-anchor="middle" font-size="8" font-weight="bold" fill="#333">O2 +</text>
       <rect x="62" y="381" width="38" height="22" rx="3" fill="#2c3e50"/>
-      <text x="81" y="396" text-anchor="middle" font-size="8" font-weight="bold" fill="white">CH7 -</text>
-      <text x="150" y="396" text-anchor="middle" font-size="7" fill="#aaa">Tank H</text>
+      <text x="81" y="396" text-anchor="middle" font-size="8" font-weight="bold" fill="white">O2 −</text>
+      <text x="150" y="396" text-anchor="middle" font-size="7" fill="#aaa">not used</text>
     </g>
 
     <!-- Expansion connector (left side) -->
@@ -297,8 +297,8 @@
     <text x="1" y="235" text-anchor="middle" font-size="7" font-weight="bold" fill="white" transform="rotate(-90, 1, 235)">EXPANSION</text>
 
     <!-- Info -->
-    <text x="100" y="435" text-anchor="middle" font-size="8" fill="#888">12-bit ADC (0-4095)</text>
-    <text x="100" y="450" text-anchor="middle" font-size="8" fill="#888">Powered via expansion bus</text>
+    <text x="100" y="435" text-anchor="middle" font-size="8" fill="#888">16-bit ADC</text>
+    <text x="100" y="450" text-anchor="middle" font-size="8" fill="#888">Own 12-24V supply terminals</text>
     <text x="100" y="465" text-anchor="middle" font-size="7" fill="#666">Snaps onto Opta right side</text>
   </g>
 
@@ -306,21 +306,21 @@
   <!-- EXPANSION CONNECTOR LINE -->
   <!-- ======================== -->
   <line x1="590" y1="380" x2="668" y2="380" stroke="#00979D" stroke-width="4" stroke-dasharray="8,4"/>
-  <text x="629" y="370" text-anchor="middle" font-size="8" font-weight="bold" fill="#00979D">I2C + Power</text>
+  <text x="629" y="370" text-anchor="middle" font-size="8" font-weight="bold" fill="#00979D">I2C</text>
   <text x="629" y="397" text-anchor="middle" font-size="7" fill="#00979D">Snap-on Bus</text>
 
   <!-- ======================== -->
   <!-- POWER WIRING LINES       -->
   <!-- ======================== -->
   <!-- V+ from PSU to Opta -->
-  <path d="M 180 595 L 260 595 Q 270 595 270 585 L 270 555 Q 270 545 280 545 L 360 545" 
+  <path d="M 120 595 L 120 592 Q 120 584 128 584 L 247 584 Q 255 584 255 579 Q 255 575 263 575 L 359 575" 
         stroke="#c0392b" stroke-width="2.5" fill="none" marker-end="url(#arrowRed)"/>
-  <text x="260" y="540" text-anchor="middle" font-size="8" font-weight="bold" fill="#c0392b">V+ (24V)</text>
+  <text x="265" y="566" text-anchor="middle" font-size="8" font-weight="bold" fill="#c0392b">V+ (24V)</text>
   
   <!-- GND from PSU to Opta -->
-  <path d="M 180 607 L 240 607 Q 250 607 250 597 L 250 565 Q 250 555 260 555 L 430 555" 
-        stroke="#2c3e50" stroke-width="2.5" fill="none" marker-end="url(#arrowBlue)"/>
-  <text x="290" y="570" text-anchor="middle" font-size="8" font-weight="bold" fill="#2c3e50">GND</text>
+  <path d="M 180 613 L 180 617 Q 180 625 188 625 L 247 625 Q 255 625 255 617 L 255 610 Q 255 602 263 602 L 447 602 Q 455 602 455 594 L 455 584" 
+        stroke="#2c3e50" stroke-width="2.5" fill="none"/>
+  <text x="285" y="615" text-anchor="middle" font-size="8" font-weight="bold" fill="#2c3e50">GND</text>
 
   <!-- ======================== -->
   <!-- SENSOR CONNECTIONS       -->
@@ -336,22 +336,22 @@
     <text x="80" y="50" text-anchor="middle" font-size="8" font-weight="bold" fill="#d35400">Pressure Sensor</text>
     <text x="80" y="62" text-anchor="middle" font-size="7" fill="#666">Dwyer 626-06-CB-P1-E5-S1</text>
     <text x="80" y="74" text-anchor="middle" font-size="7" fill="#888">0-5 PSI, Bottom-Mounted</text>
-    <text x="80" y="85" text-anchor="middle" font-size="7" fill="#27ae60">→ CH0 on A0602</text>
+    <text x="80" y="85" text-anchor="middle" font-size="7" fill="#27ae60">→ I1 on A0602</text>
     
     <!-- Sensor 2 -->
     <rect x="10" y="95" width="140" height="55" rx="4" fill="#fff8ee" stroke="#f0c27f" stroke-width="1"/>
     <text x="80" y="110" text-anchor="middle" font-size="8" font-weight="bold" fill="#d35400">Ultrasonic Sensor</text>
     <text x="80" y="122" text-anchor="middle" font-size="7" fill="#666">Siemens Sitrans LU240</text>
     <text x="80" y="134" text-anchor="middle" font-size="7" fill="#888">Top-Mounted, Distance</text>
-    <text x="80" y="145" text-anchor="middle" font-size="7" fill="#27ae60">→ CH1 on A0602</text>
+    <text x="80" y="145" text-anchor="middle" font-size="7" fill="#27ae60">→ I2 on A0602</text>
 
     <!-- Loop wiring note -->
     <rect x="10" y="160" width="140" height="70" rx="4" fill="#fef9e7" stroke="#f0c27f" stroke-width="1"/>
-    <text x="80" y="175" text-anchor="middle" font-size="8" font-weight="bold" fill="#7d6608">2-Wire Loop (Dwyer 626 CB)</text>
-    <text x="80" y="188" text-anchor="middle" font-size="7" fill="#666">24V V+ → #1 VIN</text>
-    <text x="80" y="200" text-anchor="middle" font-size="7" fill="#666">#2 COM → A0602 CH+</text>
-    <text x="80" y="212" text-anchor="middle" font-size="7" fill="#666">A0602 CH− → 24V V−</text>
-    <text x="80" y="224" text-anchor="middle" font-size="7" fill="#c0392b">Series circuit!
+    <text x="80" y="175" text-anchor="middle" font-size="8" font-weight="bold" fill="#7d6608">2-Wire Loop (default)</text>
+    <text x="80" y="188" text-anchor="middle" font-size="7" fill="#666">A0602 I1 + → sensor +</text>
+    <text x="80" y="200" text-anchor="middle" font-size="7" fill="#666">sensor − → A0602 I1 −</text>
+    <text x="80" y="212" text-anchor="middle" font-size="7" fill="#666">Channel powers the loop</text>
+    <text x="80" y="224" text-anchor="middle" font-size="7" fill="#c0392b">(other ways: see guide)</text>
   </g>
 
   <!-- Wire from sensors to A0602 -->
@@ -363,26 +363,26 @@
   <!-- ======================== -->
   <g transform="translate(80, 100)">
     <rect width="160" height="180" rx="6" fill="#e8f8f5" stroke="#1abc9c" stroke-width="1.5" filter="url(#shadow)"/>
-    <text x="80" y="20" text-anchor="middle" font-size="10" font-weight="bold" fill="#16a085">FLOAT SWITCHES</text>
-    <text x="80" y="35" text-anchor="middle" font-size="8" fill="#666">Digital Sensors</text>
+    <text x="80" y="20" text-anchor="middle" font-size="10" font-weight="bold" fill="#16a085">0-10V SENSORS</text>
+    <text x="80" y="35" text-anchor="middle" font-size="8" fill="#666">On the Opta's own inputs</text>
 
     <!-- Switch 1 -->
     <rect x="10" y="45" width="140" height="50" rx="4" fill="#f0faf7" stroke="#a3d9c8" stroke-width="1"/>
-    <text x="80" y="60" text-anchor="middle" font-size="8" font-weight="bold" fill="#0e6251">Tank A — Float Switch</text>
-    <text x="80" y="74" text-anchor="middle" font-size="7" fill="#666">Normally-Open (NO)</text>
-    <text x="80" y="86" text-anchor="middle" font-size="7" fill="#27ae60">COM → I1, NO → GND</text>
+    <text x="80" y="60" text-anchor="middle" font-size="8" font-weight="bold" fill="#0e6251">Sensor A — 0-10V</text>
+    <text x="80" y="74" text-anchor="middle" font-size="7" fill="#666">Signal → I1</text>
+    <text x="80" y="86" text-anchor="middle" font-size="7" fill="#27ae60">GND → Opta −</text>
 
     <!-- Switch 2 -->
     <rect x="10" y="100" width="140" height="50" rx="4" fill="#f0faf7" stroke="#a3d9c8" stroke-width="1"/>
-    <text x="80" y="115" text-anchor="middle" font-size="8" font-weight="bold" fill="#0e6251">Tank B — Float Switch</text>
-    <text x="80" y="129" text-anchor="middle" font-size="7" fill="#666">Normally-Closed (NC)</text>
-    <text x="80" y="141" text-anchor="middle" font-size="7" fill="#27ae60">COM → I2, NC → GND</text>
+    <text x="80" y="115" text-anchor="middle" font-size="8" font-weight="bold" fill="#0e6251">Sensor B — 1-5V</text>
+    <text x="80" y="129" text-anchor="middle" font-size="7" fill="#666">Signal → I2</text>
+    <text x="80" y="141" text-anchor="middle" font-size="7" fill="#27ae60">GND → Opta −</text>
 
-    <text x="80" y="168" text-anchor="middle" font-size="7" fill="#888">Internal pull-up (INPUT_PULLUP)</text>
-    <text x="80" y="178" text-anchor="middle" font-size="7" fill="#888">No external power needed</text>
+    <text x="80" y="168" text-anchor="middle" font-size="7" fill="#888">Float switches, Hall sensors:</text>
+    <text x="80" y="178" text-anchor="middle" font-size="7" fill="#888">not read by firmware v2.3.1</text>
   </g>
 
-  <!-- Wire from float switches to Opta inputs -->
+  <!-- Wire from 0-10V sensors to Opta inputs -->
   <path d="M 240 200 L 280 200 Q 290 200 290 210 L 290 260 Q 290 270 300 270 L 330 270" 
         stroke="#1abc9c" stroke-width="2" fill="none" marker-end="url(#arrowGreen)"/>
   <text x="275" y="235" text-anchor="middle" font-size="7" font-weight="bold" fill="#16a085">I1-I8</text>
@@ -396,17 +396,17 @@
     
     <rect x="10" y="35" width="140" height="35" rx="4" fill="#fff5f5" stroke="#f1948a" stroke-width="1"/>
     <text x="80" y="50" text-anchor="middle" font-size="8" font-weight="bold" fill="#922b21">Pump / Valve</text>
-    <text x="80" y="63" text-anchor="middle" font-size="7" fill="#666">Relay D0 → NO/COM</text>
+    <text x="80" y="63" text-anchor="middle" font-size="7" fill="#666">Relay 1 (not switched by v2.3.1)</text>
 
     <rect x="10" y="75" width="140" height="35" rx="4" fill="#fff5f5" stroke="#f1948a" stroke-width="1"/>
     <text x="80" y="90" text-anchor="middle" font-size="8" font-weight="bold" fill="#922b21">Alarm Buzzer / Light</text>
-    <text x="80" y="103" text-anchor="middle" font-size="7" fill="#666">Relay D2/D3 → NO/COM</text>
+    <text x="80" y="103" text-anchor="middle" font-size="7" fill="#666">Relay 3/4 (not switched by v2.3.1)</text>
   </g>
 
   <!-- Wire from Opta relays to loads -->
-  <path d="M 590 170 L 630 170 Q 640 170 640 180 L 640 470 Q 640 480 650 480 L 920 480" 
+  <path d="M 590 170 L 632 170 Q 640 170 640 178 L 640 552 Q 640 560 648 560 L 892 560 Q 900 560 900 552 L 900 478 Q 900 470 905 470 L 919 470" 
         stroke="#c0392b" stroke-width="2" fill="none" marker-end="url(#arrowRed)"/>
-  <text x="650" y="170" text-anchor="start" font-size="7" font-weight="bold" fill="#c0392b">D0-D3</text>
+  <text x="635" y="162" text-anchor="middle" font-size="7" font-weight="bold" fill="#c0392b">Relays 1-4</text>
 
   <!-- ======================== -->
   <!-- CELLULAR CLOUD (top)     -->
@@ -418,14 +418,14 @@
     <!-- Cloud icon -->
     <ellipse cx="80" cy="62" rx="35" ry="16" fill="#d4e6f1" stroke="#85c1e9" stroke-width="1"/>
     <text x="80" y="66" text-anchor="middle" font-size="9" font-weight="bold" fill="#2471a3">CLOUD</text>
-    <text x="80" y="90" text-anchor="middle" font-size="7" fill="#666">LTE-M / NB-IoT</text>
+    <text x="80" y="90" text-anchor="middle" font-size="7" fill="#666">LTE Cat 1</text>
     <text x="80" y="102" text-anchor="middle" font-size="7" fill="#666">→ Routes to Server fleet</text>
   </g>
 
   <!-- Wire from Notecard to Cloud -->
-  <path d="M 240 430 L 280 430 Q 290 430 290 435 L 290 435" 
+  <path d="M 240 445 L 325 445" 
         stroke="#2980b9" stroke-width="2" fill="none" stroke-dasharray="6,3"/>
-  <text x="262" y="420" text-anchor="middle" font-size="7" font-weight="bold" fill="#2980b9">Cellular</text>
+  <text x="275" y="437" text-anchor="middle" font-size="7" font-weight="bold" fill="#2980b9">Cellular</text>
 
   <!-- ======================== -->
   <!-- LEGEND                   -->
@@ -438,7 +438,7 @@
     <text x="65" y="34" font-size="8" fill="#333">Power (24V DC)</text>
     
     <line x1="15" y1="48" x2="55" y2="48" stroke="#1abc9c" stroke-width="2"/>
-    <text x="65" y="52" font-size="8" fill="#333">Digital Inputs (Float/RPM)</text>
+    <text x="65" y="52" font-size="8" fill="#333">0-10V Sensors</text>
     
     <line x1="15" y1="66" x2="55" y2="66" stroke="#e67e22" stroke-width="2"/>
     <text x="65" y="70" font-size="8" fill="#333">Analog / 4-20mA Sensors</text>
@@ -447,10 +447,10 @@
     <text x="65" y="88" font-size="8" fill="#333">Cellular (Wireless)</text>
     
     <line x1="15" y1="102" x2="55" y2="102" stroke="#00979D" stroke-width="4" stroke-dasharray="8,4"/>
-    <text x="65" y="106" font-size="8" fill="#333">Expansion Bus (I2C + Power)</text>
+    <text x="65" y="106" font-size="8" fill="#333">Expansion Bus (I2C)</text>
   </g>
 
   <!-- Footer -->
-  <text x="550" y="760" text-anchor="middle" font-size="10" fill="#888">TankAlarm 112025 — System Wiring Overview | Rev 1.0 | February 2026</text>
+  <text x="550" y="760" text-anchor="middle" font-size="10" fill="#888">TankAlarm 112025 — System Wiring Overview | Rev 1.1 | December 2026</text>
   <text x="550" y="775" text-anchor="middle" font-size="8" fill="#aaa">See WIRING_DIAGRAM.md for complete connection details and pin mappings</text>
 </svg>

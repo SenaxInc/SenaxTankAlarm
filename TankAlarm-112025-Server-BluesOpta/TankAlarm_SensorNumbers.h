@@ -113,16 +113,27 @@ static inline uint8_t sensorNumbersMaxNumber(JsonVariantConst sensorsValue) {
 // per usable "number" (1-255) in its "sensors" (bit n&7 of active[n>>3]). Parses only those two
 // fields, so it needs little memory. Returns true when the payload has a "sensors" list, so the
 // numbers in use are known; false (high still set, active empty) for a null, empty or unreadable
-// payload or one without a "sensors" list.
-static inline bool sensorNumbersCachedState(const char *payload, uint8_t &high, uint8_t active[32]) {
+// payload or one without a "sensors" list. noMemory (may be null) tells a payload that could not be
+// read for lack of memory from one that holds no numbers: false is returned for both, with high 0,
+// but there the mark and the numbers are not known, and nothing may be decided or stored on them.
+static inline bool sensorNumbersCachedState(const char *payload, uint8_t &high, uint8_t active[32],
+                                            bool *noMemory = nullptr) {
   high = 0;
   memset(active, 0, 32);
+  if (noMemory) *noMemory = false;
   if (!payload || payload[0] == '\0') return false;
   JsonDocument filter;
   filter["snh"] = true;
   filter["sensors"][0]["number"] = true;
   JsonDocument doc;
-  if (deserializeJson(doc, payload, DeserializationOption::Filter(filter))) return false;
+  // A filter that did not fit would pass over what it lacks, and the parse would still succeed.
+  const DeserializationError err = filter.overflowed()
+      ? DeserializationError(DeserializationError::NoMemory)
+      : deserializeJson(doc, payload, DeserializationOption::Filter(filter));
+  if (err) {
+    if (noMemory) *noMemory = err == DeserializationError::NoMemory;
+    return false;
+  }
   const uint8_t snh = sensorNumbersByteValue(doc["snh"]);
   const uint8_t top = sensorNumbersMaxNumber(doc["sensors"]);
   high = snh > top ? snh : top;

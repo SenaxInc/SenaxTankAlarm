@@ -13,6 +13,7 @@
 **/ServerConfig.h
 **/ClientConfig.h
 **/ViewerConfig.h
+**/OptaViewConfig.h
 
 # Build directories
 build/
@@ -34,6 +35,9 @@ Thumbs.db
 *.tmp
 temp/
 tmp/
+
+# What a test FTP server receives (ftps_server.py keeps it here)
+TankAlarm-112025-FTPS_Server_Test/ftp_root/
 
 # Log files (keep templates, ignore actual log files from testing)
 *.log
