@@ -70,7 +70,7 @@ Most C++ suites test headers with no Arduino or mbed dependencies: the code unde
 | `daily_email` | The daily email of the server: what it names a sensor by, when each reading was taken, which ones it calls old, what its subject says of them, and what it leaves out when it is too large or memory runs out; and the time in an alarm's reminder |
 | `daily_parts` | Which note is the first part of a daily report (`TankAlarm_DailyParts.h`, server) |
 | `day_change` | A sensor's change in 24 hours, on the cards, in the viewer's summary and on the History page; and from when the 4-20 mA current is that its record holds |
-| `digital_display` | A float switch on the server: ON or OFF in texts and emails, its alarm that only the daily report tells of, and what a daily report adds to a sensor's record and history (`TankAlarm_DigitalDisplay.h`) |
+| `digital_display` | A float switch on the server: ON or OFF in texts and emails, its alarm that only the daily report tells of, and what a daily report adds to a sensor's record and history (`TankAlarm_DigitalDisplay.h`). A second test runs the sketch's own code for a report's list of alarms (`lift_daily.py`) over days, restarts and a full registry: a standing alarm keeps its record while its sensor sends nothing, and a restart between two parts of a report loses no time |
 | `email_bridge` | The Google Apps Script of the server's `/email-setup` page |
 | `ethernet_link` | The server's Ethernet start and link watch, the viewer's network address (the router's, the fallback, a fixed one), and the hardware address that both print |
 | `file_in_tmp` | A stored file that is left only in its `.tmp`: read, put in place, recovered (`TankAlarm_Platform.h`) |
@@ -84,6 +84,7 @@ Most C++ suites test headers with no Arduino or mbed dependencies: the code unde
 | `notecard_kick` | The watchdog while the Notecard is slow to answer |
 | `notecard_link` | Whether the client's Notecard gets through to Notehub, and what is asked of it when it does not (`TankAlarm_NotecardLink.h`, client); and when a signal is weak |
 | `notecard_sync` | How often a solar client's Notecard checks in, by power state, and that its power-loss alert is on |
+| `opta_io` | The Opta's own terminals for relays, contacts and the clear button: the pin numbers, which sensor or button a terminal belongs to, and what a changed configuration has to set again (`TankAlarm_OptaIo.h`, in no sketch yet) |
 | `optaview` | The bench tool OptaView, against a simulated solar charger. `make browser-test` uses its page in Chromium |
 | `ota_staging` | A client's update over the air: the image goes from the Notecard into the flash and is read back before the restart; what the client reports afterwards, and which version it refuses from then on (`TankAlarm_DFU.h`) |
 | `panel_badge`, `panel_client`, `panel_day`, `panel_label`, `panel_server` | The watch on the solar panel: the badge on the site page (and the solar charger's, beside it), the client's part, the shared rules (`TankAlarm_PanelDay.h`), the panel's label on the configuration page, the server's part |

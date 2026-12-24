@@ -347,19 +347,13 @@ static void testSketchText() {
                      "                                                             (epoch > 0.0) ? epoch : currentEpoch(),\n"
                      "                                                             &rec->dailyTimePending);\n"
                      "          }\n") != nullptr);
-  // ...and the pending mark it can set is RAM-only and cleared by every other writer of the time:
-  // telemetry, alarm notes and unload events (a reading newer than the daily part's t).
+  // ...and the pending mark it can set is cleared by every other writer of the time: telemetry,
+  // alarm notes and unload events (a reading newer than the daily part's t). That it is saved with
+  // the time, for a restart between two parts, daily_alarms_test.cpp shows with the sketch's code.
   CHECK(strstr(text, "  bool dailyTimePending;\n") != nullptr);
   CHECK(strstr(text, "\n  rec->lastUpdateEpoch = now;\n  rec->dailyTimePending = false;\n") != nullptr);
   CHECK(strstr(text, "  rec->lastUpdateEpoch = (epoch > 0.0) ? epoch : currentEpoch();\n  rec->dailyTimePending = false;\n") != nullptr);
   CHECK(strstr(text, "    rec->lastUpdateEpoch = eventEpoch;\n    rec->dailyTimePending = false;\n") != nullptr);
-  {
-    // The field appears only in the declaration, the reconcile, the loop (guard and clear) and
-    // the three clears above: never in the registry save/load.
-    size_t uses = 0;
-    for (const char *p = strstr(text, "dailyTimePending"); p != nullptr; p = strstr(p + 1, "dailyTimePending")) ++uses;
-    CHECK(uses == 7);
-  }
   {
     const char *recBegin = strstr(text, "        SensorRecord *rec = upsertSensorRecord(clientUid, sensorIdx, &recCreated);\n");
     const char *recEnd = recBegin ? strstr(recBegin, "    // Reconciliation: clear alarms on server for sensors that the client") : nullptr;

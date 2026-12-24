@@ -648,11 +648,16 @@ struct SensorRecord {
   bool alarmActive;
   char alarmType[24];
   double lastUpdateEpoch;
-  // R02: RAM-only, not persisted (like sensorFault). Set when handleDaily's missed-alarm reconcile
-  // created this record from a part without this sensor's reading time (the client can defer a
-  // monitor to a later part), so lastUpdateEpoch holds the report time until the sensors[] loop
-  // writes the reading's own time, even an older one. Every other lastUpdateEpoch writer clears it.
+  // R02: set when handleDaily's missed-alarm reconcile created this record from a part without this
+  // sensor's reading time (the client can defer a monitor to a later part), so lastUpdateEpoch holds
+  // the report time until the sensors[] loop writes the reading's own time, even an older one. Every
+  // other lastUpdateEpoch writer clears it. Saved with that time: the server can restart between two
+  // parts of a report.
   bool dailyTimePending;
+  // When a daily report of the client last listed this sensor's alarm as latched (the report's own
+  // time), 0: none has. No reading came with that, so lastUpdateEpoch stays as it is, and it is
+  // this time that keeps the record of a standing alarm: sensorHeardEpoch().
+  double alarmSeenEpoch;
   double firstSeenEpoch;        // When this record was first created (for archive naming)
   // Rate limiting for SMS alerts
   double lastSmsAlertEpoch;
@@ -17294,6 +17299,14 @@ static void handleDaily(JsonDocument &doc, double epoch) {
           }
           gSensorRegistryDirty = true;
         }
+        // The client still has this alarm, whether the server knew of it or not, and however old
+        // the sensor's last reading is (one with "daily" off is not in the report's sensors[], and
+        // can send nothing for days while its alarm stands). This keeps the record.
+        const double listedAt = (epoch > 0.0) ? epoch : currentEpoch();
+        if (rec && listedAt > rec->alarmSeenEpoch) {
+          rec->alarmSeenEpoch = listedAt;
+          gSensorRegistryDirty = true;
+        }
       }
     }
 
@@ -20192,6 +20205,15 @@ static void sendUnloadEmail(const UnloadLogEntry &entry) {
   sendEmailAlert("TankAlarm Unload Report", message, alarmId);
 }
 
+// When the server last heard of a sensor: its last note or, while its alarm stands, the last daily
+// report that listed the alarm, whichever is later. The prune of orphaned sensors and the registry's
+// eviction count a sensor's silence from here. They drop the record of a stale alarm too, so that
+// the alarm of a sensor that is gone does not stand for ever: its client no longer lists it.
+static double sensorHeardEpoch(const SensorRecord &rec) {
+  return (rec.alarmActive && rec.alarmSeenEpoch > rec.lastUpdateEpoch) ? rec.alarmSeenEpoch
+                                                                      : rec.lastUpdateEpoch;
+}
+
 static SensorRecord *upsertSensorRecord(const char *clientUid, uint8_t sensorIndex, bool *created) {
   // *created is set only when a new record is made. Its lastUpdateEpoch is then the server clock,
   // not a reading time (handleDaily uses this; see R02 there).
@@ -20230,24 +20252,26 @@ static SensorRecord *upsertSensorRecord(const char *clientUid, uint8_t sensorInd
   
   if (gSensorRecordCount >= MAX_SENSOR_RECORDS) {
     // Evict the stalest non-alarm sensor record (LRU policy).
-    // Alarmed records are protected only if updated within the last 72 hours;
-    // stale alarms (likely orphaned) lose their eviction protection.
+    // Alarmed records are protected only if heard of within the last 72 hours (a note, or
+    // the client's daily list of alarms); stale alarms (likely orphaned) lose their
+    // eviction protection.
     uint8_t evictIdx = 0xFF;
     double oldestEpoch = 1e18;
     double now = currentEpoch();
     for (uint8_t i = 0; i < gSensorRecordCount; ++i) {
-      bool recentAlarm = gSensorRecords[i].alarmActive &&
-                         (now - gSensorRecords[i].lastUpdateEpoch) < 259200.0;  // 72h
-      if (!recentAlarm && gSensorRecords[i].lastUpdateEpoch < oldestEpoch) {
-        oldestEpoch = gSensorRecords[i].lastUpdateEpoch;
+      const double heard = sensorHeardEpoch(gSensorRecords[i]);
+      bool recentAlarm = gSensorRecords[i].alarmActive && (now - heard) < 259200.0;  // 72h
+      if (!recentAlarm && heard < oldestEpoch) {
+        oldestEpoch = heard;
         evictIdx = i;
       }
     }
     if (evictIdx == 0xFF) {
       // All records have recent active alarms - evict absolute stalest
       for (uint8_t i = 0; i < gSensorRecordCount; ++i) {
-        if (gSensorRecords[i].lastUpdateEpoch < oldestEpoch) {
-          oldestEpoch = gSensorRecords[i].lastUpdateEpoch;
+        const double heard = sensorHeardEpoch(gSensorRecords[i]);
+        if (heard < oldestEpoch) {
+          oldestEpoch = heard;
           evictIdx = i;
         }
       }
@@ -22825,6 +22849,8 @@ static void saveSensorRegistry() {
       if (rec.alarmType[0] != '\0') obj["at"] = rec.alarmType;
       // Integer epochs: a double that fits a float would be written with only 7 digits.
       obj["u"] = (uint32_t)rec.lastUpdateEpoch;
+      if (rec.dailyTimePending) obj["up"] = true;  // "u" is a report's time, and no reading's yet
+      if (rec.alarmSeenEpoch > 0.0) obj["as"] = (uint32_t)rec.alarmSeenEpoch;
       if (rec.readingEpoch > 0.0) obj["re"] = (uint32_t)rec.readingEpoch;
       if (rec.firstSeenEpoch > 0.0) obj["fs"] = rec.firstSeenEpoch;
       // Persist SMS rate-limit state to survive reboots
@@ -22907,6 +22933,8 @@ static void fillSensorRegistry(JsonArray arr) {
           existing->alarmActive = obj["a"] | false;
           strlcpy(existing->alarmType, obj["at"] | "", sizeof(existing->alarmType));
           existing->lastUpdateEpoch = loadedEpoch;
+          existing->dailyTimePending = obj["up"] | false;
+          existing->alarmSeenEpoch = obj["as"] | 0.0;
           existing->userNumber = obj["un"] | 0;
           // Preserve the earliest firstSeenEpoch across duplicates
           double loadedFs = obj["fs"] | 0.0;
@@ -22940,6 +22968,8 @@ static void fillSensorRegistry(JsonArray arr) {
       rec.alarmActive = obj["a"] | false;
       strlcpy(rec.alarmType, obj["at"] | "", sizeof(rec.alarmType));
       rec.lastUpdateEpoch = loadedEpoch;
+      rec.dailyTimePending = obj["up"] | false;
+      rec.alarmSeenEpoch = obj["as"] | 0.0;
       rec.firstSeenEpoch = obj["fs"] | 0.0;
       rec.lastSmsAlertEpoch = obj["se"] | 0.0;
       rec.smsAlertsInLastHour = obj["sa"] | 0;
@@ -23195,9 +23225,8 @@ static void pruneStaleOrphanSensors(const char *clientUid, double now) {
   for (uint8_t i = 0; i < gSensorRecordCount; ++i) {
     bool keep = true;
     if (strcmp(gSensorRecords[i].clientUid, clientUid) == 0) {
-      double age = (gSensorRecords[i].lastUpdateEpoch > 0.0)
-                       ? (now - gSensorRecords[i].lastUpdateEpoch)
-                       : now;  // Never reported — treat as maximally stale
+      const double heard = sensorHeardEpoch(gSensorRecords[i]);
+      double age = (heard > 0.0) ? (now - heard) : now;  // Never reported — treat as maximally stale
       if (age >= ORPHAN_SENSOR_PRUNE_SECONDS) {
         keep = false;
         pruned++;
@@ -23264,9 +23293,8 @@ static void checkStaleClients() {
           latestUpdate = gSensorRecords[t].lastUpdateEpoch;
           strlcpy(siteName, gSensorRecords[t].site, sizeof(siteName));
         }
-        double age = (gSensorRecords[t].lastUpdateEpoch > 0.0)
-                         ? (now - gSensorRecords[t].lastUpdateEpoch)
-                         : now;
+        const double heard = sensorHeardEpoch(gSensorRecords[t]);
+        double age = (heard > 0.0) ? (now - heard) : now;
         if (age >= ORPHAN_SENSOR_PRUNE_SECONDS) {
           staleSensors++;
         }
