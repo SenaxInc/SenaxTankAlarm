@@ -769,6 +769,53 @@ inline bool describeGap(const Copy &copy, uint32_t from, uint32_t until, int off
   return true;
 }
 
+// Which of these times the daily emails told of, so that each is told once. Each has a mark of its own:
+// where there are two, the log's days of the earlier one can come after an email told of the later one.
+class GapsTold {
+ public:
+  // An email is being made. What the one before it had is news still, unless that went out.
+  void begin() {
+    for (Gap &gap : _gaps) {
+      if (!gap.told) {
+        gap = Gap();
+      }
+    }
+  }
+  // An email told of the time between these two reports, or of a longer one that it was a part of until
+  // a report from in between came late.
+  bool has(uint32_t from, uint32_t until) const {
+    for (const Gap &gap : _gaps) {
+      if (gap.told && gap.from <= from && until <= gap.until) {
+        return true;
+      }
+    }
+    return false;
+  }
+  // The email that is being made tells of it.
+  void add(uint32_t from, uint32_t until) {
+    Gap &older = _gaps[_gaps[0].until <= _gaps[1].until ? 0 : 1];
+    older.from = from;
+    older.until = until;
+    older.told = false;
+  }
+  // It went out.
+  void sent() {
+    for (Gap &gap : _gaps) {
+      gap.told = true;
+    }
+  }
+
+ private:
+  struct Gap {
+    uint32_t from = 0;
+    uint32_t until = 0;  // 0: the place is free
+    bool told = false;
+  };
+  // Two are enough: each is longer than REPORTS_APART_SEC, and an email tells only of those that ended in
+  // the two days before it.
+  Gap _gaps[2];
+};
+
 }  // namespace chargerlog
 
 #endif  // TANKALARM_CHARGER_LOG_H

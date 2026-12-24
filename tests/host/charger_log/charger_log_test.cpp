@@ -1916,6 +1916,110 @@ static void testDescribeGap() {
   CHECK_NUM(small[20], 'x');
 }
 
+// Each such time is told once: in the first email that goes out with it.
+static void testGapsTold() {
+  GapsTold told;
+  const auto email = [&told](const std::vector<std::pair<uint32_t, uint32_t>> &with, bool goesOut) {
+    told.begin();
+    for (const auto &gap : with) {
+      CHECK(!told.has(gap.first, gap.second));
+      told.add(gap.first, gap.second);
+      CHECK(!told.has(gap.first, gap.second));  // not before it went out
+    }
+    if (goesOut) {
+      told.sent();
+    }
+  };
+  email({}, true);
+  CHECK(!told.has(100, 300));
+  email({{100, 300}}, false);
+  email({}, true);  // what the last one had does not count with this one
+  CHECK(!told.has(100, 300));
+  email({{100, 300}}, true);
+  CHECK(told.has(100, 300));
+  // A part of it is not told again either, all else is news.
+  CHECK(told.has(100, 200) && told.has(200, 300) && told.has(150, 250));
+  CHECK(!told.has(99, 300) && !told.has(100, 301) && !told.has(50, 100) && !told.has(300, 400) && !told.has(99, 301));
+  email({}, true);
+  email({}, false);
+  CHECK(told.has(100, 300));
+  // The next one, beside it: first in an email that did not go out. Then the one after that, in the place of the first.
+  email({{300, 500}}, false);
+  CHECK(told.has(100, 300) && !told.has(300, 500));
+  email({{300, 500}}, true);
+  CHECK(told.has(100, 300) && told.has(300, 500) && !told.has(100, 500));
+  email({{500, 700}}, true);
+  CHECK(!told.has(100, 300) && told.has(300, 500) && told.has(500, 700));
+  // Two in one email, and the later one before the earlier one.
+  email({{700, 900}, {900, 1100}}, true);
+  CHECK(told.has(700, 900) && told.has(900, 1100) && !told.has(500, 700));
+  told = GapsTold();
+  email({{300, 500}}, true);
+  email({{100, 300}}, true);
+  CHECK(told.has(100, 300) && told.has(300, 500));
+
+  // Sites for months, as the server goes about it (addChargerLogsToDailyEmail()): one report after the other, or
+  // days between two, some of them late; the days of the log with the report after them, or later; and emails some
+  // hours apart, as where their hour was set anew, that do not always go out. The two marks say the same as a list
+  // of all that was ever told.
+  const uint32_t hour = 3600, fresh = 48 * hour, end = 200 * 24 * hour;
+  unsigned long lines = 0, laterFirst = 0, parts = 0;
+  for (uint32_t site = 0; site < 400; ++site) {
+    gSeed = 9000 + site;
+    std::map<uint32_t, uint32_t> reports, logged;  // when each came, by the report's time and by the day's end
+    uint32_t day = 5 * hour;
+    for (uint32_t at = 100 * hour; at < end;) {
+      reports[at] = at + (randomBelow(5) == 0 ? randomBelow(90 * hour) : 60);
+      const uint32_t log = reports[at] + (randomBelow(2) == 0 ? (30 + randomBelow(20)) * hour : 0);
+      for (; day <= at; day += 24 * hour) {
+        logged[day] = log;
+      }
+      const uint32_t apart = randomBelow(3);
+      at += (apart == 0 ? 24 : apart == 1 ? 34 + randomBelow(12) : 40 + randomBelow(100)) * hour;
+    }
+    GapsTold marks;
+    std::vector<std::pair<uint32_t, uint32_t>> all;
+    for (uint32_t now = 120 * hour; now < end; now += (1 + randomBelow(site % 2 == 0 ? 6 : 24)) * hour) {
+      std::vector<std::pair<uint32_t, uint32_t>> email;
+      marks.begin();
+      uint32_t from = 0;
+      for (const auto &report : reports) {
+        const uint32_t until = report.first;
+        if (report.second > now) {
+          continue;
+        }
+        if (from != 0 && now - until <= fresh) {
+          bool known = false;
+          for (const auto &gap : all) {
+            known = known || (gap.first <= from && until <= gap.second);
+            parts += gap.first <= from && until <= gap.second && (gap.first != from || gap.second != until) ? 1 : 0;
+          }
+          CHECK(marks.has(from, until) == known);
+          bool days = false;
+          for (auto of = logged.upper_bound(from); of != logged.end() && of->first <= until; ++of) {
+            days = days || of->second <= now;
+          }
+          if (!known && days && until - from > REPORTS_APART_SEC) {
+            marks.add(from, until);
+            email.push_back({from, until});
+            laterFirst += !all.empty() && all.back().first >= until ? 1 : 0;
+          }
+        }
+        from = until;
+      }
+      if (randomBelow(4) != 0) {
+        marks.sent();
+        all.insert(all.end(), email.begin(), email.end());
+        lines += email.size();
+      }
+    }
+  }
+  CHECK(lines > 10000 && laterFirst > 50 && parts > 1000);
+  if (lines <= 10000 || laterFirst <= 50 || parts <= 1000) {
+    printf("  lines %lu, the later one first %lu, parts %lu\n", lines, laterFirst, parts);
+  }
+}
+
 // ---------------------------------------------------------------------------------------------
 // From the controller to the page
 // ---------------------------------------------------------------------------------------------
@@ -2153,6 +2257,7 @@ int main() {
   testTotal();
   testDateText();
   testDescribeGap();
+  testGapsTold();
   testMonths();
   printf("charger_log: %lu checks, %lu failures\n", gChecks, gFailures);
   return gFailures == 0 ? 0 : 1;

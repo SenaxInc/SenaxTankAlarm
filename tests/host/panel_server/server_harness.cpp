@@ -17338,6 +17338,31 @@ static void testChargerLogLineComesOnce() {
   logNote(logJson(0, 4, true), 98 * 3600);
   CHECK_TEXT(outagesTold(4, 3), "Silas Dec 5 and Dec 6; Silas Dec 6 and Dec 8; ");
   CHECK_TEXT(outagesTold(4, 4), "");
+  // Each has its own first email where the log's days of one come later than those of the other, whichever of the
+  // two that is, and an email that did not go out told nobody of either.
+  for (const bool laterFirst : {true, false}) {
+    for (const bool out : {true, false}) {
+      const char *const later = "Silas Dec 6 and Dec 8; ", *const earlier = "Silas Dec 5 and Dec 6; ";
+      freshServer();
+      for (const uint32_t hours : {24, 61, 98}) dailyReport(kSilas, "", kDay0 + hours * 3600, 700);
+      laterFirst ? logNote(logJson(3, 4, true), 98 * 3600) : logNote(logJson(1, 2, true), 50 * 3600);
+      CHECK_TEXT(outagesTold(4, 3), laterFirst ? later : earlier);
+      CHECK_TEXT(outagesTold(4, 4), "");
+      logNote(logJson(0, 4, true), 100 * 3600 + 1800);
+      CHECK_TEXT(outagesTold(4, 5, out), laterFirst ? earlier : later);
+      CHECK_TEXT(outagesTold(4, 6), out ? "" : laterFirst ? earlier : later);
+      CHECK_TEXT(outagesTold(4, 7), "");
+      CHECK_TEXT(outagesTold(4, 25), "");
+    }
+  }
+  // So has one that shows only when a report from before it comes late.
+  freshServer();
+  for (const uint32_t hours : {61, 98}) dailyReport(kSilas, "", kDay0 + hours * 3600, 700);
+  logNote(logJson(0, 4, true), 98 * 3600);
+  CHECK_TEXT(outagesTold(4, 3), "Silas Dec 6 and Dec 8; ");
+  dailyReport(kSilas, "", kDay0 + 24 * 3600, 700);
+  CHECK_TEXT(outagesTold(4, 4), "Silas Dec 5 and Dec 6; ");
+  CHECK_TEXT(outagesTold(4, 5), "");
   // The server has as many days of the client as it keeps.
   freshServer();
   for (int day = 0; day < 20; ++day) dailyReport(kSilas, "", kDay0 + (uint32_t)day * kDaySec, 700);
@@ -17348,10 +17373,12 @@ static void testChargerLogLineComesOnce() {
   // What was in an email that did not go out does not count as told with the next one that does.
   backAfterThreeDays();
   CHECK_TEXT(outagesTold(6, 1, false), "Silas Dec 6 and Dec 10; ");
-  dailyReport(kSilas, "", kDay0 + 8 * kDaySec, 0, 1440, ",\"dark\":30");
-  logNote(logJson(0, 0, true), 8 * kDaySec);
-  CHECK_TEXT(outagesTold(8, 1), "Silas no steady sun on the solar panel for 30 h; ");
-  CHECK(findChargerLog(kSilas) != nullptr && findChargerLog(kSilas)->told == 0);
+  dailyReport(kSilas, "", kDay0 + 7 * kDaySec, 0, 1440, ",\"dark\":30");
+  logNote(logJson(0, 0, true), 7 * kDaySec);
+  CHECK_TEXT(outagesTold(7, 1), "Silas no steady sun on the solar panel for 30 h; ");
+  logNote(logJson(0, 7, true), 7 * kDaySec + 7200);
+  CHECK_TEXT(outagesTold(7, 3), "Silas no steady sun on the solar panel for 30 h; Silas Dec 6 and Dec 10; ");
+  CHECK_TEXT(outagesTold(7, 4), "Silas no steady sun on the solar panel for 30 h; ");
 
   // Each client by itself, beside the lines of the panels.
   backAfterThreeDays();

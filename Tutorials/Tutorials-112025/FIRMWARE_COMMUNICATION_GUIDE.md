@@ -179,7 +179,7 @@ After v2.4.0 a Client that reads a SunSaver MPPT also sends the log that the cha
 | Field | Meaning |
 |-------|---------|
 | `y` | `chglog` marks the note. A daily report has no `y` |
-| `t` | The time of the note, to the second. The Server puts these notes in the order of their times, whenever they come, so the Client makes none before its clock is set |
+| `t` | The time of the note, to the second, and later than that of the one before it, also where the Client makes two within a second. The Server puts these notes in the order of their times, whenever they come, so the Client makes none before its clock is set |
 | `log.h`, `log.ago` | The charger's hourmeter, and how many seconds before `t` the Client read it. With the two the Server gives the records their dates |
 | `log.n` | Which of the log's 32 places the records are from: a bit for each, place 0 the lowest |
 | `log.b` | Those records, in the order of the bits: the 16 registers of each as the charger gave them, the higher byte of each first, in base64 |

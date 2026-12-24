@@ -508,6 +508,7 @@ static void startClient(uint32_t timeoutMs = 1000) {
   gChargerRounds = charger::Rounds();
   gChargerWatch = LookingWatch();
   gChargerLog = SwitchedLog();
+  gChargerLogNoteTime = 0;
   gChargerLogAsked = false;
   gChargerLogAskedMillis = 0;
   gLastTelemetryRequestHandledMillis = 0;
@@ -3073,17 +3074,19 @@ static void startClientWithLog(uint8_t days, uint32_t timeoutMs = 1000) {
 }
 static uint32_t runSeconds() { return hostMillis / 1000; }
 // The note of the log that the client has just made, of some of the records that it holds. `before`: the time of
-// the note that it names as the one before it, 0: it names none.
-static std::string logNote(uint32_t places, uint32_t before = 0) {
+// the note that it names as the one before it, 0: it names none. `later`: by how many seconds its own time is later
+// than the clock's, as others were made in the same second.
+static std::string logNote(uint32_t places, uint32_t before = 0, uint32_t later = 0) {
   JsonDocument log;
+  const uint32_t at = (uint32_t)currentEpoch() + later;
   gChargerLog.write(log.to<JsonObject>(), places, runSeconds());
   if (before != 0) {
-    CHECK(log["prev"] == (uint32_t)currentEpoch());  // the next one would name this one
+    CHECK(log["prev"] == at);  // the next one would name this one
     log["prev"] = before;
   } else {
     log.remove("prev");
   }
-  return "{\"c\":\"" + std::string(UID) + "\",\"s\":\"Silas\",\"y\":\"chglog\",\"t\":" + std::to_string((uint32_t)currentEpoch()) +
+  return "{\"c\":\"" + std::string(UID) + "\",\"s\":\"Silas\",\"y\":\"chglog\",\"t\":" + std::to_string(at) +
          ",\"p\":8,\"m\":true,\"log\":" + jsonOf(log) + "}";
 }
 static uint32_t timeOf(const Note &note) {
@@ -3539,7 +3542,7 @@ static void testLogUntilItIsSafe() {
         CHECK_NUM(gNotes.size(), ask ? 1 : 0);
         sendChargerLogNews(true);
         CHECK_NUM(gNotes.size(), 1);
-        CHECK_TEXT(gNotes[0].json, logNote(15));
+        CHECK_TEXT(gNotes[0].json, logNote(15, 0, 1));  // the first try was in the same second
         CHECK(!gChargerLog.wholeOwed() && !gChargerLogAsked && gChargerLog.unsent() == 0);
       }
     }
@@ -3556,7 +3559,7 @@ static void testLogUntilItIsSafe() {
   notecard.answer = FakeNotecard::TAKES_IT;
   sendChargerLogNews(true);
   CHECK(gNotes.size() == 1 && !gChargerLogAsked);
-  CHECK_TEXT(gNotes[0].json, logNote(15));
+  CHECK_TEXT(gNotes[0].json, logNote(15, 0, 1));
   pollForTelemetryRequests();
   CHECK_NUM(gNotes.size(), 1);
   // Not by one that has only the news: the next look at the requests answers it then.
@@ -3569,10 +3572,10 @@ static void testLogUntilItIsSafe() {
   notecard.answer = FakeNotecard::TAKES_IT;
   sendChargerLogNews(true);
   CHECK(gNotes.size() == 2 && gChargerLogAsked);
-  CHECK_TEXT(gNotes[1].json, logNote(16, timeOf(gNotes[0])));
+  CHECK_TEXT(gNotes[1].json, logNote(16, timeOf(gNotes[0]), 1));
   pollForTelemetryRequests();
   CHECK(gNotes.size() == 3 && !gChargerLogAsked);
-  CHECK_TEXT(gNotes[2].json, logNote(31));
+  CHECK_TEXT(gNotes[2].json, logNote(31, 0, 2));
 
   // Not under the label that stands in for the Notecard's UID: the client asks for the UID first.
   for (bool ask : {false, true}) {
@@ -3613,6 +3616,94 @@ static void testLogUntilItIsSafe() {
   }
   CHECK(whole && lacking > 5);
   CHECK_TEXT(gNotes[0].json, logNote(0xFFFFFFFFul));
+}
+
+// Each note of the log has a later time than the one before it, also where both are made within a second or the
+// clock is set back in between: so the server has all that they say, whichever of the two comes first.
+static void testLogNotesInOneSecond() {
+  // What the server has of the notes that come to it in some order: how many days, and "whole" where that is all.
+  const auto serverHas = [](const std::vector<size_t> &order) {
+    chargerlog::Copy copy;
+    for (const size_t i : order) {
+      JsonDocument doc;
+      CHECK(deserializeJson(doc, gNotes[i].json) == DeserializationError::Ok);
+      CHECK(copy.take(doc["log"], doc["t"].as<uint32_t>()));
+    }
+    JsonDocument page;
+    copy.writePage(page.to<JsonObject>());
+    return std::to_string(page["days"].size()) + (page["whole"].as<bool>() ? " whole" : "");
+  };
+  // Some polls after the first note, with a day in the log that is new since.
+  const auto start = [](int polls) {
+    startClientWithLog(4);
+    gWire.replyMs = 10;
+    beginCharger();
+    pollsToTheEnd();
+    writeRecord(4, 20096);
+    setHours(20101);
+    nextPolls(polls);
+  };
+  start(0);
+  int polls = 0;
+  for (; gChargerLog.unsent() == 0; ++polls) {
+    nextPoll();
+  }
+
+  // The server's request is answered, the poll of the same pass finds the new day, and the daily report is due.
+  start(polls - 1);
+  CHECK(gNotes.size() == 1 && gChargerLog.unsent() == 0);
+  hostMillis += POLL_MS - hostMillis % POLL_MS;
+  const uint32_t second = (uint32_t)currentEpoch();
+  notecard.waiting = {"charger_log"};
+  pollForTelemetryRequests();
+  CHECK_TEXT(gNotes.back().json, logNote(15));
+  CHECK(loopPass(millis()));
+  sendChargerLogNews(true);
+  CHECK_NUM((uint32_t)currentEpoch(), second);
+  CHECK_NUM(gNotes.size(), 3);
+  CHECK_TEXT(gNotes[2].json, logNote(16, second, 1));
+  CHECK_TEXT(serverHas({0, 1, 2}), "5 whole");
+  CHECK_TEXT(serverHas({0, 2, 1}), "5");  // and it asks for all of it once more
+
+  // The clock is set back. No note has a time more than ten minutes ahead of it: the server would not go by that
+  // (panelday::noteTime()), as it did not go by the one of the note before. The right time stands then.
+  for (const uint32_t back : {1, 7, 590, 599, 600, 86400}) {
+    start(polls);
+    sendChargerLogNews(true);
+    const uint32_t last = timeOf(gNotes[1]);
+    CHECK_NUM(last, (uint32_t)currentEpoch());
+    gClockAtStart -= back;
+    for (uint32_t note = 1; note <= 3; ++note) {
+      gChargerLogAsked = true;
+      answerChargerLogRequest();
+      CHECK_NUM(gNotes.size(), 2 + note);
+      const uint32_t late = back < 599 ? 0 : back == 599 ? 2 : 1;  // from which on it is the clock's
+      CHECK_NUM(timeOf(gNotes.back()), late == 0 || note < late ? last + note : last - back + note - late);
+    }
+    hostMillis += 1000000;
+    gChargerLogAsked = true;
+    answerChargerLogRequest();
+    CHECK_NUM(timeOf(gNotes.back()), (uint32_t)currentEpoch());
+  }
+
+  // Also where the first one says that there is no log, and where the first one is lost, as it seems: the Notecard
+  // can have it all the same.
+  startClientWithLog(4);
+  gConfig.solarCharger.enabled = false;
+  notecard.waiting = {"charger_log"};
+  pollForTelemetryRequests();
+  CHECK(gNotes.size() == 1 && gNotes[0].json.find("{\"no\":2}") != std::string::npos);
+  gConfig.solarCharger.enabled = true;
+  beginCharger();
+  notecard.answer = FakeNotecard::AN_ERROR;
+  gBufferTakesIt = false;
+  pollsToTheEnd();
+  const uint32_t lost = (uint32_t)currentEpoch();
+  notecard.answer = FakeNotecard::TAKES_IT;
+  CHECK_NUM(gNotes.size(), 1);
+  gClockAtStart -= lost - timeOf(gNotes[0]);  // to the time of the first one
+  sendChargerLogNews(true);
+  CHECK_NUM(timeOf(gNotes[1]), lost + 1);
 }
 
 // The largest note that there can be: 32 records, and every name as long as it can be. It fits the buffer in
@@ -3842,6 +3933,7 @@ int main() {
   testLogWhenTheServerAsks();
   testRequestsThatWait();
   testLogUntilItIsSafe();
+  testLogNotesInOneSecond();
   testLargestLogNote();
   testLogWaitsForTheClock();
   testLogAcrossTheWrap();

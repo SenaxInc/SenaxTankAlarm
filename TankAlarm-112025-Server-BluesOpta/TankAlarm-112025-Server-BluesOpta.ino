@@ -854,11 +854,7 @@ struct ChargerLog {
   char clientUid[48] = {0};
   uint32_t askedAt = 0;  // by the server's clock; 0: not since the start
   bool open = false;     // ... and there was no answer since
-  // What the daily email tells of days without a report (addChargerLogsToDailyEmail()), by the end of the day
-  // whose report was the first after them: the newest in the email that is being made, and the newest of
-  // which an email went out. 0: none.
-  uint32_t telling = 0;
-  uint32_t told = 0;
+  chargerlog::GapsTold told;  // by the daily emails (addChargerLogsToDailyEmail())
   chargerlog::Copy copy;
 };
 static ChargerLog *gChargerLogs[MAX_CLIENT_METADATA];  // null: free
@@ -14325,18 +14321,18 @@ static void addChargerLogsToDailyEmail(JsonDocument &doc, double now) {
     if (!log) {
       continue;
     }
-    log->telling = 0;  // it can be that of an email that did not go out
+    log->told.begin();
     const panelday::Strip &strip = held.panel.strip;
     for (uint8_t day = 1; day < strip.size(); ++day) {
-      const uint32_t back = strip.at(day).end;
-      if (back <= log->told || (now > 0.0 && now - (double)back > (double)panelday::FRESH_SEC)) {
+      const uint32_t from = strip.at((uint8_t)(day - 1)).end;
+      const uint32_t until = strip.at(day).end;
+      if (now - (double)until > (double)panelday::FRESH_SEC || log->told.has(from, until)) {
         continue;
       }
       char text[chargerlog::GAP_TEXT_MAX];
-      if (chargerlog::describeGap(log->copy, strip.at((uint8_t)(day - 1)).end, back, panelOffsetMinutes(), text,
-                                  sizeof(text))) {
+      if (chargerlog::describeGap(log->copy, from, until, panelOffsetMinutes(), text, sizeof(text))) {
         addPanelLine(doc, held.clientUid, text);
-        log->telling = back;
+        log->told.add(from, until);
       }
     }
   }
@@ -14345,8 +14341,8 @@ static void addChargerLogsToDailyEmail(JsonDocument &doc, double now) {
 // The daily email went out with the lines that addChargerLogsToDailyEmail() put into it.
 static void chargerLogLinesTold() {
   for (ChargerLog *log : gChargerLogs) {
-    if (log && log->telling != 0) {
-      log->told = log->telling;
+    if (log) {
+      log->told.sent();
     }
   }
 }

@@ -319,8 +319,9 @@ struct Client {
       reader.read(*this, nowSec + poll * 60);
     }
   }
-  // A note with some of the records, as it is sent at the end of that day; "": there is nothing to send.
-  std::string note(uint32_t day, bool whole) {
+  // A note with some of the records, as it is sent at the end of that day, or some seconds later; "": there is
+  // nothing to send.
+  std::string note(uint32_t day, bool whole, uint32_t later = 0) {
     const uint32_t places = whole ? reader.held() : reader.unsent();
     if (places == 0 && !whole) {
       return "";
@@ -328,9 +329,9 @@ struct Client {
     PlainJsonDocument doc;
     doc["c"] = uid;
     doc["y"] = chargerlog::NOTE_TYPE;
-    const uint32_t at = T0 + day * DAY + 12000;
+    const uint32_t at = T0 + day * DAY + 12000 + later;
     doc["t"] = at;
-    reader.write(doc["log"].to<JsonObject>(), places, 100000 + day * DAY + 12000);
+    reader.write(doc["log"].to<JsonObject>(), places, 100000 + day * DAY + 12000 + later);
     reader.sent(places, at);
     std::string text;
     serializeJson(doc, text);
@@ -728,6 +729,36 @@ static void testLateLogAfterARestart() {
   answered();
 }
 
+// The client answers a request, and right after that a new day goes out with its daily report. The times of the two
+// are a second apart, also where both were made within one (sendChargerLog() in the client's sketch), so the server
+// has the new day in whichever order they come. Where the later one comes first it does not know that it has all.
+static void testTwoNotesASecondApart() {
+  for (const bool inOrder : {true, false}) {
+    Client client(kSilas);
+    client.live(0);
+    freshServer();
+    arrives(client.note(0, true), T0 + 12010);
+    gNow = T0 + DAY;
+    CHECK_TEXT(read(), kAsked);
+    const std::string answer = client.note(1, true);
+    client.live(1);
+    const std::string news = client.note(1, false, 1);
+    arrives(inOrder ? answer : news, T0 + DAY + 12010);
+    arrives(inOrder ? news : answer, T0 + DAY + 12020);
+    CHECK(daysOf(page()).size() == 32 && daysOf(page())[0].compare(0, 6, "20024:") == 0);
+    CHECK(page().find(inOrder ? "\"whole\":true" : "\"whole\":false") != std::string::npos);
+    CHECK(page().find("\"open\":false") != std::string::npos && gCardNotes.size() == 1);
+    // It asks for all of it with the next day then.
+    client.live(2);
+    arrives(client.note(2, false), T0 + 2 * DAY + 12010);
+    CHECK(gCardNotes.size() == (inOrder ? 1 : 2));
+    CHECK(daysOf(page()).size() == 32 && daysOf(page())[0].compare(0, 6, "20048:") == 0);
+    const std::vector<std::string> days = daysOf(page());
+    arrives(client.note(2, true, 60), T0 + 2 * DAY + 12070);
+    CHECK(page().find("\"whole\":true") != std::string::npos && daysOf(page()) == days);
+  }
+}
+
 // A request is open until the client answers it. What the client made before it, all of the log after a
 // start or its answer to the request before, is no answer to it, whenever it comes; nor is a second copy
 // of such a note. (By as much as the two clocks can differ, a note from just before it is taken for one.)
@@ -775,6 +806,204 @@ static void testAnswerFromBeforeTheRequest() {
   }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Months on a bad line
+// ---------------------------------------------------------------------------------------------
+static uint32_t gSeed = 1;
+static uint32_t randomBelow(uint32_t below) {
+  gSeed = gSeed * 1103515245u + 12345u;
+  return (gSeed >> 8) % below;
+}
+
+// A site hour by hour, both sides as the sketches do it. On a bad line notes and requests are lost, and notes come
+// up to three days late, or twice, and the server is started again. Everywhere the client is started again now and
+// then, the charger is without power for some hours, or somebody clears its log, and a request for a register is lost.
+struct Site {
+  const bool badLine;
+  uint16_t registers[512];
+  uint32_t hours = 20000, written = 20000;
+  uint8_t next = 0;  // the place of the next record
+  bool power = true, quiet = false;
+  chargerlog::Reader reader;
+  uint32_t clientStart = 0;  // seconds after T0, as all times here
+  bool asked = false;
+  uint32_t askedAt = 0;
+  std::vector<std::pair<uint32_t, std::string>> notes;  // by the hour in which they reach the server
+  std::vector<uint32_t> requests;                       // the hours in which they are there for the client
+  size_t made = 0;  // requests of the server, ...
+  size_t own = 0;   // ... and those that nobody pressed the button for
+
+  explicit Site(bool badLine) : badLine(badLine) {
+    memset(registers, 0, sizeof(registers));
+    for (uint32_t day = 31; day > 0; --day) {
+      write(20000 - 24 * day);
+    }
+    write(20000);
+  }
+  void write(uint32_t at) {
+    uint16_t *const r = registers + next * 16;
+    next = (uint8_t)((next + 1) % 32);
+    memset(r, 0, 32);
+    r[0] = (uint16_t)(at >> 8);
+    r[1] = (uint16_t)(at << 8);
+    r[3] = (uint16_t)(4000 + randomBelow(200));
+    r[4] = (uint16_t)(4500 + randomBelow(300));
+    r[5] = (uint16_t)randomBelow(250);
+    r[6] = (uint16_t)randomBelow(120);
+  }
+  SolarManager::ExtraRead readExtra(uint16_t address, uint16_t *word, bool) {
+    if (!quiet && randomBelow(200) == 0) {
+      return SolarManager::EXTRA_READ_MISSED;
+    }
+    *word = address >= 0x8000 ? registers[address - 0x8000] : (uint16_t)(address == 0x0021 ? hours >> 16 : hours);
+    return SolarManager::EXTRA_READ_OK;
+  }
+  // The client's part (sendChargerLog(), sendChargerLogNews() and answerChargerLogRequest() of its sketch).
+  void send(uint32_t places, uint32_t at) {
+    PlainJsonDocument doc;
+    doc["c"] = kSilas;
+    doc["y"] = chargerlog::NOTE_TYPE;
+    doc["t"] = T0 + at;
+    reader.write(doc["log"].to<JsonObject>(), places, at - clientStart);
+    reader.sent(places, T0 + at);
+    std::string text;
+    serializeJson(doc, text);
+    const uint32_t roll = badLine && !quiet ? randomBelow(100) : 99;
+    if (roll < 10) {
+      return;
+    }
+    const uint32_t due = at / HOUR + (roll < 20 ? 1 + randomBelow(72) : 0);
+    notes.push_back({due, text});
+    if (roll >= 20 && roll < 30) {
+      notes.push_back({due + randomBelow(72), text});
+    }
+  }
+  void sendNews(bool beforeReport, uint32_t at) {
+    if (reader.wholeOwed()) {
+      if (reader.whole()) {
+        send(reader.held(), at);
+      }
+    } else if (beforeReport && reader.unsent() != 0) {
+      send(reader.unsent(), at);
+    }
+  }
+  void answer(uint32_t at) {
+    if (asked && (reader.passed() || at - askedAt >= 2 * HOUR)) {
+      send(reader.held(), at);
+      asked = false;
+    }
+  }
+  void anHour(uint32_t hour, bool writes) {
+    const uint32_t from = hour * HOUR;
+    if (!quiet && randomBelow(24 * 20) == 0) {
+      power = false;
+    } else if (quiet || randomBelow(20) == 0) {
+      power = true;
+    }
+    if (power && ++hours - written >= 24 && writes) {
+      write(hours);
+      written = hours;
+    }
+    if (!quiet && randomBelow(24 * 60) == 0) {
+      memset(registers, 0, sizeof(registers));
+    }
+    if (!quiet && randomBelow(24 * 25) == 0) {
+      reader.reset();
+      clientStart = from;
+      asked = false;
+    }
+    for (uint32_t at = from; power && at < from + HOUR; at += 60) {
+      if (reader.read(*this, at - clientStart)) {
+        if (asked) {
+          answer(at);
+        } else {
+          sendNews(false, at);
+        }
+      }
+    }
+    if (hour % 24 == 8) {
+      sendNews(true, from + 3590);
+    }
+    if (hour % 5 == 0) {
+      for (size_t i = 0; i < requests.size();) {
+        if (requests[i] > hour) {
+          ++i;
+          continue;
+        }
+        requests.erase(requests.begin() + (long)i);
+        askedAt = asked ? askedAt : from + 3595;
+        asked = true;
+      }
+      answer(from + 3595);
+    }
+    // The server's.
+    gNow = T0 + from + 3599;
+    if (badLine && !quiet && randomBelow(24 * 15) == 0) {
+      restartServer();
+    }
+    for (size_t i = 0; i < notes.size();) {
+      if (notes[i].first > hour) {
+        ++i;
+        continue;
+      }
+      const std::string note = notes[i].second;
+      notes.erase(notes.begin() + (long)i);
+      arrives(note, (uint32_t)gNow);
+    }
+    own += gCardNotes.size() - made;
+    if (!quiet && randomBelow(24 * 12) == 0) {
+      read();
+    }
+    for (; made < gCardNotes.size(); ++made) {
+      if (!badLine || quiet || randomBelow(10) != 0) {
+        requests.push_back(hour + randomBelow(3));
+      }
+    }
+  }
+  // Its log as the page has it.
+  std::vector<std::string> days() const {
+    std::vector<std::string> newestFirst;
+    for (uint8_t back = 1; back <= 32; ++back) {
+      const uint16_t *const r = registers + ((next + 32 - back) % 32) * 16;
+      const uint32_t at = ((uint32_t)r[0] << 8) | (r[1] >> 8);
+      if (at == 0) {
+        continue;
+      }
+      std::string words;
+      for (uint8_t w = 0; w < 16; ++w) {
+        char word[8];
+        snprintf(word, sizeof(word), "%s%04X", w > 0 ? " " : "", (unsigned)r[w]);
+        words += word;
+      }
+      newestFirst.push_back(std::to_string(at) + ":" + words);
+    }
+    return newestFirst;
+  }
+};
+
+// Once all has gone well for ten days after sixty of that, the server has the charger's log, and says so. Where no
+// note is lost or late, and the server is not started again, it never asks by itself.
+static void testMonthsOnABadLine() {
+  size_t own = 0;
+  for (bool badLine : {true, false}) {
+    for (uint32_t site = 0; site < 200; ++site) {
+      gSeed = 7000 + site;
+      freshServer();
+      Site there(badLine);
+      for (uint32_t hour = 0; hour < 70 * 24 + 9; ++hour) {
+        there.quiet = hour >= 60 * 24;
+        there.anHour(hour, hour < 70 * 24);
+      }
+      const std::string said = page();
+      CHECK(said.find("\"whole\":true") != std::string::npos);
+      CHECK(daysOf(said) == there.days());
+      CHECK(badLine || there.own == 0);
+      own += there.own;
+    }
+  }
+  CHECK(own > 1000 && own < 200 * 60);
+}
+
 int main() {
   testRequest();
   testTable();
@@ -783,7 +1012,9 @@ int main() {
   testDaysOfAClient();
   testLateLog();
   testLateLogAfterARestart();
+  testTwoNotesASecondApart();
   testAnswerFromBeforeTheRequest();
+  testMonthsOnABadLine();
   restartServer();
   CHECK(gLiveJ == 0);
   printf("charger_log_server: %lu checks, %lu failures\n", gChecks, gFailures);

@@ -968,6 +968,8 @@ static uint32_t gChargerRunNumber = 0;
 // time from which the server has heard nothing, once the charger may be another one, and once records
 // of it are gone (sendChargerLogNews()).
 static chargerlog::Reader gChargerLog;
+// The time of its last note, 0 before the first: the next one has a later one (sendChargerLog()).
+static uint32_t gChargerLogNoteTime = 0;
 // The server asks for all of it, since when ("Read charger log" on its page: answerChargerLogRequest()).
 static bool gChargerLogAsked = false;
 static unsigned long gChargerLogAskedMillis = 0;
@@ -8661,9 +8663,16 @@ static bool sendChargerLog(bool all, bool syncNow) {
   doc["c"] = gDeviceUID;
   doc["s"] = gConfig.siteName;
   doc["y"] = chargerlog::NOTE_TYPE;
-  // To the second, unlike the daily report's: the newest note decides at the server, and two of these
-  // can be made within a minute. The next one names this one by it (chargerlog::Reader::sent()).
-  const uint32_t at = panelEpochAgo(0);
+  // To the second, unlike the daily report's, and later than that of every one before: the server puts
+  // these notes in the order of their times, and the next one names this one by it
+  // (chargerlog::Reader::sent()). Two can be made within a second, the answer to a request and what is new
+  // for a daily report, and the clock can be set back a little in between. A time that is still ten minutes
+  // ahead is another matter: the clock was wrong then, and the server went by Notehub's time of that note
+  // (panelday::noteTime()).
+  uint32_t at = panelEpochAgo(0);
+  if (at <= gChargerLogNoteTime && gChargerLogNoteTime - at < (uint32_t)panelday::CLOCK_AHEAD_SEC) {
+    at = gChargerLogNoteTime + 1;
+  }
   doc["t"] = at;
   // The note is in the daily reports' file, which every installation's route carries, and a server up to
   // v2.4.0 takes it for a part of a daily report. As a late part, with more to follow, it changes
@@ -8677,6 +8686,7 @@ static bool sendChargerLog(bool all, bool syncNow) {
   }
 
   // publishNote() can hold the loop for most of the watchdog's time (see sendPanelAlarm()).
+  gChargerLogNoteTime = at;  // also of one that is not safe: the Notecard can have it all the same
   const bool safe = publishNote(DAILY_FILE, doc, syncNow);
   dfuKickWatchdog();
   if (!safe) {
