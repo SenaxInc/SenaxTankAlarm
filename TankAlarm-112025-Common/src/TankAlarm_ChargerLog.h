@@ -747,9 +747,11 @@ static const size_t GAP_TEXT_MAX = 256;
 
 // A line for the daily email on the days between two daily reports that had the solar charger's
 // readings, `from` and `until` (UTC seconds), where the reports between them did not come: the client
-// hibernated, was off with LOAD, or had no link. False, and nothing to tell, where they follow each other,
-// or where the log has no day of that time whose figures can all be.
-inline bool describeGap(const Copy &copy, uint32_t from, uint32_t until, int offsetMin, char *out, size_t size) {
+// hibernated, was off with LOAD, or had no link. The dates are on a clock that is `offsetAt(t)` minutes
+// ahead of UTC at the time t. False, and nothing to tell, where the reports follow each other, or where
+// the log has no day of that time whose figures can all be.
+inline bool describeGap(const Copy &copy, uint32_t from, uint32_t until, int (*offsetAt)(uint32_t), char *out,
+                        size_t size) {
   if (from == 0 || until <= from || until - from <= REPORTS_APART_SEC) {
     return false;
   }
@@ -759,8 +761,8 @@ inline bool describeGap(const Copy &copy, uint32_t from, uint32_t until, int off
   }
   char first[16];
   char last[16];
-  dateText(from, offsetMin, first, sizeof(first));
-  dateText(until, offsetMin, last, sizeof(last));
+  dateText(from, offsetAt(from), first, sizeof(first));
+  dateText(until, offsetAt(until), last, sizeof(last));
   snprintf(out, size,
            "no daily report told of the solar charger between %s and %s. By the charger's own log (%u day%s) the "
            "battery was between %.2f and %.2f V in that time, %.1f Ah went into it and %.1f Ah out of LOAD",

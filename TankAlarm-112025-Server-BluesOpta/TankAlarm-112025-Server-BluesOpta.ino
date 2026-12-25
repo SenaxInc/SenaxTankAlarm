@@ -14547,7 +14547,7 @@ static void addChargerLogsToDailyEmail(JsonDocument &doc, double now) {
         continue;
       }
       char text[chargerlog::GAP_TEXT_MAX];
-      if (chargerlog::describeGap(log->copy, from, until, localOffsetMinutes(until), text, sizeof(text))) {
+      if (chargerlog::describeGap(log->copy, from, until, localOffsetMinutes, text, sizeof(text))) {
         addPanelLine(doc, held.clientUid, text);
         log->told.add(from, until);
       }
