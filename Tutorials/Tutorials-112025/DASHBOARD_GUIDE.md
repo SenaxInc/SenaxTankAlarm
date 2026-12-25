@@ -206,4 +206,5 @@ The pages use a JSON interface that a script can use too, after a login. It is d
 | No data on any card, **Unpause** in the menu | The server is paused. Press **Unpause** |
 | One card does not change after **Update** | Look at the client's power and signal, and in Notehub at the client's last session. See [Troubleshooting](TROUBLESHOOTING_GUIDE.md) |
 | History page without charts, up to v2.3.1 without any data | The browser cannot reach `cdn.jsdelivr.net` (see [History](#history)) |
+| "Not Found" on a page that is there, up to v2.5.0 | Reload the page. The server answered a connection on which the browser had not asked for anything yet |
 | Old layout after a firmware update | Reload the page with Ctrl+F5 |

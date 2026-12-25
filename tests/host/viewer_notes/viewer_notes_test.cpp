@@ -1837,6 +1837,25 @@ static void testReportTime() {
   CHECK(saved >= 2 && refused >= 20);
 }
 
+// Of a request to the viewer there has to be a whole first line: without one no page is asked for
+// that could be "Not Found". (What the server does with half a request: ../short_memory.)
+static void testHalfARequest() {
+  start();
+  const auto reads = [](const char *request) {
+    viewer::EthernetClient client;
+    client.request = request;
+    String method, path, body;
+    size_t length = 0;
+    bool tooLarge = false;
+    return viewer::readHttpRequest(client, method, path, body, length, tooLarge);
+  };
+  for (const char *part : {"", "GET /api/contacts", "GET /api/contacts HTTP/1.1", "GET /api/contacts HTTP/1.1\r", "\r\n\r\n"}) {
+    CHECK(!reads(part));
+  }
+  CHECK(reads("GET /api/contacts HTTP/1.1\r\n\r\n"));
+  CHECK(reads("GET /api/contacts HTTP/1.1\r\nHost: 192.168.1."));  // it goes away in the middle of the rest
+}
+
 // --- The network profile ---
 
 static void sendProfile(uint8_t mode, const char *ip, const char *gateway, double revision) {
@@ -2016,6 +2035,7 @@ int main() {
   testAlarmBeforeTheClock();
   testSummaryNotSent();
   testReportTime();
+  testHalfARequest();
   testNetworkProfile();
   testRequestUpdate();
   printf("viewer_notes: %d checks, %d failures\n", checks, failures);

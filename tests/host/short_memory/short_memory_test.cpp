@@ -649,6 +649,12 @@ static void testRequest() {
   r = request(post(std::string(MAX_HTTP_BODY_BYTES - 1, 'x')));
   CHECK(r.read && !r.tooLarge && r.body.length() == MAX_HTTP_BODY_BYTES - 1);
   CHECK(!request("GET\r\n\r\n").read && !request("GET " + std::string(600, 'a') + " HTTP/1.1\r\n\r\n").read);
+  // Without a whole first line there is no page asked for that could be "Not Found".
+  for (const char *part : {"", "GET /api/clients", "GET /api/clients HTTP/1.1", "GET /api/clients HTTP/1.1\r", "\r\n\r\n"}) {
+    CHECK(!request(part).read);
+  }
+  // With one there is, also when the browser goes away in the middle of the rest.
+  CHECK(request("GET /api/clients HTTP/1.1\r\nHost: ser").read);
 
   // A character that found no memory was left out, and the page's list was saved without a contact.
   int whole = 0, refused = 0;

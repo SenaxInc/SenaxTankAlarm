@@ -12538,6 +12538,11 @@ static void handleWebRequests() {
     client.stop();
     return;
   }
+  // A browser's spare connection, on which it asks for nothing, gets no answer
+  if (!tankalarm_webRequestComes(client, safeSleep)) {
+    client.stop();
+    return;
+  }
 
   String method;
   String path;
@@ -13013,6 +13018,9 @@ static bool readHttpRequest(EthernetClient &client, String &method, String &path
         return false;  // Header line too long
       }
     }
+  }
+  if (firstLine) {
+    return false;  // No whole request line came, so nothing is asked for that could be "Not Found"
   }
 
   if (sessionCookie[0] != '\0') {
