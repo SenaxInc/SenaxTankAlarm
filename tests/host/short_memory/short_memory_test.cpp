@@ -5,7 +5,8 @@
 // did not fit. Both can still be read as JSON. Stored, such a text replaces the whole one; shown on
 // a page, it comes back with the next save. So each of these is whole, or it is not used:
 //
-//   - the server's own settings file and the heartbeat (writeConfigFile(), saveServerHeartbeatEpoch());
+//   - the server's own settings file and the heartbeat (writeConfigFile(), saveServerHeartbeatEpoch()).
+//     That the settings come back from it as they were is tested here too (loadConfig());
 //   - a request with a body (readHttpRequest());
 //   - what a page shows and saves back: the contacts (handleContactsGet()) and the daily report's
 //     format (handleEmailFormatGet(), handleEmailFormatPost()), which is not taken for "none is
@@ -193,6 +194,14 @@ static bool serverWriteFileAtomic(const char *path, const char *data, size_t len
   return !fails;
 }
 static void flashConfigSaveWorked() { ++configSavesNoted; }
+static bool gConfigDirty = false;
+static char *tankalarm_posix_read_whole(const char *path, long maxBytes, bool *unread) {
+  if (unread) *unread = unreadable.count(path) != 0;
+  if (unreadable.count(path) || files.count(path) == 0 || (long)files[path].size() > maxBytes) return nullptr;
+  char *const copy = (char *)hostMalloc(files[path].size() + 1);
+  if (copy) memcpy(copy, files[path].c_str(), files[path].size() + 1);
+  return copy;
+}
 
 enum TankAlarmStored : uint8_t { TANKALARM_STORED_NONE, TANKALARM_STORED_READ, TANKALARM_STORED_DAMAGED, TANKALARM_STORED_UNREAD };
 static TankAlarmStored tankalarm_posix_read_saved(const char *path, size_t maxBytes, char **outText, size_t *outLen,
@@ -316,10 +325,11 @@ static void logTransmission(const char *, const char *, const char *what, const 
 
 struct IPAddress {
   uint8_t bytes[4];
+  IPAddress(uint8_t a, uint8_t b, uint8_t c, uint8_t d) : bytes{a, b, c, d} {}
   uint8_t operator[](int at) const { return bytes[at]; }
 };
-static IPAddress gStaticIp = {{192, 168, 1, 200}}, gStaticGateway = {{192, 168, 1, 1}};
-static IPAddress gStaticSubnet = {{255, 255, 255, 0}}, gStaticDns = {{8, 8, 4, 4}};
+static IPAddress gStaticIp(192, 168, 1, 200), gStaticGateway(192, 168, 1, 1);
+static IPAddress gStaticSubnet(255, 255, 255, 0), gStaticDns(8, 8, 4, 4);
 
 #include "TankAlarm_ChargerWatch.h"  // charger::Texted: who has a text that is owed
 #include <short_memory_blocks.inc>
@@ -330,6 +340,7 @@ static bool samePhoneNumber(const char *a, const char *b);
 
 #include "TankAlarm_CalibrationLog.h"
 #include "TankAlarm_Config.h"
+#include "TankAlarm_LocalClock.h"
 #include "TankAlarm_SensorNumbers.h"
 
 // The log is read and added to as a file: a copy of it, which takes its place when it is closed.
@@ -396,7 +407,8 @@ struct ClientMetadata {
 static ClientMetadata *findClientMetadata(const char *) { return nullptr; }
 static float getCachedTemperature(const char *) { return TEMPERATURE_UNAVAILABLE; }
 static float nwsGetCalibrationTemperature(const char *, double) { return TEMPERATURE_UNAVAILABLE; }
-static double currentEpoch() { return 1780000500.0; }
+static double serverClock = 1780000500.0;  // 2026-05-28, 20:35 UTC
+static double currentEpoch() { return serverClock; }
 static void serialPrintUntrusted(const char *) {}
 static void pruneOrphanedSensorRecords(const char *) {}
 static void clearAlarmEvent(const char *, uint8_t) {}
@@ -437,6 +449,8 @@ static const char CONTACTS[] =
     "\"smsOptOut\":[\"+19185550103\"],\"emailOptOut\":[]}";
 
 static void start() {
+  serverClock = 1780000500.0;
+  gConfigDirty = false;
   files.clear();
   unreadable.clear();
   writes = 0;
@@ -457,6 +471,7 @@ static void start() {
   strlcpy(gConfig.configPin, "4321", sizeof(gConfig.configPin));
   gConfig.dailyHour = 6;
   gConfig.dailyTzOffsetMinutes = -360;
+  gConfig.dailyDstMode = localclock::US_DATES;
   gConfig.ftpEnabled = true;
   gConfig.ftpPort = 2121;
   strlcpy(gConfig.ftpHost, "nas.example.org", sizeof(gConfig.ftpHost));
@@ -502,6 +517,78 @@ static void testSettingsFile() {
   mbedFS = nullptr;
   CHECK(!writeConfigFile(gConfig) && !saveServerHeartbeatEpoch(1780000000.0) && writes == 0);
   mbedFS = &fileSystem;
+}
+
+// The settings as they were saved, after a restart. What the file says of daylight saving time beside
+// its setting is for firmware up to v2.5.0, whose page had a box that adds an hour: whether one has to
+// be added just now. A file that such a version saved has the box alone. In a zone that changes its
+// clocks it says no more than when somebody last thought of it, and the clock goes by itself from then on.
+static void testSettingsComeBack() {
+  using namespace localclock;
+  static const char PATH[] = "/fs/server_config.json";
+  const double summer = 1780000500.0, winter = 1798186800.0;  // 2026-05-28 and 2026-12-25
+  struct Saved {
+    int16_t zone;
+    uint8_t daylight;
+    double at;
+    bool added;
+  };
+  const Saved saved[] = {{-360, US_DATES, summer, true},          {-360, US_DATES, winter, false},
+                         {-360, US_DATES, 0.0, false},            {-360, STANDARD_ALL_YEAR, summer, false},
+                         {-360, AHEAD_ALL_YEAR, winter, true},    {0, STANDARD_ALL_YEAR, summer, false},
+                         {-600, STANDARD_ALL_YEAR, winter, false}, {330, AHEAD_ALL_YEAR, summer, true}};
+  for (const Saved &was : saved) {
+    start();
+    gConfig.dailyTzOffsetMinutes = was.zone;
+    gConfig.dailyDstMode = was.daylight;
+    serverClock = was.at;
+    CHECK(writeConfigFile(gConfig));
+    const std::string file = files[PATH];
+    CHECK(json(file)["dailyDstMode"] == was.daylight && json(file)["dailyDstEnabled"] == was.added);
+    ServerConfig back;
+    bool unread = true;
+    CHECK(loadConfig(back, &unread) && !unread && !gConfigDirty);
+    CHECK(back.dailyDstMode == was.daylight && back.dailyTzOffsetMinutes == was.zone && back.dailyHour == 6);
+    CHECK(writeConfigFile(back));
+    CHECK_TEXT(files[PATH], file);  // so all the rest is as it was, too
+  }
+
+  struct Old {
+    int16_t zone;
+    bool ticked;
+    uint8_t daylight;
+  };
+  const Old old[] = {{-360, true, US_DATES},          {-360, false, US_DATES},          {-300, true, US_DATES},
+                     {-540, false, US_DATES},         {-600, false, STANDARD_ALL_YEAR}, {-600, true, AHEAD_ALL_YEAR},
+                     {0, false, STANDARD_ALL_YEAR},   {0, true, AHEAD_ALL_YEAR},        {60, true, AHEAD_ALL_YEAR}};
+  for (const Old &was : old) {
+    start();
+    CHECK(writeConfigFile(gConfig));
+    JsonDocument doc = json(files[PATH]);
+    doc.remove("dailyDstMode");
+    doc["dailyTzOffsetMinutes"] = was.zone;
+    doc["dailyDstEnabled"] = was.ticked;
+    for (int more = 0; more < 4; ++more) {
+      if (more == 1) doc["dailyDstMode"] = 3;  // no setting that there is
+      if (more == 2) doc["dailyDstMode"] = "2";
+      if (more == 3) doc["dailyDstMode"] = nullptr;
+      files[PATH] = text(doc);
+      ServerConfig back;
+      CHECK(loadConfig(back, nullptr) && back.dailyDstMode == was.daylight && back.dailyTzOffsetMinutes == was.zone);
+    }
+  }
+  // A file without the box counts as one with a box that is not ticked.
+  start();
+  CHECK(writeConfigFile(gConfig));
+  for (int zone : {-360, 60}) {
+    JsonDocument doc = json(files[PATH]);
+    doc.remove("dailyDstMode");
+    doc.remove("dailyDstEnabled");
+    doc["dailyTzOffsetMinutes"] = zone;
+    files[PATH] = text(doc);
+    ServerConfig back;
+    CHECK(loadConfig(back, nullptr) && back.dailyDstMode == (zone == -360 ? US_DATES : STANDARD_ALL_YEAR));
+  }
 }
 
 static void testHeartbeat() {
@@ -588,7 +675,7 @@ static void testContactsPage() {
   const std::string wanted = answer;
   CHECK(status == 200);
   CHECK_TEXT(text(json(wanted)["contacts"]), text(json(CONTACTS)["contacts"]));
-  CHECK_TEXT(text(json(wanted)["dailySchedule"]), "{\"hour\":6,\"minute\":0,\"tzOffsetMinutes\":-360,\"dst\":false}");
+  CHECK_TEXT(text(json(wanted)["dailySchedule"]), "{\"hour\":6,\"minute\":0,\"tzOffsetMinutes\":-360,\"dstMode\":2}");
   CHECK_TEXT(text(json(wanted)["sites"]), "[\"North field\"]");
   int whole = 0, refused = 0;
   withEachRefused(
@@ -1239,6 +1326,7 @@ static void testConfigPost() {
 
 int main() {
   testSettingsFile();
+  testSettingsComeBack();
   testHeartbeat();
   testRequest();
   testContactsPage();

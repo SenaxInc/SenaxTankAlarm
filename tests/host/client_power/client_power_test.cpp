@@ -98,8 +98,11 @@ static const char *panelSiteName(const char *clientUid) {
   const ClientConfigSnapshot *config = findClientConfigSnapshot(clientUid);
   return config != nullptr ? config->site : "";
 }
+// The server's clock: so many minutes ahead of UTC, and an hour more from gAheadFrom on. (Its own rules
+// are in TankAlarm_LocalClock.h: ../local_clock.)
 static int gOffsetMinutes = -360;  // US Central, in winter
-static int panelOffsetMinutes() { return gOffsetMinutes; }
+static uint32_t gAheadFrom = UINT32_MAX;
+static int localOffsetMinutes(uint32_t at) { return gOffsetMinutes + (at >= gAheadFrom ? 60 : 0); }
 
 static std::vector<std::string> gLog;  // the server's log: "warn power: ..."
 static void addServerSerialLog(const char *message, const char *level = "info", const char *source = "server") {
@@ -190,9 +193,9 @@ static const char *const LOST_TEXT = "USB power has been disconnected {usb-disab
 static const char *const BACK_TEXT = "USB power has been connected {usb-enabled}";
 static const char *const STARTED_TEXT = "boot (brown-out & hard reset [17632])";
 
-static std::string told(const Supply &supply, const char *who = "Ridge (dev:1)", int offset = -360) {
+static std::string told(const Supply &supply, const char *who = "Ridge (dev:1)") {
   char text[480];
-  supply.describe(who, offset, text, sizeof(text));
+  supply.describe(who, localOffsetMinutes, text, sizeof(text));
   return text;
 }
 
@@ -265,6 +268,19 @@ static void testLossAndReturn() {
   s.told(now + SETTLE_MS);
   CHECK(!s.take(SAID_BACK, back, now + SETTLE_MS + 1000));
   CHECK(!s.owed());
+}
+
+// An outage over the hour in which the clock changes: each time is told as the clock was at that time.
+static void testOutageOverTheClocksChange() {
+  gCase = "an outage over the clock's change";
+  const uint32_t change = 1805011200u;  // 2027-03-14, 2:00 AM in Tulsa, which is then 3:00 AM
+  gAheadFrom = change;
+  Supply s;
+  s.take(SAID_LOST, change - 58 * 60, 5000);
+  s.take(SAID_BACK, change + 14 * 60, 5000 + 72 * MIN_MS);
+  CHECK_TEXT(told(s), "Ridge (dev:1) has power again since 3:14 AM on Mar 14. It was out for 1 h 12 min, from 1:02 AM on "
+                      "Mar 14.");
+  gAheadFrom = UINT32_MAX;
 }
 
 // The capacitor did not last until the note of the loss was sent: both notes come together once the
@@ -1234,6 +1250,7 @@ static void reset(const char *name) {
   gMetadataFull = false;
   gConfigs.clear();
   gOffsetMinutes = -360;
+  gAheadFrom = UINT32_MAX;
   gLog.clear();
   gTransmissions.clear();
   gKicks = 0;
@@ -1894,6 +1911,7 @@ int main() {
   testWhatANoteSays();
   testWaits();
   testLossAndReturn();
+  testOutageOverTheClocksChange();
   testBothNotesTogether();
   testReturnWithoutALoss();
   testStartsCloseTogether();

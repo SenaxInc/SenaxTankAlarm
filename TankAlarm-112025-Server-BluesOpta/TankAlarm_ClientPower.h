@@ -154,9 +154,9 @@ class Supply {
 
   const char *subject() const { return state_.lost ? "TankAlarm Client Power Lost" : "TankAlarm Client Power Back"; }
 
-  // The email's text, for the client named `who`, with the times by a clock `offsetMinutes` ahead
-  // of UTC (0: none is set, and the text says UTC).
-  void describe(const char *who, int offsetMinutes, char *out, size_t size) const;
+  // The email's text, for the client named `who`. Its times are told by the clock that is
+  // `offsetAt(t)` minutes ahead of UTC at the time t (0: none is set, and the text says UTC).
+  void describe(const char *who, int (*offsetAt)(uint32_t), char *out, size_t size) const;
 
  private:
   struct Note {
@@ -285,13 +285,13 @@ inline void spanText(uint32_t seconds, char *out, size_t size) {
   }
 }
 
-inline void Supply::describe(const char *who, int offsetMinutes, char *out, size_t size) const {
+inline void Supply::describe(const char *who, int (*offsetAt)(uint32_t), char *out, size_t size) const {
   char began[40];
   char ended[40];
   char span[24];
   char often[80] = "";
-  clockText(state_.lostAt, offsetMinutes, began, sizeof(began));
-  clockText(state_.backAt, offsetMinutes, ended, sizeof(ended));
+  clockText(state_.lostAt, offsetAt(state_.lostAt), began, sizeof(began));
+  clockText(state_.backAt, offsetAt(state_.backAt), ended, sizeof(ended));
   if (state_.outages > 1) {
     snprintf(often, sizeof(often), " It lost power %u times %s.", (unsigned)state_.outages,
              told_ ? "since the last email about it" : "in all");

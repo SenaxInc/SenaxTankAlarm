@@ -168,6 +168,8 @@ A Client up to v2.3.1 with several of these sensors names the reason of the one 
 
 **The daily email is missing:** its time and recipients are on the **Contacts** page. The Server must have been running and online at that time. **Firmware up to v2.3.1 sends none at all when the Server started before its Notecard had the time**, as at its first start and after a long power failure: restart the Server once it is online, or save another time on the Contacts page.
 
+**The daily email comes an hour early or late, or its times are an hour off:** look at **Time Zone** and **Daylight Saving Time** under *Daily Report* on the **Contacts** page. Up to v2.5.0 the Server's clock does not change by itself: tick **Observe DST** in spring and untick it in fall.
+
 **The daily email shows the same reading as the day before:** it has the last reading that came, and there has been none since. From v2.5.0 on the email says so: each reading with the time at which it was taken, one of a day or more marked **NO NEW READING**, and its site named in the subject. (Up to v2.4.0 nothing tells it from a new one: look at the time on the sensor's card.)
    - Nothing comes from the Client any more: go on with [Section 3](#3-a-client-does-not-report).
    - It comes every day, for a Client that reports: its **Client Data Send Time** is T-0:00, so its report reaches the Server after the email has gone. Set it to an hour or two.

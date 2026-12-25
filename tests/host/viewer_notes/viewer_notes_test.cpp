@@ -85,6 +85,7 @@ char *dtostrf(double, signed char, unsigned char, char *) { abort(); }
 #include "TankAlarm_WebAnswer.h"
 #include <unistd.h>  // which the board's core brings, for the server's header:
 #include FLASHSAVE_H  // TankAlarm_FlashSave.h, for its hash
+#include LOCALCLOCK_H  // TankAlarm_LocalClock.h, the server's own clock
 
 static int failures = 0, checks = 0;
 #define CHECK(cond)                                                              \
@@ -334,7 +335,7 @@ struct Settings {
   uint8_t dailyHour;
   uint8_t dailyMinute;
   int16_t dailyTzOffsetMinutes;
-  bool dailyDstEnabled;
+  uint8_t dailyDstMode;
 };
 static Settings gConfig;
 static int settingsSaved = 0;
@@ -1724,10 +1725,35 @@ static void testSummaryNotSent() {
   CHECK(server::gNextViewerSummaryEpoch == now + 30.0);
 }
 
-static bool reportTimeIs(int hour, int minute, int offset, bool dst) {
+// The daily email keeps to its hour on the server's clock when that is put forward and back
+static void testEmailOverTheClocksChange() {
+  start();
+  server::gConfig.viewerEnabled = false;  // the email alone
+  server::gConfig.dailyHour = 4;
+  server::gConfig.dailyMinute = 0;
+  server::gConfig.dailyTzOffsetMinutes = -360;
+  server::gConfig.dailyDstMode = localclock::US_DATES;
+  now = 1805011200.0 - 44 * 3600.0;  // 2027-03-14, 08:00 UTC, is when Tulsa's clocks go forward
+  server::scheduleNextDailyEmail();
+  CHECK_TEXT(serverRunsFor(72.0), "email 10:00, email 9:00, email 9:00, ");
+  now = 1825570800.0 - 43 * 3600.0;  // ... and 2027-11-07, 07:00 UTC, when they go back
+  server::scheduleNextDailyEmail();
+  CHECK_TEXT(serverRunsFor(72.0), "email 9:00, email 10:00, email 10:00, ");
+  // Off, or an hour ahead all year: the same hour of UTC throughout
+  server::gConfig.dailyDstMode = localclock::STANDARD_ALL_YEAR;
+  now = 1805011200.0 - 44 * 3600.0;
+  server::scheduleNextDailyEmail();
+  CHECK_TEXT(serverRunsFor(72.0), "email 10:00, email 10:00, email 10:00, ");
+  server::gConfig.dailyDstMode = localclock::AHEAD_ALL_YEAR;
+  now = 1805011200.0 - 44 * 3600.0;
+  server::scheduleNextDailyEmail();
+  CHECK_TEXT(serverRunsFor(72.0), "email 9:00, email 9:00, email 9:00, ");
+}
+
+static bool reportTimeIs(int hour, int minute, int offset, int daylight) {
   const server::Settings &config = server::gConfig;
   return config.dailyHour == hour && config.dailyMinute == minute && config.dailyTzOffsetMinutes == offset &&
-         config.dailyDstEnabled == dst;
+         config.dailyDstMode == daylight;
 }
 
 // The server's Contacts page sends the time of the daily report along with the contacts. The time
@@ -1735,29 +1761,57 @@ static bool reportTimeIs(int hour, int minute, int offset, bool dst) {
 // taken up or neither is: with a time that had found no memory, or only a part of it, the page
 // said "saved".
 static void testReportTime() {
+  using localclock::AHEAD_ALL_YEAR;
+  using localclock::STANDARD_ALL_YEAR;
+  using localclock::US_DATES;
   startWithContacts();
   JsonDocument page = stored();
   page["contacts"][0]["name"] = "Office, day";
   const std::string wanted = text(page);
-  page["dailySchedule"] = json("{\"hour\":17,\"minute\":45,\"tzOffsetMinutes\":-360,\"dst\":true}");
+  page["dailySchedule"] = json("{\"hour\":17,\"minute\":45,\"tzOffsetMinutes\":-360,\"dstMode\":1}");
   page["pin"] = "1234";
   server::EthernetClient client;
   server::handleContactsPost(client, String(text(page).c_str()));
-  CHECK(server::status == 200 && reportTimeIs(17, 45, -360, true) && server::settingsSaved == 1);
+  CHECK(server::status == 200 && reportTimeIs(17, 45, -360, AHEAD_ALL_YEAR) && server::settingsSaved == 1);
   CHECK_TEXT(server::contactsFile, wanted);
   CHECK_TEXT(text(json(server::answer.c_str())["saved"]), "true");
   // The same once more changes nothing; a part of it, that part; none, nothing.
   server::handleContactsPost(client, String(text(page).c_str()));
   CHECK(server::settingsSaved == 1);
   server::handleContactsPost(client, String("{\"dailySchedule\":{\"minute\":15}}"));
-  CHECK(reportTimeIs(17, 15, -360, true) && server::settingsSaved == 2);
-  server::handleContactsPost(client, String("{\"dailySchedule\":{\"hour\":99,\"minute\":-4,\"tzOffsetMinutes\":9999}}"));
-  CHECK(reportTimeIs(23, 0, 840, true) && server::settingsSaved == 3);
+  CHECK(reportTimeIs(17, 15, -360, AHEAD_ALL_YEAR) && server::settingsSaved == 2);
+  server::handleContactsPost(client, String("{\"dailySchedule\":{\"hour\":99,\"minute\":-4,\"tzOffsetMinutes\":9999,\"dstMode\":1}}"));
+  CHECK(reportTimeIs(23, 0, 840, AHEAD_ALL_YEAR) && server::settingsSaved == 3);
   for (const char *none : {"{}", "{\"dailySchedule\":null}", "{\"dailySchedule\":\"17:45\"}", "{\"dailySchedule\":[7]}"}) {
     server::handleContactsPost(client, String(none));
-    CHECK(server::status == 200 && reportTimeIs(23, 0, 840, true) && server::settingsSaved == 3);
+    CHECK(server::status == 200 && reportTimeIs(23, 0, 840, AHEAD_ALL_YEAR) && server::settingsSaved == 3);
   }
   CHECK_TEXT(server::contactsFile, wanted);
+  // Each daylight saving setting is taken up; the next email's time goes by it at once.
+  now = 1798186800.0;  // 2026-12-25, 08:20 UTC
+  for (int daylight : {STANDARD_ALL_YEAR, US_DATES, AHEAD_ALL_YEAR}) {
+    server::handleContactsPost(client, String(("{\"dailySchedule\":{\"hour\":4,\"minute\":0,\"tzOffsetMinutes\":-360,"
+                                               "\"dstMode\":" + std::to_string(daylight) + "}}").c_str()));
+    CHECK(server::status == 200 && reportTimeIs(4, 0, -360, daylight));
+    CHECK(server::gNextDailyEmailEpoch == 1798192800.0 - (daylight == AHEAD_ALL_YEAR ? 3600.0 : 0.0));  // 10:00 UTC
+  }
+  CHECK(server::settingsSaved == 6);
+  // A page that was opened before the server's update sends the box that it had then ("dst"), ticked or
+  // not, and one that names no setting that there is, or none at all, is no better: the setting stays as
+  // long as the zone does. For another zone it is what is usual there.
+  for (const char *other : {",\"dst\":false", ",\"dst\":true", ",\"dstMode\":3", ",\"dstMode\":-1", ",\"dstMode\":true",
+                            ",\"dstMode\":\"2\"", ",\"dstMode\":null", ""}) {
+    const std::string rest = std::string(other) + "}}";
+    server::settingsSaved = 0;
+    server::gConfig.dailyDstMode = AHEAD_ALL_YEAR;
+    server::handleContactsPost(client, String(("{\"dailySchedule\":{\"tzOffsetMinutes\":-360" + rest).c_str()));
+    CHECK(server::status == 200 && reportTimeIs(4, 0, -360, AHEAD_ALL_YEAR) && server::settingsSaved == 0);
+    server::handleContactsPost(client, String(("{\"dailySchedule\":{\"tzOffsetMinutes\":-300" + rest).c_str()));
+    CHECK(server::status == 200 && reportTimeIs(4, 0, -300, US_DATES) && server::settingsSaved == 1);
+    server::handleContactsPost(client, String(("{\"dailySchedule\":{\"tzOffsetMinutes\":-600" + rest).c_str()));
+    CHECK(server::status == 200 && reportTimeIs(4, 0, -600, STANDARD_ALL_YEAR) && server::settingsSaved == 2);
+    server::handleContactsPost(client, String(("{\"dailySchedule\":{\"tzOffsetMinutes\":-360" + rest).c_str()));
+  }
 
   int saved = 0, refused = 0;
   for (int fromThereOn = 0; fromThereOn < 2; ++fromThereOn) {
@@ -1770,11 +1824,11 @@ static void testReportTime() {
       server::handleContactsPost(client, body);
       memoryRefusedFrom = 0;
       if (server::contactsFile == wanted) {
-        CHECK(server::status == 200 && reportTimeIs(17, 45, -360, true) && server::settingsSaved == 1);
+        CHECK(server::status == 200 && reportTimeIs(17, 45, -360, AHEAD_ALL_YEAR) && server::settingsSaved == 1);
         ++saved;
       } else {
         CHECK_TEXT(server::contactsFile, STORED_CONTACTS);
-        CHECK(server::status != 200 && reportTimeIs(5, 30, 0, false) && server::settingsSaved == 0);
+        CHECK(server::status != 200 && reportTimeIs(5, 30, 0, STANDARD_ALL_YEAR) && server::settingsSaved == 0);
         ++refused;
       }
       if (memoryAsked < request) break;
@@ -1958,6 +2012,7 @@ int main() {
   testChangesThatWait();
   testAdminsChange();
   testClockSetLate();
+  testEmailOverTheClocksChange();
   testAlarmBeforeTheClock();
   testSummaryNotSent();
   testReportTime();
