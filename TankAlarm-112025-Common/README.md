@@ -84,7 +84,7 @@ Host tests: `tests/host/stored_file`.
 ### TankAlarm_WebAnswer.h
 For the web pages of the server and the viewer (each includes it itself):
 - `TankAlarmWebAnswer` - Sends an answer's text in blocks, a page straight out of flash or a JSON document. It stops at a block that the browser does not take in four tries (6 s on the Opta, `TANKALARM_WEB_ANSWER_TRIES`), and after 20 s (`TANKALARM_WEB_ANSWER_MAX_MS`): a browser that goes silent must not hold `loop()` until the watchdog restarts the device
-- `tankalarm_webRequestComes()` - Waits until something comes on a new connection, for 5 s at the most (`TANKALARM_WEB_REQUEST_WAIT_MS`). A browser opens spare connections and may send nothing on them. Such a one is closed without an answer: the browser would take it for the answer to its next request
+- `tankalarm_webRequestComes()` - Waits until something comes on a new connection, for 5 s at the most (`TANKALARM_WEB_REQUEST_MAX_MS`), and returns how many ms are left for the headers of the request (1 s at the least, `TANKALARM_WEB_REQUEST_LEAST_MS`). A browser opens spare connections and may send nothing on them. Such a one is closed without an answer: the browser would take it for the answer to its next request
 
 Host tests: `tests/host/web_answer`.
 

@@ -32,28 +32,36 @@
 #ifndef TANKALARM_WEB_ANSWER_TRIES
 #define TANKALARM_WEB_ANSWER_TRIES 4
 #endif
-// How long a new connection may say nothing.
-#ifndef TANKALARM_WEB_REQUEST_WAIT_MS
-#define TANKALARM_WEB_REQUEST_WAIT_MS 5000UL
+// How long the browser has for a request, headers included, from the start of the connection on.
+#ifndef TANKALARM_WEB_REQUEST_MAX_MS
+#define TANKALARM_WEB_REQUEST_MAX_MS 5000UL
+#endif
+// How long it has at the least once the request has begun: on a spare connection one can begin late.
+#ifndef TANKALARM_WEB_REQUEST_LEAST_MS
+#define TANKALARM_WEB_REQUEST_LEAST_MS 1000UL
 #endif
 
-// Whether the browser sends anything on a new connection. A browser opens a spare one beside the one
-// that it needs, to have it at hand, and may send nothing on it for as long as the page is open. The
-// caller closes such a connection without a word. An answer would lie there when the browser takes
-// the connection for its next request, and it would read that one as the answer to it (a page that
-// was open for more than 5 s then got "404 Not Found" for the first thing it asked). A connection
-// that is closed it leaves aside, and opens another.
+// Waits for the request on a new connection. Returns how many ms it may still take until its headers
+// are whole, or 0 where none has begun. A browser opens a spare connection beside the one that it
+// needs, to have it at hand, and may send nothing on it for as long as the page is open. The caller
+// closes such a one without a word. An answer would lie there when the browser takes the connection
+// for its next request, and it would read that one as the answer to it (a page that was open for more
+// than 5 s then got "404 Not Found" for the first thing it asked). A connection that is closed it
+// leaves aside, and opens another.
 // `wait` waits so many ms and keeps the watchdog quiet meanwhile.
 template <typename Client>
-bool tankalarm_webRequestComes(Client &client, void (*wait)(unsigned long)) {
+unsigned long tankalarm_webRequestComes(Client &client, void (*wait)(unsigned long)) {
   const unsigned long sinceMs = millis();
   while (client.available() <= 0) {
-    if (!client.connected() || millis() - sinceMs >= TANKALARM_WEB_REQUEST_WAIT_MS) {
-      return false;
+    if (!client.connected() || millis() - sinceMs >= TANKALARM_WEB_REQUEST_MAX_MS) {
+      return 0;
     }
     wait(1);
   }
-  return true;
+  const unsigned long waitedMs = millis() - sinceMs;
+  return waitedMs + TANKALARM_WEB_REQUEST_LEAST_MS < TANKALARM_WEB_REQUEST_MAX_MS
+             ? TANKALARM_WEB_REQUEST_MAX_MS - waitedMs
+             : TANKALARM_WEB_REQUEST_LEAST_MS;
 }
 
 // Client is the connection's class (EthernetClient). One object for the whole of an answer: it

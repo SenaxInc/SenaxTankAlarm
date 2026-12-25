@@ -575,7 +575,7 @@ static void postOnTheViewer(const std::string &json) {
   String method, path, body;
   size_t length = 0;
   bool tooLarge = false;
-  if (!viewer::readHttpRequest(client, method, path, body, length, tooLarge)) {
+  if (!viewer::readHttpRequest(client, 5000, method, path, body, length, tooLarge)) {
     viewer::respondStatus(client, 400, "Bad Request");
   } else if (method == "POST" && path == "/api/contacts") {
     viewer::handleContactsPost(client, body);
@@ -1841,19 +1841,27 @@ static void testReportTime() {
 // that could be "Not Found". (What the server does with half a request: ../short_memory.)
 static void testHalfARequest() {
   start();
-  const auto reads = [](const char *request) {
+  uint32_t tookMs = 0;
+  const auto reads = [&tookMs](const char *request, unsigned long headersMs) {
     viewer::EthernetClient client;
     client.request = request;
     String method, path, body;
     size_t length = 0;
     bool tooLarge = false;
-    return viewer::readHttpRequest(client, method, path, body, length, tooLarge);
+    const uint32_t before = hostMillis;
+    const bool read = viewer::readHttpRequest(client, headersMs, method, path, body, length, tooLarge);
+    tookMs = hostMillis - before;
+    return read;
   };
-  for (const char *part : {"", "GET /api/contacts", "GET /api/contacts HTTP/1.1", "GET /api/contacts HTTP/1.1\r", "\r\n\r\n"}) {
-    CHECK(!reads(part));
+  // The connection stays open: what is not whole holds up loop() for the headers' time, and no longer.
+  for (unsigned long headersMs : {1000UL, 3210UL, 5000UL}) {
+    for (const char *part : {"", "GET /api/contacts", "GET /api/contacts HTTP/1.1", "GET /api/contacts HTTP/1.1\r"}) {
+      CHECK(!reads(part, headersMs) && tookMs == headersMs);
+    }
+    CHECK(!reads("\r\n\r\n", headersMs) && tookMs == 0);
+    CHECK(reads("GET /api/contacts HTTP/1.1\r\n\r\n", headersMs) && tookMs == 0);
+    CHECK(reads("GET /api/contacts HTTP/1.1\r\nHost: 192.168.1.", headersMs) && tookMs == headersMs);
   }
-  CHECK(reads("GET /api/contacts HTTP/1.1\r\n\r\n"));
-  CHECK(reads("GET /api/contacts HTTP/1.1\r\nHost: 192.168.1."));  // it goes away in the middle of the rest
 }
 
 // --- The network profile ---

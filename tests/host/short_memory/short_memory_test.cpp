@@ -245,8 +245,17 @@ static void addContactChoices(JsonDocument &doc) {
 struct EthernetClient {
   std::string request;
   size_t taken = 0;
-  int available() const { return (int)(request.size() - taken); }
-  bool connected() const { return taken < request.size(); }
+  std::string rest;             // of the request, and when it comes
+  unsigned long restAtMs = 0;
+  bool stays = false;           // true: the browser keeps the connection open
+  int available() {
+    if (!rest.empty() && hostMillis >= restAtMs) {
+      request += rest;
+      rest.clear();
+    }
+    return (int)(request.size() - taken);
+  }
+  bool connected() { return stays || available() > 0; }
   int read() { return (unsigned char)request[taken++]; }
 };
 static int status = 0;
@@ -620,12 +629,16 @@ struct Request {
   bool tooLarge = false;
   char session[17] = "";
 };
-static Request request(const std::string &sent) {
+static Request request(EthernetClient &client, unsigned long headersMs) {
   Request r;
+  r.read = readHttpRequest(client, headersMs, r.method, r.path, r.body, r.length, r.tooLarge, r.session,
+                           sizeof(r.session));
+  return r;
+}
+static Request request(const std::string &sent) {
   EthernetClient client;
   client.request = sent;
-  r.read = readHttpRequest(client, r.method, r.path, r.body, r.length, r.tooLarge, r.session, sizeof(r.session));
-  return r;
+  return request(client, 5000);
 }
 static std::string post(const std::string &body) {
   return "POST /api/contacts?x=1 HTTP/1.1\r\nHost: server\r\nCookie: a=b; tankalarm_session=0123456789abcdef\r\n"
@@ -655,6 +668,30 @@ static void testRequest() {
   }
   // With one there is, also when the browser goes away in the middle of the rest.
   CHECK(request("GET /api/clients HTTP/1.1\r\nHost: ser").read);
+  // One that says no more while its connection is open holds up loop() for the headers' time, and
+  // what comes within that time counts.
+  for (unsigned long headersMs : {1000UL, 3210UL, 5000UL}) {
+    const auto reads = [&](const char *first, const char *rest, unsigned long afterMs) {
+      EthernetClient client;
+      client.stays = true;
+      client.request = first;
+      client.rest = rest;
+      client.restAtMs = hostMillis + afterMs;
+      return request(client, headersMs);
+    };
+    const char *const SESSION = "ver\r\nX-Session: fedcba9876543210\r\n\r\n";
+    unsigned long before = hostMillis;
+    CHECK(!reads("GET", "", 0).read && hostMillis - before == headersMs);
+    before = hostMillis;
+    r = reads("GET /api/clients HTTP/1.1\r\nHost: ser", "", 0);
+    CHECK(r.read && r.session[0] == '\0' && hostMillis - before == headersMs);
+    before = hostMillis;
+    r = reads("GET /api/clients HTTP/1.1\r\nHost: ser", SESSION, headersMs - 1);
+    CHECK(r.read && hostMillis - before == headersMs - 1);
+    CHECK_TEXT(r.session, "fedcba9876543210");
+    r = reads("GET /api/clients HTTP/1.1\r\nHost: ser", SESSION, headersMs);
+    CHECK(r.read && r.session[0] == '\0');
+  }
 
   // A character that found no memory was left out, and the page's list was saved without a contact.
   int whole = 0, refused = 0;

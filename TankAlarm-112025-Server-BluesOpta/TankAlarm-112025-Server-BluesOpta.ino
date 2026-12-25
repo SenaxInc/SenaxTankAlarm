@@ -3695,7 +3695,7 @@ static void checkServerVoltage();
 static void checkForFirmwareUpdate();
 static void enableDfuMode();
 static void handleWebRequests();
-static bool readHttpRequest(EthernetClient &client, String &method, String &path, String &body, size_t &contentLength, bool &bodyTooLarge, char *sessionHdr, size_t sessionHdrSize);
+static bool readHttpRequest(EthernetClient &client, unsigned long headersMs, String &method, String &path, String &body, size_t &contentLength, bool &bodyTooLarge, char *sessionHdr, size_t sessionHdrSize);
 static void serveFile(EthernetClient &client, const char *html, bool overlay = false);
 static void respondJson(EthernetClient &client, const String &body, int status);
 static bool respondJson(EthernetClient &client, const JsonDocument &doc, int status);
@@ -12539,7 +12539,8 @@ static void handleWebRequests() {
     return;
   }
   // A browser's spare connection, on which it asks for nothing, gets no answer
-  if (!tankalarm_webRequestComes(client, safeSleep)) {
+  const unsigned long requestMs = tankalarm_webRequestComes(client, safeSleep);
+  if (requestMs == 0) {
     client.stop();
     return;
   }
@@ -12552,7 +12553,7 @@ static void handleWebRequests() {
 
   char sessionHdr[17] = "";
 
-  if (!readHttpRequest(client, method, path, body, contentLength, bodyTooLarge, sessionHdr, sizeof(sessionHdr))) {
+  if (!readHttpRequest(client, requestMs, method, path, body, contentLength, bodyTooLarge, sessionHdr, sizeof(sessionHdr))) {
     respondStatus(client, 400, "Bad Request");
     client.stop();
     return;
@@ -12933,7 +12934,8 @@ static bool extractCookieValue(const char *cookieHeader, const char *cookieName,
   return false;
 }
 
-static bool readHttpRequest(EthernetClient &client, String &method, String &path, String &body, size_t &contentLength, bool &bodyTooLarge, char *sessionHdr, size_t sessionHdrSize) {
+// `headersMs`: what tankalarm_webRequestComes() leaves for the headers.
+static bool readHttpRequest(EthernetClient &client, unsigned long headersMs, String &method, String &path, String &body, size_t &contentLength, bool &bodyTooLarge, char *sessionHdr, size_t sessionHdrSize) {
   method = "";
   path = "";
   contentLength = 0;
@@ -12951,7 +12953,7 @@ static bool readHttpRequest(EthernetClient &client, String &method, String &path
   char sessionCookie[17] = "";
 
   unsigned long start = millis();
-  while (client.connected() && millis() - start < 5000UL) {
+  while (client.connected() && millis() - start < headersMs) {
     if (!client.available()) {
       safeSleep(1);
       continue;

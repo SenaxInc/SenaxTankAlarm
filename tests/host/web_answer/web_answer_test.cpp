@@ -119,6 +119,7 @@ static void respondStatus(EthernetClient &, int status, const char *) { statusSe
 // The sketches' own readHttpRequest() are tested in short_memory and in viewer_notes. This one takes
 // the first line, and nothing that is no whole line.
 static int requestsRead = 0;
+static unsigned long headersMayTake = 0;  // ms
 static bool readRequest(EthernetClient &client, String &method, String &path) {
   ++requestsRead;
   const size_t space = client.asks.find(' '), end = client.asks.find(' ', space + 1);
@@ -127,10 +128,14 @@ static bool readRequest(EthernetClient &client, String &method, String &path) {
   path = client.asks.substr(space + 1, end - space - 1);
   return true;
 }
-static bool readHttpRequest(EthernetClient &client, String &method, String &path, String &, size_t &, bool &, char *, size_t) {
+static bool readHttpRequest(EthernetClient &client, unsigned long headersMs, String &method, String &path, String &,
+                            size_t &, bool &, char *, size_t) {
+  headersMayTake = headersMs;
   return readRequest(client, method, path);
 }
-static bool readHttpRequest(EthernetClient &client, String &method, String &path, String &, size_t &, bool &) {
+static bool readHttpRequest(EthernetClient &client, unsigned long headersMs, String &method, String &path, String &,
+                            size_t &, bool &) {
+  headersMayTake = headersMs;
   return readRequest(client, method, path);
 }
 static std::string wentOn;  // the request that goes on to the pages' handlers
@@ -446,9 +451,9 @@ static const char kRequest[] = "GET /api/contacts HTTP/1.1\r\n\r\n";
 // The spare connection of a browser: nothing comes on it. It is closed without a word, for the
 // browser would take one for the answer to its next request.
 static void aSilentConnectionGetsNoAnswer() {
-  CHECK(TANKALARM_WEB_REQUEST_WAIT_MS <= 5000UL);  // for so long loop() does nothing else
+  CHECK(TANKALARM_WEB_REQUEST_MAX_MS <= 5000UL);  // for so long loop() does nothing else
   for (void (*sketch)() : {serverTakes, viewerTakes}) {
-    CHECK(takes(sketch, "") == TANKALARM_WEB_REQUEST_WAIT_MS);
+    CHECK(takes(sketch, "") == TANKALARM_WEB_REQUEST_MAX_MS);
     CHECK(statusSent == 0 && requestsRead == 0 && wentOn.empty() && stops == 1);
     CHECK(longestWaitMs == 1);  // the watchdog is kicked all the while
     // One that the browser closes meanwhile holds up nothing
@@ -457,16 +462,18 @@ static void aSilentConnectionGetsNoAnswer() {
     CHECK(takes(sketch, "", 0, 0) == 0);
     CHECK(statusSent == 0 && requestsRead == 0 && wentOn.empty() && stops == 1);
     // What comes later is too late: the browser asks again, on another connection
-    CHECK(takes(sketch, kRequest, TANKALARM_WEB_REQUEST_WAIT_MS + 1) == TANKALARM_WEB_REQUEST_WAIT_MS);
+    CHECK(takes(sketch, kRequest, TANKALARM_WEB_REQUEST_MAX_MS + 1) == TANKALARM_WEB_REQUEST_MAX_MS);
     CHECK(statusSent == 0 && requestsRead == 0 && wentOn.empty() && stops == 1);
   }
 }
 
 static void aRequestGoesOn() {
   for (void (*sketch)() : {serverTakes, viewerTakes}) {
-    for (unsigned long afterMs : {0UL, 1UL, 250UL, 3000UL, TANKALARM_WEB_REQUEST_WAIT_MS}) {
+    for (unsigned long afterMs : {0UL, 1UL, 250UL, 3000UL, 3999UL, 4000UL, 4001UL, 4900UL, TANKALARM_WEB_REQUEST_MAX_MS}) {
       CHECK(takes(sketch, kRequest, afterMs) == afterMs);
       CHECK(wentOn == "GET /api/contacts" && requestsRead == 1 && statusSent == 0 && stops == 0);
+      // The headers have what is left of the five seconds. One that begins late has a second all the same.
+      CHECK(headersMayTake == (afterMs < 4000 ? 5000 - afterMs : 1000));
     }
     // Also when the browser has closed its side by then
     CHECK(takes(sketch, kRequest, 0, 0) == 0);
