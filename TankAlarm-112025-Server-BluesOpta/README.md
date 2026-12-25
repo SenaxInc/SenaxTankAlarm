@@ -126,7 +126,7 @@ The pages load without a login, but hold no data. Every address under `/api/` ex
 | `/api/config`, `/api/config/retry`, `/api/config/cancel`, `/api/sync-request` | A Client's configuration |
 | `/api/request-update` | Ask a Client for a reading |
 | `/api/charger-log` | Ask a Client for all of its solar charger's log. From v2.5.0 on |
-| `/api/relay`, `/api/relay/clear` | Relay commands. The relays do not switch in Client firmware up to v2.5.0 |
+| `/api/relay`, `/api/relay/clear` | Relay commands. The relays do not switch in Client firmware up to v2.6.0 |
 | `/api/alarm/snooze` | Stop or resume the reminders of an alarm |
 | `/api/contacts`, `/api/email-format`, `/api/sms/optout`, `/api/email/optout`, `/api/sms/test`, `/api/email/test` | People and messages |
 | `/api/server-settings`, `/api/pause` | The Server itself |

@@ -143,7 +143,7 @@ A Client up to v2.3.1 with several of these sensors names the reason of the one 
 
 **"Sensor stuck":** ten readings in a row that differ by less than 0.05. A tank that nobody uses does that too. Switch **Stuck Sensor Detection** off for it. Up to v2.3.1, switch it off for every float switch: it holds the alarm back.
 
-**Float switches and pulse sensors** on the Opta's own inputs are not read up to v2.5.0: see [Known limitations](../../README.md#-known-limitations). **0-10V sensors** on them read about 8% low up to v2.3.1.
+**Float switches and pulse sensors** on the Opta's own inputs are not read up to v2.6.0: see [Known limitations](../../README.md#-known-limitations). **0-10V sensors** on them read about 8% low up to v2.3.1.
 
 ---
 
