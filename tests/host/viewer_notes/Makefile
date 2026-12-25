@@ -26,6 +26,7 @@ VIEWER    ?= $(REPO_ROOT)/TankAlarm-112025-Viewer-BluesOpta/TankAlarm-112025-Vie
 SERVER    ?= $(REPO_ROOT)/TankAlarm-112025-Server-BluesOpta/TankAlarm-112025-Server-BluesOpta.ino
 COMMON    := $(REPO_ROOT)/TankAlarm-112025-Common/src
 FLASHSAVE := $(REPO_ROOT)/TankAlarm-112025-Server-BluesOpta/TankAlarm_FlashSave.h
+CLOCK     := $(REPO_ROOT)/TankAlarm-112025-Server-BluesOpta/TankAlarm_LocalClock.h
 BUILD_DIR ?= $(SUITE_DIR)/build
 
 ARDUINOJSON_DIR  ?=
@@ -40,7 +41,7 @@ CXXFLAGS := -std=gnu++14 -Wall -Wextra
 # The lifted code is found in the build folder alone (the test includes it with <>), so a copy
 # left beside the test cannot be built in its place.
 CPPFLAGS  = -DARDUINO_OPTA -DARDUINOJSON_ENABLE_ARDUINO_STRING=1 -DARDUINO_STRING_H='"$(API_DIR)/String.h"' \
-            -DFLASHSAVE_H='"$(FLASHSAVE)"' \
+            -DFLASHSAVE_H='"$(FLASHSAVE)"' -DLOCALCLOCK_H='"$(CLOCK)"' \
             -I$(SUITE_DIR)/stub -I$(BUILD_DIR) -I$(COMMON) -isystem $(ARDUINOJSON_DIR)
 # Only the plain build uses -Werror, as in config_time: the sanitizers' instrumentation makes GCC
 # warn falsely in ArduinoJson (maybe-uninitialized), which that build leaves out.
@@ -96,7 +97,7 @@ LIFTED        := $(COMMON_LIFTED) $(BUILD_DIR)/viewer_notes_viewer_blocks.inc \
                  $(BUILD_DIR)/viewer_notes_viewer.inc $(BUILD_DIR)/viewer_notes_server_blocks.inc \
                  $(BUILD_DIR)/viewer_notes_server.inc
 SRC           := $(SUITE_DIR)/viewer_notes_test.cpp
-DEPS          := $(SRC) $(LIFTED) $(SUITE_DIR)/stub/Arduino.h $(COMMON)/TankAlarm_WebAnswer.h $(FLASHSAVE)
+DEPS          := $(SRC) $(LIFTED) $(SUITE_DIR)/stub/Arduino.h $(COMMON)/TankAlarm_WebAnswer.h $(FLASHSAVE) $(CLOCK)
 
 STRING_SAN := $(BUILD_DIR)/String_san.o
 STRING_O2  := $(BUILD_DIR)/String_o2.o

@@ -762,6 +762,33 @@ test('configuration page: each kind of sensor is saved as it was stored', async 
   }
 });
 
+test("configuration page: the client's report is timed for the earlier of the email's two hours", async () => {
+  // A client's report goes at an hour of UTC. The email goes an hour of UTC earlier in summer.
+  const { config } = sample.answersAt(NOW).server.reads['/api/client']();
+  const timed = async (dailySchedule) => {
+    const page = await openPage('CONFIG_GENERATOR_HTML', '/config-generator?uid=' + encodeURIComponent(NORTH), {
+      'GET /api/client': () => Object.assign(sample.answersAt(NOW).server.reads['/api/client'](), { config: { ...config, dailyReportOffsetMinutes: 120 } }),
+      'GET /api/contacts': directory([], { dailySchedule }),
+    });
+    const words = [page.$('#dailyEmailTimeDisplay').textContent, page.$('#dailyOffsetHint').textContent];
+    await page.click('#sendConfigBtn');
+    const { reportHour, reportMinute, dailyReportOffsetMinutes } = page.sent('POST', '/api/config').pop().body.config;
+    checkEq('no script errors', page.errors, []);
+    page.close();
+    return [`${reportHour}:${reportMinute} UTC`, dailyReportOffsetMinutes, ...words];
+  };
+  checkEq('it changes by itself', await timed({ hour: 4, minute: 0, tzOffsetMinutes: -360, dstMode: 2 }),
+    ['7:0 UTC', 120, '04:00 US Central', 'Client daily telemetry will be sent at 02:00 US Central (T-2:00 before the email). ' +
+     'In winter it is sent at 01:00: a client does not change its clock.']);
+  checkEq('over midnight', (await timed({ hour: 2, minute: 30, tzOffsetMinutes: -360, dstMode: 2 })).pop(),
+    'Client daily telemetry will be sent at 00:30 US Central (T-2:00 before the email). ' +
+    'In winter it is sent at 23:30: a client does not change its clock.');
+  checkEq('standard time all year', await timed({ hour: 4, minute: 0, tzOffsetMinutes: -360, dstMode: 0 }),
+    ['8:0 UTC', 120, '04:00 US Central', 'Client daily telemetry will be sent at 02:00 US Central (T-2:00 before the email).']);
+  checkEq('an hour ahead all year', await timed({ hour: 4, minute: 0, tzOffsetMinutes: -360, dstMode: 1 }),
+    ['7:0 UTC', 120, '04:00 US Central (DST)', 'Client daily telemetry will be sent at 02:00 US Central (DST) (T-2:00 before the email).']);
+});
+
 test('configuration page: each kind of power is saved as it was stored', async () => {
   const { config } = sample.answersAt(NOW).server.reads['/api/client']();
   const noDivider = { enabled: false, pin: 0, r1Kohm: 22, r2Kohm: 47 };
@@ -1070,7 +1097,7 @@ function directory(contacts, more) {
   return () => Object.assign({
     contacts, smsAlertRecipients: contacts.map((c) => c.id), emailAlertRecipients: [], dailyReportRecipients: [], serverSmsRecipients: [],
     adminEmailRecipients: [],
-    smsOptOut: [], emailOptOut: [], sites: ['North', 'South'], dailySchedule: { hour: 6, minute: 0, tzOffset: -6, dst: true },
+    smsOptOut: [], emailOptOut: [], sites: ['North', 'South'], dailySchedule: { hour: 6, minute: 0, tzOffsetMinutes: -360, dstMode: 2 },
     alarms: [{ id: NORTH + '_1', site: 'North', label: 'Crude "A"', type: 'high' }, { id: SOUTH + '_1', site: 'South', label: 'Water', type: 'low' }],
   }, more);
 }
@@ -1124,6 +1151,43 @@ test('contacts: names with quotes, and a choice that is gone from the configurat
   page.$('#contactForm').dispatch('submit');
   await page.run(100);
   checkEq('saving keeps both', page.sent('POST', '/api/contacts').map((r) => r.body.contacts[0].alarmAssociations.slice().sort()), [[NORTH + '_1', gone].sort()]);
+  page.close();
+});
+
+test("contacts: the server's clock, and whether it changes with daylight saving time", async () => {
+  let dailySchedule = { hour: 4, minute: 5, tzOffsetMinutes: -360, dstMode: 2 };
+  const page = await openPage('CONTACTS_MANAGER_HTML', '/contacts', {
+    'GET /api/contacts': () => directory([person('c1', 'Ann', [])], { dailySchedule })(),
+    'POST /api/contacts': (request) => { ({ dailySchedule } = request.body); return { success: true, saved: true }; },
+  });
+  const shows = () => ['#dailyTimeInput', '#dailyTzSelect', '#dailyDstSelect'].map((id) => page.$(id).value);
+  const sent = () => page.sent('POST', '/api/contacts').map((r) => r.body.dailySchedule);
+  const chosen = () => page.$('#dailyDstSelect').options.find((o) => o.selected).text;
+  checkEq('as the server has it', shows(), ['04:05', '-360', '2']);
+  checkHas('in words', chosen(), 'by itself');
+  checkEq('nothing is sent by that', sent(), []);
+  await page.choose('#dailyDstSelect', '0');
+  checkEq('standard time all year', sent().pop(), { hour: 4, minute: 5, tzOffsetMinutes: -360, dstMode: 0 });
+  await page.type('#dailyTimeInput', '17:30');
+  checkEq('which another send time leaves alone', sent().pop(), { hour: 17, minute: 30, tzOffsetMinutes: -360, dstMode: 0 });
+  // Another time zone comes with what is usual there, which can be changed after it
+  for (const [zone, usual] of [['-300', 2], ['-420', 2], ['-480', 2], ['-540', 2], ['-600', 0], ['0', 0], ['-360', 2]]) {
+    await page.choose('#dailyTzSelect', zone);
+    checkEq('zone ' + zone, sent().pop(), { hour: 17, minute: 30, tzOffsetMinutes: Number(zone), dstMode: usual });
+    checkEq('... which the page shows', shows(), ['17:30', zone, String(usual)]);
+  }
+  await page.choose('#dailyDstSelect', '1');
+  checkEq('an hour ahead all year', sent().pop(), { hour: 17, minute: 30, tzOffsetMinutes: -360, dstMode: 1 });
+  checkEq('each change is sent once', sent().length, 10);
+  checkEq('no script errors', page.errors, []);
+  page.close();
+});
+
+test('contacts: the setting of a server that does not name it, as firmware up to v2.5.0 does', async () => {
+  const page = await openPage('CONTACTS_MANAGER_HTML', '/contacts', {
+    'GET /api/contacts': directory([person('c1', 'Ann', [])], { dailySchedule: { hour: 6, minute: 0, tzOffsetMinutes: -360, dst: true } }),
+  });
+  checkEq('is standard time', page.$('#dailyDstSelect').value, '0');
   page.close();
 });
 

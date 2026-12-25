@@ -35,6 +35,8 @@ typedef ArduinoJson::JsonDocument PlainJsonDocument;
 #include <TankAlarm_ChargerLog.h>
 // What was forecast for a client's site, as handleAlarm() reads it (tested in ../panel_weather).
 #include "../../../TankAlarm-112025-Server-BluesOpta/TankAlarm_PanelWeather.h"
+// The server's own clock, by which the emails' lines tell their times (tested in ../local_clock).
+#include "../../../TankAlarm-112025-Server-BluesOpta/TankAlarm_LocalClock.h"
 
 static unsigned long gChecks = 0;
 static unsigned long gFailures = 0;
@@ -405,15 +407,15 @@ static ClientConfigSnapshot *findClientConfigSnapshot(const char *clientUid) {
   }
   return nullptr;
 }
-// The server's settings, as far as the panel's code reads them: the time zone of the daily
-// email, which panelOffsetMinutes() gives the shaded hours on.
+// The server's settings, as far as the panel's code reads them: the time zone and the daylight saving
+// setting of its clock, which panelOffsetMinutes() gives the shaded hours on.
 struct ServerConfigStandIn {
   int16_t dailyTzOffsetMinutes;
-  bool dailyDstEnabled;
+  uint8_t dailyDstMode;
   char smsPrimary[20] = "";
   char smsSecondary[20] = "";
 };
-static ServerConfigStandIn gConfig = {0, false};
+static ServerConfigStandIn gConfig = {0, localclock::STANDARD_ALL_YEAR};
 struct SensorRecord {
   char clientUid[48];
   char site[32];
@@ -906,7 +908,7 @@ static void freshServer() {
   mbedFS = &gMbedFsObject;
   heapLeft(-1);
   heapRefusesSizes(0, 0);
-  gConfig = {0, false};
+  gConfig = {0, localclock::STANDARD_ALL_YEAR};
   storesAtStart();
   gRenames = 0;
   gRenamesToFail = 0;
@@ -1068,13 +1070,14 @@ static void clientList(bool summaryOnly, const std::vector<std::string> &listed 
 static std::string asOf(const char *uid) {
   const uint32_t said = panelday::statusAt(findPanelClient(uid)->panel);
   if (said == 0) return " (as of an unknown time)";
-  const long local = (long)said + panelOffsetMinutes() * 60L;
+  const int offset = localOffsetMinutes(said);
+  const long local = (long)said + offset * 60L;
   const time_t at = (time_t)local;
   char date[16], text[48];
   strftime(date, sizeof(date), "%b", gmtime(&at));
   const long minute = local % 86400L / 60L;
   snprintf(text, sizeof(text), " (as of %ld:%02ld %s%s on %s %d)", (minute / 60 + 11) % 12 + 1, minute % 60,
-           minute < 720 ? "AM" : "PM", panelOffsetMinutes() == 0 ? " UTC" : "", date, gmtime(&at)->tm_mday);
+           minute < 720 ? "AM" : "PM", offset == 0 ? " UTC" : "", date, gmtime(&at)->tm_mday);
   return text;
 }
 // The panels' lines in the daily email, without the times that they end with: each has its own
@@ -7184,10 +7187,10 @@ static void testEmailLinesSayWhen() {
   gConfig.dailyTzOffsetMinutes = -360;
   CHECK_TEXT(lines(third + 7200.0),
              dayLine + " (as of 2:00 AM on Dec 6); no steady sun on the solar panel for 30 h (as of 2:00 AM on Dec 6); ");
-  gConfig.dailyDstEnabled = true;
+  gConfig.dailyDstMode = localclock::AHEAD_ALL_YEAR;
   CHECK_TEXT(lines(third + 7200.0),
              dayLine + " (as of 3:00 AM on Dec 6); no steady sun on the solar panel for 30 h (as of 3:00 AM on Dec 6); ");
-  gConfig.dailyDstEnabled = false;
+  gConfig.dailyDstMode = localclock::STANDARD_ALL_YEAR;
   gConfig.dailyTzOffsetMinutes = -600;
   CHECK(lines(third + 7200.0).find("at most) (as of 10:00 PM on Dec 5); ") != std::string::npos);
   gConfig.dailyTzOffsetMinutes = -360;
@@ -7201,6 +7204,20 @@ static void testEmailLinesSayWhen() {
   // The time takes 31 characters at the most, for which a line's buffer has room behind any text
   CHECK(strlen(" (as of 12:59 PM UTC on Dec 23)") == 31);
   CHECK(panelday::ATTENTION_TEXT_MAX - 1 + 31 < panelday::ATTENTION_TEXT_MAX + 32);
+  // A day that ended before the clock was put an hour ahead, in the email that goes out after it: the
+  // time is by the clock as it was at the day's end
+  freshServer();
+  gConfig.dailyTzOffsetMinutes = -360;
+  gConfig.dailyDstMode = localclock::US_DATES;
+  const uint32_t change = 1805011200UL;  // 2027-03-14, 2:00 AM in Tulsa, which is then 3:00 AM
+  for (uint32_t d = 0; d < 3; ++d) {
+    dailyReport("dev:1", "North", change - 1800UL - (2UL - d) * kDaySec, d == 2 ? 12 : 700);
+  }
+  gNow = change + 3600.0;
+  CHECK_TEXT(lines(gNow), dayLine + " (as of 1:30 AM on Mar 14); ");
+  dailyReport("dev:1", "North", change + 1800UL + kDaySec, 12);
+  gNow += kDaySec;
+  CHECK_TEXT(lines(gNow), dayLine + " (as of 3:30 AM on Mar 15); ");
 }
 
 
@@ -9375,17 +9392,18 @@ static void testNoProfileAtTheNotesTime() {
 static void testShadedHoursOnServerClock() {
   struct Zone {
     int16_t offset;
-    bool dst;
+    uint8_t daylight;
     const char *hours;
   };
-  const Zone kZones[] = {{-360, false, "05:00 to 06:00 (server time)"},
-                         {-360, true, "06:00 to 07:00 (server time)"},
-                         {330, false, "16:30 to 17:30 (server time)"},
-                         {0, false, "11:00 to 12:00 (UTC)"}};
+  const Zone kZones[] = {{-360, localclock::STANDARD_ALL_YEAR, "05:00 to 06:00 (server time)"},
+                         {-360, localclock::AHEAD_ALL_YEAR, "06:00 to 07:00 (server time)"},
+                         {-360, localclock::US_DATES, "05:00 to 06:00 (server time)"},  // it is December
+                         {330, localclock::STANDARD_ALL_YEAR, "16:30 to 17:30 (server time)"},
+                         {0, localclock::STANDARD_ALL_YEAR, "11:00 to 12:00 (UTC)"}};
   for (const Zone &zone : kZones) {
     freshServer();
     gConfig.dailyTzOffsetMinutes = zone.offset;
-    gConfig.dailyDstEnabled = zone.dst;
+    gConfig.dailyDstMode = zone.daylight;
     setSettings(0, "dev:1", "{}");
     for (int d = 0; d < 4; ++d) profileReport("dev:1", d, kNotchProf, "55.5", 300);
     CHECK_TEXT(alertsSent(), "dev:1 shade");
@@ -9418,7 +9436,7 @@ static void testShadedHoursOnServerClock() {
   CHECK(gEmails.size() == 1);
   const std::string sent = gEmails.empty() ? "" : gEmails[0].message;
   CHECK(sent.find("looks shaded from 05:00 to 06:00 (server time)") != std::string::npos);
-  gConfig = {0, false};
+  gConfig = {0, localclock::STANDARD_ALL_YEAR};
 }
 
 // The shade that was said is held through days that cannot show it (a grey fortnight leaves no

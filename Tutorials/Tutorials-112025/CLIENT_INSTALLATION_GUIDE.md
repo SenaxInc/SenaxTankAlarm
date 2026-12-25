@@ -8,7 +8,7 @@
 
 A Client is an Arduino Opta with a cellular Notecard. It reads up to 8 sensors at one site, watches their limits, and reports to the Server through Blues Notehub. Setting up your first system? Start with the [Quick Start Guide](QUICK_START_GUIDE.md), which covers Notehub, the Arduino tools and the Server.
 
-> ⚠️ **In firmware up to v2.5.0** the relays do not switch, and float switches, Hall RPM sensors and a clear button are not read. 4-20mA sensors and the SunSaver MPPT over RS-485 work. See [Known Limitations](../../README.md#-known-limitations). Up to v2.3.1, 0-10V sensors also read about 8% low, and the battery voltage over a resistor divider reads far too low.
+> ⚠️ **In firmware up to v2.6.0** the relays do not switch, and float switches, Hall RPM sensors and a clear button are not read. 4-20mA sensors and the SunSaver MPPT over RS-485 work. See [Known Limitations](../../README.md#-known-limitations). Up to v2.3.1, 0-10V sensors also read about 8% low, and the battery voltage over a resistor divider reads far too low.
 
 **In this guide**
 
@@ -114,7 +114,7 @@ Press **+ Add Sensor**. A Client takes up to 8.
 | Monitor Type | **Tank Level** (inches), **Gas Pressure** (PSI) or **RPM Sensor** |
 | Display Number | Optional. The number shown on the dashboard and in messages |
 | Name, Contents | For example `North Tank`, `Diesel` |
-| Sensor Type | **Current Loop(4-20mA)**, **Analog Input(0-10V)**, **Digital Input(Float Switch)** or **Hall Effect RPM**. The last two are not read up to v2.5.0 |
+| Sensor Type | **Current Loop(4-20mA)**, **Analog Input(0-10V)**, **Digital Input(Float Switch)** or **Hall Effect RPM**. The last two are not read up to v2.6.0 |
 | Pin / Channel | **A0602 Ch1** to **Ch6** (terminals I1 to I6 on the A0602) for 4-20mA, **Opta I1** to **I8** for the others |
 | 4-20mA Sensor Type | **Pressure**, mounted at the bottom of the tank, or **Ultrasonic**, mounted at the top |
 | Sensor Range | The range from the sensor's label that 4-20mA stands for, for example 0 to 5 PSI. Units: PSI, bar, m, ft, in, cm. For a pressure sensor, m, ft, in and cm mean a height of water, as level probes are marked. Firmware up to v2.3.1 takes some units wrongly: [what to enter there](SENSOR_CALIBRATION_GUIDE.md#3-get-the-settings-right-first) |
@@ -131,9 +131,9 @@ Press **+ Add Sensor**. A Client takes up to 8.
 
 **+ Add Alarm** sets a **High Alarm** and a **Low Alarm** in the sensor's unit (default 100 and 20). Untick the one you do not need. **SMS Alerts** decides whether the alarm also goes out as a text message. Who gets it is set on the **Contacts** page.
 
-**+ Add Relay Control** describes which relays of which Client an alarm switches. Read the [Relay Control Guide](RELAY_CONTROL_GUIDE.md) first: the relays do not switch up to v2.5.0.
+**+ Add Relay Control** describes which relays of which Client an alarm switches. Read the [Relay Control Guide](RELAY_CONTROL_GUIDE.md) first: the relays do not switch up to v2.6.0.
 
-**+ Add Input** describes a push button that clears all relay alarms. It is not read up to v2.5.0.
+**+ Add Input** describes a push button that clears all relay alarms. It is not read up to v2.6.0.
 
 > ℹ️ **When you switch something off** (untick an alarm, remove the relay section, empty the Contents field), check the result. Firmware up to v2.3.1 keeps the old value, because the page leaves the field out and the Client only changes what it is sent. To get rid of an old alarm limit, set it to a value that can never be reached.
 

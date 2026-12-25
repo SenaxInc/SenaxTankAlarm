@@ -157,7 +157,7 @@ parts.append(between('static const uint8_t kPanelAlertOwed[PANEL_ALERT_KINDS] = 
 for name in ['isValidClientUid', 'fnv1a32', 'findClientMetadata', 'findOrCreateClientMetadata', 'findPanelClient',
              'findOrCreatePanelClient', 'panelEstimateGone', 'notePanelEstimateGone', 'removePanelClient',
              'panelSiteName', 'panelSettingsFor',
-             'panelOffsetMinutes', 'notePanelDay', 'holdPanelArrival',
+             'localOffsetMinutes', 'panelOffsetMinutes', 'notePanelDay', 'holdPanelArrival',
              'takePanelArrival', 'sendOwedPanelAlerts',
              'learnServerUid', 'retryOwedPanelAlerts', 'notePanelAlarm', 'panelSaidOtherwiseSince',
              'noteChargerAlarm', 'tellNewChargerAlarm', 'tellHeldChargerAlarms', 'tellChargerAlarm',

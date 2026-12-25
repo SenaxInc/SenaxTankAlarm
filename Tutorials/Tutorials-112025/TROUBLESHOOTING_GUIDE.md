@@ -143,7 +143,7 @@ A Client up to v2.3.1 with several of these sensors names the reason of the one 
 
 **"Sensor stuck":** ten readings in a row that differ by less than 0.05. A tank that nobody uses does that too. Switch **Stuck Sensor Detection** off for it. Up to v2.3.1, switch it off for every float switch: it holds the alarm back.
 
-**Float switches and pulse sensors** on the Opta's own inputs are not read up to v2.5.0: see [Known limitations](../../README.md#-known-limitations). **0-10V sensors** on them read about 8% low up to v2.3.1.
+**Float switches and pulse sensors** on the Opta's own inputs are not read up to v2.6.0: see [Known limitations](../../README.md#-known-limitations). **0-10V sensors** on them read about 8% low up to v2.3.1.
 
 ---
 
@@ -167,6 +167,8 @@ A Client up to v2.3.1 with several of these sensors names the reason of the one 
 **Test it without an alarm:** **Send Test SMS** and **Send Test Email** on the Server Settings page.
 
 **The daily email is missing:** its time and recipients are on the **Contacts** page. The Server must have been running and online at that time. **Firmware up to v2.3.1 sends none at all when the Server started before its Notecard had the time**, as at its first start and after a long power failure: restart the Server once it is online, or save another time on the Contacts page.
+
+**The daily email comes an hour early or late, or its times are an hour off:** look at **Time Zone** and **Daylight Saving Time** under *Daily Report* on the **Contacts** page. Up to v2.5.0 the Server's clock does not change by itself: tick **Observe DST** in spring and untick it in fall.
 
 **The daily email shows the same reading as the day before:** it has the last reading that came, and there has been none since. From v2.5.0 on the email says so: each reading with the time at which it was taken, one of a day or more marked **NO NEW READING**, and its site named in the subject. (Up to v2.4.0 nothing tells it from a new one: look at the time on the sensor's card.)
    - Nothing comes from the Client any more: go on with [Section 3](#3-a-client-does-not-report).

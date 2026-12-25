@@ -4,7 +4,7 @@
 
 How relay control is set up, what the modes do and how a load is wired is in the [Relay Control Guide](../Tutorials/Tutorials-112025/RELAY_CONTROL_GUIDE.md).
 
-> ⚠️ **Up to v2.5.0 the relay contacts do not switch**, although the commands arrive and are logged. See [Known limitation](../Tutorials/Tutorials-112025/RELAY_CONTROL_GUIDE.md#known-limitation).
+> ⚠️ **Up to v2.6.0 the relay contacts do not switch**, although the commands arrive and are logged. See [Known limitation](../Tutorials/Tutorials-112025/RELAY_CONTROL_GUIDE.md#known-limitation).
 
 ---
 

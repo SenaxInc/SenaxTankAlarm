@@ -502,7 +502,7 @@ static bool loadNetConfig();
 static bool saveNetConfig();
 static void applyServerNetConfig(JsonObjectConst net);
 static void handleWebRequests();
-static bool readHttpRequest(EthernetClient &client, String &method, String &path, String &body, size_t &contentLength, bool &bodyTooLarge);
+static bool readHttpRequest(EthernetClient &client, unsigned long headersMs, String &method, String &path, String &body, size_t &contentLength, bool &bodyTooLarge);
 static void respondJson(EthernetClient &client, const String &body);
 static void respondStatus(EthernetClient &client, int status, const char *message);
 static void sendDashboard(EthernetClient &client);
@@ -1160,6 +1160,12 @@ static void handleWebRequests() {
   if (!client) {
     return;
   }
+  // A browser's spare connection, on which it asks for nothing, gets no answer
+  const unsigned long requestMs = tankalarm_webRequestComes(client, safeSleep);
+  if (requestMs == 0) {
+    client.stop();
+    return;
+  }
 
   String method;
   String path;
@@ -1167,7 +1173,7 @@ static void handleWebRequests() {
   size_t contentLength = 0;
   bool bodyTooLarge = false;
 
-  if (!readHttpRequest(client, method, path, body, contentLength, bodyTooLarge)) {
+  if (!readHttpRequest(client, requestMs, method, path, body, contentLength, bodyTooLarge)) {
     respondStatus(client, 400, "Bad Request");
     client.stop();
     return;
@@ -1201,7 +1207,8 @@ static void handleWebRequests() {
   client.stop();
 }
 
-static bool readHttpRequest(EthernetClient &client, String &method, String &path, String &body, size_t &contentLength, bool &bodyTooLarge) {
+// `headersMs`: what tankalarm_webRequestComes() leaves for the headers.
+static bool readHttpRequest(EthernetClient &client, unsigned long headersMs, String &method, String &path, String &body, size_t &contentLength, bool &bodyTooLarge) {
   method = "";
   path = "";
   contentLength = 0;
@@ -1215,7 +1222,7 @@ static bool readHttpRequest(EthernetClient &client, String &method, String &path
   uint8_t headerCount = 0;
 
   unsigned long start = millis();
-  while (client.connected() && millis() - start < 5000UL) {
+  while (client.connected() && millis() - start < headersMs) {
     if (!client.available()) {
       safeSleep(1);
       continue;
@@ -1267,6 +1274,9 @@ static bool readHttpRequest(EthernetClient &client, String &method, String &path
         return false;
       }
     }
+  }
+  if (firstLine) {
+    return false;  // No whole request line came, so nothing is asked for that could be "Not Found"
   }
 
   if (contentLength > 0) {

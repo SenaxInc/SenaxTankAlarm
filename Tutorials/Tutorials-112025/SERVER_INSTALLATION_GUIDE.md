@@ -115,7 +115,7 @@ Press **Save Settings** at the end. The FTP section has its own **Save FTP Setti
 People are set up on the **Contacts** page, not in the settings.
 
 - **+ Add Contact**: name, phone number (`+15551234567`), email address, and which alarms go to that contact. With no alarm ticked, a contact gets them all.
-- **Daily Report**: recipients, time and time zone of the daily email. Tick **Observe DST** while daylight saving time is in effect: the Server does not switch by itself.
+- **Daily Report**: recipients, time and time zone of the daily email, and whether the Server's clock changes with **Daylight Saving Time**: by itself on the US dates, or not at all, as in Arizona and Hawaii. The times in texts and emails go by this clock. (Up to v2.5.0 it does not change by itself: tick **Observe DST** in spring and untick it in fall.)
 - **Opt-out lists**: who has replied STOP. They get no texts, or no emails, until they reply START.
 
 The layout of the daily email is set in the **Daily Report Editor**.

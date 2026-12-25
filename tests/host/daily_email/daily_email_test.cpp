@@ -48,6 +48,7 @@ char *dtostrf(double, signed char, unsigned char, char *) { abort(); }
 
 #include "TankAlarm_ClientPower.h"
 #include "TankAlarm_DigitalDisplay.h"
+#include "TankAlarm_LocalClock.h"
 #include "TankAlarm_SensorName.h"
 
 static int failures = 0, checks = 0;
@@ -163,7 +164,7 @@ struct Settings {
   char serverName[32];
   char dailyEmail[64];
   int16_t dailyTzOffsetMinutes;
-  bool dailyDstEnabled;
+  uint8_t dailyDstMode;
   uint8_t smsReminderHours;
   bool smsOnHigh;
   bool smsOnLow;
@@ -418,15 +419,52 @@ static void testTheServersClock() {
   const double evening = utc(12, 25, 1, 0);
   CHECK_TEXT(subjectOf(emailAt(evening)), "2026-12-24");  // 7 PM in Tulsa
   CHECK_TEXT(said(emailAt(evening), 0, "readAt"), "5:30 PM on Dec 24");
-  gConfig.dailyDstEnabled = true;
+  gConfig.dailyDstMode = localclock::AHEAD_ALL_YEAR;
   CHECK_TEXT(said(emailAt(evening), 0, "readAt"), "6:30 PM on Dec 24");
-  gConfig.dailyDstEnabled = false;
+  gConfig.dailyDstMode = localclock::US_DATES;
+  CHECK_TEXT(said(emailAt(evening), 0, "readAt"), "5:30 PM on Dec 24");
+  gConfig.dailyDstMode = localclock::STANDARD_ALL_YEAR;
   gConfig.dailyTzOffsetMinutes = 0;
   CHECK_TEXT(subjectOf(emailAt(evening)), "2026-12-25");
   CHECK_TEXT(said(emailAt(evening), 0, "readAt"), "11:30 PM UTC on Dec 24");
   gConfig.dailyTzOffsetMinutes = 330;
   CHECK_TEXT(subjectOf(emailAt(evening)), "2026-12-25");
   CHECK_TEXT(said(emailAt(evening), 0, "readAt"), "5:00 AM on Dec 25");
+}
+
+// In the email of the morning after the clock changed, each reading's time is by the clock as it was
+// when that was read
+static void testTheMorningAfterTheChange() {
+  freshServer();
+  format = "{\"emailSubject\":\"{date}\"}";
+  gConfig.dailyDstMode = localclock::US_DATES;
+  // 2026-03-08, 2:00 AM in Tulsa, which is then 3:00 AM: 08:00 UTC
+  sensor("North", 1, utc(3, 8, 7, 45));
+  sensor("Silas", 1, utc(3, 8, 8, 15));
+  const std::string spring = emailAt(utc(3, 8, 9, 0));
+  CHECK_TEXT(said(spring, 0, "readAt"), "1:45 AM on Mar 8");
+  CHECK_TEXT(said(spring, 1, "readAt"), "3:15 AM on Mar 8");
+  CHECK_TEXT(subjectOf(emailAt(utc(3, 9, 5, 30))), "2026-03-09");  // half past midnight, no more 11:30 PM
+  // 2026-11-01, 2:00 AM, which is then 1:00 AM: 07:00 UTC. The hour from 1:00 on comes twice.
+  gSensorRecords[0].readingEpoch = gSensorRecords[0].lastUpdateEpoch = utc(11, 1, 6, 15);
+  gSensorRecords[1].readingEpoch = gSensorRecords[1].lastUpdateEpoch = utc(11, 1, 7, 15);
+  const std::string fall = emailAt(utc(11, 1, 10, 0));
+  CHECK_TEXT(said(fall, 0, "readAt"), "1:15 AM on Nov 1");
+  CHECK_TEXT(said(fall, 1, "readAt"), "1:15 AM on Nov 1");
+  gSensorRecords[0].readingEpoch = gSensorRecords[0].lastUpdateEpoch = utc(10, 31, 10, 15);
+  CHECK_TEXT(said(emailAt(utc(11, 1, 10, 0)), 0, "readAt"), "5:15 AM on Oct 31");
+  // 11:30 PM, no more half past midnight
+  CHECK_TEXT(subjectOf(emailAt(utc(11, 2, 5, 30))), "2026-11-01 - NO NEW READING: North");
+
+  // So does the reminder of an alarm that goes on
+  SensorRecord &rec = gSensorRecords[0];
+  rec.alarmActive = true;
+  strlcpy(rec.alarmType, "high", sizeof(rec.alarmType));
+  rec.lastSmsAlertEpoch = utc(11, 1, 6, 0);
+  now = utc(11, 1, 12, 0);
+  checkAlarmReminders();
+  CHECK_TEXT(alerts.empty() ? std::string() : alerts[0],
+             "sms dev:860000000000001_1: REMINDER: North Cox Wellhead still in high alarm (31.7 psi, read at 5:15 AM on Oct 31)");
 }
 
 static void testTheSubjectsSites() {
@@ -750,6 +788,7 @@ int main() {
   testNoReadingYet();
   testWhenAReadingIsOld();
   testTheServersClock();
+  testTheMorningAfterTheChange();
   testTheSubjectsSites();
   testAnEmailThatIsTooLarge();
   testMemoryRunsOut();

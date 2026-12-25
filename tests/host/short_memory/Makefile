@@ -50,11 +50,15 @@ OPTIMIZE := -O2 -Werror
 # stops the build and names it: these lists then follow the sketch.
 SERVER_DEFINES   := MAX_HTTP_BODY_BYTES MAX_EMAIL_FORMAT_SIZE MAX_SMS_RECIPIENTS_PER_ALERT \
                     MAX_CALIBRATION_SENSORS MAX_CALIBRATION_ENTRIES TEMPERATURE_UNAVAILABLE \
-                    STORED_NUMBER_ROOM MAX_CLIENT_CONFIG_SNAPSHOTS CLIENT_CONFIG_SNAPSHOT_PAYLOAD_MAX
+                    STORED_NUMBER_ROOM MAX_CLIENT_CONFIG_SNAPSHOTS CLIENT_CONFIG_SNAPSHOT_PAYLOAD_MAX \
+                    DAILY_EMAIL_HOUR_DEFAULT DAILY_EMAIL_MINUTE_DEFAULT FTP_PORT_DEFAULT \
+                    DFU_SOURCE_GITHUB_DIRECT UPDATE_POLICY_DISABLED UPDATE_POLICY_ALERT_GITHUB \
+                    UPDATE_POLICY_AUTO_GITHUB UPDATE_POLICY_AUTO_DFU
 SERVER_STRUCTS   := ServerConfig SensorCalibration CalibrationPoint ClientConfigSnapshot
 SERVER_VARIABLES := TEMP_REFERENCE_F MIN_TEMP_ENTRIES_FOR_COMPENSATION gSensorCalibrations \
                     gSensorCalibrationCount gClientConfigs gClientConfigCount gLastConfigPurgeCount
-SERVER_FUNCTIONS := isValidPin buildFtpCredentialKey ftpCredentialHexDigit encodeFtpCredential \
+SERVER_FUNCTIONS := isValidPin buildFtpCredentialKey ftpCredentialHexDigit ftpCredentialHexValue \
+                    encodeFtpCredential decodeFtpCredential loadConfig \
                     writeConfigFile saveServerHeartbeatEpoch extractCookieValue readHttpRequest \
                     handleContactsGet loadEmailFormat saveEmailFormat handleEmailFormatGet \
                     handleEmailFormatPost isRealPhoneNumber phoneDigits samePhoneNumber \
@@ -80,6 +84,7 @@ SRC         := $(SUITE_DIR)/short_memory_test.cpp
 # in it: a change of either builds the test anew.)
 COMMON_DIR  := $(REPO_ROOT)/TankAlarm-112025-Common/src
 DEPS        := $(SRC) $(BLOCKS) $(LIFTED) $(UTILS) $(STUB)/Arduino.h \
+               $(REPO_ROOT)/TankAlarm-112025-Server-BluesOpta/TankAlarm_LocalClock.h \
                $(REPO_ROOT)/TankAlarm-112025-Server-BluesOpta/TankAlarm_SensorNumbers.h \
                $(COMMON_DIR)/TankAlarm_ChargerWatch.h $(COMMON_DIR)/TankAlarm_Solar.h
 
