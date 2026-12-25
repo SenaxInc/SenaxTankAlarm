@@ -1410,6 +1410,19 @@ static float roundTo(float value, int decimals) {
   return round(value * multiplier) / multiplier;
 }
 
+// The outdoor temperature's store (NwsTemperature.h, tests/host/nws_temp), which is not in a
+// backup: a client's entry that findOrCreateClientMetadata() gives to another client takes the
+// first one's samples with it.
+struct NwsTempStore {
+  std::vector<std::string> forgotten;
+};
+static NwsTempStore gNwsTemp;
+static bool gNwsTempDirty = false;
+static bool nwsForgetClient(NwsTempStore &store, const char *uid) {
+  store.forgotten.push_back(uid);
+  return false;  // none of this suite's clients has samples
+}
+
 static bool prepareLocalBackupFilesForFtp(FtpResult &) { return true; }
 static void writeFtpBackupMarker(const char *) { ++markerWrites; }
 static void ftpsTraceCallback(const char *) {}

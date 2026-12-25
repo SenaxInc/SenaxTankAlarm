@@ -169,6 +169,7 @@ The Server keeps these files in its flash memory, under `/fs`. They survive rest
 | `history_settings.json` | How long history is kept | yes |
 | `panel_days.ndjson` | The last days of each solar panel | no |
 | `history/hot_tier.json`, `history/daily_YYYYMM.json` | Readings: see [Historical Data Architecture](HISTORICAL_DATA_ARCHITECTURE.md) | no |
+| `history/outdoor_temp.json` | Outdoor temperature for the History page's VIN chart, from the National Weather Service (see [Historical Data Architecture](HISTORICAL_DATA_ARCHITECTURE.md)) | no |
 | `archived_clients.json` | List of removed Clients | no |
 | `server_heartbeat.json` | Time stamp for noticing a power outage | no |
 

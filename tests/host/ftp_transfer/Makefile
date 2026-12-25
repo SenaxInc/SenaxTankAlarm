@@ -71,6 +71,7 @@ VARIABLES := gFtpFileBuffer gFtpStoreNotTaken gFtpGuardKicksLeft gFtpGuardDepth 
              gStoreNoMemory gStoreRetryMillis gStoreRetried \
              gContactsCache gContactsCacheValid gSensorRecords gSensorRecordCount gSensorHashTable \
              gSensorRegistryDirty gClientMetadata gClientMetadataCount gClientMetadataDirty \
+             gClientMetadataLoaded \
              gHistorySettingsLastHash gLastDailyRollupDate \
              alarmLog alarmLogCount alarmLogWriteIndex gSensorHistory gSensorHistoryCount
 FUNCTIONS := safeSleep \

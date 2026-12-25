@@ -452,6 +452,16 @@ static uint8_t gClientMetadataCount = 0;
 // The table never gives a client's place to another here: that is not this suite's to test.
 static ClientMetadata *findOrCreateClientMetadata(const char *uid);
 
+// The History page's outdoor temperature (NwsTemperature.h, tests/host/nws_temp): a location that
+// comes asks the client's entry in its store to find its weather stations again. This suite's
+// server keeps no such entries.
+#define NWS_LOCATION_SAME_DEG 0.005f  // as NwsTemperature.h has it
+struct NwsClientTemp {};
+static bool gNwsTempDirty = false;
+static NwsClientTemp *nwsWeatherSlot(const char *) { return nullptr; }
+static void nwsNoteMoved(NwsClientTemp &, double) {}
+static void nwsNoteLocationChanged(NwsClientTemp &) {}
+
 #include <weather_service_lifted.inc>
 #undef long
 #pragma GCC diagnostic pop
