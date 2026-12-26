@@ -23496,17 +23496,20 @@ static void pruneStaleOrphanSensors(const char *clientUid, double now) {
   }
 }
 
-// One try of one of the two texts of checkStaleClients(). False where nobody has it and a later
-// try may bring it to somebody: the Notecard took it for no number, or the contacts could not be
-// read and the server's first two numbers are not set. True also where there is nobody to send it
-// to, which a later try would not change. A text that some of its recipients got is out: who got
-// it is not kept, and another try would bring it to them a second time. Every number on the list
-// is asked at every try, as for the server's other texts: a number after one that the Notecard
-// did not answer would not get the text at all where one before it did.
-static bool staleSweepTextOut(const char *message) {
+// One try of one of the two texts of checkStaleClients(). What comes back is for how many of the
+// numbers on the list the Notecard took it, with two answers where it took it for none:
+//    0  nobody is there to get it: no number is on the list, or each of them opted out. Nothing
+//       was asked of the Notecard.
+//   -1  nobody has it, and a later try may bring it to somebody: the Notecard took it for no
+//       number, or the contacts could not be read and the server's first two numbers are not set.
+// A text that some of its recipients got is out: who got it is not kept, and another try would
+// bring it to them a second time. Every number on the list is asked at every try, as for the
+// server's other texts: a number after one that the Notecard did not answer would not get the
+// text at all where one before it did.
+static int staleSweepTextOut(const char *message) {
   bool failed = false;
   const uint8_t queued = sendServerSmsAlert(message, &failed);
-  return queued > 0 || !failed;
+  return (queued == 0 && failed) ? -1 : (int)queued;
 }
 
 // Nothing is kept of a text that the sweep owes of this client no more: it is out, or what it
@@ -23522,23 +23525,29 @@ static bool staleSweepTextGivenUp(const ClientMetadata &meta) {
   return meta.staleTextTries >= STALE_TEXT_TRIES;
 }
 
-// One of the two texts, for a client that the sweep owes it of. True when it is out with this
-// sweep's try (staleSweepTextOut()). The dashboard's log has the text's line from the first
-// sweep that finds it owed, whether that sweep tries it or not, and once: the log is not the
-// text, and it works where the Notecard does not. `textsWait` is the sweep's: no try while it is
-// set, and a try that reached nobody sets it. Nor is a text tried that is given up
-// (staleSweepTextGivenUp()), which the log says once as well.
-static bool staleSweepTextOutNow(ClientMetadata &meta, const char *message, const char *level, bool *textsWait) {
+// One of the two texts, for a client that the sweep owes it of. What comes back is this sweep's
+// try (staleSweepTextOut()): above 0 when the text is out with it, 0 when nobody is there to get
+// it, and -1 when nobody has it, also where this sweep made no try. The dashboard's log has the
+// text's line from the first sweep that finds it owed, whether that sweep tries it or not, and
+// once: the log is not the text, and it works where the Notecard does not. `textsWait` is the
+// sweep's: no try while it is set, and a try that reached nobody sets it. Nor is a text tried
+// that is given up (staleSweepTextGivenUp()), which the log says once as well. A text that
+// nobody is there to get was no try: nothing was asked of the Notecard, so it is not counted,
+// nothing waits behind it, and what becomes of it is the caller's.
+static int staleSweepTextOutNow(ClientMetadata &meta, const char *message, const char *level, bool *textsWait) {
   if (!meta.staleTextLogged) {
     addServerSerialLog(message, level, "stale");
     meta.staleTextLogged = true;
   }
   if (*textsWait || staleSweepTextGivenUp(meta)) {
-    return false;
+    return -1;
   }
-  if (staleSweepTextOut(message)) {
+  const int out = staleSweepTextOut(message);
+  if (out > 0) {
     staleSweepTextOwedNoMore(meta);
-    return true;
+  }
+  if (out >= 0) {
+    return out;
   }
   *textsWait = true;
   ++meta.staleTextTries;
@@ -23551,7 +23560,7 @@ static bool staleSweepTextOutNow(ClientMetadata &meta, const char *message, cons
     Serial.print(F("Stale sweep: a text reached nobody, the next sweep tries again: "));
     Serial.println(meta.clientUid);
   }
-  return false;
+  return -1;
 }
 
 static void checkStaleClients() {
@@ -23572,13 +23581,13 @@ static void checkStaleClients() {
   // The sweep's two texts, that a client is silent and that it reports again, wait for the next
   // sweep where nobody would get them now: while the Notecard is known not to answer, and from
   // the first text of this sweep on that reached nobody though a later try may
-  // (staleSweepTextOut()). The mark says that the text that a client is silent is out, so it is
-  // set only with a text that is, and a text that waits is tried again an hour later, by
-  // STALE_TEXT_TRIES sweeps at the most (staleSweepTextOutNow()). After those it is given up
-  // until the server restarts, which starts the count of its tries over. One try in a sweep that
-  // reaches nobody is the most: it costs loop() the time that the Notecard's library takes to
-  // give its requests up, for every number on the list, and a server whose Notecard is silent
-  // hears of no client at all, so every client's text would be due at once.
+  // (staleSweepTextOut()). The mark says that somebody was told that a client is silent, so it
+  // is set only with a text that somebody got, and a text that waits is tried again an hour
+  // later, by STALE_TEXT_TRIES sweeps at the most (staleSweepTextOutNow()). After those it is
+  // given up until the server restarts, which starts the count of its tries over. One try in a
+  // sweep that reaches nobody is the most: it costs loop() the time that the Notecard's library
+  // takes to give its requests up, for every number on the list, and a server whose Notecard is
+  // silent hears of no client at all, so every client's text would be due at once.
   bool textsWait = !gNotecardAvailable;
 
   for (uint8_t i = 0; i < gClientMetadataCount; ++i) {
@@ -23627,9 +23636,12 @@ static void checkStaleClients() {
                "Client stale: %s (%s) - no data for %.1f hours.",
                siteName, meta.clientUid, hours);
       if (!meta.staleAlertSent) {
-        // (A text that is given up leaves no mark: nobody was told, so no text follows when the
-        // client reports again, and the server's next start tries anew.)
-        if (staleSweepTextOutNow(meta, message, "warn", &textsWait)) {
+        // Only a text that somebody got. One that nobody is there to get, with no number on the
+        // list or each of them opted out, stays owed without a mark: it goes out with the first
+        // sweep that finds somebody, while the client is still silent. (A text that is given up
+        // leaves no mark either: nobody was told, so no text follows when the client reports
+        // again, and the server's next start tries anew.)
+        if (staleSweepTextOutNow(meta, message, "warn", &textsWait) > 0) {
           // Saved at this sweep's end. The text comes once for each silence: kept in memory
           // alone, the mark was gone with every restart, and the first sweep after it, an hour
           // later, sent the text again.
@@ -23680,10 +23692,11 @@ static void checkStaleClients() {
           // says this as well.
           addServerSerialLog(recoveryMsg, "info", "stale");
           staleSweepTextOwedNoMore(meta);
-        } else if (staleSweepTextOutNow(meta, recoveryMsg, "info", &textsWait) || staleSweepTextGivenUp(meta)) {
-          // The mark is taken back with the text, and with a text that is given up as well: the
-          // client's next silence is to have its own. (Until then the mark stays, in the file
-          // too, and with it the text that is owed.)
+        } else if (staleSweepTextOutNow(meta, recoveryMsg, "info", &textsWait) >= 0 || staleSweepTextGivenUp(meta)) {
+          // The mark is taken back with the text. So it is where nobody is there to get it, as
+          // those who were told that the client was silent are on the list no more, and with a
+          // text that is given up: the client's next silence is to have its own. (Until then the
+          // mark stays, in the file too, and with it the text that is owed.)
           staleSweepTextOwedNoMore(meta);
           meta.staleAlertSent = false;
           gClientMetadataDirty = true;

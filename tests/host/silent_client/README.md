@@ -47,10 +47,20 @@ sweep that sets or clears it. This suite tests that, and the answer to a SNOOZE:
   once more. The text that then goes out has the silence as long as it is by then. A restart
   while a text waits loses nothing, and starts the count of its tries over. With the mark saved
   nothing else would bring such a text, where a restart used to. The same holds for the text that
-  the client reports again, whose mark stays until it is out. Where nobody is there to send a
-  text to, the mark is set at once, and a text that one of two numbers got is out: who got it is
-  not kept (`staleSweepTextOut()`). Every number on the list is asked at every try, as for the
-  server's other texts.
+  the client reports again, whose mark stays until it is out. A text that one of two numbers got
+  is out: who got it is not kept (`staleSweepTextOut()`). Every number on the list is asked at
+  every try, as for the server's other texts.
+- **Nobody is there to get the text**: no number is on the list, or each of them opted out. The
+  mark says that somebody was told, and nobody was, so the text that a client is silent stays
+  owed without a mark, also over a restart. Every sweep looks whether somebody is there by now,
+  which asks nothing of the Notecard: such a look is no try that counts, nothing waits behind
+  it, and the tries that the text had before are kept. The first sweep that finds somebody
+  sends the text, with the silence as long as it is by then, and sets the mark. A client that
+  reports again before that brings no text of either kind. (The mark was set at once before,
+  and saved since this change: the first number entered during the silence heard nothing of it,
+  and was told later that the client reports again.) The text that a client reports again is
+  for those who were told that it was silent: with none of them left on the list it is owed no
+  more, its mark is taken back at the first look, and the client's next silence has its text.
 - **Three sweeps try a text, and no more** (`STALE_TEXT_TRIES`, `staleSweepTextOutNow()`). After
   the third try that reaches nobody the text is given up for this run of the server: tried hour
   after hour without an end, a text would hold `loop()` at every sweep, and a try whose answer

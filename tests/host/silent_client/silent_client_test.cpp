@@ -9,13 +9,14 @@
 // later, sent the text again, and a restart in a silence lost the text that the client reports
 // again. The mark is saved now, in the sweep that sets or clears it.
 //
-// A saved mark says for good that the text is out. So it is set, or taken back, only with a text
-// that somebody got, or that nobody is there to get: one that the Notecard took for no number is
-// tried again by the next sweep, and none is tried while the Notecard is known not to answer.
-// Three sweeps try a text at the most. One that is given up leaves the mark as the truth has
-// it: none for a silence that nobody was told of, and none any more for a client that reports
-// again. The dashboard's log has its line of a client that is silent, or back, from the first
-// sweep that finds it so, whatever becomes of the text.
+// A saved mark says for good that somebody was told. So it is set only with a text that somebody
+// got: one that the Notecard took for no number is tried again by the next sweep, and none is
+// tried while the Notecard is known not to answer. Three sweeps try a text at the most. One that
+// is given up leaves the mark as the truth has it: none for a silence that nobody was told of,
+// and none any more for a client that reports again. A text that nobody is there to get, with no
+// number on the list, stays owed without a mark until somebody is; the one that a client reports
+// again is owed no more then. The dashboard's log has its line of a client that is silent, or
+// back, from the first sweep that finds it so, whatever becomes of the text.
 //
 // A SNOOZE reply pauses the reminders of an alarm (handleSmsInbound()). The text that a client is
 // silent is no reminder, so there is nothing to pause. Whoever answers it with SNOOZE was told "No
@@ -159,7 +160,7 @@ enum TextFate {
   TEXT_OUT,         // the Notecard took it for the number on the list
   TEXT_NOT_TAKEN,   // ... for no number: nobody has it, and a later try may bring it
   TEXT_FOR_SOME,    // ... for one number and not for another, which a later try may reach
-  TEXT_FOR_NOBODY   // no number is on a list, which a later try would not change
+  TEXT_FOR_NOBODY   // no number is on a list, or each opted out: nothing is asked of the Notecard
 };
 static TextFate gTextFate = TEXT_OUT;
 static std::vector<std::string> gServerTexts;  // the texts that somebody got
@@ -704,15 +705,7 @@ static void testATextThatNobodyGot() {
   serverRuns(60 * HOUR);
   CHECK(gTextTries == 5 && gServerTexts.size() == 1 && marked(NORTH));
 
-  // Nobody is there to send it to, which another try would not change: the mark is set, as it
-  // was before, and the sweep does not come back to it every hour
-  start("nobody to send the text to");
-  report(NORTH, "North Lease");
-  gTextFate = TEXT_FOR_NOBODY;
-  serverRunsUntilTries(1);
-  CHECK(gServerTexts.empty() && marked(NORTH) && markedInFile(NORTH));
-  serverRuns(60 * HOUR);
-  CHECK(gTextTries == 1);
+  // (Nobody is there to send it to: testNobodyIsThereToGetTheText().)
 
   // A text that one of its recipients got is out: who got it is not kept, and another try would
   // bring it to that number again
@@ -1184,6 +1177,164 @@ static void testATextThatIsOwedNoMore() {
   CHECK(gServerTexts.size() == 2 && gServerTexts.back() == kNorthBack && !marked(NORTH));
 }
 
+// ---------------------------------------------------------------------------------------------
+// Nobody is there to get the text
+// ---------------------------------------------------------------------------------------------
+
+// No number is on the list that the text goes to, or each of them opted out. The mark says that
+// somebody was told, and nobody was: it was set all the same, and saved since this change, so
+// that the first number entered during the silence heard nothing of it, and was told later that
+// the client reports again.
+static void testNobodyIsThereToGetTheText() {
+  // Nothing says that anybody was told, in memory or in the file, and the text stays owed: every
+  // sweep looks whether somebody is there by now, which asks nothing of the Notecard and is no
+  // try that counts. The log has the line of the first sweep, and no other.
+  start("nobody is there to get the text");
+  report(NORTH, "North Lease");
+  gTextFate = TEXT_FOR_NOBODY;
+  serverRunsUntilTries(1);
+  CHECK(gServerTexts.empty() && !marked(NORTH) && !markedInFile(NORTH));
+  CHECK(answerTo(DANA, "SNOOZE") == kNoAlarms);
+  unsigned sweeps = gSweeps;
+  serverRunsUntilTries(11);
+  CHECK(gSweeps == sweeps + 10);  // one look with every sweep
+  CHECK(gServerTexts.empty() && !marked(NORTH) && !markedInFile(NORTH));
+  CHECK(logged("Client stale: ", "warn") == 1 && logged("No text after ", "warn") == 0);
+  // A restart changes nothing of it: the file has no mark, and the sweeps look on
+  restart();
+  CHECK(!marked(NORTH));
+  serverRunsUntilTries(13);
+  CHECK(gServerTexts.empty() && !marked(NORTH) && !markedInFile(NORTH));
+  CHECK(logged("Client stale: ", "warn") == 1 && logged("No text after ", "warn") == 0);
+  // Somebody is entered. The next sweep's text is theirs, with the silence as long as it is by
+  // then, and the mark is set and saved with it
+  gTextFate = TEXT_OUT;
+  sweeps = gSweeps;
+  serverRunsUntilTexts(1);
+  CHECK(gSweeps == sweeps + 1 && gTextTries == 14);
+  CHECK(gServerTexts[0] == silentFor("North Lease", NORTH, T0) && gNow - T0 > 60 * HOUR);
+  CHECK(marked(NORTH) && markedInFile(NORTH));
+  CHECK(answerTo(DANA, "SNOOZE") == kNoAlarmsAndTheText);
+  serverRuns(30 * HOUR);
+  CHECK(gTextTries == 14 && gServerTexts.size() == 1);
+
+  // A look that finds nobody there is no try: the three that a text has are all still to come
+  start("nobody there, and then a Notecard that takes no text");
+  report(NORTH, "North Lease");
+  gTextFate = TEXT_FOR_NOBODY;
+  serverRunsUntilTries(6);
+  gTextFate = TEXT_NOT_TAKEN;
+  serverRunsUntilTries(8);
+  CHECK(logged("No text after ", "warn") == 0);
+  serverRunsUntilTries(9);
+  CHECK(logged("No text after ", "warn") == 1 && !marked(NORTH) && !markedInFile(NORTH));
+  serverRuns(20 * HOUR);
+  CHECK(gTextTries == 9 && gServerTexts.empty());
+
+  // ... and the tries that reached nobody are kept over such looks: it is the same text
+  start("two tries that reach nobody, and then nobody there");
+  report(NORTH, "North Lease");
+  gTextFate = TEXT_NOT_TAKEN;
+  serverRunsUntilTries(2);
+  gTextFate = TEXT_FOR_NOBODY;
+  serverRunsUntilTries(7);
+  CHECK(logged("No text after ", "warn") == 0 && logged("Client stale: ", "warn") == 1);
+  gTextFate = TEXT_NOT_TAKEN;
+  serverRunsUntilTries(8);
+  CHECK(logged("No text after ", "warn") == 1);
+  serverRuns(20 * HOUR);
+  CHECK(gTextTries == 8 && gServerTexts.empty() && !marked(NORTH) && !markedInFile(NORTH));
+
+  // Nothing waits behind a text that nobody is there to get: the sweep goes on to the next
+  // client's, which the same list answers at once
+  start("two clients' texts, and nobody there to get them");
+  report(NORTH, "North Lease");
+  report(CREEK, "Creek Pad");
+  gTextFate = TEXT_FOR_NOBODY;
+  serverRuns(49 * HOUR);
+  CHECK(gTextTries == 0);
+  sweeps = gSweeps;
+  serverRunsUntilTries(2);
+  CHECK(gSweeps == sweeps + 1);  // both in the first sweep that finds the two silent
+  serverRunsUntilTries(4);
+  CHECK(gSweeps == sweeps + 2 && !marked(NORTH) && !marked(CREEK));
+  gTextFate = TEXT_OUT;
+  serverRunsUntilTexts(2);
+  CHECK(gSweeps == sweeps + 3 && gTextTries == 6);
+  CHECK(marked(NORTH) && marked(CREEK) && markedInFile(NORTH) && markedInFile(CREEK));
+
+  // A client that reports again while nobody is there to be told that it was silent: nothing is
+  // owed any more, and no text of either kind goes out once somebody is entered. The log says
+  // that the client is back.
+  start("heard again while nobody is there to get the text");
+  report(NORTH, "North Lease");
+  gTextFate = TEXT_FOR_NOBODY;
+  serverRunsUntilTries(3);
+  report(NORTH, "North Lease");
+  gTextFate = TEXT_OUT;
+  serverRuns(10 * HOUR);
+  CHECK(gTextTries == 3 && gServerTexts.empty() && !marked(NORTH) && !markedInFile(NORTH));
+  CHECK(gLog.size() == 2 && gLog.back().text == kNorthBack && gLog.back().level == "info");
+
+  // The text that a client reports again is for those who were told that it was silent. With
+  // none of them left on the list it is owed no more: the mark is taken back at the first look,
+  // in memory and in the file, the log has its line, and the sweeps do not come back to it.
+  start("the text that the client reports again, and nobody left to get it");
+  report(NORTH, "North Lease");
+  serverRunsUntilTexts(1);
+  CHECK(marked(NORTH) && markedInFile(NORTH));
+  report(NORTH, "North Lease");
+  const double heard = gNow;
+  gTextFate = TEXT_FOR_NOBODY;
+  sweeps = gSweeps;
+  serverRunsUntilTries(2);
+  CHECK(gSweeps == sweeps + 1);
+  CHECK(gServerTexts.size() == 1 && !marked(NORTH) && !markedInFile(NORTH));
+  CHECK(logged("Client recovered: ", "info") == 1);
+  serverRuns(30 * HOUR);
+  CHECK(gTextTries == 2 && logged("Client recovered: ", "info") == 1);
+  // The client's next silence has its text, once somebody is there to get it
+  serverRunsUntilTries(5);
+  CHECK(gServerTexts.size() == 1 && !marked(NORTH) && logged("Client stale: ", "warn") == 2);
+  gTextFate = TEXT_OUT;
+  serverRunsUntilTexts(2);
+  CHECK(gServerTexts.back() == silentFor("North Lease", NORTH, heard));
+  CHECK(marked(NORTH) && markedInFile(NORTH));
+
+  // ... the same where the server restarted in between, by the file's mark
+  start("nobody left to get it, after a restart");
+  report(NORTH, "North Lease");
+  serverRunsUntilTexts(1);
+  report(NORTH, "North Lease");
+  restart();
+  CHECK(marked(NORTH));
+  gTextFate = TEXT_FOR_NOBODY;
+  serverRunsUntilTries(2);
+  CHECK(gServerTexts.size() == 1 && !marked(NORTH) && !markedInFile(NORTH));
+  restart();
+  CHECK(!marked(NORTH));
+  serverRuns(30 * HOUR);
+  CHECK(gTextTries == 2);
+
+  // ... and after tries that reached nobody. The text is not given up: it is owed no more, and
+  // the text of the client's next silence has three tries of its own
+  start("two tries of the text that the client reports again, and then nobody left");
+  report(NORTH, "North Lease");
+  serverRunsUntilTexts(1);
+  report(NORTH, "North Lease");
+  gTextFate = TEXT_NOT_TAKEN;
+  serverRunsUntilTries(3);
+  CHECK(marked(NORTH) && markedInFile(NORTH));
+  gTextFate = TEXT_FOR_NOBODY;
+  serverRunsUntilTries(4);
+  CHECK(!marked(NORTH) && !markedInFile(NORTH) && logged("No text after ", "warn") == 0);
+  gTextFate = TEXT_NOT_TAKEN;
+  serverRunsUntilTries(6);
+  CHECK(logged("No text after ", "warn") == 0 && !marked(NORTH));
+  serverRunsUntilTries(7);
+  CHECK(logged("No text after ", "warn") == 1 && !marked(NORTH) && !markedInFile(NORTH));
+}
+
 // The sweep's texts go through the sketch's own sendServerSmsAlert(): to the list for the
 // server's events where it has an entry, to the alarms' list otherwise, also where the contacts
 // do not read. phoneReceivesServerTexts() finds the numbers of an answer in the same way.
@@ -1479,11 +1630,11 @@ static void testTheSketchIsAsTheTestTakesIt() {
   // The sweep's two texts go to the recipients of the server's own events and nowhere else, so
   // those are the numbers that an answer about the text is for (phoneReceivesServerTexts())
   CHECK(countOf(text, "\"Client stale: %s (%s) - no data for %.1f hours.\",") == 1);
-  CHECK(countOf(text, "        if (staleSweepTextOutNow(meta, message, \"warn\", &textsWait)) {\n") == 1);
-  CHECK(countOf(text, "        } else if (staleSweepTextOutNow(meta, recoveryMsg, \"info\", &textsWait) || "
+  CHECK(countOf(text, "        if (staleSweepTextOutNow(meta, message, \"warn\", &textsWait) > 0) {\n") == 1);
+  CHECK(countOf(text, "        } else if (staleSweepTextOutNow(meta, recoveryMsg, \"info\", &textsWait) >= 0 || "
                       "staleSweepTextGivenUp(meta)) {\n") == 1);
   CHECK(countOf(text, "staleSweepTextOutNow(") == 5);  // nothing else sends them
-  CHECK(countOf(text, "  if (staleSweepTextOut(message)) {\n") == 1);
+  CHECK(countOf(text, "  const int out = staleSweepTextOut(message);\n") == 1);
   CHECK(countOf(text, "staleSweepTextOut(") == 4);
   CHECK(countOf(text, "  const uint8_t queued = sendServerSmsAlert(message, &failed);\n") == 1);
   // What is kept of a text that is owed, which nothing but the sweep's own functions touches
@@ -1519,6 +1670,7 @@ int main() {
   testThreeTriesAtTheMost();
   testTheLogHasItsLineAtOnce();
   testATextThatIsOwedNoMore();
+  testNobodyIsThereToGetTheText();
   testTheListOfTheSweepsTexts();
   testASnoozeThatAnswersTheText();
   testAMarkedClientWithoutSensors();
