@@ -44,12 +44,15 @@
 #include <math.h>
 #include "TankAlarm_CalibrationLog.h"  // one line per calibration log entry (host-tested in tests/host/calibration_log)
 #include "TankAlarm_ClientPower.h"  // when a client's power is worth an email (host-tested in tests/host/client_power)
+#include "TankAlarm_LocalClock.h"  // the server's own clock, with daylight saving time (host-tested in tests/host/local_clock)
 #include <string.h>
 #include <ctype.h>
 #include <time.h>
 #include <FtpsClient.h>
 #include <FtpsTypes.h>
 #include <FtpsErrors.h>
+#include "TankAlarm_DigitalDisplay.h"  // S3: float (digital) display rules (host-tested in tests/host/digital_display)
+#include "TankAlarm_SensorName.h"      // Sensor names in SMS/email text; Display Number ("un") updates (host-tested in tests/host/sensor_name)
 
 // POSIX-compliant standard library headers
 #include <stdio.h>
@@ -210,6 +213,15 @@
 #ifndef STALE_CHECK_INTERVAL_MS
 #define STALE_CHECK_INTERVAL_MS 3600000UL  // Check every hour
 #endif
+
+// How many of those checks try one text of a client ("Client stale", "Client recovered") that
+// nobody got, in one run of the server. After the third try that reaches nobody the text is
+// given up: each try can hold loop() for as long as the Notecard's library takes to give its
+// requests up, for every number on the list, and a try whose answer was lost may have gone out.
+#ifndef STALE_TEXT_TRIES
+#define STALE_TEXT_TRIES 3
+#endif
+static_assert(STALE_TEXT_TRIES >= 1 && STALE_TEXT_TRIES <= 255, "a text has a try, and the count of its tries fits a byte");
 
 // Orphaned sensor auto-prune threshold (72 hours / 3 days)
 // When a client has fresh AND stale sensors, sensors stale beyond this age
@@ -576,7 +588,7 @@ struct ServerConfig {
   uint8_t dailyHour;
   uint8_t dailyMinute;
   int16_t dailyTzOffsetMinutes;  // v2.2.7: minutes from UTC, standard time (e.g. -360 = US Central)
-  bool dailyDstEnabled;          // v2.2.7: manual DST toggle — adds +60 min to the offset
+  uint8_t dailyDstMode;          // whether daylight saving time adds an hour to it: localclock::US_DATES, ...
   uint16_t webRefreshSeconds;
   bool useStaticIp;      // false = DHCP (default), true = use static settings
   bool smsOnHigh;
@@ -622,15 +634,21 @@ struct SensorRecord {
   char contents[24];          // Tank contents (e.g., "Diesel", "Water") - not used for RPM monitors
   uint8_t sensorIndex;        // Internal key (auto-assigned index, part of composite key with clientUid)
   uint8_t userNumber;         // Optional user-assigned display number (0 = unset). Allows associating sensors on same physical tank.
-  float currentValue;         // Latest reading in the sensor's own measurement unit
+  // When Notehub passed on the note that last told the names, in whole seconds, 0: not known: the site
+  // and the label, and the number (also that there is none; an alarm note tells it, and no label). An
+  // older note, which can be read later, does not change them (TankAlarm_SensorName.h).
+  uint32_t nameEpoch;
+  uint32_t userNumberEpoch;
+  float currentValue;         // Latest reading in the sensor's own measurement unit; NaN: none yet
                               // (inches for level, psi for pressure, rpm for engines,
                               // gpm for flow, 1.0/0.0 for digital float switches).
   // When currentValue was measured, in whole seconds, where the note that brought the value
   // says so (noteValueEpoch() for a telemetry or an alarm note; a daily report's and an
   // unload's own time). 0: no note dated the value. That is a value out of a registry file
-  // that an older version saved, the stand-in for a faulted read or for a note without a
-  // level, the level in an alarm's clear or in a relay timeout's note, and an older client's
-  // value that it flagged, sent on demand or sent in an alarm note.
+  // that an older version saved, the stand-in for a faulted read or for a telemetry note
+  // without a level (an alarm note without one leaves the value and its time as they are),
+  // the level in an alarm's clear or in a relay timeout's note, and an older client's value
+  // that it flagged, sent on demand or sent in an alarm note.
   // A sensor's 24 hour change is counted back from here (sensorChange24h()) and not from
   // lastUpdateEpoch, which for a telemetry or an alarm note is when the note reached the
   // server: minutes after the reading as a rule, hours or days after it when the client was
@@ -658,6 +676,16 @@ struct SensorRecord {
   bool alarmActive;
   char alarmType[24];
   double lastUpdateEpoch;
+  // R02: set when handleDaily's missed-alarm reconcile created this record from a part without this
+  // sensor's reading time (the client can defer a monitor to a later part), so lastUpdateEpoch holds
+  // the report time until the sensors[] loop writes the reading's own time, even an older one. Every
+  // other lastUpdateEpoch writer clears it. Saved with that time: the server can restart between two
+  // parts of a report.
+  bool dailyTimePending;
+  // When a daily report of the client last listed this sensor's alarm as latched (the report's own
+  // time), 0: none has. No reading came with that, so lastUpdateEpoch stays as it is, and it is
+  // this time that keeps the record of a standing alarm: sensorHeardEpoch().
+  double alarmSeenEpoch;
   double firstSeenEpoch;        // When this record was first created (for archive naming)
   // Rate limiting for SMS alerts
   double lastSmsAlertEpoch;
@@ -666,7 +694,7 @@ struct SensorRecord {
   // Reminder snooze (v2.2.13): >0 = reminder engine muted for this sensor since this epoch.
   // Set/cleared via /api/alarm/snooze or SMS SNOOZE/UNSNOOZE; auto-reset when the alarm clears.
   double reminderSnoozeEpoch;
-  // Flash wear: lastUpdateEpoch as sensor_registry.json holds it, set at every save of the
+  // Flash wear: sensorHeardEpoch() by what sensor_registry.json holds, set at every save of the
   // registry (flashNoteRamImageSaved). RAM only, and read only once the file has been saved
   // since the start (sensorRegistryBehind). 0: the file has no time for this record.
   double fileUpdateEpoch;
@@ -708,7 +736,15 @@ struct ClientMetadata {
   double otaStateEpoch;             // When the expectation was set (reference for stall timing)
   uint8_t otaAttempts;              // Count of failed OTA attempts reported by the client
   // Stale alerting state
-  bool staleAlertSent;       // Whether a stale alert has been sent for this client
+  bool staleAlertSent;       // Whether the text that this client is silent went out and no word
+                             // of the client has come since. Saved: the text comes once for each
+                             // silence, also across a restart, and the text that the client
+                             // reports again follows it.
+  bool staleTextLogged;      // Of the text that the hourly check owes of this client (that it is
+  uint8_t staleTextTries;    // silent, while staleAlertSent is not set; that it reports again,
+                             // while it is): whether the dashboard's log has its line, and how many
+                             // checks tried it without anybody getting it (staleSweepTextOutNow()).
+                             // RAM only: a restart starts both over.
   bool staleDeletionPending; // Whether deletion of this stale client is pending operator approval
   // Last system-level alarm (solar/battery/power) — stored here, not on SensorRecord
   char lastSystemAlarmType[16];  // "solar", "battery", "power", "battery_failure", "solar_sunset", "i2c-error-rate", or ""
@@ -1006,6 +1042,7 @@ struct UnloadLogEntry {
   char clientUid[48];         // Client UID
   char tankLabel[24];         // Tank label/name
   uint8_t sensorIndex;         // Internal sensor index
+  uint8_t userNumber;          // Display Number (0 = none); names the sensor as " #N" in texts
   float peakInches;           // Peak level before unload
   float emptyInches;          // Level after unload (empty reading)
   float peakSensorMa;         // Sensor reading at peak (for diagnostics)
@@ -1024,6 +1061,7 @@ static void handleUnload(JsonDocument &doc, double epoch);
 static void logUnloadEvent(const UnloadLogEntry &entry);
 static void sendUnloadSms(const UnloadLogEntry &entry);
 static void sendUnloadEmail(const UnloadLogEntry &entry);
+static void buildUnloadText(char *out, size_t outLen, const UnloadLogEntry &entry);
 
 // Structure for hourly telemetry snapshots (hot tier)
 #ifndef MAX_HOURLY_HISTORY_PER_SENSOR
@@ -1423,6 +1461,7 @@ struct ClientConfigSnapshot {
 // or while it runs older firmware). Field sizes mirror SensorRecord.
 struct ConfiguredSensorDisplay {
   char name[24];
+  uint8_t userNumber;  // the Display Number, 0: none
   char monitorType[16];
   char measurementUnit[8];
   char contents[24];
@@ -1842,15 +1881,24 @@ static uint32_t sensorRegistryKeyHash() {
   return h.value;
 }
 
+// When the server last heard of a sensor: its last note, or the last daily report that listed an alarm
+// of it, whichever is later. The prune of orphaned sensors and the registry's eviction count a sensor's
+// silence from here, and the text about a silent client counts the client's. They drop the record of a
+// stale alarm too, so that the alarm of a sensor that is gone does not stand for ever: its client no
+// longer lists it. A record whose alarm is over stays as long, as it says when its client was heard.
+static double sensorHeardEpoch(const SensorRecord &rec) {
+  return fmax(rec.lastUpdateEpoch, rec.alarmSeenEpoch);
+}
+
 // For the registry's gate: true while the file is more than FLASH_REGISTRY_BEHIND_MAX_SECONDS
-// behind a sensor's last report. The reading that made it so may not wait an hour. The
-// gate asks only once the file has been saved since the start, which is when every
-// record's fileUpdateEpoch was set.
+// behind a sensor's last report, or the last one that listed its alarm. The reading, or the word of
+// the alarm, that made it so may not wait an hour. The gate asks only once the file has been saved
+// since the start, which is when every record's fileUpdateEpoch was set.
 static bool sensorRegistryBehind() {
   for (uint8_t i = 0; i < gSensorRecordCount; ++i) {
     const SensorRecord &rec = gSensorRecords[i];
     if (rec.clientUid[0] == '\0') continue;  // not saved either
-    if (flashsave::behindBy(rec.lastUpdateEpoch, rec.fileUpdateEpoch, FLASH_REGISTRY_BEHIND_MAX_SECONDS)) {
+    if (flashsave::behindBy(sensorHeardEpoch(rec), rec.fileUpdateEpoch, FLASH_REGISTRY_BEHIND_MAX_SECONDS)) {
       return true;
     }
   }
@@ -1858,9 +1906,10 @@ static bool sensorRegistryBehind() {
 }
 
 // The same for client_metadata.json: which clients there are, their firmware and update
-// state, the last system alarm, a pending removal, where each client is, and whether a
-// voltage and a signal are known at all. The values of those two and their times are the
-// readings (FLASH_METADATA_READINGS_SAVE_MS): the clients' reports bring them again. A
+// state, the last system alarm, whether the text that a client is silent went out, a
+// pending removal, where each client is, and whether a voltage and a signal are known at
+// all. The values of those two and their times are the readings
+// (FLASH_METADATA_READINGS_SAVE_MS): the clients' reports bring them again. A
 // location comes only when it is asked for, so one that a restart took back would stay
 // wrong, and a new one does not wait. The time of a location is a reading, and so are its
 // weather grid (a cache that is looked up again when it is missing) and what was forecast there:
@@ -1881,6 +1930,7 @@ static uint32_t clientMetadataKeyHash() {
     h.number(meta.otaAttempts);
     h.text(meta.lastSystemAlarmType);
     h.number(meta.lastSystemAlarmEpoch);
+    h.flag(meta.staleAlertSent);
     h.flag(meta.staleDeletionPending);
     h.flag(meta.vinVoltage > 0.0f);
     h.number(meta.latitude);
@@ -2005,7 +2055,7 @@ static void flashNoteRamImageSaved(const char *path) {
   const uint32_t nowMs = (uint32_t)millis();
   if (strcmp(path, "/fs" SENSOR_REGISTRY_PATH) == 0) {
     for (uint8_t i = 0; i < gSensorRecordCount; ++i) {
-      gSensorRecords[i].fileUpdateEpoch = gSensorRecords[i].lastUpdateEpoch;
+      gSensorRecords[i].fileUpdateEpoch = sensorHeardEpoch(gSensorRecords[i]);
     }
     flashsave::gateSaved(gRegistrySaveGate, sensorRegistryKeyHash(), nowMs);
     gSensorRegistryDirty = false;
@@ -2941,9 +2991,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
 static const char EMAIL_FORMAT_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Daily Report Editor - TankAlarm</title><link rel="stylesheet" href="/style.css"><style>.format-section{border:1px solid var(--border);padding:var(--space-3);margin-bottom:var(--space-3);background:#fafafa}.format-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:var(--space-2)}.format-title{font-weight:600;font-size:1rem}.preview-box{border:1px solid var(--border);background:#fff;padding:var(--space-3);font-family:ui-monospace,Consolas,monospace;font-size:0.85rem;white-space:pre-wrap;max-height:400px;overflow:auto}.field-list{display:flex;flex-direction:column;gap:var(--space-2)}.field-item{display:flex;align-items:center;gap:var(--space-2);padding:var(--space-2);border:1px solid var(--border);background:#fff}.field-item label{flex:1;display:flex;align-items:center;gap:8px}.field-item input[type="checkbox"]{width:auto}.drag-handle{cursor:grab;color:var(--muted);padding:0 8px}.drag-handle:active{cursor:grabbing}</style></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Daily Report Editor</h2><p style="color:var(--muted);margin-bottom:16px;">What the daily sensor summary email says of itself. Press Save Format to keep a change. The email is laid out by the script or service that sends it: with the script from <a href="/email-setup">Email Setup</a>, the subject, the company name and the server name take effect. The other choices are only passed on, for a layout of your own.</p><form id="formatForm"><div class="format-section"><div class="format-header"><span class="format-title">Email Header</span></div><div class="form-grid"><label class="field"><span>Email Subject</span><input type="text" id="emailSubject" value="Daily Sensor Summary - {date}" placeholder="Daily Sensor Summary - {date}"></label><label class="field"><span>Company/Organization Name</span><input type="text" id="companyName" value="" placeholder="Your Company Name (optional)"></label></div><div class="toggle-group" style="margin-top:12px"><label class="toggle"><span>Include Date in Header</span><input type="checkbox" id="includeDate" checked></label><label class="toggle"><span>Include Time Generated</span><input type="checkbox" id="includeTime"></label><label class="toggle"><span>Include Server Name</span><input type="checkbox" id="includeServerName" checked></label></div></div><div class="format-section"><div class="format-header"><span class="format-title">Site Information</span></div><div class="toggle-group"><label class="toggle"><span>Group Sensors by Site</span><input type="checkbox" id="groupBySite" checked></label><label class="toggle"><span>Show Site Summary (total change)</span><input type="checkbox" id="showSiteSummary" checked></label><label class="toggle"><span>Show Site Total Capacity</span><input type="checkbox" id="showSiteCapacity"></label></div></div><div class="format-section"><div class="format-header"><span class="format-title">Tank Details</span></div><p style="color:var(--muted);font-size:0.85rem;margin-bottom:12px">Select which fields to include for each sensor:</p><div class="toggle-group"><label class="toggle"><span>Tank Number</span><input type="checkbox" id="fieldSensorIndex" checked></label><label class="toggle"><span>Tank Name</span><input type="checkbox" id="fieldSensorName" checked></label><label class="toggle"><span>Contents (Diesel, Water, etc.)</span><input type="checkbox" id="fieldContents" checked></label><label class="toggle"><span>Current Level (inches)</span><input type="checkbox" id="fieldLevelInches" checked></label><label class="toggle"><span>Current Level (percentage)</span><input type="checkbox" id="fieldLevelPercent"></label><label class="toggle"><span>Level Change (24h)</span><input type="checkbox" id="fieldLevelChange" checked></label><label class="toggle"><span>Delivery Indicator</span><input type="checkbox" id="fieldDeliveryIndicator" checked></label><label class="toggle"><span>Last Reading Time</span><input type="checkbox" id="fieldLastReading"></label><label class="toggle"><span>Sensor Raw Value (mA)</span><input type="checkbox" id="fieldSensorMa"></label><label class="toggle"><span>High/Low Alarm Status</span><input type="checkbox" id="fieldAlarmStatus" checked></label><label class="toggle"><span>Tank Capacity (max height)</span><input type="checkbox" id="fieldCapacity"></label></div></div><div class="format-section"><div class="format-header"><span class="format-title">Summary Section</span></div><div class="toggle-group"><label class="toggle"><span>Include Fleet Summary</span><input type="checkbox" id="includeFleetSummary" checked></label><label class="toggle"><span>Total Sensors Monitored</span><input type="checkbox" id="summaryTotalSensors" checked></label><label class="toggle"><span>Sensors with Active Alarms</span><input type="checkbox" id="summaryActiveAlarms" checked></label><label class="toggle"><span>Total Deliveries (24h)</span><input type="checkbox" id="summaryDeliveries" checked></label><label class="toggle"><span>Stale Readings Warning</span><input type="checkbox" id="summaryStaleWarning" checked></label></div></div><div class="format-section"><div class="format-header"><span class="format-title">Formatting Options</span></div><div class="form-grid"><label class="field"><span>Number Format</span><select id="numberFormat"><option value="decimal">Decimal (12.5)</option><option value="fraction">Fraction (12 1/2)</option></select></label><label class="field"><span>Date Format</span><select id="dateFormat"><option value="us">US (MM/DD/YYYY)</option><option value="iso">ISO (YYYY-MM-DD)</option><option value="eu">EU (DD/MM/YYYY)</option></select></label><label class="field"><span>Change Indicator Style</span><select id="changeStyle"><option value="arrow">Arrows (&#x2191; &#x2193;)</option><option value="plusminus">Plus/Minus (+5.2 / -3.1)</option><option value="text">Text (increased/decreased)</option></select></label></div><div class="toggle-group" style="margin-top:12px"><label class="toggle"><span>Use Color Coding (HTML emails)</span><input type="checkbox" id="useColors" checked></label><label class="toggle"><span>Include Horizontal Dividers</span><input type="checkbox" id="useDividers" checked></label></div></div><div class="actions"><button type="submit">Save Format</button><button type="button" class="secondary" id="previewBtn">Preview Email</button><button type="button" class="secondary" id="resetBtn">Reset to Defaults</button><a class="pill secondary" href="/server-settings">Back to Settings</a></div></form></div><div class="card" id="previewCard" style="display:none"><h2>Email Preview</h2><div id="previewContent" class="preview-box"></div></div></main><div id="toast"></div><script>document.addEventListener('DOMContentLoaded',()=>{const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);const toast=document.getElementById('toast');const previewCard=document.getElementById('previewCard');const previewContent=document.getElementById('previewContent');function showToast(msg,isError){toast.textContent=msg;toast.style.background=isError?'#dc2626':'#0284c7';toast.classList.add('show');clearTimeout(toast._t);toast._t=setTimeout(()=>toast.classList.remove('show'),Math.max(2500,String(msg).split(/\s+/).length*300));}const fields=['emailSubject','companyName','includeDate','includeTime','includeServerName','groupBySite','showSiteSummary','showSiteCapacity','fieldSensorIndex','fieldSensorName','fieldContents','fieldLevelInches','fieldLevelPercent','fieldLevelChange','fieldDeliveryIndicator','fieldLastReading','fieldSensorMa','fieldAlarmStatus','fieldCapacity','includeFleetSummary','summaryTotalSensors','summaryActiveAlarms','summaryDeliveries','summaryStaleWarning','numberFormat','dateFormat','changeStyle','useColors','useDividers'];function getFormData(){const data={};fields.forEach(f=>{const el=document.getElementById(f);if(el.type==='checkbox')data[f]=el.checked;else data[f]=el.value;});return data;}function setFormData(data){fields.forEach(f=>{const el=document.getElementById(f);if(!el)return;if(el.type==='checkbox')el.checked=!!data[f];else if(data[f]!==undefined)el.value=data[f];});}let formatLoaded=false;async function loadFormat(){try{const res=await fetch('/api/email-format');if(!res.ok)throw new Error('HTTP '+res.status);setFormData(await res.json());formatLoaded=true;}catch(err){showToast('The saved format was not loaded: '+err.message,true);}}async function saveFormat(e){if(e)e.preventDefault();if(!formatLoaded){showToast('The saved format was not loaded, so nothing was saved. Reload the page and try again.',true);return;}const data=getFormData();try{const res=await fetch('/api/email-format',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});const answer=await res.json().catch(()=>({}));if(!res.ok||answer.saved===false)throw new Error(answer.message||'Failed to save');showToast('Format saved');}catch(err){showToast(err.message,true);}}function generatePreview(){const d=getFormData();const dateStr=d.dateFormat==='iso'?new Date().toISOString().split('T')[0]:d.dateFormat==='eu'?new Date().toLocaleDateString('en-GB'):new Date().toLocaleDateString('en-US');let subject=d.emailSubject.replace('{date}',new Date().toISOString().split('T')[0]);let preview='Subject: '+subject+'\n\n';if(d.companyName)preview+=d.companyName+'\n';if(d.includeServerName)preview+='Server: TankAlarm-Server-01\n';if(d.includeDate)preview+='Date: '+dateStr+'\n';if(d.includeTime)preview+='Generated: '+new Date().toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'})+'\n';preview+='\n'+'-'.repeat(50)+'\n\n';const sites=[{name:'Site Alpha',sensors:[{num:1,name:'Main Tank',contents:'Diesel',level:85.5,change:12.3,alarm:false,capacity:120},{num:2,name:'Reserve',contents:'Diesel',level:45.2,change:-8.1,alarm:true,alarmType:'low',capacity:100}]},{name:'Site Beta',sensors:[{num:1,name:'Water Tank',contents:'Water',level:92.0,change:0,alarm:false,capacity:150}]}];if(d.groupBySite){sites.forEach(site=>{preview+='=== '+site.name+' ===\n';if(d.showSiteSummary){const totalChange=site.sensors.reduce((s,t)=>s+t.change,0);const arrow=d.changeStyle==='arrow'?(totalChange>0?'\u2191':'\u2193'):d.changeStyle==='plusminus'?(totalChange>0?'+':''):' ';preview+='Site Total Change: '+arrow+(d.numberFormat==='fraction'?Math.round(Math.abs(totalChange)):Math.abs(totalChange).toFixed(1))+' in\n';}if(d.showSiteCapacity){const totalCap=site.sensors.reduce((s,t)=>s+t.capacity,0);preview+='Total Capacity: '+totalCap+' in\n';}preview+='\n';site.sensors.forEach(t=>{let line='';if(d.fieldSensorIndex)line+='Tank #'+t.num+' ';if(d.fieldSensorName)line+=t.name+' ';if(d.fieldContents)line+='['+t.contents+'] ';preview+=line.trim()+'\n';let details='  ';if(d.fieldLevelInches)details+='Level: '+(d.numberFormat==='fraction'?Math.round(t.level):t.level.toFixed(1))+' in  ';if(d.fieldLevelPercent)details+=Math.round(t.level/t.capacity*100)+'%  ';if(d.fieldLevelChange&&t.change!==0){const arrow=d.changeStyle==='arrow'?(t.change>0?'\u2191':'\u2193'):d.changeStyle==='plusminus'?(t.change>0?'+':''): '';details+=arrow+Math.abs(t.change).toFixed(1)+' in  ';}if(d.fieldDeliveryIndicator&&t.change>5)details+='\u{1F4E6} DELIVERY  ';if(d.fieldAlarmStatus&&t.alarm)details+='\u26A0\uFE0F '+t.alarmType.toUpperCase()+' ALARM  ';if(d.fieldCapacity)details+='(Cap: '+t.capacity+' in)  ';preview+=details.trim()+'\n';if(d.fieldLastReading)preview+='  Last: '+new Date().toLocaleString(undefined,{year:'numeric',month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit'})+'\n';if(d.fieldSensorMa)preview+='  Sensor: 12.45 mA\n';preview+='\n';});if(d.useDividers)preview+='-'.repeat(50)+'\n\n';});}if(d.includeFleetSummary){preview+='=== FLEET SUMMARY ===\n';if(d.summaryTotalSensors)preview+='Total Sensors: 3\n';if(d.summaryActiveAlarms)preview+='Active Alarms: 1\n';if(d.summaryDeliveries)preview+='Deliveries (24h): 1\n';if(d.summaryStaleWarning)preview+='Stale Readings: 0\n';}previewContent.textContent=preview;previewCard.style.display='block';previewCard.scrollIntoView({behavior:'smooth'});}document.getElementById('formatForm').addEventListener('submit',saveFormat);document.getElementById('previewBtn').addEventListener('click',generatePreview);document.getElementById('resetBtn').addEventListener('click',()=>{const defaults={emailSubject:'Daily Sensor Summary - {date}',companyName:'',includeDate:true,includeTime:false,includeServerName:true,groupBySite:true,showSiteSummary:true,showSiteCapacity:false,fieldSensorIndex:true,fieldSensorName:true,fieldContents:true,fieldLevelInches:true,fieldLevelPercent:false,fieldLevelChange:true,fieldDeliveryIndicator:true,fieldLastReading:false,fieldSensorMa:false,fieldAlarmStatus:true,fieldCapacity:false,includeFleetSummary:true,summaryTotalSensors:true,summaryActiveAlarms:true,summaryDeliveries:true,summaryStaleWarning:true,numberFormat:'decimal',dateFormat:'us',changeStyle:'arrow',useColors:true,useDividers:true};setFormData(defaults);showToast('Defaults filled in. Press Save Format to keep them.');});loadFormat();});</script></body></html>)HTML";
 
-static const char EMAIL_SETUP_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Email Setup - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Email Delivery Setup &mdash; Google Workspace</h2><p>The server never contacts an email provider directly. Alarm and daily-report emails are published as <code>email.qo</code> notes to the Notecard, which syncs them to Blues Notehub even across cellular outages. A Notehub <b>Route</b> then delivers each note by HTTP. This guide wires that route to your <b>Google Workspace (Gmail)</b> account through a free Apps Script bridge, so alerts are sent from your real company mailbox. Nothing on this page changes server behavior &mdash; all setup happens at script.google.com and notehub.io.</p><p style="color:var(--muted);font-size:0.85rem;">Prefer a transactional provider instead? The SendGrid variant is documented in the repository tutorial <code>NOTEHUB_ROUTES_SETUP.md</code>, Step 7. Only the Route destination differs &mdash; the firmware and this server's settings are identical either way.</p></div><div class="card"><h2>Step 1 &mdash; Create the Apps Script</h2><ol style="line-height:1.7;"><li>Sign in at <b>script.google.com</b> with the Workspace account that should send the mail (e.g. <code>alerts@yourcompany.com</code>).</li><li>Click <b>New project</b> and name it <i>TankAlarm Email Bridge</i>.</li><li>Replace the contents of <code>Code.gs</code> with the script below.</li><li>Change <code>SECRET</code> to a long random string &mdash; it shields the endpoint from strangers who discover the URL.</li></ol><div class="actions" style="margin-bottom:8px;"><button type="button" class="secondary" id="copyBtn" onclick="copyCode()">Copy Script</button></div><pre id="code" style="background:var(--panel,#f6f8fa);border:1px solid var(--border,#d0d7de);padding:12px;border-radius:8px;overflow:auto;font-size:0.78rem;line-height:1.5;max-height:420px;"></pre><p style="color:var(--muted);font-size:0.85rem;"><b>Repeated calls:</b> Notehub retries a route call that has not answered within the route timeout, even while the script is still sending, and the server retries a note it could not confirm. The script remembers each email for 6 hours by its Notehub event ID and the server's message <code>id</code>. A repeat of an email already sent is answered <code>duplicate</code> instead of being sent again (the run's log under <b>Executions</b> shows <i>duplicate, not sent</i>). A repeat that arrives while the email is still being sent waits up to 20 seconds for that send. If the send fails, the repeat sends the email. If it is still running after 20 seconds, the repeat sends it too (log: <i>still sending elsewhere after 20 s, sent anyway</i>), because a rare duplicate beats a lost alert. <b>Installed the script some time ago?</b> A copy without a <code>CacheService</code> line sends every repeat, and one without the words <code>NO NEW READING</code> shows a reading of days ago in the daily email like a new one. For either, paste this version over your old <code>SECRET</code> line and <code>doPost</code> function (keep any other functions in the project, such as <code>checkStopReplies</code>), set <code>SECRET</code> back to the value after <code>?key=</code> in your route URL, and save. Then use <b>Deploy &rarr; Manage deployments &rarr; edit (pencil) &rarr; Version: New version &rarr; Deploy</b> so the <code>/exec</code> URL stays the same, and click <b>Send Test Email</b> (Step 4) to confirm.</p></div><div class="card"><h2>Step 2 &mdash; Deploy as a Web App</h2><ol style="line-height:1.7;"><li>Click <b>Deploy &rarr; New deployment</b>, choose type <b>Web app</b>.</li><li>Set <b>Execute as: Me</b> and <b>Who has access: Anyone</b>, then click <b>Deploy</b> and authorize when prompted.</li><li>Copy the <b>Web app URL</b> (it ends in <code>/exec</code>).</li></ol><p style="color:var(--muted);font-size:0.85rem;"><b>Updating later:</b> use <b>Deploy &rarr; Manage deployments &rarr; edit (pencil) &rarr; Version: New</b> so the URL stays the same. Creating a brand-new deployment issues a different URL and silently breaks the route.</p></div><div class="card"><h2>Step 3 &mdash; Create the Notehub Route</h2><ol style="line-height:1.7;"><li>In your Notehub project open <b>Routes &rarr; Create Route</b> and choose <b>General HTTP/HTTPS Request/Response</b>.</li><li>Name it <code>EmailRoute</code>.</li><li><b>URL:</b> paste the Web app URL and append <code>?key=YOUR_SECRET</code> (the same value as <code>SECRET</code> in the script).</li><li><b>Notefiles:</b> Selected Notefiles &rarr; <code>email.qo</code>.</li><li><b>Transform Data:</b> none required &mdash; the script reads the note <code>body</code> from the full event.</li><li>Optional: raise <b>Timeout</b> from the default 30 seconds to 60. Notehub retries a call that has not answered in time, and Apps Script sometimes takes longer than 30 seconds to send. The script skips a retry of an email it has already sent (see <b>Repeated calls</b> above), but a longer timeout avoids most retries.</li><li>Enable <b>Automatic reroute on failure</b> and save.</li></ol><p style="color:var(--muted);font-size:0.85rem;"><b>Route log shows HTTP 302?</b> That is normal &mdash; Apps Script answers every POST with a redirect. Actual send results live in the Apps Script editor under <b>Executions</b>.</p></div><div class="card"><h2>Step 4 &mdash; Verify</h2><ol style="line-height:1.7;"><li>Open <a href="/server-settings">Server Settings</a> and click <b>Send Test Email</b> (recipients need the <b>Email alerts</b> checkbox on the <a href="/contacts">Contacts</a> page).</li><li>Check the recipient inbox, the Apps Script <b>Executions</b> log, and the Notehub route log.</li></ol><p style="color:var(--muted);font-size:0.85rem;"><b>Quotas:</b> Google Workspace accounts may send to 1,500 recipients/day via Apps Script (consumer Gmail: 100/day) &mdash; far above normal alarm + daily-report volume. Daily-report layout options are on the <a href="/email-format">Daily Report Editor</a> page; the script receives them in the <code>fmt</code> field and the sample below prints company and server name from it.</p></div><div class="card"><h2>Optional &mdash; Reply-STOP unsubscribe handling</h2><p>Recipients can unsubscribe by replying <b>STOP</b> to any alert email. A second, time-driven Apps Script scans the sending mailbox and forwards STOP/START replies to this server, which maintains the <b>Email Opt-Out List</b> on the <a href="/contacts">Contacts</a> page and suppresses all email (including daily reports) to listed addresses. Without this, the admin manages the list manually on the Contacts page &mdash; fine for small teams.</p><ol style="line-height:1.7;"><li>In Notehub: <b>Settings &rarr; Programmatic API access</b> &rarr; create an OAuth client (or reuse the one from the SMS setup) and note the client ID and secret.</li><li>Add the function below to an Apps Script project on the <b>sending</b> account and fill in the four constants.</li><li>Add a trigger: <b>Triggers &rarr; Add Trigger &rarr; checkStopReplies &rarr; time-driven &rarr; every 15 minutes</b>.</li></ol><div class="actions" style="margin-bottom:8px;"><button type="button" class="secondary" id="copyBtn2" onclick="copyCode2()">Copy Script</button></div><pre id="code2" style="background:var(--panel,#f6f8fa);border:1px solid var(--border,#d0d7de);padding:12px;border-radius:8px;overflow:auto;font-size:0.78rem;line-height:1.5;max-height:420px;"></pre><p style="color:var(--muted);font-size:0.85rem;">Matched replies are marked read. STOP, UNSUBSCRIBE, CANCEL, END, QUIT, and REMOVE opt an address out; START, SUBSCRIBE, or YES opts it back in.</p></div></main><script>var CODE=["var SECRET = 'CHANGE-ME';","","function doPost(e) {","  try {","    if (!e || !e.parameter || e.parameter.key !== SECRET) {","      return ContentService.createTextOutput('forbidden');","    }","    var ev = JSON.parse(e.postData.contents);","    var b = ev.body || ev;","    var to = String(b.to || '').split(',').map(function(s){ return s.trim(); }).filter(String);","    if (!to.length) return ContentService.createTextOutput('no recipients');","    var subject = b.subject || 'TankAlarm';","    var text;","    if (b.message) {","      // Alarm / reminder / unload / test alert shape","      text = b.message;","    } else if ((b.sensors && b.sensors.length) || (b.panels && b.panels.length)) {","      // Daily report shape","      var lines = [];","      if (b.company) lines.push(b.company);","      if (b.serverName) lines.push(b.serverName);","      if (lines.length) lines.push('');","      (b.sensors || []).forEach(function(s){","        // The last reading that came. readAt: when it was read. oldFor: for how long there has","        // been no other, once that is a day or more.","        var l = String(s.levelInches);","        if (s.sensorMa !== undefined) l += ' (' + s.sensorMa + ' mA)';","        if (s.readAt) l += ', read at ' + s.readAt;","        if (s.oldFor) l = 'NO NEW READING for ' + s.oldFor + '. Last: ' + l;","        if (s.alarm) l += '  ** ALARM: ' + (s.alarmType || '') + ' **';","        lines.push((s.site || '') + ' ' + (s.label || '') + ' #' + s.sensorIndex + ': ' + l);","      });","      if (b.panels && b.panels.length) {","        if (b.sensors && b.sensors.length) lines.push('');","        lines.push('Solar panels:');","        b.panels.forEach(function(p){","          lines.push((p.site || p.client || '') + ': ' + (p.text || ''));","        });","      }","      text = lines.join('\\n');","    } else {","      text = JSON.stringify(b, null, 2);","    }","    // Notehub retries a call that has not answered within the route timeout","    // (30 s by default) even while this script is still sending, and the server","    // retries a note it could not confirm. Remember each email for 6 hours (the","    // cache maximum) by Notehub event ID and server message id; skip repeats.","    var keys = [];","    if (ev.event) keys.push('ev:' + ev.event);","    if (b.id) keys.push('id:' + b.id);","    var cache = null;","    var lock = null;","    var lockWait = 10000;  // ms; 2 s once this call waits for another","    // Runs fn(cached values) under the script lock and returns its result;","    // undefined if the lock stays busy for lockWait or the lock or cache fails.","    var locked = function(fn) {","      var result;","      try {","        cache = cache || CacheService.getScriptCache();","        lock = lock || LockService.getScriptLock();","        if (lock.tryLock(lockWait)) {","          try {","            result = fn(cache.getAll(keys));","          } finally {","            lock.releaseLock();","          }","        }","      } catch (dedupeErr) {","        // lock or cache unavailable","      }","      return result;","    };","    var mark = function(value) {","      var values = {};","      keys.forEach(function(k){ values[k] = value; });","      cache.putAll(values, 21600);","    };","    // 'sent': a repeat of a sent email. 'sending': another call is sending it.","    // 'claimed': this call sends it.","    var check = function(found) {","      var seen = keys.map(function(k){ return found[k]; });","      if (seen.indexOf('sent') >= 0) return 'sent';","      if (seen.indexOf('sending') >= 0) return 'sending';","      mark('sending');","      return 'claimed';","    };","    var state;","    if (keys.length) {","      var waitUntil = Date.now() + 20000;","      state = locked(check);","      // Wait up to 20 s for the other call, so this one still answers within","      // the route timeout. If that send fails, its claim goes and this call sends.","      // Each check waits 2 s at most for the lock, and a check that fails counts","      // as still sending.","      if (state === 'sending') lockWait = 2000;","      while (state === 'sending' && Date.now() < waitUntil) {","        Utilities.sleep(1000);","        state = locked(check) || 'sending';","      }","      if (state === 'sent') {","        console.log('duplicate, not sent: ' + keys.join(' '));","        return ContentService.createTextOutput('duplicate');","      }","      if (state === 'sending') {","        console.log('still sending elsewhere after 20 s, sent anyway: ' + keys.join(' '));","      }","    }","    // Lock busy, lock or cache service failing, or the other call still sending:","    // send anyway. A rare duplicate beats a lost alert.","    var mail = { to: to.join(','), subject: subject, body: text };","    try {","      try {","        MailApp.sendEmail(mail);","      } catch (firstErr) {","        // MailApp fails now and then, and Notehub does not retry a call that","        // answered in time: try once more.","        Utilities.sleep(2000);","        MailApp.sendEmail(mail);","      }","    } catch (sendErr) {","      if (state === 'claimed') {","        // Let a waiting or later repeat send it, unless one already has.","        locked(function(found){","          var mine = keys.filter(function(k){ return found[k] === 'sending'; });","          if (mine.length) cache.removeAll(mine);","        });","      }","      throw sendErr;","    }","    if (state === 'claimed' || state === 'sending') {","      locked(function(){ mark('sent'); });  // repeats from now on are duplicates","    }","    return ContentService.createTextOutput('ok');","  } catch (err) {","    return ContentService.createTextOutput('error: ' + String(err));","  }","}"];document.getElementById('code').textContent=CODE.join("\n");function copyCode(){var t=document.createElement('textarea');t.value=CODE.join("\n");document.body.appendChild(t);t.select();try{document.execCommand('copy');var btn=document.getElementById('copyBtn');btn.textContent='Copied!';setTimeout(function(){btn.textContent='Copy Script';},2000);}catch(e){}document.body.removeChild(t);}var CODE2=["// Optional: scan the sending mailbox for STOP/START replies and forward them","// to the TankAlarm server via Blues Notehub (time-driven trigger, every 15 min).","var CLIENT_ID = 'your-notehub-oauth-client-id';","var CLIENT_SECRET = 'your-notehub-oauth-client-secret';","var PROJECT_UID = 'app:00000000-0000-0000-0000-000000000000';","var DEVICE_UID = 'dev:000000000000000';","","function checkStopReplies() {","  var threads = GmailApp.search('in:inbox is:unread newer_than:2d');","  threads.forEach(function (t) {","    t.getMessages().forEach(function (m) {","      if (!m.isUnread()) return;","      var word = (m.getPlainBody() || '').trim().toUpperCase().split(/\\s+/)[0] || '';","      var keywords = ['STOP','UNSUBSCRIBE','CANCEL','END','QUIT','REMOVE','START','SUBSCRIBE','YES'];","      if (keywords.indexOf(word) >= 0) {","        var from = m.getFrom();","        var email = from.indexOf('<') >= 0 ? from.replace(/^.*</, '').replace(/>.*$/, '') : from;","        forwardToNotehub(email.trim(), word);","        m.markRead();","      }","    });","  });","}","","function forwardToNotehub(from, word) {","  var tok = UrlFetchApp.fetch('https://notehub.io/oauth2/token', {","    method: 'post',","    payload: { grant_type: 'client_credentials', client_id: CLIENT_ID, client_secret: CLIENT_SECRET }","  });","  var access = JSON.parse(tok.getContentText()).access_token;","  UrlFetchApp.fetch('https://api.notehub.io/v1/projects/' + PROJECT_UID +","      '/devices/' + DEVICE_UID + '/notes/email_inbound.qi', {","    method: 'post',","    contentType: 'application/json',","    headers: { Authorization: 'Bearer ' + access },","    payload: JSON.stringify({ body: { from: from, body: word } })","  });","}"];document.getElementById('code2').textContent=CODE2.join("\n");function copyCode2(){var t=document.createElement('textarea');t.value=CODE2.join("\n");document.body.appendChild(t);t.select();try{document.execCommand('copy');var btn=document.getElementById('copyBtn2');btn.textContent='Copied!';setTimeout(function(){btn.textContent='Copy Script';},2000);}catch(e){}document.body.removeChild(t);}</script></body></html>)HTML";
+static const char EMAIL_SETUP_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Email Setup - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Email Delivery Setup &mdash; Google Workspace</h2><p>The server never contacts an email provider directly. Alarm and daily-report emails are published as <code>email.qo</code> notes to the Notecard, which syncs them to Blues Notehub even across cellular outages. A Notehub <b>Route</b> then delivers each note by HTTP. This guide wires that route to your <b>Google Workspace (Gmail)</b> account through a free Apps Script bridge, so alerts are sent from your real company mailbox. Nothing on this page changes server behavior &mdash; all setup happens at script.google.com and notehub.io.</p><p style="color:var(--muted);font-size:0.85rem;">Prefer a transactional provider instead? The SendGrid variant is documented in the repository tutorial <code>NOTEHUB_ROUTES_SETUP.md</code>, Step 7. Only the Route destination differs &mdash; the firmware and this server's settings are identical either way.</p></div><div class="card"><h2>Step 1 &mdash; Create the Apps Script</h2><ol style="line-height:1.7;"><li>Sign in at <b>script.google.com</b> with the Workspace account that should send the mail (e.g. <code>alerts@yourcompany.com</code>).</li><li>Click <b>New project</b> and name it <i>TankAlarm Email Bridge</i>.</li><li>Replace the contents of <code>Code.gs</code> with the script below.</li><li>Change <code>SECRET</code> to a long random string &mdash; it shields the endpoint from strangers who discover the URL.</li></ol><div class="actions" style="margin-bottom:8px;"><button type="button" class="secondary" id="copyBtn" onclick="copyCode()">Copy Script</button></div><pre id="code" style="background:var(--panel,#f6f8fa);border:1px solid var(--border,#d0d7de);padding:12px;border-radius:8px;overflow:auto;font-size:0.78rem;line-height:1.5;max-height:420px;"></pre><p style="color:var(--muted);font-size:0.85rem;"><b>Repeated calls:</b> Notehub retries a route call that has not answered within the route timeout, even while the script is still sending, and the server retries a note it could not confirm. The script remembers each email for 6 hours by its Notehub event ID and the server's message <code>id</code>. A repeat of an email already sent is answered <code>duplicate</code> instead of being sent again (the run's log under <b>Executions</b> shows <i>duplicate, not sent</i>). A repeat that arrives while the email is still being sent waits up to 20 seconds for that send. If the send fails, the repeat sends the email. If it is still running after 20 seconds, the repeat sends it too (log: <i>still sending elsewhere after 20 s, sent anyway</i>), because a rare duplicate beats a lost alert. <b>Installed the script some time ago?</b> This version starts with the line <code>// TankAlarm email bridge, as of December 2026 (Display Number, float ON/OFF)</code>. A copy without that line prints a sensor's internal number as <b>#N</b> in the daily email, where this one prints its <b>Display Number</b> if it has one, and a float switch as a number instead of ON or OFF. One without the words <code>NO NEW READING</code> also shows a reading of days ago like a new one, and one without a <code>CacheService</code> line sends every repeat. For any of these, paste this version over your old <code>SECRET</code> line and <code>doPost</code> function (keep any other functions in the project, such as <code>checkStopReplies</code>), set <code>SECRET</code> back to the value after <code>?key=</code> in your route URL, and save. Then use <b>Deploy &rarr; Manage deployments &rarr; edit (pencil) &rarr; Version: New version &rarr; Deploy</b> (not <b>New deployment</b>) so the <code>/exec</code> URL stays the same, and click <b>Send Test Email</b> (Step 4) to confirm.</p></div><div class="card"><h2>Step 2 &mdash; Deploy as a Web App</h2><ol style="line-height:1.7;"><li>Click <b>Deploy &rarr; New deployment</b>, choose type <b>Web app</b>.</li><li>Set <b>Execute as: Me</b> and <b>Who has access: Anyone</b>, then click <b>Deploy</b> and authorize when prompted.</li><li>Copy the <b>Web app URL</b> (it ends in <code>/exec</code>).</li></ol><p style="color:var(--muted);font-size:0.85rem;"><b>Updating later:</b> use <b>Deploy &rarr; Manage deployments &rarr; edit (pencil) &rarr; Version: New</b> so the URL stays the same. Creating a brand-new deployment issues a different URL and silently breaks the route.</p></div><div class="card"><h2>Step 3 &mdash; Create the Notehub Route</h2><ol style="line-height:1.7;"><li>In your Notehub project open <b>Routes &rarr; Create Route</b> and choose <b>General HTTP/HTTPS Request/Response</b>.</li><li>Name it <code>EmailRoute</code>.</li><li><b>URL:</b> paste the Web app URL and append <code>?key=YOUR_SECRET</code> (the same value as <code>SECRET</code> in the script).</li><li><b>Notefiles:</b> Selected Notefiles &rarr; <code>email.qo</code>.</li><li><b>Transform Data:</b> none required &mdash; the script reads the note <code>body</code> from the full event.</li><li>Optional: raise <b>Timeout</b> from the default 30 seconds to 60. Notehub retries a call that has not answered in time, and Apps Script sometimes takes longer than 30 seconds to send. The script skips a retry of an email it has already sent (see <b>Repeated calls</b> above), but a longer timeout avoids most retries.</li><li>Enable <b>Automatic reroute on failure</b> and save.</li></ol><p style="color:var(--muted);font-size:0.85rem;"><b>Route log shows HTTP 302?</b> That is normal &mdash; Apps Script answers every POST with a redirect. Actual send results live in the Apps Script editor under <b>Executions</b>.</p></div><div class="card"><h2>Step 4 &mdash; Verify</h2><ol style="line-height:1.7;"><li>Open <a href="/server-settings">Server Settings</a> and click <b>Send Test Email</b> (recipients need the <b>Email alerts</b> checkbox on the <a href="/contacts">Contacts</a> page).</li><li>Check the recipient inbox, the Apps Script <b>Executions</b> log, and the Notehub route log.</li></ol><p style="color:var(--muted);font-size:0.85rem;"><b>Quotas:</b> Google Workspace accounts may send to 1,500 recipients/day via Apps Script (consumer Gmail: 100/day) &mdash; far above normal alarm + daily-report volume. Daily-report layout options are on the <a href="/email-format">Daily Report Editor</a> page; the script receives them in the <code>fmt</code> field and the sample below prints company and server name from it.</p></div><div class="card"><h2>Optional &mdash; Reply-STOP unsubscribe handling</h2><p>Recipients can unsubscribe by replying <b>STOP</b> to any alert email. A second, time-driven Apps Script scans the sending mailbox and forwards STOP/START replies to this server, which maintains the <b>Email Opt-Out List</b> on the <a href="/contacts">Contacts</a> page and suppresses all email (including daily reports) to listed addresses. Without this, the admin manages the list manually on the Contacts page &mdash; fine for small teams.</p><ol style="line-height:1.7;"><li>In Notehub: <b>Settings &rarr; Programmatic API access</b> &rarr; create an OAuth client (or reuse the one from the SMS setup) and note the client ID and secret.</li><li>Add the function below to an Apps Script project on the <b>sending</b> account and fill in the four constants.</li><li>Add a trigger: <b>Triggers &rarr; Add Trigger &rarr; checkStopReplies &rarr; time-driven &rarr; every 15 minutes</b>.</li></ol><div class="actions" style="margin-bottom:8px;"><button type="button" class="secondary" id="copyBtn2" onclick="copyCode2()">Copy Script</button></div><pre id="code2" style="background:var(--panel,#f6f8fa);border:1px solid var(--border,#d0d7de);padding:12px;border-radius:8px;overflow:auto;font-size:0.78rem;line-height:1.5;max-height:420px;"></pre><p style="color:var(--muted);font-size:0.85rem;">Matched replies are marked read. STOP, UNSUBSCRIBE, CANCEL, END, QUIT, and REMOVE opt an address out; START, SUBSCRIBE, or YES opts it back in.</p></div></main><script>var CODE=["// TankAlarm email bridge, as of December 2026 (Display Number, float ON/OFF)","var SECRET = 'CHANGE-ME';","","function doPost(e) {","  try {","    if (!e || !e.parameter || e.parameter.key !== SECRET) {","      return ContentService.createTextOutput('forbidden');","    }","    var ev = JSON.parse(e.postData.contents);","    var b = ev.body || ev;","    var to = String(b.to || '').split(',').map(function(s){ return s.trim(); }).filter(String);","    if (!to.length) return ContentService.createTextOutput('no recipients');","    var subject = b.subject || 'TankAlarm';","    var text;","    if (b.message) {","      // Alarm / reminder / unload / test alert shape","      text = b.message;","    } else if ((b.sensors && b.sensors.length) || (b.panels && b.panels.length)) {","      // Daily report shape","      var lines = [];","      if (b.company) lines.push(b.company);","      if (b.serverName) lines.push(b.serverName);","      if (lines.length) lines.push('');","      (b.sensors || []).forEach(function(s){","        // The last reading that came, a float switch's as ON or OFF. readAt: when it was read.","        // oldFor: for how long there has been no other, once that is a day or more.","        // A sensor that has given none yet has no level.","        var none = s.levelInches === null || s.levelInches === undefined;","        var digital = s.sensorType === 'digital';","        var l = none ? 'no reading yet' : digital ? (s.levelInches > 0.5 ? 'ON' : 'OFF') : String(s.levelInches);","        if (!none && !digital && s.sensorMa !== undefined) l += ' (' + s.sensorMa + ' mA)';","        if (s.readAt) l += ', read at ' + s.readAt;","        if (s.oldFor && !none) l = 'NO NEW READING for ' + s.oldFor + '. Last: ' + l;","        if (s.alarm) l += '  ** ALARM: ' + (s.alarmType || '') + ' **';","        // Site and label, blanks left out; #N only for a Display Number (never the internal sensorIndex)","        var name = [s.site, s.label].map(function(p){ return String(p || '').trim(); }).filter(String).join(' ') || 'Sensor';","        if (s.userNumber > 0) name += ' #' + s.userNumber;","        lines.push(name + ': ' + l);","      });","      if (b.panels && b.panels.length) {","        if (b.sensors && b.sensors.length) lines.push('');","        lines.push('Solar panels:');","        b.panels.forEach(function(p){","          lines.push((p.site || p.client || '') + ': ' + (p.text || ''));","        });","      }","      text = lines.join('\\n');","    } else {","      text = JSON.stringify(b, null, 2);","    }","    // Notehub retries a call that has not answered within the route timeout","    // (30 s by default) even while this script is still sending, and the server","    // retries a note it could not confirm. Remember each email for 6 hours (the","    // cache maximum) by Notehub event ID and server message id; skip repeats.","    var keys = [];","    if (ev.event) keys.push('ev:' + ev.event);","    if (b.id) keys.push('id:' + b.id);","    var cache = null;","    var lock = null;","    var lockWait = 10000;  // ms; 2 s once this call waits for another","    // Runs fn(cached values) under the script lock and returns its result;","    // undefined if the lock stays busy for lockWait or the lock or cache fails.","    var locked = function(fn) {","      var result;","      try {","        cache = cache || CacheService.getScriptCache();","        lock = lock || LockService.getScriptLock();","        if (lock.tryLock(lockWait)) {","          try {","            result = fn(cache.getAll(keys));","          } finally {","            lock.releaseLock();","          }","        }","      } catch (dedupeErr) {","        // lock or cache unavailable","      }","      return result;","    };","    var mark = function(value) {","      var values = {};","      keys.forEach(function(k){ values[k] = value; });","      cache.putAll(values, 21600);","    };","    // 'sent': a repeat of a sent email. 'sending': another call is sending it.","    // 'claimed': this call sends it.","    var check = function(found) {","      var seen = keys.map(function(k){ return found[k]; });","      if (seen.indexOf('sent') >= 0) return 'sent';","      if (seen.indexOf('sending') >= 0) return 'sending';","      mark('sending');","      return 'claimed';","    };","    var state;","    if (keys.length) {","      var waitUntil = Date.now() + 20000;","      state = locked(check);","      // Wait up to 20 s for the other call, so this one still answers within","      // the route timeout. If that send fails, its claim goes and this call sends.","      // Each check waits 2 s at most for the lock, and a check that fails counts","      // as still sending.","      if (state === 'sending') lockWait = 2000;","      while (state === 'sending' && Date.now() < waitUntil) {","        Utilities.sleep(1000);","        state = locked(check) || 'sending';","      }","      if (state === 'sent') {","        console.log('duplicate, not sent: ' + keys.join(' '));","        return ContentService.createTextOutput('duplicate');","      }","      if (state === 'sending') {","        console.log('still sending elsewhere after 20 s, sent anyway: ' + keys.join(' '));","      }","    }","    // Lock busy, lock or cache service failing, or the other call still sending:","    // send anyway. A rare duplicate beats a lost alert.","    var mail = { to: to.join(','), subject: subject, body: text };","    try {","      try {","        MailApp.sendEmail(mail);","      } catch (firstErr) {","        // MailApp fails now and then, and Notehub does not retry a call that","        // answered in time: try once more.","        Utilities.sleep(2000);","        MailApp.sendEmail(mail);","      }","    } catch (sendErr) {","      if (state === 'claimed') {","        // Let a waiting or later repeat send it, unless one already has.","        locked(function(found){","          var mine = keys.filter(function(k){ return found[k] === 'sending'; });","          if (mine.length) cache.removeAll(mine);","        });","      }","      throw sendErr;","    }","    if (state === 'claimed' || state === 'sending') {","      locked(function(){ mark('sent'); });  // repeats from now on are duplicates","    }","    return ContentService.createTextOutput('ok');","  } catch (err) {","    return ContentService.createTextOutput('error: ' + String(err));","  }","}"];document.getElementById('code').textContent=CODE.join("\n");function copyCode(){var t=document.createElement('textarea');t.value=CODE.join("\n");document.body.appendChild(t);t.select();try{document.execCommand('copy');var btn=document.getElementById('copyBtn');btn.textContent='Copied!';setTimeout(function(){btn.textContent='Copy Script';},2000);}catch(e){}document.body.removeChild(t);}var CODE2=["// Optional: scan the sending mailbox for STOP/START replies and forward them","// to the TankAlarm server via Blues Notehub (time-driven trigger, every 15 min).","var CLIENT_ID = 'your-notehub-oauth-client-id';","var CLIENT_SECRET = 'your-notehub-oauth-client-secret';","var PROJECT_UID = 'app:00000000-0000-0000-0000-000000000000';","var DEVICE_UID = 'dev:000000000000000';","","function checkStopReplies() {","  var threads = GmailApp.search('in:inbox is:unread newer_than:2d');","  threads.forEach(function (t) {","    t.getMessages().forEach(function (m) {","      if (!m.isUnread()) return;","      var word = (m.getPlainBody() || '').trim().toUpperCase().split(/\\s+/)[0] || '';","      var keywords = ['STOP','UNSUBSCRIBE','CANCEL','END','QUIT','REMOVE','START','SUBSCRIBE','YES'];","      if (keywords.indexOf(word) >= 0) {","        var from = m.getFrom();","        var email = from.indexOf('<') >= 0 ? from.replace(/^.*</, '').replace(/>.*$/, '') : from;","        forwardToNotehub(email.trim(), word);","        m.markRead();","      }","    });","  });","}","","function forwardToNotehub(from, word) {","  var tok = UrlFetchApp.fetch('https://notehub.io/oauth2/token', {","    method: 'post',","    payload: { grant_type: 'client_credentials', client_id: CLIENT_ID, client_secret: CLIENT_SECRET }","  });","  var access = JSON.parse(tok.getContentText()).access_token;","  UrlFetchApp.fetch('https://api.notehub.io/v1/projects/' + PROJECT_UID +","      '/devices/' + DEVICE_UID + '/notes/email_inbound.qi', {","    method: 'post',","    contentType: 'application/json',","    headers: { Authorization: 'Bearer ' + access },","    payload: JSON.stringify({ body: { from: from, body: word } })","  });","}"];document.getElementById('code2').textContent=CODE2.join("\n");function copyCode2(){var t=document.createElement('textarea');t.value=CODE2.join("\n");document.body.appendChild(t);t.select();try{document.execCommand('copy');var btn=document.getElementById('copyBtn2');btn.textContent='Copied!';setTimeout(function(){btn.textContent='Copy Script';},2000);}catch(e){}document.body.removeChild(t);}</script></body></html>)HTML";
 
-static const char SMS_SETUP_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>SMS Setup - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>SMS Delivery Setup &mdash; Twilio</h2><p>The server never talks to Twilio directly. Each alert is published as one <code>sms.qo</code> note per recipient (<code>{message, to}</code>) to the Notecard, which syncs to Blues Notehub even across cellular outages. A Notehub <b>Twilio route</b> then delivers each note as a text message. This guide covers the outbound route, the inbound <b>STOP/START/HELP</b> reply webhook, and the automatic <b>welcome message</b> sent to newly enrolled recipients. Nothing on this page changes server behavior &mdash; setup happens at twilio.com and notehub.io.</p><p style="color:var(--muted);font-size:0.85rem;">If Twilio rejects your account or campaign, drop-in alternatives (Telnyx, Vonage, Plivo, AWS SNS) are cataloged in the repository doc <code>CODE REVIEW/EMAIL_DELIVERY_OPTIONS_07082026.md</code> &sect;A7 &mdash; only the Notehub route changes, never the firmware.</p></div><div class="card"><h2>Step 1 &mdash; Twilio account &amp; phone number</h2><ol style="line-height:1.7;"><li>Create an account at <b>twilio.com</b> and open the Console.</li><li>Buy an SMS-capable phone number. For automated alarm traffic a <b>Toll-Free number</b> is recommended: submit its <b>Toll-Free Verification</b> (a single use-case form, typically approved in days). Unverified/unregistered numbers get carrier-filtered in the US.</li><li>Note your <b>Account SID</b> and <b>Auth Token</b> from the Console home page.</li></ol></div><div class="card"><h2>Step 2 &mdash; Outbound route in Notehub (Route #4)</h2><ol style="line-height:1.7;"><li>In your Notehub project open <b>Routes &rarr; Create Route</b> and choose the <b>Twilio</b> route type.</li><li>Name it <code>TwilioSMS</code>.</li><li><b>Account SID</b> / <b>Auth Token</b>: from Step 1.</li><li><b>From Number:</b> your Twilio number in E.164 form (e.g. <code>+18005551234</code>).</li><li><b>To Number:</b> <code>[.body.to]</code> &nbsp;&mdash;&nbsp; <b>Message:</b> <code>[.body.message]</code> (the leading dot is required &mdash; without it Notehub passes the text through literally and Twilio fails with error 21265)</li><li><b>Notefiles:</b> Selected Notefiles &rarr; <code>sms.qo</code>.</li><li>Enable <b>Automatic reroute on failure</b> and save.</li></ol><p style="color:var(--muted);font-size:0.85rem;">The server queues <b>one note per recipient</b>, so <code>[.body.to]</code> fans out correctly &mdash; do not put a fixed number in the To field.</p></div><div class="card"><h2>Step 3 &mdash; Inbound replies (STOP / START / HELP)</h2><p>Replies to your Twilio number reach this server through a small <b>Twilio Function</b> that forwards each message to the Blues Notehub API, which drops it into <code>sms_inbound.qi</code> on this device.</p><ol style="line-height:1.7;"><li>In Notehub: <b>Settings &rarr; Programmatic API access</b> &rarr; create an OAuth client and copy the <b>client ID</b> and <b>client secret</b>.</li><li>In Twilio Console: <b>Functions &amp; Assets &rarr; Services &rarr; Create Service</b> (name it <i>tankalarm</i>), add a Function at path <code>/sms-inbound</code>, paste the code below, fill in the four constants, then <b>Deploy All</b>.</li><li>Under <b>Phone Numbers &rarr; your number &rarr; Messaging Configuration</b>, set <b>"A message comes in"</b> to <b>Function</b> and pick the service/function. Save.</li></ol><div class="actions" style="margin-bottom:8px;"><button type="button" class="secondary" id="copyBtn" onclick="copyCode()">Copy Function Code</button></div><pre id="code" style="background:var(--panel,#f6f8fa);border:1px solid var(--border,#d0d7de);padding:12px;border-radius:8px;overflow:auto;font-size:0.78rem;line-height:1.5;max-height:420px;"></pre><p style="color:var(--muted);font-size:0.85rem;"><code>PROJECT_UID</code> is on the Notehub project settings page (<code>app:...</code>); <code>DEVICE_UID</code> is <b>this server's</b> device UID (<code>dev:...</code>).</p></div><div class="card"><h2>Step 4 &mdash; What happens automatically</h2><ul style="line-height:1.8;"><li><b>Welcome message:</b> every newly enrolled SMS recipient (checkbox on <a href="/contacts">Contacts</a>, or a viewer-added contact) is texted: <i>&quot;You are now receiving alerts from TankAlarm. For help, reply HELP. To opt-out, reply STOP.&quot;</i></li><li><b>STOP</b> (also STOPALL/UNSUBSCRIBE/CANCEL/END/QUIT): Twilio blocks the number at the platform level, and this server adds it to the <b>SMS Opt-Out List</b> &mdash; the contact shows an <b>OPTED OUT</b> badge and all SMS to them is suppressed.</li><li><b>START</b> (also UNSTOP/YES): the server removes them from the list and re-sends the welcome message.</li><li><b>HELP</b>: answered by Twilio &mdash; set the reply text in Twilio Console &rarr; <b>Messaging &rarr; Opt-out management</b>. The server logs it.</li><li><b>SNOOZE / UNSNOOZE</b>: pauses/resumes the recurring reminder texts for every active alarm that texts the sender's number (alarm recipients only &mdash; unknown numbers are ignored). All of the alarm's recipients are notified of the change, and a snooze auto-resets when the sensor returns to normal.</li><li>The opt-out list is managed at the bottom of the <a href="/contacts">Contacts</a> page (admin can manually remove an entry).</li></ul></div><div class="card"><h2>Step 5 &mdash; Verify</h2><ol style="line-height:1.7;"><li>Open <a href="/server-settings">Server Settings</a> and click <b>Send Test SMS</b>.</li><li>Add your own number as a contact and tick its <b>SMS alerts</b> checkbox &mdash; the welcome text should arrive.</li><li>Reply <b>STOP</b>: within about a minute the <b>OPTED OUT</b> badge appears on the <a href="/contacts">Contacts</a> page and the number joins the opt-out list.</li><li>Reply <b>START</b>: the badge clears and the welcome message arrives again.</li></ol></div></main><script>var CODE=["// Twilio Function: forward inbound SMS to the TankAlarm server via Blues Notehub","// Wire it to your number's 'A message comes in' webhook (see Step 3).","const PROJECT_UID = 'app:00000000-0000-0000-0000-000000000000';","const DEVICE_UID = 'dev:000000000000000';","const CLIENT_ID = 'your-notehub-oauth-client-id';","const CLIENT_SECRET = 'your-notehub-oauth-client-secret';","","exports.handler = async function (context, event, callback) {","  const twiml = new Twilio.twiml.MessagingResponse();","  try {","    const tokenRes = await fetch('https://notehub.io/oauth2/token', {","      method: 'POST',","      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },","      body: 'grant_type=client_credentials&client_id=' + CLIENT_ID +","            '&client_secret=' + CLIENT_SECRET","    });","    const token = (await tokenRes.json()).access_token;","    await fetch('https://api.notehub.io/v1/projects/' + PROJECT_UID +","                '/devices/' + DEVICE_UID + '/notes/sms_inbound.qi', {","      method: 'POST',","      headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' },","      body: JSON.stringify({ body: { from: event.From, body: event.Body } })","    });","  } catch (err) {","    console.error('Notehub forward failed:', err);","  }","  return callback(null, twiml); // empty response - Twilio's opt-out engine sends STOP/HELP replies","};"];document.getElementById('code').textContent=CODE.join("\n");function copyCode(){var t=document.createElement('textarea');t.value=CODE.join("\n");document.body.appendChild(t);t.select();try{document.execCommand('copy');var btn=document.getElementById('copyBtn');btn.textContent='Copied!';setTimeout(function(){btn.textContent='Copy Function Code';},2000);}catch(e){}document.body.removeChild(t);}</script></body></html>)HTML";
+static const char SMS_SETUP_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>SMS Setup - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>SMS Delivery Setup &mdash; Twilio</h2><p>The server never talks to Twilio directly. Each alert is published as one <code>sms.qo</code> note per recipient (<code>{message, to}</code>) to the Notecard, which syncs to Blues Notehub even across cellular outages. A Notehub <b>Twilio route</b> then delivers each note as a text message. This guide covers the outbound route, the inbound <b>STOP/START/HELP</b> reply webhook, and the automatic <b>welcome message</b> sent to newly enrolled recipients. Nothing on this page changes server behavior &mdash; setup happens at twilio.com and notehub.io.</p><p style="color:var(--muted);font-size:0.85rem;">If Twilio rejects your account or campaign, drop-in alternatives (Telnyx, Vonage, Plivo, AWS SNS) are cataloged in the repository doc <code>CODE REVIEW/EMAIL_DELIVERY_OPTIONS_07082026.md</code> &sect;A7 &mdash; only the Notehub route changes, never the firmware.</p></div><div class="card"><h2>Step 1 &mdash; Twilio account &amp; phone number</h2><ol style="line-height:1.7;"><li>Create an account at <b>twilio.com</b> and open the Console.</li><li>Buy an SMS-capable phone number. For automated alarm traffic a <b>Toll-Free number</b> is recommended: submit its <b>Toll-Free Verification</b> (a single use-case form, typically approved in days). Unverified/unregistered numbers get carrier-filtered in the US.</li><li>Note your <b>Account SID</b> and <b>Auth Token</b> from the Console home page.</li></ol></div><div class="card"><h2>Step 2 &mdash; Outbound route in Notehub (Route #4)</h2><ol style="line-height:1.7;"><li>In your Notehub project open <b>Routes &rarr; Create Route</b> and choose the <b>Twilio</b> route type.</li><li>Name it <code>TwilioSMS</code>.</li><li><b>Account SID</b> / <b>Auth Token</b>: from Step 1.</li><li><b>From Number:</b> your Twilio number in E.164 form (e.g. <code>+18005551234</code>).</li><li><b>To Number:</b> <code>[.body.to]</code> &nbsp;&mdash;&nbsp; <b>Message:</b> <code>[.body.message]</code> (the leading dot is required &mdash; without it Notehub passes the text through literally and Twilio fails with error 21265)</li><li><b>Notefiles:</b> Selected Notefiles &rarr; <code>sms.qo</code>.</li><li>Enable <b>Automatic reroute on failure</b> and save.</li></ol><p style="color:var(--muted);font-size:0.85rem;">The server queues <b>one note per recipient</b>, so <code>[.body.to]</code> fans out correctly &mdash; do not put a fixed number in the To field.</p></div><div class="card"><h2>Step 3 &mdash; Inbound replies (STOP / START / HELP)</h2><p>Replies to your Twilio number reach this server through a small <b>Twilio Function</b> that forwards each message to the Blues Notehub API, which drops it into <code>sms_inbound.qi</code> on this device.</p><ol style="line-height:1.7;"><li>In Notehub: <b>Settings &rarr; Programmatic API access</b> &rarr; create an OAuth client and copy the <b>client ID</b> and <b>client secret</b>.</li><li>In Twilio Console: <b>Functions &amp; Assets &rarr; Services &rarr; Create Service</b> (name it <i>tankalarm</i>), add a Function at path <code>/sms-inbound</code>, paste the code below, fill in the four constants, then <b>Deploy All</b>.</li><li>Under <b>Phone Numbers &rarr; your number &rarr; Messaging Configuration</b>, set <b>"A message comes in"</b> to <b>Function</b> and pick the service/function. Save.</li><li>If the number is a sender of a <b>Messaging Service</b> (<b>Messaging &rarr; Services</b>), open that service's <b>Settings</b> (Twilio's guide calls the section <b>Integration</b>) and set <b>Inbound messages</b> to <b>Defer to sender's webhook</b>. Save. A service set to <b>Receive the message</b> keeps every reply and calls no webhook, whatever the number's own setting says: no STOP, START or SNOOZE reaches this server.</li></ol><div class="actions" style="margin-bottom:8px;"><button type="button" class="secondary" id="copyBtn" onclick="copyCode()">Copy Function Code</button></div><pre id="code" style="background:var(--panel,#f6f8fa);border:1px solid var(--border,#d0d7de);padding:12px;border-radius:8px;overflow:auto;font-size:0.78rem;line-height:1.5;max-height:420px;"></pre><p style="color:var(--muted);font-size:0.85rem;"><code>PROJECT_UID</code> is on the Notehub project settings page (<code>app:...</code>); <code>DEVICE_UID</code> is <b>this server's</b> device UID (<code>dev:...</code>).</p></div><div class="card"><h2>Step 4 &mdash; What happens automatically</h2><ul style="line-height:1.8;"><li><b>Welcome message:</b> every newly enrolled SMS recipient (checkbox on <a href="/contacts">Contacts</a>, or a viewer-added contact) is texted: <i>&quot;You are now receiving alerts from TankAlarm. For help, reply HELP. To opt-out, reply STOP.&quot;</i></li><li><b>STOP</b> (also STOPALL/UNSUBSCRIBE/CANCEL/END/QUIT): Twilio blocks the number at the platform level, and this server adds it to the <b>SMS Opt-Out List</b> &mdash; the contact shows an <b>OPTED OUT</b> badge and all SMS to them is suppressed.</li><li><b>START</b> (also UNSTOP/YES): the server removes them from the list and re-sends the welcome message.</li><li><b>HELP</b>: answered by Twilio &mdash; set the reply text in Twilio Console &rarr; <b>Messaging &rarr; Opt-out management</b>. The server logs it.</li><li><b>SNOOZE / UNSNOOZE</b>: pauses/resumes the recurring reminder texts for every active alarm that texts the sender's number (alarm recipients only &mdash; unknown numbers are ignored). All of the alarm's recipients are notified of the change, and a snooze auto-resets when the sensor returns to normal. A <i>Client stale</i> text has no reminders to pause: it comes once for each silence, and one more text tells that the client reports again. A SNOOZE that answers it is told so.</li><li>The opt-out list is managed at the bottom of the <a href="/contacts">Contacts</a> page (admin can manually remove an entry).</li></ul></div><div class="card"><h2>Step 5 &mdash; Verify</h2><ol style="line-height:1.7;"><li>Open <a href="/server-settings">Server Settings</a> and click <b>Send Test SMS</b>.</li><li>Add your own number as a contact and tick its <b>SMS alerts</b> checkbox &mdash; the welcome text should arrive.</li><li>Reply <b>STOP</b>: within about a minute the <b>OPTED OUT</b> badge appears on the <a href="/contacts">Contacts</a> page and the number joins the opt-out list.</li><li>Reply <b>START</b>: the badge clears and the welcome message arrives again.</li></ol><p style="color:var(--muted);font-size:0.85rem;">Nothing happens after a reply? Twilio's messaging log shows whether the reply came in, and Notehub's <b>Events</b> show an <code>sms_inbound.qi</code> note once the Function has passed it on. A reply that Twilio has and Notehub has not is kept by a Messaging Service (Step 3), or the Function could not pass it on: check its four constants, and look in Twilio's error log for an error that stopped it.</p></div></main><script>var CODE=["// Twilio Function: forward inbound SMS to the TankAlarm server via Blues Notehub","// Wire it to your number's 'A message comes in' webhook (see Step 3).","const PROJECT_UID = 'app:00000000-0000-0000-0000-000000000000';","const DEVICE_UID = 'dev:000000000000000';","const CLIENT_ID = 'your-notehub-oauth-client-id';","const CLIENT_SECRET = 'your-notehub-oauth-client-secret';","","exports.handler = async function (context, event, callback) {","  const twiml = new Twilio.twiml.MessagingResponse();","  try {","    const tokenRes = await fetch('https://notehub.io/oauth2/token', {","      method: 'POST',","      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },","      body: 'grant_type=client_credentials&client_id=' + CLIENT_ID +","            '&client_secret=' + CLIENT_SECRET","    });","    const token = (await tokenRes.json()).access_token;","    await fetch('https://api.notehub.io/v1/projects/' + PROJECT_UID +","                '/devices/' + DEVICE_UID + '/notes/sms_inbound.qi', {","      method: 'POST',","      headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' },","      body: JSON.stringify({ body: { from: event.From, body: event.Body } })","    });","  } catch (err) {","    console.error('Notehub forward failed:', err);","  }","  return callback(null, twiml); // empty response - Twilio's opt-out engine sends STOP/HELP replies","};"];document.getElementById('code').textContent=CODE.join("\n");function copyCode(){var t=document.createElement('textarea');t.value=CODE.join("\n");document.body.appendChild(t);t.select();try{document.execCommand('copy');var btn=document.getElementById('copyBtn');btn.textContent='Copied!';setTimeout(function(){btn.textContent='Copy Function Code';},2000);}catch(e){}document.body.removeChild(t);}</script></body></html>)HTML";
 
 static const char CONFIG_GENERATOR_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Client Configuration - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill secondary" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Client Configuration</h2>
 <div class="actions" style="margin-bottom:20px;justify-content:space-between;flex-wrap:wrap;gap:10px;">
@@ -3286,9 +3336,10 @@ window.toggleMsgSection=function(id){const card=document.getElementById(`sensor-
 window.renderDailyContactsList=function(){const list=document.getElementById('dailyContactsList');if(!list)return;if(!dirLoaded){list.innerHTML='<div style="color:var(--muted);">Loading contacts...</div>';return;}if(dirContacts.length===0){list.innerHTML='<div style="color:var(--muted);">No contacts in the directory yet. Add them on the <a href="/contacts">Contacts</a> page.</div>';return;}list.innerHTML=dirContacts.map(c=>{const has=c.email&&String(c.email).length>0;const checked=dirDaily.includes(c.id);return `<div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:4px 0;border-bottom:1px solid var(--card-border);"><label style="display:flex;align-items:center;gap:6px;min-width:170px;"><input type="checkbox" class="daily-contact" data-cid="${escapeHtml(c.id)}"${checked?' checked':''}${has?'':' disabled'} onchange="dailyContactChanged(this)"> ${escapeHtml(c.name)}</label><span style="font-size:0.8rem;color:var(--muted);">${escapeHtml(c.email||'(no email address)')}</span></div>`;}).join('');};
 window.dailyContactChanged=function(cb){const cid=cb.dataset.cid;const i=dirDaily.indexOf(cid);if(cb.checked&&i<0)dirDaily.push(cid);if(!cb.checked&&i>=0)dirDaily.splice(i,1);saveContactsDirectory();};
 function tzLabel(mins){const map={'0':'UTC','-300':'US Eastern','-360':'US Central','-420':'US Mountain','-480':'US Pacific','-540':'US Alaska','-600':'US Hawaii'};return map[String(mins)]||('UTC'+(mins<0?'-':'+')+Math.abs(mins)/60);}
-function emailUtcMinutes(){if(!dirSchedule)return 5*60;const eff=(dirSchedule.tzOffsetMinutes||0)+(dirSchedule.dst?60:0);let m=(dirSchedule.hour||0)*60+(dirSchedule.minute||0)-eff;m=((m%1440)+1440)%1440;return m;}
+/* A client keeps to UTC: its report is timed for the summer, when the email goes earliest */
+function emailUtcMinutes(){if(!dirSchedule)return 5*60;const eff=(dirSchedule.tzOffsetMinutes||0)+(dirSchedule.dstMode?60:0);let m=(dirSchedule.hour||0)*60+(dirSchedule.minute||0)-eff;m=((m%1440)+1440)%1440;return m;}
 function fmtHM(mins){mins=((mins%1440)+1440)%1440;return String(Math.floor(mins/60)).padStart(2,'0')+':'+String(mins%60).padStart(2,'0');}
-window.renderDailyTimeInfo=function(){const disp=document.getElementById('dailyEmailTimeDisplay');const hint=document.getElementById('dailyOffsetHint');const sel=document.getElementById('dailyOffsetSelect');if(!disp||!hint||!sel)return;const off=parseInt(sel.value,10)||0;const s=dirSchedule||{hour:5,minute:0,tzOffsetMinutes:0,dst:false};const zone=tzLabel(s.tzOffsetMinutes||0)+(s.dst?' (DST)':'');const eL=(s.hour||0)*60+(s.minute||0);disp.textContent=fmtHM(eL)+' '+zone+(dirSchedule?'':' — set on the Contacts page');hint.textContent='Client daily telemetry will be sent at '+fmtHM(eL-off)+' '+zone+' (T-'+Math.floor(off/60)+':'+String(off%60).padStart(2,'0')+' before the email).';};
+window.renderDailyTimeInfo=function(){const disp=document.getElementById('dailyEmailTimeDisplay');const hint=document.getElementById('dailyOffsetHint');const sel=document.getElementById('dailyOffsetSelect');if(!disp||!hint||!sel)return;const off=parseInt(sel.value,10)||0;const s=dirSchedule||{hour:5,minute:0,tzOffsetMinutes:0,dstMode:0};const zone=tzLabel(s.tzOffsetMinutes||0)+(s.dstMode===1?' (DST)':'');const eL=(s.hour||0)*60+(s.minute||0);disp.textContent=fmtHM(eL)+' '+zone+(dirSchedule?'':' — set on the Contacts page');hint.textContent='Client daily telemetry will be sent at '+fmtHM(eL-off)+' '+zone+' (T-'+Math.floor(off/60)+':'+String(off%60).padStart(2,'0')+' before the email).'+(s.dstMode===2?' In winter it is sent at '+fmtHM(eL-off-60)+': a client does not change its clock.':'');};
 document.getElementById('dailyOffsetSelect').addEventListener('change',renderDailyTimeInfo);
 window.removeMsgSection=function(id){const card=document.getElementById(`sensor-${id}`);card.querySelector('.msg-section').classList.remove('visible');card.querySelector('.add-msg-btn').classList.remove('hidden');};
 window.msgAssocChanged=function(id,cb){const cid=cb.dataset.cid;const aid=currentAlarmId(id);if(!aid){cb.checked=!cb.checked;return;}const c=dirContacts.find(x=>x.id===cid);if(!c)return;if(!Array.isArray(c.alarmAssociations))c.alarmAssociations=[];if(cb.checked){if(!c.alarmAssociations.includes(aid))c.alarmAssociations.push(aid);}else{const rest=c.alarmAssociations.filter(a=>a!==aid);if(rest.length===0&&(dirSms.includes(cid)||dirEmail.includes(cid))&&!confirm('This is the only alarm chosen for '+c.name+'. A contact with none chosen gets the alarms of every sensor. To send it no alarms, cancel and untick SMS and Email instead. Remove it?')){cb.checked=true;return;}c.alarmAssociations=rest;}renderOpenMsgSections();saveContactsDirectory();};
@@ -3475,18 +3526,18 @@ R"HTML(async function cancelPendingConfig(clientUid){if(!confirm('Cancel pending
 
 static const char LOGIN_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Login - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><div id="loading-overlay"><div class="spinner"></div></div><script>setTimeout(function(){var o=document.getElementById('loading-overlay');if(o)o.style.display='none'},5000)</script><main><h1 class="login-title"><span class="brand">TankAlarm</span> Login</h1><p>Enter your PIN to access the dashboard.</p><form id="loginForm" class="login-form"><input type="password" id="pin" class="pin-input" placeholder="Enter PIN" required autocomplete="current-password" pattern="\d{4}" title="4-digit PIN"><button type="submit" class="login-button">Login</button><div id="error" class="error">Invalid PIN</div></form></main><script>/* Only to a page of this server, and by its whole address: the browser itself says where a value leads. */function sanitizeRedirect(value){try{const u=new URL(value||'/',window.location.origin);if(u.origin===window.location.origin&&!u.pathname.toLowerCase().startsWith('/login'))return u.href;}catch(_){}return'/';}window.addEventListener('load',()=>{localStorage.removeItem('tankalarm_session');const ov=document.getElementById('loading-overlay');if(ov){ov.style.display='none';ov.classList.add('hidden');}const params=new URLSearchParams(window.location.search);if(params.get('reason')==='expired'){const e=document.getElementById('error');e.textContent='Session expired \u2014 another user logged in';e.style.display='block';}});document.getElementById("loginForm").addEventListener("submit",async(e)=>{e.preventDefault();const pin=document.getElementById("pin").value;try{const res=await fetch("/api/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({pin})});if(res.ok){const data=await res.json();localStorage.setItem("tankalarm_token","1");localStorage.setItem("tankalarm_session",data.session||"cookie");const params=new URLSearchParams(window.location.search);window.location.href=sanitizeRedirect(params.get("redirect"));}else{let msg="Invalid PIN";if(res.status!==401){let text="";try{text=await res.text();}catch(_){}try{const j=JSON.parse(text);text=j.message||j.error||text;}catch(_){}msg=text||("Login failed (HTTP "+res.status+")");}document.getElementById("error").textContent=msg;document.getElementById("error").style.display="block";}}catch(err){document.getElementById("error").textContent="Connection failed: "+err.message;document.getElementById("error").style.display="block";}});</script></body></html>)HTML";
 
-static const char CONTACTS_MANAGER_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Contacts - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill" href="/contacts">Contacts</a><a class="pill secondary" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Contacts</h2><div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px;"><div class="filter-section"><div class="filter-group"><label>Filter by View</label><select id="viewFilter"><option value="all">All Contacts</option><option value="site">By Site</option><option value="alarm">By Alarm</option></select></div><div class="filter-group" id="siteFilterGroup" style="display: none;"><label>Select Site</label><select id="siteSelect"><option value="">All Sites</option></select></div><div class="filter-group" id="alarmFilterGroup" style="display: none;"><label>Select Alarm</label><select id="alarmSelect"><option value="">All Alarms</option></select></div></div><)HTML" R"HTML(button class="btn btn-primary" onclick="openAddContactModal()">+ Add Contact</button></div><div id="contactsList" class="contact-list"><div class="empty-state">No contacts configured. Click "+ Add Contact" to get started.</div></div></div><div class="card"><h2>SMS Opt-Out List</h2><p style="color: var(--muted); margin-bottom: 16px;">Numbers that replied STOP receive no SMS until they text START (Twilio also blocks them at the carrier level). Newly enrolled SMS recipients automatically get a welcome message. Setup: <a href="/sms-setup">SMS Setup Guide</a>.</p><div id="optOutList" class="daily-report-list"><div class="empty-state">No opted-out numbers.</div></div></div><div class="card"><h2>Email Opt-Out List</h2><p style="color: var(--muted); margin-bottom: 16px;">Addresses that unsubscribed receive no email of any kind, including daily reports. Recipients can reply STOP if the optional reply-forwarder is wired &mdash; see the <a href="/email-setup">Email Setup Guide</a>.</p><div id="emailOptOutList" class="daily-report-list"><div class="empty-state">No opted-out addresses.</div></div></div><div class="card"><h2>Daily Report</h2><p style="color: var(--muted); margin-bottom: 16px;">Master settings for the daily summary email: recipients, send time, and time zone. Customize the email layout with the <a href="/email-format">Daily Report Editor</a>.</p><div class="form-grid" style="margin-bottom:12px;"><div class="form-field"><label>Send Time (local)</label><input type="time" id="dailyTimeInput" value="05:00"></div><div class="form-field"><label>Time Zone</label><select id="dailyTzSelect"><option value="0">UTC</option><option value="-300">US Eastern (UTC-5)</option><option value="-360">US Central (UTC-6)</option><option value="-420">US Mountain (UTC-7)</option><option value="-480">US Pacific (UTC-8)</option><option value="-540">US Alaska (UTC-9)</option><option value="-600">US Hawaii (UTC-10)</option></select></div><div class="form-field"><label for="dailyDstToggle">Daylight Saving Time</label><label class="check-box"><input type="checkbox" id="dailyDstToggle"> Observe DST (+1h)</label></div></div><p style="color:var(--muted);font-size:0.8rem;margin:0 0 16px;">Zones use their standard-time offset — tick the DST box while daylight saving is in effect.</p><div class="daily-report-section"><div id="dailyReportList" class="daily-report-list"><div class="empty-state">No daily report recipients configured.</div></div><button class="btn btn-secondary" onclick="openAddDailyReportModal()">+ Add Recipient</button></div></div></main><div id="contactModal" class="modal hidden"><div class="modal-content"><div class="modal-header"><h2 id="modalTitle">Add Contact</h2><button class="modal-close" onclick="closeContactModal()">&times;</button></div><form id="contactForm"><div class="form-grid"><div class="form-field"><label>Name *</label><input type="text" id="contactName" required></div><div class="form-field"><label>Phone Number</label><input type="tel" id="contactPhone" placeholder="+15551234567"></div><div class="form-field"><label>Email Address</label><input type="email" id="contactEmail" placeholder="contact@example.com"></div></div><h3>Alarm Associations</h3><p style="color: var(--muted); font-size: 0.9rem; margin-bottom: 12px;">Tick the sensors whose alarms this contact is told of by text or email. With none ticked, it is told of every sensor's alarms. Messages about a whole site, such as a flat battery, go to every contact with SMS or Email Alerts on.</p><div id="alarmAssociations" class="form-grid"></div><div style="display: flex; gap: 12px; justify-content: flex-end; margin-top: 24px;"><button type="button" class="btn btn-secondary" onclick="closeContactModal()">Cancel</button><button type="submit" class="btn btn-primary">Save Contact</button></div></form></div></div><div id="dailyReportModal" class="modal hidden"><div class="modal-content"><div class="modal-header"><h2>Add Daily Report Recipient</h2><button class="modal-close" onclick="closeDailyReportModal()">&times;</button></div><for)HTML" R"HTML(m id="dailyReportForm"><div class="form-grid"><div class="form-field"><label>Select Contact</label><select id="dailyReportContactSelect" required><option value="">Choose a contact...</option></select></div></div><div style="display: flex; gap: 12px; justify-content: flex-end; margin-top: 24px;"><button type="button" class="btn btn-secondary" onclick="closeDailyReportModal()">Cancel</button><button type="submit" class="btn btn-primary">Add Recipient</button></div></form></div></div><div id="toast"></div><script>(async ()=>{const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);/* PAUSE LOGIC */const pause_els={btn:document.getElementById('pauseBtn'),toast:document.getElementById('toast')};
+static const char CONTACTS_MANAGER_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Contacts - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill" href="/contacts">Contacts</a><a class="pill secondary" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Contacts</h2><div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px;"><div class="filter-section"><div class="filter-group"><label>Filter by View</label><select id="viewFilter"><option value="all">All Contacts</option><option value="site">By Site</option><option value="alarm">By Alarm</option></select></div><div class="filter-group" id="siteFilterGroup" style="display: none;"><label>Select Site</label><select id="siteSelect"><option value="">All Sites</option></select></div><div class="filter-group" id="alarmFilterGroup" style="display: none;"><label>Select Alarm</label><select id="alarmSelect"><option value="">All Alarms</option></select></div></div><)HTML" R"HTML(button class="btn btn-primary" onclick="openAddContactModal()">+ Add Contact</button></div><div id="contactsList" class="contact-list"><div class="empty-state">No contacts configured. Click "+ Add Contact" to get started.</div></div></div><div class="card"><h2>SMS Opt-Out List</h2><p style="color: var(--muted); margin-bottom: 16px;">Numbers that replied STOP receive no SMS until they text START (Twilio also blocks them at the carrier level). Newly enrolled SMS recipients automatically get a welcome message. Setup: <a href="/sms-setup">SMS Setup Guide</a>.</p><div id="optOutList" class="daily-report-list"><div class="empty-state">No opted-out numbers.</div></div></div><div class="card"><h2>Email Opt-Out List</h2><p style="color: var(--muted); margin-bottom: 16px;">Addresses that unsubscribed receive no email of any kind, including daily reports. Recipients can reply STOP if the optional reply-forwarder is wired &mdash; see the <a href="/email-setup">Email Setup Guide</a>.</p><div id="emailOptOutList" class="daily-report-list"><div class="empty-state">No opted-out addresses.</div></div></div><div class="card"><h2>Daily Report</h2><p style="color: var(--muted); margin-bottom: 16px;">Master settings for the daily summary email: recipients, send time, and time zone. Customize the email layout with the <a href="/email-format">Daily Report Editor</a>.</p><div class="form-grid" style="margin-bottom:12px;"><div class="form-field"><label>Send Time (local)</label><input type="time" id="dailyTimeInput" value="05:00"></div><div class="form-field"><label>Time Zone</label><select id="dailyTzSelect"><option value="0">UTC</option><option value="-300">US Eastern (UTC-5)</option><option value="-360">US Central (UTC-6)</option><option value="-420">US Mountain (UTC-7)</option><option value="-480">US Pacific (UTC-8)</option><option value="-540">US Alaska (UTC-9)</option><option value="-600">US Hawaii (UTC-10)</option></select></div><div class="form-field"><label for="dailyDstSelect">Daylight Saving Time</label><select id="dailyDstSelect"><option value="2">Changes by itself (US dates)</option><option value="0">Off: standard time all year</option><option value="1">On: one hour ahead all year</option></select></div></div><p style="color:var(--muted);font-size:0.8rem;margin:0 0 16px;">By itself, the clock goes an hour ahead on the second Sunday in March and back on the first Sunday in November. Choose Off for a place that does not change its clocks, such as Arizona or Hawaii. The times in texts and emails go by this clock, too.</p><div class="daily-report-section"><div id="dailyReportList" class="daily-report-list"><div class="empty-state">No daily report recipients configured.</div></div><button class="btn btn-secondary" onclick="openAddDailyReportModal()">+ Add Recipient</button></div></div></main><div id="contactModal" class="modal hidden"><div class="modal-content"><div class="modal-header"><h2 id="modalTitle">Add Contact</h2><button class="modal-close" onclick="closeContactModal()">&times;</button></div><form id="contactForm"><div class="form-grid"><div class="form-field"><label>Name *</label><input type="text" id="contactName" required></div><div class="form-field"><label>Phone Number</label><input type="tel" id="contactPhone" placeholder="+15551234567"></div><div class="form-field"><label>Email Address</label><input type="email" id="contactEmail" placeholder="contact@example.com"></div></div><h3>Alarm Associations</h3><p style="color: var(--muted); font-size: 0.9rem; margin-bottom: 12px;">Tick the sensors whose alarms this contact is told of by text or email. With none ticked, it is told of every sensor's alarms. Messages about a whole site, such as a flat battery, go to every contact with SMS or Email Alerts on.</p><div id="alarmAssociations" class="form-grid"></div><div style="display: flex; gap: 12px; justify-content: flex-end; margin-top: 24px;"><button type="button" class="btn btn-secondary" onclick="closeContactModal()">Cancel</button><button type="submit" class="btn btn-primary">Save Contact</button></div></form></div></div><div id="dailyReportModal" class="modal hidden"><div class="modal-content"><div class="modal-header"><h2>Add Daily Report Recipient</h2><button class="modal-close" onclick="closeDailyReportModal()">&times;</button></div><for)HTML" R"HTML(m id="dailyReportForm"><div class="form-grid"><div class="form-field"><label>Select Contact</label><select id="dailyReportContactSelect" required><option value="">Choose a contact...</option></select></div></div><div style="display: flex; gap: 12px; justify-content: flex-end; margin-top: 24px;"><button type="button" class="btn btn-secondary" onclick="closeDailyReportModal()">Cancel</button><button type="submit" class="btn btn-primary">Add Recipient</button></div></form></div></div><div id="toast"></div><script>(async ()=>{const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);/* PAUSE LOGIC */const pause_els={btn:document.getElementById('pauseBtn'),toast:document.getElementById('toast')};
 const pause_state={paused:false};if(pause_els.btn)pause_els.btn.addEventListener('click',togglePauseFlow);if(pause_els.btn)pause_els.btn.addEventListener('mouseenter',()=>{if(pause_state.paused)pause_els.btn.textContent='Resume';});if(pause_els.btn)pause_els.btn.addEventListener('mouseleave',()=>{renderPauseBtn();});await fetch('/api/clients?summary=1').then(r=>r.json()).then(d=>{if(d&&d.srv){pause_state.paused=!!d.srv.ps;renderPauseBtn();}}).catch(e=>console.error('Failed to load pause state',e));
 funct)HTML" R"HTML(ion showPauseToast(message,isError){if(!pause_els.toast)return;const t=pause_els.toast;t.textContent=message;t.style.background=isError?'#dc2626':'#0284c7';t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2500);}
 funct)HTML" R"HTML(ion renderPauseBtn(){const btn=pause_els.btn;if(!btn)return;if(pause_state.paused){btn.classList.add('paused');btn.style.display='';btn.textContent='Unpause';btn.title='Resume data flow';}else{btn.classList.remove('paused');btn.style.display='none';}}
-async funct)HTML" R"HTML(ion togglePauseFlow(){const targetPaused=!pause_state.paused;try{const res=await fetch('/api/pause',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paused:targetPaused})});if(!res.ok){const text=await res.text();throw new Error(text||'Pause toggle failed');}const data=await res.json();pause_state.paused=!!data.paused;renderPauseBtn();showPauseToast(pause_state.paused?'Paused for maintenance':'Resumed');}catch(err){showPauseToast(err.message||'Pause toggle failed',true);}}let contacts = [];let dailyReportRecipients = [];let smsAlertRecipients = [];let emailAlertRecipients = [];let sites = [];let alarms = [];let editingContactId = null;let smsOptOut = [];let emailOptOut = [];let dailySchedule={hour:5,minute:0,tzOffsetMinutes:0,dst:false};function renderDailySchedule(){const t=document.getElementById('dailyTimeInput');const z=document.getElementById('dailyTzSelect');const d=document.getElementById('dailyDstToggle');if(!t||!z||!d)return;t.value=String(dailySchedule.hour||0).padStart(2,'0')+':'+String(dailySchedule.minute||0).padStart(2,'0');z.value=String(dailySchedule.tzOffsetMinutes||0);if(z.selectedIndex<0)z.value='0';d.checked=!!dailySchedule.dst;}function scheduleChanged(){const t=document.getElementById('dailyTimeInput');const z=document.getElementById('dailyTzSelect');const d=document.getElementById('dailyDstToggle');const parts=(t.value||'05:00').split(':');dailySchedule={hour:Math.min(23,Math.max(0,parseInt(parts[0],10)||0)),minute:Math.min(59,Math.max(0,parseInt(parts[1],10)||0)),tzOffsetMinutes:parseInt(z.value,10)||0,dst:!!d.checked};saveData();}function normEmail(e){return String(e||'').trim().toLowerCase();}function isEmailOptedOutJs(e){return emailOptOut.some(o=>normEmail(o)===normEmail(e));}function renderEmailOptOutList(){const container=document.getElementById('emailOptOutList');if(!container)return;if(emailOptOut.length===0){container.innerHTML='<div class="empty-state">No opted-out addresses.</div>';return;}container.innerHTML=emailOptOut.map(adr=>{const c=contacts.find(x=>x.email&&normEmail(x.email)===normEmail(adr));return ` <div class="daily-report-item"><div><strong>${escapeHtml(adr)}</strong>${c?` - ${escapeHtml(c.name)}`:''}</div><button class="btn btn-small btn-danger" data-optout-email="${escapeHtml(adr)}" data-action="remove-email-optout">Remove</button></div> `;}).join('');container.querySelectorAll('[data-action="remove-email-optout"]').forEach(btn=>{btn.addEventListener('click',()=>removeEmailOptOut(btn.dataset.optoutEmail));});}function removeEmailOptOut(email){if(!confirm('Remove '+email+' from the email opt-out list?'))return;fetch('/api/email/optout',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'remove',email:email})}).then(r=>r.json()).then(d=>{if(d&&d.success){showToast('Removed from email opt-out list');loadData();}else{showToast('Failed to update email opt-out list',true);}}).catch(e=>showToast('Failed:'+(e&&e.message?e.message:e),true));}function normPhone(p){return String(p||'').replace(/[^+0-9]/g,'');}function isOptedOut(p){return smsOptOut.some(o=>normPhone(o)===normPhone(p));}function renderOptOutList(){const container=document.getElementById('optOutList');if(!container)return;if(smsOptOut.length===0){container.innerHTML='<div class="empty-state">No opted-out numbers.</div>';return;}container.innerHTML=smsOptOut.map(num=>{const c=contacts.find(x=>x.phone&&normPhone(x.phone)===normPhone(num));return ` <div class="daily-report-item"><div><strong>${escapeHtml(num)}</strong>${c?` - ${escapeHtml(c.name)}`:''}</div><button class="btn btn-small btn-danger" data-optout-phone="${escapeHtml(num)}" data-action="remove-optout">Remove</button></div> `;}).join('');container.querySelectorAll('[data-action="remove-optout"]').forEach(btn=>{btn.addEventListener('click',()=>removeOptOut(btn.dataset.optoutPhone));});}function removeOptOut(phone){if(!confirm('Remove '+phone+' from the opt-out list? If they texted STOP, they must also text START before Twilio resumes delivery.'))return;fetch('/api/sms/optout',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'remove',phone:phone})}).then(r=>r.json()).then(d=>{if(d&&d.success){showToast('Removed from opt-out list');loadData();}else{showToast('Failed to update opt-out list',true);}}).catch(e=>showToast('Failed:'+(e&&e.message?e.message:e),true));}funct)HTML" R"HTML(ion showToast(message,isError){const toast = document.getElementById('toast');toast.textContent = message;toast.style.background=isError?'#dc2626':'#0284c7';toast.classList.add('show');clearTimeout(toast._t);toast._t=setTimeout(()=>{toast.classList.remove('show');},Math.max(3000,String(message).split(/\s+/).length*300));}
+async funct)HTML" R"HTML(ion togglePauseFlow(){const targetPaused=!pause_state.paused;try{const res=await fetch('/api/pause',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paused:targetPaused})});if(!res.ok){const text=await res.text();throw new Error(text||'Pause toggle failed');}const data=await res.json();pause_state.paused=!!data.paused;renderPauseBtn();showPauseToast(pause_state.paused?'Paused for maintenance':'Resumed');}catch(err){showPauseToast(err.message||'Pause toggle failed',true);}}let contacts = [];let dailyReportRecipients = [];let smsAlertRecipients = [];let emailAlertRecipients = [];let sites = [];let alarms = [];let editingContactId = null;let smsOptOut = [];let emailOptOut = [];let dailySchedule={hour:5,minute:0,tzOffsetMinutes:0,dstMode:0};function renderDailySchedule(){const t=document.getElementById('dailyTimeInput');const z=document.getElementById('dailyTzSelect');const d=document.getElementById('dailyDstSelect');if(!t||!z||!d)return;t.value=String(dailySchedule.hour||0).padStart(2,'0')+':'+String(dailySchedule.minute||0).padStart(2,'0');z.value=String(dailySchedule.tzOffsetMinutes||0);if(z.selectedIndex<0)z.value='0';d.value=String(dailySchedule.dstMode||0);}function scheduleChanged(e){const t=document.getElementById('dailyTimeInput');const z=document.getElementById('dailyTzSelect');const d=document.getElementById('dailyDstSelect');/* Another zone comes with its own habit: from Eastern to Alaska the clocks change */if(e&&e.target===z){const m=parseInt(z.value,10);d.value=m<=-300&&m>=-540?'2':'0';}const parts=(t.value||'05:00').split(':');dailySchedule={hour:Math.min(23,Math.max(0,parseInt(parts[0],10)||0)),minute:Math.min(59,Math.max(0,parseInt(parts[1],10)||0)),tzOffsetMinutes:parseInt(z.value,10)||0,dstMode:parseInt(d.value,10)||0};saveData();}function normEmail(e){return String(e||'').trim().toLowerCase();}function isEmailOptedOutJs(e){return emailOptOut.some(o=>normEmail(o)===normEmail(e));}function renderEmailOptOutList(){const container=document.getElementById('emailOptOutList');if(!container)return;if(emailOptOut.length===0){container.innerHTML='<div class="empty-state">No opted-out addresses.</div>';return;}container.innerHTML=emailOptOut.map(adr=>{const c=contacts.find(x=>x.email&&normEmail(x.email)===normEmail(adr));return ` <div class="daily-report-item"><div><strong>${escapeHtml(adr)}</strong>${c?` - ${escapeHtml(c.name)}`:''}</div><button class="btn btn-small btn-danger" data-optout-email="${escapeHtml(adr)}" data-action="remove-email-optout">Remove</button></div> `;}).join('');container.querySelectorAll('[data-action="remove-email-optout"]').forEach(btn=>{btn.addEventListener('click',()=>removeEmailOptOut(btn.dataset.optoutEmail));});}function removeEmailOptOut(email){if(!confirm('Remove '+email+' from the email opt-out list?'))return;fetch('/api/email/optout',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'remove',email:email})}).then(r=>r.json()).then(d=>{if(d&&d.success){showToast('Removed from email opt-out list');loadData();}else{showToast('Failed to update email opt-out list',true);}}).catch(e=>showToast('Failed:'+(e&&e.message?e.message:e),true));}function normPhone(p){return String(p||'').replace(/[^+0-9]/g,'');}function isOptedOut(p){return smsOptOut.some(o=>normPhone(o)===normPhone(p));}function renderOptOutList(){const container=document.getElementById('optOutList');if(!container)return;if(smsOptOut.length===0){container.innerHTML='<div class="empty-state">No opted-out numbers.</div>';return;}container.innerHTML=smsOptOut.map(num=>{const c=contacts.find(x=>x.phone&&normPhone(x.phone)===normPhone(num));return ` <div class="daily-report-item"><div><strong>${escapeHtml(num)}</strong>${c?` - ${escapeHtml(c.name)}`:''}</div><button class="btn btn-small btn-danger" data-optout-phone="${escapeHtml(num)}" data-action="remove-optout">Remove</button></div> `;}).join('');container.querySelectorAll('[data-action="remove-optout"]').forEach(btn=>{btn.addEventListener('click',()=>removeOptOut(btn.dataset.optoutPhone));});}function removeOptOut(phone){if(!confirm('Remove '+phone+' from the opt-out list? If they texted STOP, they must also text START before Twilio resumes delivery.'))return;fetch('/api/sms/optout',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'remove',phone:phone})}).then(r=>r.json()).then(d=>{if(d&&d.success){showToast('Removed from opt-out list');loadData();}else{showToast('Failed to update opt-out list',true);}}).catch(e=>showToast('Failed:'+(e&&e.message?e.message:e),true));}funct)HTML" R"HTML(ion showToast(message,isError){const toast = document.getElementById('toast');toast.textContent = message;toast.style.background=isError?'#dc2626':'#0284c7';toast.classList.add('show');clearTimeout(toast._t);toast._t=setTimeout(()=>{toast.classList.remove('show');},Math.max(3000,String(message).split(/\s+/).length*300));}
 funct)HTML" R"HTML(ion loadData(){fetch('/api/contacts').then(response => response.json().then(data =>{if(!response.ok){const e=new Error((data&&data.error)||('HTTP '+response.status));e.http=true;throw e;}return data;})).then(data =>{loadData.ok=true;contacts = data.contacts || [];dailyReportRecipients = data.dailyReportRecipients || [];smsAlertRecipients = data.smsAlertRecipients || [];emailAlertRecipients = data.emailAlertRecipients || [];smsOptOut = data.smsOptOut || [];emailOptOut = data.emailOptOut || [];dailySchedule = data.dailySchedule || dailySchedule;sites = data.sites || [];alarms = data.alarms || [];renderContacts();renderDailyReportRecipients();renderOptOutList();renderEmailOptOutList();renderDailySchedule();updateFilters();}).catch(err =>{console.error('Failed to load contacts:',err);showToast('Failed to load contacts data: ' +(err && err.message ? err.message:err)+(err && err.http ? '':'. Please check your network connection and try again.'),true);});}
 funct)HTML" R"HTML(ion saveData(){if(!loadData.ok){showToast('The contacts were not loaded, so nothing was saved. Reload the page and try again.',true);return;}fetch('/api/contacts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({contacts:contacts,dailyReportRecipients:dailyReportRecipients,smsAlertRecipients:smsAlertRecipients,emailAlertRecipients:emailAlertRecipients,dailySchedule:dailySchedule})}).then(response => response.json()).then(data =>{if(data.success){if(data.saved===false){showToast('Saved in memory only: writing to flash failed, so these changes will be lost at the next reboot',true);}else{showToast('Changes saved successfully');}loadData();}else{showToast('Failed to save changes:' +(data.error || 'Unknown error'),true);}}).catch(err =>{console.error('Failed to save contacts:',err);showToast('Failed to save changes:' +(err && err.message ? err.message:err),true);});}document.getElementById('viewFilter').addEventListener('change',(e)=>{const view = e.target.value;document.getElementById('siteFilterGroup').style.display = view === 'site' ? 'block':'none';document.getElementById('alarmFilterGroup').style.display = view === 'alarm' ? 'block':'none';renderContacts();});document.getElementById('siteSelect').addEventListener('change',()=> renderContacts());document.getElementById('alarmSelect').addEventListener('change',()=> renderContacts());
 funct)HTML" R"HTML(ion updateFilters(){const siteSelect = document.getElementById('siteSelect');const alarmSelect = document.getElementById('alarmSelect');siteSelect.innerHTML = '<option value="">All Sites</option>';sites.forEach(site =>{const option = document.createElement('option');option.value = site;option.textContent = site;siteSelect.appendChild(option);});alarmSelect.innerHTML = '<option value="">All Alarms</option>';alarms.forEach(alarm =>{const option = document.createElement('option');option.value = alarm.id;option.textContent = alarmName(alarm.id);alarmSelect.appendChild(option);});}
 funct)HTML" R"HTML(ion chosenAlarms(c){return Array.isArray(c.alarmAssociations)?c.alarmAssociations:[];}/* No alarm chosen means all of them, as sendSmsAlert() and sendEmailAlert() on the server go by it. */funct)HTML" R"HTML(ion getsAllAlarms(c){return chosenAlarms(c).length===0&&(smsAlertRecipients.includes(c.id)||emailAlertRecipients.includes(c.id));}funct)HTML" R"HTML(ion alarmName(id){const a=alarms.find(x=>x.id===id);return a?`${a.site} \u2014 ${a.label||'Sensor'} (${a.type})`:`${id} (no longer set on this sensor)`;}
 funct)HTML" R"HTML(ion renderContacts(){const container = document.getElementById('contactsList');const viewFilter = document.getElementById('viewFilter').value;const siteFilter = document.getElementById('siteSelect').value;const alarmFilter = document.getElementById('alarmSelect').value;let filteredContacts = contacts;if(viewFilter === 'site' && siteFilter){filteredContacts = contacts.filter(c => getsAllAlarms(c)|| chosenAlarms(c).some(a =>{const alarm = alarms.find(al => al.id === a);return alarm && alarm.site === siteFilter;}));}else if(viewFilter === 'alarm' && alarmFilter){filteredContacts = contacts.filter(c => getsAllAlarms(c)|| chosenAlarms(c).includes(alarmFilter));}if(filteredContacts.length === 0){container.innerHTML = '<div class="empty-state">No contacts match the current filter.</div>';return;}const rows = filteredContacts.map(contact =>{const alarmTags = getsAllAlarms(contact)?'<span class="association-tag" title="No alarm is chosen for this contact, so it gets the alarms of every sensor. Edit the contact to choose.">All alarms</span>':chosenAlarms(contact).map(alarmId => `<span class="association-tag">${escapeHtml(alarmName(alarmId))}<button class="remove-tag" title="Stop sending this alarm to this contact" aria-label="Remove alarm association" data-contact-id="${escapeHtml(contact.id)}" data-alarm-id="${escapeHtml(alarmId)}">&times;</button></span>`).join('');return `<tr><td class="ct-name"><span>${escapeHtml(contact.name)}${contact.cat==='viewer'?' <span style="font-size:0.65rem;background:var(--chip);padding:2px 8px;border-radius:10px;vertical-align:middle;letter-spacing:0.5px;">VIEWER</span>':''}${contact.phone&&isOptedOut(contact.phone)?' <span style="font-size:0.65rem;background:#fee2e2;color:#b91c1c;padding:2px 8px;border-radius:10px;vertical-align:middle;letter-spacing:0.5px;">SMS OPT-OUT</span>':''}${contact.email&&isEmailOptedOutJs(contact.email)?' <span style="font-size:0.65rem;background:#ffedd5;color:#9a3412;padding:2px 8px;border-radius:10px;vertical-align:middle;letter-spacing:0.5px;">EMAIL OPT-OUT</span>':''}</span></td><td>${contact.phone?escapeHtml(contact.phone):'<span class="ct-muted">&mdash;</span>'}</td><td class="ct-email">${contact.email?escapeHtml(contact.email):'<span class="ct-muted">&mdash;</span>'}</td><td class="ct-center"><input type="checkbox" class="chan-sms" title="SMS alerts" data-contact-id="${escapeHtml(contact.id)}"${smsAlertRecipients.includes(contact.id)?' checked':''}${contact.phone?'':' disabled'}></td><td class="ct-center"><input type="checkbox" class="chan-email" title="Email alerts" data-contact-id="${escapeHtml(contact.id)}"${emailAlertRecipients.includes(contact.id)?' checked':''}${contact.email?'':' disabled'}></td><td class="ct-center"><button class="icon-btn" title="Edit contact" aria-label="Edit contact" data-contact-id="${escapeHtml(contact.id)}" data-action="edit">&#x270F;&#xFE0F;</button></td><td class="ct-center"><button class="icon-btn icon-btn-danger" title="Delete contact" aria-label="Delete contact" data-contact-id="${escapeHtml(contact.id)}" data-action="delete">&#x1F5D1;&#xFE0F;</button></td></tr>${alarmTags ? `<tr class="ct-assoc-row"><td colspan="7"><div class="ct-assoc">${alarmTags}</div></td></tr>`:''}`;}).join('');container.innerHTML='<table class="contact-table"><thead><tr><th>Name</th><th>Phone</th><th class="ct-email">Email</th><th class="ct-center">SMS</th><th class="ct-center">Email Alerts</th><th class="ct-center">Edit</th><th class="ct-center">Delete</th></tr></thead><tbody>'+rows+'</tbody></table>';container.querySelectorAll('[data-action="edit"]').forEach(btn =>{btn.addEventListener('click',()=> editContact(btn.dataset.contactId));});container.querySelectorAll('[data-action="delete"]').forEach(btn =>{btn.addEventListener('click',()=> deleteContact(btn.dataset.contactId));});container.querySelectorAll('.chan-sms').forEach(cb =>{cb.addEventListener('change',()=>{const id=cb.dataset.contactId;if(cb.checked){if(!smsAlertRecipients.includes(id))smsAlertRecipients.push(id);}else{smsAlertRecipients=smsAlertRecipients.filter(r=>r!==id);}saveData();});});container.querySelectorAll('.chan-email').forEach(cb =>{cb.addEventListener('change',()=>{const id=cb.dataset.contactId;if(cb.checked){if(!emailAlertRecipients.includes(id))emailAlertRecipients.push(id);}else{emailAlertRecipients=emailAlertRecipients.filter(r=>r!==id);}saveData();});});container.querySelectorAll('.remove-tag').forEach(btn =>{btn.addEventListener('click',funct)HTML" R"HTML(ion(){removeAlarmAssociation(this.dataset.contactId,this.dataset.alarmId);});});}
 funct)HTML" R"HTML(ion renderDailyReportRecipients(){const container = document.getElementById('dailyReportList');if(dailyReportRecipients.length === 0){container.innerHTML = '<div class="empty-state">No daily report recipients configured.</div>';return;}container.innerHTML = dailyReportRecipients.map(recipientId =>{const contact = contacts.find(c => c.id === recipientId);if(!contact)return '';return ` <div class="daily-report-item"><div><strong>${escapeHtml(contact.name)}</strong> ${contact.email ? ` - ${escapeHtml(contact.email)}`:''}</div><button class="btn btn-small btn-danger" data-recipient-id="${escapeHtml(recipientId)}" data-action="remove-recipient">Remove</button></div> `;}).filter(Boolean).join('');container.querySelectorAll('[data-action="remove-recipient"]').forEach(btn =>{btn.addEventListener('click',()=> removeDailyReportRecipient(btn.dataset.recipientId));});}
-window.openAddContactModal = funct)HTML" R"HTML(ion(){editingContactId = null;document.getElementById('modalTitle').textContent = 'Add Contact';document.getElementById('contactName').value = '';document.getElementById('contactPhone').value = '';document.getElementById('contactEmail').value = '';renderAlarmAssociations([]);document.getElementById('contactModal').classList.remove('hidden');};window.editContact = funct)HTML" R"HTML(ion(contactId){const contact = contacts.find(c => c.id === contactId);if(!contact)return;editingContactId = contactId;document.getElementById('modalTitle').textContent = 'Edit Contact';document.getElementById('contactName').value = contact.name;document.getElementById('contactPhone').value = contact.phone || '';document.getElementById('contactEmail').value = contact.email || '';renderAlarmAssociations(contact.alarmAssociations || []);document.getElementById('contactModal').classList.remove('hidden');};window.closeContactModal = funct)HTML" R"HTML(ion(){document.getElementById('contactModal').classList.add('hidden');};funct)HTML" R"HTML(ion renderAlarmAssociations(selectedAlarms){const container = document.getElementById('alarmAssociations');/* A choice that the list no longer has stays in it, ticked: left out, Save would drop it, and a contact with nothing else chosen would get every alarm. */const listed = alarms.concat(selectedAlarms.filter(id => !alarms.some(a => a.id === id)).map(id =>({id:id,site:'No longer set',label:id,type:'no alarm on this sensor'})));if(listed.length === 0){container.innerHTML = '<p style="color:var(--muted);font-style:italic;">No sensor has an alarm yet.</p>';return;}const groupedBySite ={};listed.forEach(alarm =>{if(!groupedBySite[alarm.site]){groupedBySite[alarm.site] = [];}groupedBySite[alarm.site].push(alarm);});container.innerHTML = Object.keys(groupedBySite).map(site => ` <div style="grid-column:1 / -1;"><strong style="display:block;margin-bottom:8px;">${escapeHtml(site)}</strong> ${groupedBySite[site].map((alarm,idx)=>{const checkboxId = 'alarm_' + escapeHtml(alarm.id)+ '_' + idx;return ` <label for="${checkboxId}" style="display:flex;align-items:center;gap:8px;margin-bottom:6px;"><input type="checkbox" id="${checkboxId}" name="alarmAssoc" value="${escapeHtml(alarm.id)}" ${selectedAlarms.includes(alarm.id)? 'checked':''}><span>${escapeHtml(alarm.label||'Sensor')} (${escapeHtml(alarm.ty)HTML" R"HTML(pe)})</span></label> `;}).join('')}</div> `).join('');}document.getElementById('contactForm').addEventListener('submit',(e)=>{e.preventDefault();const name = document.getElementById('contactName').value.trim();const phone = document.getElementById('contactPhone').value.trim();const email = document.getElementById('contactEmail').value.trim();if(!name){showToast('Contact name is required',true);return;}if(!phone && !email){showToast('Either phone or email is required',true);return;}const alarmAssociations = Array.from(document.querySelectorAll('input[name="alarmAssoc"]:checked')).map(cb => cb.value);if(editingContactId){const contact = contacts.find(c => c.id === editingContactId);if(contact){contact.name = name;contact.phone = phone;contact.email = email;contact.alarmAssociations = alarmAssociations;}}else{const newContact ={id:'contact_' + Date.now()+ '_' + Math.random().toString(36).substr(2,9),name:name,phone:phone,email:email,alarmAssociations:alarmAssociations};contacts.push(newContact);}saveData();closeContactModal();});window.deleteContact = funct)HTML" R"HTML(ion(contactId){if(!confirm('Are you sure you want to delete this contact?'))return;contacts = contacts.filter(c => c.id !== contactId);dailyReportRecipients = dailyReportRecipients.filter(r => r !== contactId);smsAlertRecipients = smsAlertRecipients.filter(r => r !== contactId);emailAlertRecipients = emailAlertRecipients.filter(r => r !== contactId);saveData();};window.removeAlarmAssociation = funct)HTML" R"HTML(ion(contactId,alarmId){const contact = contacts.find(c => c.id === contactId);if(!contact)return;const rest = chosenAlarms(contact).filter(a => a !== alarmId);if(rest.length === 0 && !confirm('This is the only alarm chosen for '+contact.name+'. A contact with none chosen gets the alarms of every sensor. To send it no alarms, cancel and untick SMS and Email Alerts instead. Remove it?'))return;contact.alarmAssociations = rest;saveData();};window.openAddDailyReportModal = funct)HTML" R"HTML(ion(){const select = document.getElementById('dailyReportContactSelect');select.innerHTML = '<option value="">Choose a contact...</option>';contacts.forEach(contact =>{if(contact.email && !dailyReportRecipients.includes(contact.id)){const option = document.createElement('option');option.value = contact.id;option.textContent = `${contact.name}(${contact.email})`;select.appendChild(option);}});if(select.options.length === 1){showToast('No contacts with email addresses available',true);return;}document.getElementById('dailyReportModal').classList.remove('hidden');};window.closeDailyReportModal = funct)HTML" R"HTML(ion(){document.getElementById('dailyReportModal').classList.add('hidden');};document.getElementById('dailyReportForm').addEventListener('submit',(e)=>{e.preventDefault();const contactId = document.getElementById('dailyReportContactSelect').value;if(!contactId){showToast('Please select a contact',true);return;}if(!dailyReportRecipients.includes(contactId)){dailyReportRecipients.push(contactId);saveData();}closeDailyReportModal();});window.removeDailyReportRecipient = funct)HTML" R"HTML(ion(recipientId){dailyReportRecipients = dailyReportRecipients.filter(r => r !== recipientId);saveData();};funct)HTML" R"HTML(ion escapeHtml(text){return String(text===null||text===undefined?'':text).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}['dailyTimeInput','dailyTzSelect','dailyDstToggle'].forEach(id=>{const el=document.getElementById(id);if(el)el.addEventListener('change',scheduleChanged);});loadData();})();
+window.openAddContactModal = funct)HTML" R"HTML(ion(){editingContactId = null;document.getElementById('modalTitle').textContent = 'Add Contact';document.getElementById('contactName').value = '';document.getElementById('contactPhone').value = '';document.getElementById('contactEmail').value = '';renderAlarmAssociations([]);document.getElementById('contactModal').classList.remove('hidden');};window.editContact = funct)HTML" R"HTML(ion(contactId){const contact = contacts.find(c => c.id === contactId);if(!contact)return;editingContactId = contactId;document.getElementById('modalTitle').textContent = 'Edit Contact';document.getElementById('contactName').value = contact.name;document.getElementById('contactPhone').value = contact.phone || '';document.getElementById('contactEmail').value = contact.email || '';renderAlarmAssociations(contact.alarmAssociations || []);document.getElementById('contactModal').classList.remove('hidden');};window.closeContactModal = funct)HTML" R"HTML(ion(){document.getElementById('contactModal').classList.add('hidden');};funct)HTML" R"HTML(ion renderAlarmAssociations(selectedAlarms){const container = document.getElementById('alarmAssociations');/* A choice that the list no longer has stays in it, ticked: left out, Save would drop it, and a contact with nothing else chosen would get every alarm. */const listed = alarms.concat(selectedAlarms.filter(id => !alarms.some(a => a.id === id)).map(id =>({id:id,site:'No longer set',label:id,type:'no alarm on this sensor'})));if(listed.length === 0){container.innerHTML = '<p style="color:var(--muted);font-style:italic;">No sensor has an alarm yet.</p>';return;}const groupedBySite ={};listed.forEach(alarm =>{if(!groupedBySite[alarm.site]){groupedBySite[alarm.site] = [];}groupedBySite[alarm.site].push(alarm);});container.innerHTML = Object.keys(groupedBySite).map(site => ` <div style="grid-column:1 / -1;"><strong style="display:block;margin-bottom:8px;">${escapeHtml(site)}</strong> ${groupedBySite[site].map((alarm,idx)=>{const checkboxId = 'alarm_' + escapeHtml(alarm.id)+ '_' + idx;return ` <label for="${checkboxId}" style="display:flex;align-items:center;gap:8px;margin-bottom:6px;"><input type="checkbox" id="${checkboxId}" name="alarmAssoc" value="${escapeHtml(alarm.id)}" ${selectedAlarms.includes(alarm.id)? 'checked':''}><span>${escapeHtml(alarm.label||'Sensor')} (${escapeHtml(alarm.ty)HTML" R"HTML(pe)})</span></label> `;}).join('')}</div> `).join('');}document.getElementById('contactForm').addEventListener('submit',(e)=>{e.preventDefault();const name = document.getElementById('contactName').value.trim();const phone = document.getElementById('contactPhone').value.trim();const email = document.getElementById('contactEmail').value.trim();if(!name){showToast('Contact name is required',true);return;}if(!phone && !email){showToast('Either phone or email is required',true);return;}const alarmAssociations = Array.from(document.querySelectorAll('input[name="alarmAssoc"]:checked')).map(cb => cb.value);if(editingContactId){const contact = contacts.find(c => c.id === editingContactId);if(contact){contact.name = name;contact.phone = phone;contact.email = email;contact.alarmAssociations = alarmAssociations;}}else{const newContact ={id:'contact_' + Date.now()+ '_' + Math.random().toString(36).substr(2,9),name:name,phone:phone,email:email,alarmAssociations:alarmAssociations};contacts.push(newContact);}saveData();closeContactModal();});window.deleteContact = funct)HTML" R"HTML(ion(contactId){if(!confirm('Are you sure you want to delete this contact?'))return;contacts = contacts.filter(c => c.id !== contactId);dailyReportRecipients = dailyReportRecipients.filter(r => r !== contactId);smsAlertRecipients = smsAlertRecipients.filter(r => r !== contactId);emailAlertRecipients = emailAlertRecipients.filter(r => r !== contactId);saveData();};window.removeAlarmAssociation = funct)HTML" R"HTML(ion(contactId,alarmId){const contact = contacts.find(c => c.id === contactId);if(!contact)return;const rest = chosenAlarms(contact).filter(a => a !== alarmId);if(rest.length === 0 && !confirm('This is the only alarm chosen for '+contact.name+'. A contact with none chosen gets the alarms of every sensor. To send it no alarms, cancel and untick SMS and Email Alerts instead. Remove it?'))return;contact.alarmAssociations = rest;saveData();};window.openAddDailyReportModal = funct)HTML" R"HTML(ion(){const select = document.getElementById('dailyReportContactSelect');select.innerHTML = '<option value="">Choose a contact...</option>';contacts.forEach(contact =>{if(contact.email && !dailyReportRecipients.includes(contact.id)){const option = document.createElement('option');option.value = contact.id;option.textContent = `${contact.name}(${contact.email})`;select.appendChild(option);}});if(select.options.length === 1){showToast('No contacts with email addresses available',true);return;}document.getElementById('dailyReportModal').classList.remove('hidden');};window.closeDailyReportModal = funct)HTML" R"HTML(ion(){document.getElementById('dailyReportModal').classList.add('hidden');};document.getElementById('dailyReportForm').addEventListener('submit',(e)=>{e.preventDefault();const contactId = document.getElementById('dailyReportContactSelect').value;if(!contactId){showToast('Please select a contact',true);return;}if(!dailyReportRecipients.includes(contactId)){dailyReportRecipients.push(contactId);saveData();}closeDailyReportModal();});window.removeDailyReportRecipient = funct)HTML" R"HTML(ion(recipientId){dailyReportRecipients = dailyReportRecipients.filter(r => r !== recipientId);saveData();};funct)HTML" R"HTML(ion escapeHtml(text){return String(text===null||text===undefined?'':text).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}['dailyTimeInput','dailyTzSelect','dailyDstSelect'].forEach(id=>{const el=document.getElementById(id);if(el)el.addEventListener('change',scheduleChanged);});loadData();})();
 </script></body></html>)HTML";
 
 static const char DASHBOARD_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Dashboard - TankAlarm</title><link rel="stylesheet" href="/style.css"><style>
@@ -3663,7 +3714,7 @@ if(els.refreshSelectedBtn)els.refreshSelectedBtn.addEventListener('click',()=>{i
 static const char SITE_CONFIG_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Site Configuration - TankAlarm</title><link rel="stylesheet" href="/style.css"><style>.site-title{font-size:1.5rem;font-weight:700;margin:0;}.site-subtitle{color:var(--muted);font-size:0.9rem;margin-top:4px;}.client-grid{display:grid;grid-template-columns:minmax(0,1fr);gap:16px;margin-top:16px;}.client-card{background:var(--card-bg);border:1px solid var(--card-border);border-radius:8px;padding:16px;}.client-card.has-alarm{border-left:4px solid var(--danger);}.client-header{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:12px;}@media(max-width:720px){.client-header{flex-wrap:wrap;gap:8px;}.client-header>div{flex-wrap:wrap;min-width:0;}}.client-name{font-weight:600;font-size:1.05rem;}.client-uid{font-family:monospace;font-size:0.8rem;color:var(--muted);margin-top:2px;overflow-wrap:anywhere;}.sensor-list{display:grid;gap:8px;}.sensor-row{display:flex;justify-content:space-between;align-items:center;padding:8px 12px;background:var(--bg);border-radius:6px;font-size:0.9rem;}.sensor-row.alarm{background:rgba(220,38,38,0.08);}.sensor-level{font-weight:600;font-size:1.1rem;}.sensor-status{font-size:0.85rem;}.uid-table{width:100%;border-collapse:collapse;margin-top:12px;font-size:0.9rem;}.uid-table th,.uid-table td{padding:8px 12px;text-align:left;border-bottom:1px solid var(--card-border);}.uid-table th{font-weight:600;color:var(--muted);font-size:0.8rem;text-transform:uppercase;}.uid-table td code{font-size:0.85rem;cursor:pointer;}.uid-table td code:hover{color:var(--accent);}.copy-toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#10b981;color:#fff;padding:8px 16px;border-radius:6px;font-size:0.85rem;opacity:0;transition:opacity 0.3s;pointer-events:none;}.copy-toast.show{opacity:1;}#logCard{scroll-margin-top:120px;}.log-head{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;}.log-note{color:var(--muted);font-size:0.9rem;margin:8px 0;}.log-table{overflow-x:auto;}.log-table td:not(:last-child),.log-table th{white-space:nowrap;}#logCard pre{overflow-x:auto;font-size:0.8rem;margin:0;}</style></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill secondary" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;"><div><h1 class="site-title" id="siteTitle">Loading...</h1><p class="site-subtitle" id="siteSubtitle"></p></div><div style="display:flex;gap:8px;flex-wrap:wrap;"><button id="addClientBtn" class="pill">+ Add Client</button><button id="backBtn" class="pill secondary" onclick="window.location.href='/client-console'">Back to Console</button></div></div></div><div class="card"><h2 style="margin-top:0;">Client Devices</h2><div id="clientGrid" class="client-grid"><div class="empty-state">Loading site data...</div></div></div><div class="card" id="logCard" hidden><div class="log-head"><h2 style="margin:0;">Solar Charger's Own Log<span id="logName"></span></h2><div><button class="pill secondary" id="logRead">Read charger log</button><button class="pill secondary" id="logClose">Close</button></div></div><p class="log-note" id="logSaid" role="status"></p><div id="logDays"></div></div><div class="card"><h2 style="margin-top:0;">Client UID Quick Reference</h2><p style="color:var(--muted);font-size:0.9rem;margin-bottom:8px;">Click any UID to copy it. Use these UIDs for relay target configuration.</p><table class="uid-table"><thead><tr><th>Device Label</th><th>Client UID</th><th>Sensors</th><th>Firmware</th><th>Status</th></tr></thead><tbody id="uidTableBody"></tbody></table></div></main><div id="toast"></div><div class="copy-toast" id="copyToast">UID copied to clipboard</div>)HTML" R"HTML(<script>(async ()=>{const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);function escapeHtml(s){if(!s)return'';return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');}function otaBadge(c){if(!c||!c.otaState||c.otaState==='ok')return '';var col=c.otaState==='pending'?'#f59e0b':'#dc2626';var tgt=c.expectedFw?'&rarr;v'+escapeHtml(c.expectedFw):'';return ' <span title="'+escapeHtml(c.otaDetail||'')+'" style="background:'+col+';color:#fff;padding:1px 5px;border-radius:3px;font-size:0.7rem;white-space:nowrap;">OTA '+escapeHtml(c.otaState)+tgt+'</span>';}
 function panelBadge(c){if(!c||!c.pan)return '';var p=c.pan;var now=Date.now()/1000;var dayOld=p.day!==undefined&&now-p.day>172800;var hrs=function(m){return (m/60).toFixed(1)+' h';};var fig=p.v===undefined||dayOld?'':' In its last day it read '+p.v.toFixed(1)+' V at most and gave '+p.w.toFixed(1)+' W at best.';var usual=p.usual?' '+hrs(p.usual)+' of sun a day is usual for it.':'';var said=p.txt?' '+p.txt.charAt(0).toUpperCase()+p.txt.slice(1)+'.':'';var useS=p.vd&64?'':p.use?' The site uses about '+p.use+' Wh a day'+(p.bk!==undefined?', so the battery\'s usable charge lasts about '+p.bk.toFixed(1)+' days.':'.'):p.bah&&!(p.vd&32)?' The site\'s use is not measured: that takes the TankAlarm on the charger\'s LOAD output, with readings on 3 days of the last week.':'';var best=p.pk===undefined||!p.lbl||(p.vd&1)&&p.txt?'':' At its best it gave '+p.pk.toFixed(1)+' W for half an hour, against its rated '+p.lbl+' W.';var look=p.st==='weak'?'looks weak':p.st==='small'?'looks too small':p.st==='shade'?'looks shaded':'';var bat=p.st==='bigBattery'?['Battery: too big for the panel',' The battery looks too big for the solar panel.']:p.st==='margin'?['Panel: barely keeps up',' The solar panel barely keeps up with the site\'s use.']:p.st==='backup'?[p.bk!==undefined?'Battery: only '+p.bk.toFixed(1)+' days of backup':'Battery: little backup',' The battery holds few days of the site\'s use.']:null;var m;if(p.st==='noSun')m=['Panel: NO STEADY SUN '+p.h+' h','var(--danger)','No steady sun on the solar panel for '+p.h+' hours of readings.'+fig];else if(p.st==='darkDay')m=[p.sun>0?'Panel: '+p.sun+' min sun last day':'Panel: no sun last day','var(--danger)','Under half an hour of sun on the solar panel in its last day'+(p.sun>0?': '+p.sun+' min.':'.')+fig];else if(p.st==='drop')m=['Panel: dropping out','var(--warn)','The solar panel shows sun for much less of the day than is usual for it'+(p.sun===undefined?'.':': '+hrs(p.sun)+' in its last day.')+usual+said+useS+best+fig];else if(look)m=['Panel: '+look,'var(--warn)',(said||' The solar panel '+look+'.').slice(1)+useS+best+fig];else if(bat)m=[bat[0],'var(--warn)',(said||bat[1]).slice(1)+useS+best+fig];else if(p.st==='ok'&&p.sun===undefined)m=['Panel: not judged','var(--muted)','Readings covered under 20 hours of the last day of the solar panel, too little to judge it.'+said+useS+best+fig];else if(p.st==='ok')m=['Panel OK','var(--ok)','Sun on the solar panel for '+hrs(p.sun)+' in its last day.'+usual+said+useS+best+fig];else return '';if(p.at&&now-p.at>172800)m=['Panel: no recent day','var(--muted)','Nothing heard of the solar panel since '+formatEpoch(p.at)+'. Before that: '+m[0]+'.'];else if(dayOld&&p.st!=='noSun')m=['Panel: no recent day','var(--muted)','No daily report has brought a day of the solar panel since '+formatEpoch(p.day)+'. Before that: '+m[0]+'.'];var est=c.pe,ew='';if(est){if(est.p)ew+=' Estimated from '+est.p[2]+' clear days: about '+Math.round(est.p[0]/10)+' W went into the battery for half an hour at its best'+(est.p[1]>0?' (about '+(est.p[1]/10).toFixed(1)+' A)':'')+'. This is not the panel\'s rated power: enter the rated power printed on the panel.';else if(est.wp==='f')ew+=' Its power is not estimated: the battery fills before the panel\'s best hours.';else if(est.wp==='n')ew+=' Its power is not estimated yet: that takes 3 clear days on which the battery takes all the panel gives.';if(est.o)ew+=' Estimated from '+est.o[1]+' days the battery filled: the panel\'s open-circuit voltage is about '+Math.round(est.o[0]/10)+' V.';else if(est.wo==='n')ew+=' Its open-circuit voltage is not estimated yet: that takes 3 days on which the battery fills.';m[2]+=ew;}var open=panelOpen.has(c.uid);return ' <button type="button" class="panel-badge" data-uid="'+escapeHtml(c.uid)+'" aria-expanded="'+open+'" style="font:inherit;font-size:0.7rem;color:'+m[1]+';background:none;border:1px solid '+m[1]+';border-radius:3px;margin:0 0 0 8px;padding:1px 6px;white-space:nowrap;transform:none;box-shadow:none;">'+escapeHtml(m[0])+' <span aria-hidden="true">'+(open?'&#9652;':'&#9662;')+'</span></button><div'+(open?'':' hidden')+' style="flex-basis:100%;font-size:0.8rem;font-weight:400;color:var(--muted);margin-top:2px;">'+escapeHtml(m[2])+'</div>';}var panelOpen=new Set();document.addEventListener('click',function(e){var b=e.target&&e.target.closest?e.target.closest('.panel-badge'):null;if(!b)return;var open=b.getAttribute('aria-expanded')!=='true';b.setAttribute('aria-expanded',String(open));var g=b.querySelector('span');if(g)g.innerHTML=open?'&#9652;':'&#9662;';if(b.nextElementSibling)b.nextElementSibling.hidden=!open;if(open)panelOpen.add(b.dataset.uid);else panelOpen.delete(b.dataset.uid);});
 function chargerBadge(c){if(!c||!c.chg)return '';var g=c.chg;var deg=function(t){return Math.round(t*9/5+32);};var span=function(r){return deg(r[0])+(r[0]===r[1]?'':' to '+deg(r[1]))+' \u00b0F';};var m;if(g.cut===2)m=['Charger: LOAD off, low battery','var(--danger)','The battery is low, and the solar charger switched its LOAD output off.'];else if(g.ls>2)m=['Charger: LOAD off','var(--danger)','The solar charger\'s LOAD output is off.'];else if(g.cut===1)m=['Charger: near LOAD cut-off','var(--warn)','The battery is close to the voltage at which the solar charger switches its LOAD output off.'];else if(!g.ls)m=['Charger: LOAD not known','var(--muted)','It is not known whether the solar charger\'s LOAD output is on.'];else m=[g.flt===undefined||g.fltp?'Charger: LOAD on':'Charger OK','var(--ok)','The solar charger\'s LOAD output is on.'];if(g.al&&g.cut!==2){m[0]='Charger: fault';m[1]='var(--danger)';}if(g.lvd)m[2]+=' The cut-off is at '+g.lvd.toFixed(1)+' V.';m[2]+=g.flt?' The charger reports: '+g.flt+'.'+(g.fltp?' Its other faults are not known.':''):g.flt===''?' The charger reports no fault.':' The charger\'s faults are not known.';var ah=[];if(g.aih)ah.push((g.ai/10).toFixed(1)+' Ah went into the battery in '+g.aih+' h');if(g.aoh)ah.push((g.ao/10).toFixed(1)+' Ah went out of LOAD in '+g.aoh+' h');if(ah.length)m[2]+=' Up to its last report '+ah.join(' and ')+'.';if(g.pm!==undefined)m[2]+=' The panel could give '+g.pm.toFixed(1)+' W at the best sweep of its last day, at '+g.vmp.toFixed(1)+' V, and read '+g.voc.toFixed(1)+' V without load.';var heat=[];if(g.ta)heat.push('inside the charger '+span(g.ta));if(g.th!==undefined)heat.push('its heatsink '+deg(g.th)+' \u00b0F at most');if(g.tb)heat.push('at the battery '+span(g.tb));if(heat.length)m[2]+=' Temperatures: '+heat.join(', ')+'.';if(Date.now()/1000-g.at>172800)m=['Charger: no recent report','var(--muted)','Nothing heard of the solar charger since '+formatEpoch(g.at)+'. Before that: '+m[0]+'.'];var id='c|'+c.uid;var open=panelOpen.has(id);return ' <button type="button" class="panel-badge" data-uid="'+escapeHtml(id)+'" aria-expanded="'+open+'" style="font:inherit;font-size:0.7rem;color:'+m[1]+';background:none;border:1px solid '+m[1]+';border-radius:3px;margin:0 0 0 8px;padding:1px 6px;white-space:nowrap;transform:none;box-shadow:none;">'+escapeHtml(m[0])+' <span aria-hidden="true">'+(open?'&#9652;':'&#9662;')+'</span></button><div'+(open?'':' hidden')+' style="flex-basis:100%;font-size:0.8rem;font-weight:400;color:var(--muted);margin-top:2px;">'+escapeHtml(m[2])+'</div>';}
-function solarBadge(c){if(!c||!c.sol)return '';var s=c.sol;var color,label,tooltip='';if(!s.init){color='var(--danger)';label='RS-485 init FAIL';tooltip='Modbus library failed to initialize at boot. Check serial log.';}else if(s.ok&&s.last){color='#10b981';label='RS-485 OK';tooltip='Comm healthy. '+(s.ever?'Link has succeeded since boot.':'');}else if(s.ok&&!s.last){color='#f59e0b';label='RS-485 last poll FAIL';tooltip='Last single poll failed but 5-poll smoothing still up. '+(s.err?'Err='+s.err:'')+(s.resMs?' ('+s.resMs+'ms)':'');}else{color='var(--danger)';if(!s.ever){label='RS-485 NEVER OK';tooltip='No successful poll since boot. '+(s.err?'Err='+s.err:'')+(s.maddr?' reg=0x'+s.maddr.toString(16):'');}else{label='RS-485 DOWN'+(s.lastOkS?' '+s.lastOkS+'s':'');tooltip='Link down. '+(s.err?'Err='+s.err:'')+(s.resMs?' ('+s.resMs+'ms)':'')+(s.impl?' [value implausible]':'');}}return ' <span title="'+escapeHtml(tooltip)+'" style="font-size:0.7rem;color:'+color+';margin-left:8px;padding:1px 6px;border:1px solid '+color+';border-radius:3px;white-space:nowrap;">'+escapeHtml(label)+'</span>';}async function expectUpdate(uid){const v=prompt('Expected firmware version for this client (leave blank to use the server build):');if(v===null)return;try{const r=await fetch('/api/ota/expect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:uid,version:(v||'').trim()})});const t=await r.text();showToast(t||(r.ok?'Expectation set':'Failed'),!r.ok);if(r.ok)setTimeout(loadSiteData,500);}catch(e){showToast('Request failed',true);}}function formatNumber(v){return(typeof v==='number'&&isFinite(v))?v.toFixed(1):'--';}function formatEpoch(e){if(!e)return'--';const d=new Date(e*1000);if(isNaN(d.getTime()))return'--';return d.toLocaleString(undefined,{year:'numeric',month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit',hour12:true});}function getQueryParam(n){return new URLSearchParams(window.location.search).get(n)||'';}const siteName=getQueryParam('site');if(!siteName){document.getElementById('siteTitle').textContent='No site specified';document.getElementById('clientGrid').innerHTML='<div class="empty-state">Use ?site=SiteName in the URL or navigate from the Client Console.</div>';return;}document.getElementById('siteTitle').textContent=siteName;document.title=siteName+' - Site Configuration';document.getElementById('addClientBtn').addEventListener('click',()=>{window.location.href='/config-generator?site='+encodeURIComponent(siteName);});function showToast(msg,isErr){const t=document.getElementById('toast');t.textContent=msg;t.style.background=isErr?'#dc2626':'#0284c7';t.classList.add('show');clearTimeout(t._t);t._t=setTimeout(()=>t.classList.remove('show'),Math.max(2500,String(msg).split(/\s+/).length*300));}function copyUid(uid){navigator.clipboard.writeText(uid).then(()=>{const ct=document.getElementById('copyToast');ct.classList.add('show');setTimeout(()=>ct.classList.remove('show'),1500);}).catch(()=>{showToast('Copy failed',true);});}window.copyUid=copyUid;)HTML" R"HTML(async function loadSiteData(){try{const r=await fetch('/api/clients?summary=1');if(!r.ok)throw new Error('Failed to fetch');const raw=await r.json();const srv=raw.srv||{};const allClients=(raw.cs||[]).map(c=>({uid:c.c||'',site:c.s||'Unknown Site',label:c.n||'',sensorIndex:c.k||'',alarm:!!c.a,alarmType:c.at||'',lastUpdate:c.u||0,monitors:c.cm,heard:c.lh||0,currentValue:c.l,sensorMa:c.ma,vinVoltage:c.v,vinVoltageEpoch:c.ve,firmwareVersion:c.fv||'',otaState:c.os||'',expectedFw:c.efv||'',otaDetail:c.od||'',sol:c.sol||null,pan:c.pan||null,pe:c.pe||null,chg:c.chg||null,sensorCount:c.tc||0,sensors:(c.ts||[]).map(t=>({label:t.n||'',sensorIndex:t.k||'',userNumber:t.un||0,currentValue:t.l,alarm:!!t.a,alarmType:t.at||'',lastUpdate:t.u||0,sensorType:t.st||'',objectType:t.ot||'',measurementUnit:t.mu||'',contents:t.ct||'',change24h:t.d,fault:t.flt||'',sensorMa:t.ma}))}));const siteClients=allClients.filter(c=>c.site===siteName);const uniqueMap=new Map();siteClients.forEach(c=>{if(!uniqueMap.has(c.uid)){uniqueMap.set(c.uid,{uid:c.uid,monitors:c.monitors,heard:c.heard,label:c.label,alarm:false,vinVoltage:c.vinVoltage,vinVoltageEpoch:c.vinVoltageEpoch,firmwareVersion:c.firmwareVersion,otaState:c.otaState,expectedFw:c.expectedFw,otaDetail:c.otaDetail,sol:c.sol||null,pan:c.pan||null,pe:c.pe||null,chg:c.chg||null,sensors:[]});}const entry=uniqueMap.get(c.uid);if(c.sensors&&c.sensors.length){c.sensors.forEach(t=>entry.sensors.push(t));}else if(c.lastUpdate){entry.sensors.push({label:c.label||'',sensorIndex:c.sensorIndex,currentValue:c.currentValue,alarm:c.alarm,alarmType:c.alarmType,lastUpdate:c.lastUpdate,objectType:'',measurementUnit:'',contents:''});}if(c.alarm)entry.alarm=true;entry.sensors.forEach(t=>{if(t.alarm)entry.alarm=true;});});const clients=Array.from(uniqueMap.values());document.getElementById('siteSubtitle').textContent=clients.length+' client device'+(clients.length===1?'':'s')+' at this site';renderClients(clients);renderUidTable(clients);if(logUid)loadLog();}catch(e){console.error(e);document.getElementById('clientGrid').innerHTML='<div class="empty-state">Error loading site data.</div>';}}function objectTypeLabel(ot){const map={tank:'Tank',gas:'Gas Monitor',engine:'Engine',pump:'Pump',flow:'Flow Meter'};return map[ot]||'Sensor';}function sensorDisplayName(t){const ot=t.objectType||'';const lbl=t.label||objectTypeLabel(ot);return lbl+(t.userNumber?' #'+t.userNumber:'');}function unitLabel(mu,ot){const abr={inches:'in',psi:'psi',rpm:'rpm',gpm:'gpm'};if(mu){const k=mu.toLowerCase();return abr[k]||mu;}if(ot==='gas')return'psi';if(ot==='rpm')return'rpm';if(ot==='flow')return'gpm';return'in';}function noMonitorsHeard(c){return!c.sensors.length&&c.monitors===0&&c.heard>0;}function renderClients(clients){const grid=document.getElementById('clientGrid');grid.innerHTML='';if(!clients.length){grid.innerHTML='<div class="empty-state">No client devices found at this site.</div>';return;})HTML" R"HTML(clients.forEach(client=>{const card=document.createElement('div');card.className='client-card'+(client.alarm?' has-alarm':'');let tanksHtml='';client.sensors.forEach(t=>{const alarmClass=t.alarm?' alarm':'';const statusHtml=t.alarm?`<span class="sensor-status" style="color:var(--danger);font-weight:600;">ALARM: ${escapeHtml(t.alarmType)}</span>`:'<span class="sensor-status status-ok">Normal</span>';const mu=unitLabel(t.measurementUnit,t.objectType);const changeHtml=(typeof t.change24h==='number')?`<span style="font-size:0.8rem;color:var(--muted);">${t.change24h>=0?'+':''}${t.change24h.toFixed(1)} ${mu}/24h</span>`:'';const contentsHtml=t.contents?`<span style="font-size:0.8rem;color:var(--muted);margin-left:6px;">(${escapeHtml(t.contents)})</span>`:'';tanksHtml+=`<div class="sensor-row${alarmClass}"><div><strong>${escapeHtml(sensorDisplayName(t))}</strong>${contentsHtml} ${changeHtml}</div><div style="text-align:right;">${t.fault?`<span class="sensor-level" style="color:var(--danger);">FAULT</span> <small style="color:var(--danger);">${escapeHtml(t.fault)}</small>`:`<span class="sensor-level">${t.sensorType==='digital'?(t.currentValue>0.5?'ON':'OFF'):formatNumber(t.currentValue)}</span> <small style="color:var(--muted)">${t.sensorType==='digital'?'':mu}</small>${(typeof t.sensorMa==='number'&&t.sensorMa>0)?`<div style="font-size:0.75rem;color:var(--muted);">${t.sensorMa.toFixed(2)} mA</div>`:''}`}<div style="font-size:0.8rem;color:var(--muted);">${formatEpoch(t.lastUpdate)}</div></div></div>`;});if(!client.sensors.length){tanksHtml=noMonitorsHeard(client)?`<div class="sensor-row"><div><strong>No monitors</strong></div><div style="font-size:0.8rem;color:var(--muted);">Last heard ${formatEpoch(client.heard)}</div></div>`:'<div class="sensor-row"><div style="color:var(--muted);">Awaiting first report</div></div>';}const voltageHtml=(typeof client.vinVoltage==='number'&&client.vinVoltage>=6.0)?`<span style="font-size:0.85rem;color:var(--muted);">VIN: ${client.vinVoltage.toFixed(2)}V</span>`:'';const versionHtml=client.firmwareVersion?`<span style="font-size:0.75rem;color:var(--muted);margin-left:8px;background:var(--chip);padding:2px 6px;text-transform:lowercase;font-weight:600;">v${escapeHtml(client.firmwareVersion)}</span>`:'';card.innerHTML=`<div class="client-header"><div><div class="client-name" style="display:flex;align-items:center;flex-wrap:wrap;">${escapeHtml(client.label||'Client Device')}${versionHtml}${otaBadge(client)}${solarBadge(client)}${panelBadge(client)}${chargerBadge(client)}</div><div class="client-uid">${escapeHtml(client.uid)}</div>${voltageHtml}</div><div style="display:flex;flex-wrap:wrap;gap:6px;"><button class="pill secondary sc-edit" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;">Edit Config</button><button class="pill secondary sc-expect" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;">Expect Update</button>${client.sol||client.chg||client.pan?`<button class="pill secondary sc-log" data-uid="${escapeHtml(client.uid)}" data-name="${escapeHtml(client.label)}" aria-controls="logCard" aria-expanded="${client.uid===logUid}" style="font-size:0.8rem;padding:4px 12px;">Charger Log</button>`:''}<button class="pill secondary sc-remove" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;color:var(--danger);border-color:var(--danger);">Remove Client</button></div></div><div class="sensor-list">${tanksHtml}</div>`;grid.appendChild(card);});}let logUid='',logText='',logAsks=0,logFrom=0;funct)HTML" R"HTML(ion showLog(d){const days=d.days||[];const said=[];if(d.open)said.push('Asked'+(d.asked?' '+formatEpoch(d.asked):'')+'. The answer comes with the client\'s next check-in: within about 2 hours on a good battery, later on a low one.');if(d.no===1)said.push('The charger answers that it keeps no log.');else if(d.no)said.push('The client gets no answer from its charger, or does not read one.');if(days.length)said.push((d.read?'Last read '+formatEpoch(d.read)+'. ':'')+(d.whole?'':'Not all of the log is here yet.'));else if(!d.no)said.push(d.whole?'The log is empty.':'Nothing of this log has reached the server since the server started. A client sends all of it after its own start, and what is new with each daily report. One with firmware up to v2.4.0 does not.');document.getElementById('logSaid').textContent=said.join(' ').trim();const fig=(v,n,u)=>v===undefined?'--':v.toFixed(n)+' '+u;const eq=days.some(y=>y.eq>0);const was=document.querySelector('#logDays details');document.getElementById('logDays').innerHTML=days.length?'<div class="log-table" role="region" aria-label="Days of the charger\'s log" tabindex="0"><table class="uid-table"><thead><tr><th>Day</th><th>Battery</th><th>Into battery</th><th>Out of LOAD</th><th>Panel at most</th><th>Absorption</th>'+(eq?'<th>Equalize</th>':'')+'<th>Float</th><th>Faults</th></tr></thead><tbody>'+days.map(y=>'<tr><td>'+(y.end?escapeHtml(new Date(y.end*1000).toLocaleString(undefined,{month:'short',day:'numeric',hour:'numeric'})):'Hour '+y.h)+'</td><td>'+(y.bMin===undefined?'--':y.bMin.toFixed(2)+' to '+fig(y.bMax,2,'V'))+'</td><td>'+fig(y.in,1,'Ah')+'</td><td>'+fig(y.out,1,'Ah')+'</td><td>'+fig(y.pMax,1,'V')+'</td><td>'+fig(y.ab,0,'min')+'</td>'+(eq?'<td>'+fig(y.eq,0,'min')+'</td>':'')+'<td>'+fig(y.fl,0,'min')+'</td><td>'+escapeHtml(y.faults||'none')+'</td></tr>').join('')+'</tbody></table></div><p class="log-note">The charger writes a record by itself, as a rule once a day, also while the TankAlarm is off. The days are dated by its hourmeter, which stands still while the charger has no power.</p><details'+(was&&was.open?' open':'')+'><summary>The words as the charger gave them</summary><p class="log-note">16 registers for each record, after its place in the log. The figures above read them as Morningstar\'s specification has them, which has not been checked on a real charger yet.</p><pre>'+escapeHtml(days.map(y=>('#'+y.place).padEnd(4)+y.raw).join('\n'))+'</pre></details>':'';}async funct)HTML" R"HTML(ion loadLog(){const ask=++logAsks;try{const r=await fetch('/api/charger-log?client='+encodeURIComponent(logUid));const t=await r.text();if(ask<logFrom)return;logFrom=ask;if(!r.ok)throw new Error(t);if(t!==logText){showLog(JSON.parse(t));logText=t;}}catch(e){if(ask<logFrom)return;logFrom=ask;logText='';document.getElementById('logSaid').textContent='The log could not be loaded. '+(e.message||'');}}funct)HTML" R"HTML(ion openLog(uid,name){logUid=uid;logText='';logFrom=logAsks+1;const card=document.getElementById('logCard');card.hidden=!uid;document.getElementById('logName').textContent=name?' - '+name:'';document.getElementById('logSaid').textContent='Loading...';document.getElementById('logDays').innerHTML='';document.querySelectorAll('.sc-log').forEach(b=>b.setAttribute('aria-expanded',String(b.dataset.uid===uid)));if(uid)loadLog().then(()=>{if(uid===logUid)card.scrollIntoView();});}async funct)HTML" R"HTML(ion readLog(){try{const r=await fetch('/api/charger-log',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:logUid})});const t=await r.text();showToast(t||(r.ok?'Asked':'Failed'),!r.ok);if(r.ok&&logUid)loadLog();}catch(e){showToast('Request failed',true);}}document.getElementById('logRead').addEventListener('click',readLog);document.getElementById('logClose').addEventListener('click',()=>openLog(''));async function deleteClient(uid){if(!confirm('Remove client '+uid+' and all its sensor data? This action cannot be undone.'))return;try{const res=await fetch('/api/client',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:uid})});const said=await res.text();if(!res.ok){throw new Error(said||'Delete failed');}showToast(said,said!=='Client removed');if(uid===logUid)openLog('');loadSiteData();}catch(err){showToast(err.message||'Failed to remove client',true);}}document.addEventListener('click',e=>{const el=e.target.closest('.sc-edit,.sc-expect,.sc-remove,.sc-uid,.sc-log');if(!el)return;const uid=el.dataset.uid||'';if(el.classList.contains('sc-edit'))window.location.href='/config-generator?uid='+encodeURIComponent(uid);else if(el.classList.contains('sc-expect'))expectUpdate(uid);else if(el.classList.contains('sc-remove'))deleteClient(uid);else if(el.classList.contains('sc-log'))openLog(uid===logUid?'':uid,el.dataset.name);else copyUid(uid);});function renderUidTable(clients){const tbody=document.getElementById('uidTableBody');tbody.innerHTML='';if(!clients.length){tbody.innerHTML='<tr><td colspan="5" style="text-align:center;color:var(--muted);">No clients at this site.</td></tr>';return;}clients.forEach(client=>{const tr=document.createElement('tr');const hasAlarm=client.sensors.some(t=>t.alarm);const statusHtml=hasAlarm?'<span style="color:var(--danger);font-weight:600;">ALARM</span>':client.sensors.length?'<span class="status-ok">Normal</span>':'<span style="color:var(--muted);">'+(noMonitorsHeard(client)?'No monitors':'Awaiting first report')+'</span>';tr.innerHTML=`<td>${escapeHtml(client.label||'Client Device')}</td><td><code class="sc-uid" data-uid="${escapeHtml(client.uid)}" title="Click to copy">${escapeHtml(client.uid)}</code></td><td>${client.sensors.length}</td><td>${escapeHtml(client.firmwareVersion?'v'+client.firmwareVersion:'--')}${otaBadge(client)}</td><td>${statusHtml}</td>`;tbody.appendChild(tr);});}loadSiteData();setInterval(loadSiteData,30000);})();</script></body></html>)HTML";
+function solarBadge(c){if(!c||!c.sol)return '';var s=c.sol;var color,label,tooltip='';if(!s.init){color='var(--danger)';label='RS-485 init FAIL';tooltip='Modbus library failed to initialize at boot. Check serial log.';}else if(s.ok&&s.last){color='#10b981';label='RS-485 OK';tooltip='Comm healthy. '+(s.ever?'Link has succeeded since boot.':'');}else if(s.ok&&!s.last){color='#f59e0b';label='RS-485 last poll FAIL';tooltip='Last single poll failed but 5-poll smoothing still up. '+(s.err?'Err='+s.err:'')+(s.resMs?' ('+s.resMs+'ms)':'');}else{color='var(--danger)';if(!s.ever){label='RS-485 NEVER OK';tooltip='No successful poll since boot. '+(s.err?'Err='+s.err:'')+(s.maddr?' reg=0x'+s.maddr.toString(16):'');}else{label='RS-485 DOWN'+(s.lastOkS?' '+s.lastOkS+'s':'');tooltip='Link down. '+(s.err?'Err='+s.err:'')+(s.resMs?' ('+s.resMs+'ms)':'')+(s.impl?' [value implausible]':'');}}return ' <span title="'+escapeHtml(tooltip)+'" style="font-size:0.7rem;color:'+color+';margin-left:8px;padding:1px 6px;border:1px solid '+color+';border-radius:3px;white-space:nowrap;">'+escapeHtml(label)+'</span>';}async function expectUpdate(uid){const v=prompt('Expected firmware version for this client (leave blank to use the server build):');if(v===null)return;try{const r=await fetch('/api/ota/expect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:uid,version:(v||'').trim()})});const t=await r.text();showToast(t||(r.ok?'Expectation set':'Failed'),!r.ok);if(r.ok)setTimeout(loadSiteData,500);}catch(e){showToast('Request failed',true);}}function formatNumber(v){return(typeof v==='number'&&isFinite(v))?v.toFixed(1):'--';}function formatEpoch(e){if(!e)return'--';const d=new Date(e*1000);if(isNaN(d.getTime()))return'--';return d.toLocaleString(undefined,{year:'numeric',month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit',hour12:true});}function getQueryParam(n){return new URLSearchParams(window.location.search).get(n)||'';}const siteName=getQueryParam('site');if(!siteName){document.getElementById('siteTitle').textContent='No site specified';document.getElementById('clientGrid').innerHTML='<div class="empty-state">Use ?site=SiteName in the URL or navigate from the Client Console.</div>';return;}document.getElementById('siteTitle').textContent=siteName;document.title=siteName+' - Site Configuration';document.getElementById('addClientBtn').addEventListener('click',()=>{window.location.href='/config-generator?site='+encodeURIComponent(siteName);});function showToast(msg,isErr){const t=document.getElementById('toast');t.textContent=msg;t.style.background=isErr?'#dc2626':'#0284c7';t.classList.add('show');clearTimeout(t._t);t._t=setTimeout(()=>t.classList.remove('show'),Math.max(2500,String(msg).split(/\s+/).length*300));}function copyUid(uid){navigator.clipboard.writeText(uid).then(()=>{const ct=document.getElementById('copyToast');ct.classList.add('show');setTimeout(()=>ct.classList.remove('show'),1500);}).catch(()=>{showToast('Copy failed',true);});}window.copyUid=copyUid;)HTML" R"HTML(async function loadSiteData(){try{const r=await fetch('/api/clients?summary=1');if(!r.ok)throw new Error('Failed to fetch');const raw=await r.json();const srv=raw.srv||{};const allClients=(raw.cs||[]).map(c=>({uid:c.c||'',site:c.s||'Unknown Site',label:c.n||'',sensorIndex:c.k||'',alarm:!!c.a,alarmType:c.at||'',lastUpdate:c.u||0,monitors:c.cm,heard:c.lh||0,currentValue:c.l,sensorMa:c.ma,vinVoltage:c.v,vinVoltageEpoch:c.ve,firmwareVersion:c.fv||'',otaState:c.os||'',expectedFw:c.efv||'',otaDetail:c.od||'',sol:c.sol||null,pan:c.pan||null,pe:c.pe||null,chg:c.chg||null,sensorCount:c.tc||0,sensors:(c.ts||[]).map(t=>({label:t.n||'',sensorIndex:t.k||'',userNumber:t.un||0,currentValue:t.l,alarm:!!t.a,alarmType:t.at||'',lastUpdate:t.u||0,sensorType:t.st||'',objectType:t.ot||'',measurementUnit:t.mu||'',contents:t.ct||'',change24h:t.d,fault:t.flt||'',sensorMa:t.ma}))}));const siteClients=allClients.filter(c=>c.site===siteName);const uniqueMap=new Map();siteClients.forEach(c=>{if(!uniqueMap.has(c.uid)){uniqueMap.set(c.uid,{uid:c.uid,monitors:c.monitors,heard:c.heard,label:c.label,alarm:false,vinVoltage:c.vinVoltage,vinVoltageEpoch:c.vinVoltageEpoch,firmwareVersion:c.firmwareVersion,otaState:c.otaState,expectedFw:c.expectedFw,otaDetail:c.otaDetail,sol:c.sol||null,pan:c.pan||null,pe:c.pe||null,chg:c.chg||null,sensors:[]});}const entry=uniqueMap.get(c.uid);if(c.sensors&&c.sensors.length){c.sensors.forEach(t=>entry.sensors.push(t));}else if(c.lastUpdate){entry.sensors.push({label:c.label||'',sensorIndex:c.sensorIndex,currentValue:c.currentValue,alarm:c.alarm,alarmType:c.alarmType,lastUpdate:c.lastUpdate,objectType:'',measurementUnit:'',contents:''});}if(c.alarm)entry.alarm=true;entry.sensors.forEach(t=>{if(t.alarm)entry.alarm=true;});});const clients=Array.from(uniqueMap.values());document.getElementById('siteSubtitle').textContent=clients.length+' client device'+(clients.length===1?'':'s')+' at this site';renderClients(clients);renderUidTable(clients);if(logUid)loadLog();}catch(e){console.error(e);document.getElementById('clientGrid').innerHTML='<div class="empty-state">Error loading site data.</div>';}}function objectTypeLabel(ot){const map={tank:'Tank',gas:'Gas Monitor',engine:'Engine',pump:'Pump',flow:'Flow Meter'};return map[ot]||'Sensor';}function sensorDisplayName(t){const ot=t.objectType||'';const lbl=t.label||objectTypeLabel(ot);return lbl+(t.userNumber?' #'+t.userNumber:'');}function unitLabel(mu,ot){const abr={inches:'in',psi:'psi',rpm:'rpm',gpm:'gpm'};if(mu){const k=mu.toLowerCase();return abr[k]||mu;}if(ot==='gas')return'psi';if(ot==='rpm')return'rpm';if(ot==='flow')return'gpm';return'in';}function noMonitorsHeard(c){return!c.sensors.length&&c.monitors===0&&c.heard>0;}function renderClients(clients){const grid=document.getElementById('clientGrid');grid.innerHTML='';if(!clients.length){grid.innerHTML='<div class="empty-state">No client devices found at this site.</div>';return;})HTML" R"HTML(clients.forEach(client=>{const card=document.createElement('div');card.className='client-card'+(client.alarm?' has-alarm':'');let tanksHtml='';client.sensors.forEach(t=>{const alarmClass=t.alarm?' alarm':'';const statusHtml=t.alarm?`<span class="sensor-status" style="color:var(--danger);font-weight:600;">ALARM: ${escapeHtml(t.alarmType)}</span>`:'<span class="sensor-status status-ok">Normal</span>';const mu=unitLabel(t.measurementUnit,t.objectType);const changeHtml=(typeof t.change24h==='number')?`<span style="font-size:0.8rem;color:var(--muted);">${t.change24h>=0?'+':''}${t.change24h.toFixed(1)} ${mu}/24h</span>`:'';const contentsHtml=t.contents?`<span style="font-size:0.8rem;color:var(--muted);margin-left:6px;">(${escapeHtml(t.contents)})</span>`:'';tanksHtml+=`<div class="sensor-row${alarmClass}"><div><strong>${escapeHtml(sensorDisplayName(t))}</strong>${contentsHtml} ${changeHtml}</div><div style="text-align:right;">${t.fault?`<span class="sensor-level" style="color:var(--danger);">FAULT</span> <small style="color:var(--danger);">${escapeHtml(t.fault)}</small>`:`<span class="sensor-level">${t.sensorType==='digital'&&typeof t.currentValue==='number'?(t.currentValue>0.5?'ON':'OFF'):formatNumber(t.currentValue)}</span> <small style="color:var(--muted)">${t.sensorType==='digital'?'':mu}</small>${(typeof t.sensorMa==='number'&&t.sensorMa>0)?`<div style="font-size:0.75rem;color:var(--muted);">${t.sensorMa.toFixed(2)} mA</div>`:''}`}<div style="font-size:0.8rem;color:var(--muted);">${formatEpoch(t.lastUpdate)}</div></div></div>`;});if(!client.sensors.length){tanksHtml=noMonitorsHeard(client)?`<div class="sensor-row"><div><strong>No monitors</strong></div><div style="font-size:0.8rem;color:var(--muted);">Last heard ${formatEpoch(client.heard)}</div></div>`:'<div class="sensor-row"><div style="color:var(--muted);">Awaiting first report</div></div>';}const voltageHtml=(typeof client.vinVoltage==='number'&&client.vinVoltage>=6.0)?`<span style="font-size:0.85rem;color:var(--muted);">VIN: ${client.vinVoltage.toFixed(2)}V</span>`:'';const versionHtml=client.firmwareVersion?`<span style="font-size:0.75rem;color:var(--muted);margin-left:8px;background:var(--chip);padding:2px 6px;text-transform:lowercase;font-weight:600;">v${escapeHtml(client.firmwareVersion)}</span>`:'';card.innerHTML=`<div class="client-header"><div><div class="client-name" style="display:flex;align-items:center;flex-wrap:wrap;">${escapeHtml(client.label||'Client Device')}${versionHtml}${otaBadge(client)}${solarBadge(client)}${panelBadge(client)}${chargerBadge(client)}</div><div class="client-uid">${escapeHtml(client.uid)}</div>${voltageHtml}</div><div style="display:flex;flex-wrap:wrap;gap:6px;"><button class="pill secondary sc-edit" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;">Edit Config</button><button class="pill secondary sc-expect" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;">Expect Update</button>${client.sol||client.chg||client.pan?`<button class="pill secondary sc-log" data-uid="${escapeHtml(client.uid)}" data-name="${escapeHtml(client.label)}" aria-controls="logCard" aria-expanded="${client.uid===logUid}" style="font-size:0.8rem;padding:4px 12px;">Charger Log</button>`:''}<button class="pill secondary sc-remove" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;color:var(--danger);border-color:var(--danger);">Remove Client</button></div></div><div class="sensor-list">${tanksHtml}</div>`;grid.appendChild(card);});}let logUid='',logText='',logAsks=0,logFrom=0;funct)HTML" R"HTML(ion showLog(d){const days=d.days||[];const said=[];if(d.open)said.push('Asked'+(d.asked?' '+formatEpoch(d.asked):'')+'. The answer comes with the client\'s next check-in: within about 2 hours on a good battery, later on a low one.');if(d.no===1)said.push('The charger answers that it keeps no log.');else if(d.no)said.push('The client gets no answer from its charger, or does not read one.');if(days.length)said.push((d.read?'Last read '+formatEpoch(d.read)+'. ':'')+(d.whole?'':'Not all of the log is here yet.'));else if(!d.no)said.push(d.whole?'The log is empty.':'Nothing of this log has reached the server since the server started. A client sends all of it after its own start, and what is new with each daily report. One with firmware up to v2.4.0 does not.');document.getElementById('logSaid').textContent=said.join(' ').trim();const fig=(v,n,u)=>v===undefined?'--':v.toFixed(n)+' '+u;const eq=days.some(y=>y.eq>0);const was=document.querySelector('#logDays details');document.getElementById('logDays').innerHTML=days.length?'<div class="log-table" role="region" aria-label="Days of the charger\'s log" tabindex="0"><table class="uid-table"><thead><tr><th>Day</th><th>Battery</th><th>Into battery</th><th>Out of LOAD</th><th>Panel at most</th><th>Absorption</th>'+(eq?'<th>Equalize</th>':'')+'<th>Float</th><th>Faults</th></tr></thead><tbody>'+days.map(y=>'<tr><td>'+(y.end?escapeHtml(new Date(y.end*1000).toLocaleString(undefined,{month:'short',day:'numeric',hour:'numeric'})):'Hour '+y.h)+'</td><td>'+(y.bMin===undefined?'--':y.bMin.toFixed(2)+' to '+fig(y.bMax,2,'V'))+'</td><td>'+fig(y.in,1,'Ah')+'</td><td>'+fig(y.out,1,'Ah')+'</td><td>'+fig(y.pMax,1,'V')+'</td><td>'+fig(y.ab,0,'min')+'</td>'+(eq?'<td>'+fig(y.eq,0,'min')+'</td>':'')+'<td>'+fig(y.fl,0,'min')+'</td><td>'+escapeHtml(y.faults||'none')+'</td></tr>').join('')+'</tbody></table></div><p class="log-note">The charger writes a record by itself, as a rule once a day, also while the TankAlarm is off. The days are dated by its hourmeter, which stands still while the charger has no power.</p><details'+(was&&was.open?' open':'')+'><summary>The words as the charger gave them</summary><p class="log-note">16 registers for each record, after its place in the log. The figures above read them as Morningstar\'s specification has them, which has not been checked on a real charger yet.</p><pre>'+escapeHtml(days.map(y=>('#'+y.place).padEnd(4)+y.raw).join('\n'))+'</pre></details>':'';}async funct)HTML" R"HTML(ion loadLog(){const ask=++logAsks;try{const r=await fetch('/api/charger-log?client='+encodeURIComponent(logUid));const t=await r.text();if(ask<logFrom)return;logFrom=ask;if(!r.ok)throw new Error(t);if(t!==logText){showLog(JSON.parse(t));logText=t;}}catch(e){if(ask<logFrom)return;logFrom=ask;logText='';document.getElementById('logSaid').textContent='The log could not be loaded. '+(e.message||'');}}funct)HTML" R"HTML(ion openLog(uid,name){logUid=uid;logText='';logFrom=logAsks+1;const card=document.getElementById('logCard');card.hidden=!uid;document.getElementById('logName').textContent=name?' - '+name:'';document.getElementById('logSaid').textContent='Loading...';document.getElementById('logDays').innerHTML='';document.querySelectorAll('.sc-log').forEach(b=>b.setAttribute('aria-expanded',String(b.dataset.uid===uid)));if(uid)loadLog().then(()=>{if(uid===logUid)card.scrollIntoView();});}async funct)HTML" R"HTML(ion readLog(){try{const r=await fetch('/api/charger-log',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:logUid})});const t=await r.text();showToast(t||(r.ok?'Asked':'Failed'),!r.ok);if(r.ok&&logUid)loadLog();}catch(e){showToast('Request failed',true);}}document.getElementById('logRead').addEventListener('click',readLog);document.getElementById('logClose').addEventListener('click',()=>openLog(''));async function deleteClient(uid){if(!confirm('Remove client '+uid+' and all its sensor data? This action cannot be undone.'))return;try{const res=await fetch('/api/client',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:uid})});const said=await res.text();if(!res.ok){throw new Error(said||'Delete failed');}showToast(said,said!=='Client removed');if(uid===logUid)openLog('');loadSiteData();}catch(err){showToast(err.message||'Failed to remove client',true);}}document.addEventListener('click',e=>{const el=e.target.closest('.sc-edit,.sc-expect,.sc-remove,.sc-uid,.sc-log');if(!el)return;const uid=el.dataset.uid||'';if(el.classList.contains('sc-edit'))window.location.href='/config-generator?uid='+encodeURIComponent(uid);else if(el.classList.contains('sc-expect'))expectUpdate(uid);else if(el.classList.contains('sc-remove'))deleteClient(uid);else if(el.classList.contains('sc-log'))openLog(uid===logUid?'':uid,el.dataset.name);else copyUid(uid);});function renderUidTable(clients){const tbody=document.getElementById('uidTableBody');tbody.innerHTML='';if(!clients.length){tbody.innerHTML='<tr><td colspan="5" style="text-align:center;color:var(--muted);">No clients at this site.</td></tr>';return;}clients.forEach(client=>{const tr=document.createElement('tr');const hasAlarm=client.sensors.some(t=>t.alarm);const statusHtml=hasAlarm?'<span style="color:var(--danger);font-weight:600;">ALARM</span>':client.sensors.length?'<span class="status-ok">Normal</span>':'<span style="color:var(--muted);">'+(noMonitorsHeard(client)?'No monitors':'Awaiting first report')+'</span>';tr.innerHTML=`<td>${escapeHtml(client.label||'Client Device')}</td><td><code class="sc-uid" data-uid="${escapeHtml(client.uid)}" title="Click to copy">${escapeHtml(client.uid)}</code></td><td>${client.sensors.length}</td><td>${escapeHtml(client.firmwareVersion?'v'+client.firmwareVersion:'--')}${otaBadge(client)}</td><td>${statusHtml}</td>`;tbody.appendChild(tr);});}loadSiteData();setInterval(loadSiteData,30000);})();</script></body></html>)HTML";
 
 static void initializeStorage();
 static void ensureConfigLoaded();
@@ -3692,7 +3743,7 @@ static void checkServerVoltage();
 static void checkForFirmwareUpdate();
 static void enableDfuMode();
 static void handleWebRequests();
-static bool readHttpRequest(EthernetClient &client, String &method, String &path, String &body, size_t &contentLength, bool &bodyTooLarge, char *sessionHdr, size_t sessionHdrSize);
+static bool readHttpRequest(EthernetClient &client, unsigned long headersMs, String &method, String &path, String &body, size_t &contentLength, bool &bodyTooLarge, char *sessionHdr, size_t sessionHdrSize);
 static void serveFile(EthernetClient &client, const char *html, bool overlay = false);
 static void respondJson(EthernetClient &client, const String &body, int status);
 static bool respondJson(EthernetClient &client, const JsonDocument &doc, int status);
@@ -3791,10 +3842,10 @@ static void addServerSerialLog(const char *message, const char *level = "info", 
 static ClientSerialBuffer *findOrCreateClientSerialBuffer(const char *clientUid);
 static void addClientSerialLog(const char *clientUid, const char *message, double timestamp, const char *level = "info", const char *source = "client");
 static SerialRequestResult requestClientSerialLogs(const char *clientUid, String &errorMessage);
-static SensorRecord *upsertSensorRecord(const char *clientUid, uint8_t sensorIndex);
+static SensorRecord *upsertSensorRecord(const char *clientUid, uint8_t sensorIndex, bool *created = nullptr);
 static uint8_t sendSmsAlert(const char *message, const char *alarmId = nullptr, const char *listKey = "smsAlertRecipients",
                             bool *failed = nullptr, charger::Texted *texted = nullptr);
-static uint8_t sendServerSmsAlert(const char *message);
+static uint8_t sendServerSmsAlert(const char *message, bool *failed = nullptr);
 static uint8_t sendEmailAlert(const char *subject, const char *message, const char *alarmId = nullptr,
                               bool *failed = nullptr, const char *messageId = nullptr,
                               const char *listKey = "emailAlertRecipients");
@@ -3815,6 +3866,9 @@ static bool sendConfigViaNotecard(const char *clientUid, const char *jsonPayload
 static void checkGitHubForUpdate();
 static uint8_t purgePendingConfigNotes(const char *clientUid);
 static void pruneOrphanedSensorRecords(const char *clientUid);
+static bool clientHasTakenConfig(const char *clientUid);
+static bool clientHasSensorNoMore(const char *clientUid, uint8_t sensorIndex);
+static void nameFloatAlarm(SensorRecord &rec);
 static void dispatchPendingConfigs();
 static void handleConfigRetryPost(EthernetClient &client, const String &body);
 static void handleOtaExpectPost(EthernetClient &client, const String &body);
@@ -3845,6 +3899,7 @@ static ClientMetadata *findOrCreateClientMetadata(const char *clientUid);
 static void takeLaterClientMetadata(ClientMetadata &meta, const ClientMetadata &backup);
 static const char *panelSiteName(const char *clientUid);
 static panelday::Settings panelSettingsFor(const char *clientUid, const panelday::ClientPanel &held);
+static int localOffsetMinutes(uint32_t at);
 static int panelOffsetMinutes();
 static bool notePanelDay(const char *clientUid, JsonObjectConst day, uint32_t end, uint32_t report, bool ownTime);
 static bool notePanelAlarm(const char *clientUid, JsonDocument &doc, double epoch, panelday::Alert *alert);
@@ -3899,7 +3954,9 @@ static uint8_t setSmsOptOut(const char *phone, bool optedOut);
 static bool sendSingleSms(const char *phone, const char *message);
 static void resolveContactName(JsonDocument &contactsDoc, const char *phone, char *out, size_t outLen);
 static bool isKnownContactPhone(JsonDocument &contactsDoc, const char *phone);
-static bool phoneReceivesAlarm(JsonDocument &contactsDoc, const char *phone, const char *alarmId);
+static bool phoneReceivesAlarm(JsonDocument &contactsDoc, const char *phone, const char *alarmId,
+                               const char *listKey = "smsAlertRecipients");
+static bool phoneReceivesServerTexts(JsonDocument &contactsDoc, const char *phone);
 static bool applyReminderSnooze(SensorRecord &rec, bool snooze, const char *who);
 static void handleAlarmSnoozePost(EthernetClient &client, const String &body);
 static uint8_t collectEnrolledPhones(const JsonDocument &doc, const char *out[], uint8_t maxOut);
@@ -6462,7 +6519,7 @@ static void createDefaultConfig(ServerConfig &cfg) {
   cfg.dailyHour = DAILY_EMAIL_HOUR_DEFAULT;
   cfg.dailyMinute = DAILY_EMAIL_MINUTE_DEFAULT;
   cfg.dailyTzOffsetMinutes = 0;
-  cfg.dailyDstEnabled = false;
+  cfg.dailyDstMode = localclock::usualSetting(cfg.dailyTzOffsetMinutes);
   cfg.webRefreshSeconds = 21600;
   cfg.useStaticIp = false;  // Use DHCP by default for easier deployment
   cfg.smsOnHigh = true;
@@ -6678,7 +6735,7 @@ static bool loadConfig(ServerConfig &cfg, bool *unread) {
   cfg.dailyHour = doc["dailyHour"].is<uint8_t>() ? doc["dailyHour"].as<uint8_t>() : DAILY_EMAIL_HOUR_DEFAULT;
   cfg.dailyMinute = doc["dailyMinute"].is<uint8_t>() ? doc["dailyMinute"].as<uint8_t>() : DAILY_EMAIL_MINUTE_DEFAULT;
   cfg.dailyTzOffsetMinutes = doc["dailyTzOffsetMinutes"].is<int>() ? (int16_t)doc["dailyTzOffsetMinutes"].as<int>() : 0;
-  cfg.dailyDstEnabled = doc["dailyDstEnabled"] | false;
+  cfg.dailyDstMode = localclock::settingFrom(doc["dailyDstMode"] | -1, cfg.dailyTzOffsetMinutes, doc["dailyDstEnabled"] | false);
   if (doc["webRefreshSeconds"].is<uint16_t>() || doc["webRefreshSeconds"].is<uint32_t>()) {
     cfg.webRefreshSeconds = doc["webRefreshSeconds"].as<uint16_t>();
   } else {
@@ -6854,7 +6911,10 @@ static bool writeConfigFile(const ServerConfig &cfg) {
   doc["dailyHour"] = cfg.dailyHour;
   doc["dailyMinute"] = cfg.dailyMinute;
   doc["dailyTzOffsetMinutes"] = cfg.dailyTzOffsetMinutes;
-  doc["dailyDstEnabled"] = cfg.dailyDstEnabled;
+  doc["dailyDstMode"] = cfg.dailyDstMode;
+  // For firmware up to v2.5.0, should it be loaded again: whether it has to add an hour, as of now
+  doc["dailyDstEnabled"] = localclock::offsetAt((uint32_t)currentEpoch(), cfg.dailyTzOffsetMinutes, cfg.dailyDstMode) !=
+                           cfg.dailyTzOffsetMinutes;
   doc["webRefreshSeconds"] = cfg.webRefreshSeconds;
   doc["useStaticIp"] = cfg.useStaticIp;
   doc["smsOnHigh"] = cfg.smsOnHigh;
@@ -12044,15 +12104,9 @@ static void scheduleNextDailyEmail() {
     gNextDailyEmailEpoch = 0.0;
     return;
   }
-  // v2.2.7: dailyHour/dailyMinute are LOCAL time — convert to UTC using the configured
-  // timezone offset, plus one hour while the manual DST toggle is on.
-  double offsetSeconds = ((double)gConfig.dailyTzOffsetMinutes + (gConfig.dailyDstEnabled ? 60.0 : 0.0)) * 60.0;
-  double dayStart = floor(epoch / 86400.0) * 86400.0;
-  double scheduled = dayStart - 86400.0 + (double)gConfig.dailyHour * 3600.0 + (double)gConfig.dailyMinute * 60.0 - offsetSeconds;
-  while (scheduled <= epoch) {
-    scheduled += 86400.0;
-  }
-  gNextDailyEmailEpoch = scheduled;
+  // dailyHour and dailyMinute are read off the server's own clock (localOffsetMinutes())
+  gNextDailyEmailEpoch = localclock::nextAt(epoch, gConfig.dailyHour, gConfig.dailyMinute, gConfig.dailyTzOffsetMinutes,
+                                            gConfig.dailyDstMode);
 }
 
 // Sends the daily email when its time has come. The time is worked out at the start and after each
@@ -12841,6 +12895,12 @@ static void handleWebRequests() {
     client.stop();
     return;
   }
+  // A browser's spare connection, on which it asks for nothing, gets no answer
+  const unsigned long requestMs = tankalarm_webRequestComes(client, safeSleep);
+  if (requestMs == 0) {
+    client.stop();
+    return;
+  }
 
   String method;
   String path;
@@ -12850,7 +12910,7 @@ static void handleWebRequests() {
 
   char sessionHdr[17] = "";
 
-  if (!readHttpRequest(client, method, path, body, contentLength, bodyTooLarge, sessionHdr, sizeof(sessionHdr))) {
+  if (!readHttpRequest(client, requestMs, method, path, body, contentLength, bodyTooLarge, sessionHdr, sizeof(sessionHdr))) {
     respondStatus(client, 400, "Bad Request");
     client.stop();
     return;
@@ -13231,7 +13291,8 @@ static bool extractCookieValue(const char *cookieHeader, const char *cookieName,
   return false;
 }
 
-static bool readHttpRequest(EthernetClient &client, String &method, String &path, String &body, size_t &contentLength, bool &bodyTooLarge, char *sessionHdr, size_t sessionHdrSize) {
+// `headersMs`: what tankalarm_webRequestComes() leaves for the headers.
+static bool readHttpRequest(EthernetClient &client, unsigned long headersMs, String &method, String &path, String &body, size_t &contentLength, bool &bodyTooLarge, char *sessionHdr, size_t sessionHdrSize) {
   method = "";
   path = "";
   contentLength = 0;
@@ -13249,7 +13310,7 @@ static bool readHttpRequest(EthernetClient &client, String &method, String &path
   char sessionCookie[17] = "";
 
   unsigned long start = millis();
-  while (client.connected() && millis() - start < 5000UL) {
+  while (client.connected() && millis() - start < headersMs) {
     if (!client.available()) {
       safeSleep(1);
       continue;
@@ -13316,6 +13377,9 @@ static bool readHttpRequest(EthernetClient &client, String &method, String &path
         return false;  // Header line too long
       }
     }
+  }
+  if (firstLine) {
+    return false;  // No whole request line came, so nothing is asked for that could be "Not Found"
   }
 
   if (sessionCookie[0] != '\0') {
@@ -13670,6 +13734,9 @@ static void sendUnloadLogJson(EthernetClient &client) {
     obj["c"] = entry.clientUid;              // Client UID
     obj["n"] = entry.tankLabel;              // Tank label
     obj["k"] = entry.sensorIndex;             // Sensor index
+    if (entry.userNumber > 0) {
+      obj["un"] = entry.userNumber;          // Display Number (left out when blank)
+    }
     obj["pk"] = entry.peakInches;            // Peak height
     obj["em"] = entry.emptyInches;           // Empty height
     obj["dl"] = entry.peakInches - entry.emptyInches;  // Delivered amount
@@ -14002,8 +14069,11 @@ static void sendClientDataJson(EthernetClient &client, const String &query) {
     if ((double)recUpdate > previousUpdate) {
       if (useCfgName) { clientObj["n"] = cfgDisp.name; } else { clientObj["n"] = rec.label; }
       clientObj["k"] = rec.sensorIndex;
+      // "un" follows the same sensor as "n"/"k": drop an older sensor's number when this one has none.
       if (rec.userNumber > 0) {
         clientObj["un"] = rec.userNumber;
+      } else {
+        clientObj.remove("un");
       }
       clientObj["l"] = rec.currentValue;
       // Fix 13 (v2.0.52): emit any non-zero mA (gate dropped from >=4.0).
@@ -14836,7 +14906,7 @@ static void addChargerLogsToDailyEmail(JsonDocument &doc, double now) {
         continue;
       }
       char text[chargerlog::GAP_TEXT_MAX];
-      if (chargerlog::describeGap(log->copy, from, until, panelOffsetMinutes(), text, sizeof(text))) {
+      if (chargerlog::describeGap(log->copy, from, until, localOffsetMinutes, text, sizeof(text))) {
         addPanelLine(doc, held.clientUid, text);
         log->told.add(from, until);
       }
@@ -16445,9 +16515,11 @@ static const char CLIENT_EXACT_T_SINCE[] = "2.2.16";
 //
 // Three notes of any client date nothing. A faulted read has no level, and a note without
 // one (the clear for a monitor that a new configuration sets up anew or removes,
-// sensor-recovered, sensor-fault, sensor-stuck) brings none: the record takes
-// resolveLevel()'s stand-in for both, which was measured at no time. The keys asked for are
-// the ones that resolveLevel() reads a level from. And a time that is no time (none, before
+// sensor-recovered, sensor-fault, sensor-stuck) brings none: of a telemetry note the record
+// takes resolveLevel()'s stand-in, which was measured at no time, and an alarm note without
+// a level is not asked, since the record keeps the value that it has and the time of it
+// (alarmNoteCarriesValue()). The keys asked for are the ones that resolveLevel() reads a
+// level from. And a time that is no time (none, before
 // 2020, more than an hour ahead of the server's clock) is 0: warmAcquisitionEpoch(), by
 // which the reading is filed in the history as well, so the record's time and its
 // snapshot's are one number.
@@ -16472,6 +16544,32 @@ static double noteValueEpoch(JsonObjectConst note, bool alarmNote) {
   return warmAcquisitionEpoch(note["t"] | 0.0, currentEpoch());
 }
 
+// Takes what a note says of its sensor's Display Number ("un") into the sensor's record.
+// alwaysCarriesUn: this kind of note has "un" whenever the client has a number, so one without it
+// says that there is none; one with a null, which is no number, says nothing. epoch: when Notehub
+// passed the note on (the handler's own argument).
+static void takeNoteDisplayNumber(SensorRecord &rec, JsonVariantConst un, bool alwaysCarriesUn, double epoch) {
+  if (takeDisplayNumber(!un.isUnbound(), un.is<int32_t>() ? un.as<int32_t>() : -1, alwaysCarriesUn,
+                        (uint32_t)((epoch > 0.0) ? epoch : currentEpoch()), &rec.userNumber, &rec.userNumberEpoch)) {
+    gSensorRegistryDirty = true;
+  }
+}
+
+// The same for the site ("s") and the label ("n") of a note that always has both: telemetry and a
+// daily report. An empty label neither clears a stored one nor writes a placeholder: a sensor without
+// one is named by its site (and Display Number) alone. Alarms and unloads have the site alone. They
+// name a record that has no name yet, and change none: the record has one time for the two names.
+static void takeNoteNames(SensorRecord &rec, const char *site, const char *label, double epoch) {
+  if (!noteTellsNewest((uint32_t)((epoch > 0.0) ? epoch : currentEpoch()), &rec.nameEpoch)) {
+    return;
+  }
+  strlcpy(rec.site, site, sizeof(rec.site));
+  if (label[0] != '\0') {
+    strlcpy(rec.label, label, sizeof(rec.label));
+  }
+  gSensorRegistryDirty = true;
+}
+
 static void handleTelemetry(JsonDocument &doc, double epoch) {
   const char *clientUid = doc["c"] | "";
   if (takeRegistrationNote(doc, epoch)) {
@@ -16480,21 +16578,23 @@ static void handleTelemetry(JsonDocument &doc, double epoch) {
   // Fix #313-1a: reject notes that do not identify a sensor. Client sensor
   // indexes are 1-based; a missing "k" used to default to 0 and create a
   // phantom sensor-0 record that polluted history/trend charts forever.
-  if (!doc["k"].is<int>() || doc["k"].as<int>() < 1) {
-    Serial.println(F("Telemetry dropped: missing/invalid sensor index k"));
+  // P326: k must be 1-255 (noteSensorNumber); 256 used to pass the old guard and read as 0.
+  JsonVariantConst kv = doc["k"];
+  const uint8_t sensorIndex = noteSensorNumber(kv.is<int32_t>(), kv.is<int32_t>() ? kv.as<int32_t>() : 0);
+  if (sensorIndex == 0) {
+    Serial.println(F("Telemetry dropped: missing/invalid sensor index k (1-255)"));
     return;
   }
-  uint8_t sensorIndex = doc["k"].as<uint8_t>();
   SensorRecord *rec = upsertSensorRecord(clientUid, sensorIndex);
   if (!rec) {
     return;
   }
-  
-  // Store optional user-assigned display number (0 = unset)
-  if (doc.containsKey("un")) {
-    rec->userNumber = doc["un"].as<uint8_t>();
-  }
-  
+
+  // Optional user-assigned Display Number (0 = unset). Telemetry carries "un" whenever it is set,
+  // so a note without it clears a number removed on the client config page (TankAlarm_SensorName.h).
+  takeNoteDisplayNumber(*rec, doc["un"], true, epoch);
+  takeNoteNames(*rec, doc["s"] | "", doc["n"] | "", epoch);
+
   // Track client firmware version and reconcile against any expected OTA target.
   noteClientFirmwareAndReconcile(clientUid, doc["fv"] | "", epoch);
 
@@ -16543,16 +16643,6 @@ static void handleTelemetry(JsonDocument &doc, double epoch) {
     }
   }
 
-  strlcpy(rec->site, doc["s"] | "", sizeof(rec->site));
-  
-  // Only update label if provided in message (optional field)
-  const char *label = doc["n"] | "";
-  if (label && strlen(label) > 0) {
-    strlcpy(rec->label, label, sizeof(rec->label));
-  } else if (rec->label[0] == '\0') {
-    strlcpy(rec->label, "Tank", sizeof(rec->label)); // Default only if empty
-  }
-  
   // Store contents if provided - optional field (not used for RPM/engine monitors)
   const char *contents = doc["cn"] | "";
   if (contents && strlen(contents) > 0) {
@@ -16614,6 +16704,7 @@ static void handleTelemetry(JsonDocument &doc, double epoch) {
     } else {
       strlcpy(rec->sensorType, sensorType, sizeof(rec->sensorType));
     }
+    nameFloatAlarm(*rec);
   }
   
   // Store measurement unit if provided
@@ -16666,6 +16757,7 @@ static void handleTelemetry(JsonDocument &doc, double epoch) {
   rec->currentValue = newLevel;
   rec->readingEpoch = noteValueEpoch(doc.as<JsonObjectConst>(), false);  // the level's own time, or 0
   rec->lastUpdateEpoch = now;
+  rec->dailyTimePending = false;
   gSensorRegistryDirty = true;
 
   // Self-clear a stale latched "sensor-stuck" alarm. A sensor-stuck alarm is only set by
@@ -16678,8 +16770,9 @@ static void handleTelemetry(JsonDocument &doc, double epoch) {
   // stale and is cleared without requiring a config re-push. Scoped to the stuck-disabled
   // case so a genuine stuck condition under active detection is never masked.
   if (rec->alarmActive && strcmp(rec->alarmType, "sensor-stuck") == 0) {
-    bool stuckDisabledInConfig = false;
-    const ClientConfigSnapshot *stuckSnap = findClientConfigSnapshot(clientUid);
+    // S3 (C-A04 B5): a float is exempt whether or not a config snapshot is cached.
+    bool stuckDisabledInConfig = isDigitalSensorType(rec->sensorType);
+    const ClientConfigSnapshot *stuckSnap = stuckDisabledInConfig ? nullptr : findClientConfigSnapshot(clientUid);
     if (stuckSnap && stuckSnap->payload[0] != '\0') {
       JsonDocument stuckCfg;
       if (deserializeJson(stuckCfg, stuckSnap->payload) == DeserializationError::Ok) {
@@ -16688,8 +16781,11 @@ static void handleTelemetry(JsonDocument &doc, double epoch) {
           for (JsonObjectConst ct : cfgSensors) {
             uint8_t ctn = ct["number"] | 0;
             if (ctn == sensorIndex) {
-              // Client default is opt-in/off, so a missing field also counts as disabled.
-              stuckDisabledInConfig = !(ct["stuckDetection"] | false);
+              // A missing flag counts as disabled (unchanged). S3 (C-A04 B5): a float is exempt
+              // from stuck detection, since holding its state is normal, so its stale
+              // sensor-stuck alarm always clears on fresh telemetry. Not that of a sensor which
+              // this configuration makes a float and which still reports as something else.
+              stuckDisabledInConfig = configSensorStuckDisabled(ct, rec->sensorType);
               break;
             }
           }
@@ -17168,17 +17264,26 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
     return;
   }
 
-  uint8_t sensorIndex = doc["k"].as<uint8_t>();
+  // CR-7: a sensor alarm must name its sensor. The same guard as handleTelemetry (Fix #313-1a):
+  // a missing, non-integer or < 1 "k" would read as 0 and alert on a phantom sensor-0 record.
+  // System alarms (no "k") have already been handled above. P326: k must be 1-255.
+  JsonVariantConst kv = doc["k"];
+  const uint8_t sensorIndex = noteSensorNumber(kv.is<int32_t>(), kv.is<int32_t>() ? kv.as<int32_t>() : 0);
+  if (sensorIndex == 0) {
+    Serial.println(F("Alarm dropped: missing/invalid sensor index k (1-255)"));
+    return;
+  }
   SensorRecord *rec = upsertSensorRecord(clientUid, sensorIndex);
   if (!rec) {
     return;
   }
-  
-  // Store optional user-assigned display number (0 = unset)
-  if (doc.containsKey("un")) {
-    rec->userNumber = doc["un"].as<uint8_t>();
-  }
-  
+
+  // Optional user-assigned Display Number (0 = unset). R12: a whole alarm note, which has both of
+  // the alarm's thresholds, carries "un" whenever it is set, so one without it clears the number. The
+  // short ones (a sensor fault, its end, the clear of a changed configuration) never carry it, and
+  // keep the stored number (TankAlarm_SensorName.h); a malformed value is ignored.
+  takeNoteDisplayNumber(*rec, doc["un"], !doc["th"].isNull() && !doc["tl"].isNull(), epoch);
+
   // Track client firmware version and reconcile against any expected OTA target.
   noteClientFirmwareAndReconcile(clientUid, doc["fv"] | "", epoch);
 
@@ -17220,13 +17325,20 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
     rec->sensorVoltage = (voltage > 0.0f) ? voltage : 0.0f;
   }
   
-  // Self-describing alarm decode: if the registry was evicted/rebooted, recover the sensor
-  // interface type from the note's "st" so resolveLevel can reconcile correctly even with no
-  // prior registry state (P1-3).
+  // Self-describing alarm decode: the sensor's interface type is the note's "st", as in telemetry.
+  // So resolveLevel can reconcile correctly with no prior registry state (P1-3), and a sensor that
+  // has become a float, or was one, is read and worded as what it is now. The short notes (a sensor
+  // fault, its end, the clear of a changed configuration) have no "st" and leave the type alone.
   const char *stField = doc["st"] | "";
-  if (stField && stField[0] != '\0' && rec->sensorType[0] == '\0') {
+  if (stField && stField[0] != '\0') {
     if (strcmp(stField, "rpm") == 0) strlcpy(rec->sensorType, "pulse", sizeof(rec->sensorType));
     else strlcpy(rec->sensorType, stField, sizeof(rec->sensorType));
+  }
+
+  // A record first created by this alarm has no site yet (telemetry, daily and unload notes
+  // set it). Fill it from the note's "s" so the alarm text names the site; never overwrite.
+  if (rec->site[0] == '\0') {
+    strlcpy(rec->site, doc["s"] | "", sizeof(rec->site));
   }
 
   // Resolve the display level (trusts the client's self-describing "lvl" unless its
@@ -17274,13 +17386,18 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
     const bool alarmOnFreshValue = ((doc["ru"] | 0) == 0) && ((doc["sf"] | 0) == 0) && doc["fault"].isNull();
     logAlarmEvent(clientUid, siteName, sensorIndex, level, isHigh, alarmOnFreshValue ? alarmEventEpoch : 0.0);
   }
-  rec->currentValue = level;
-  rec->readingEpoch = noteValueEpoch(doc.as<JsonObjectConst>(), true);  // the level's own time, or 0
+  // S3 (C-A04 B6): diagnostic, sensor-recovered and config-push clear notes carry no reading, and
+  // resolveLevel() returns 0 for them; keep the last value, and the time that it was read at.
+  if (alarmNoteCarriesValue(doc.as<JsonObjectConst>())) {
+    rec->currentValue = level;
+    rec->readingEpoch = noteValueEpoch(doc.as<JsonObjectConst>(), true);  // the level's own time, or 0
+  }
   // S-D03: an alarm note adds no history snapshot. Its "t" can be when the note was sent,
   // not when the value was read (seconds later on a current-loop client, hours later for a
   // config-push clear), and the note does not say which. The reading enters history from
   // telemetry or the daily report at its own time.
   rec->lastUpdateEpoch = (epoch > 0.0) ? epoch : currentEpoch();
+  rec->dailyTimePending = false;
   gSensorRegistryDirty = true;
 
   // Check rate limit before sending SMS
@@ -17309,19 +17426,28 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
   bool bypassMinimumInterval = (strcmp(type, "clear") == 0) || isRecovery;
   bool suppressSmsForDiagnostic = isDiagnostic && !isRecovery;
   if (!suppressSmsForDiagnostic && clientWantsSms && smsAllowedByServer && checkSmsRateLimit(rec, bypassMinimumInterval)) {
-    // BugFix v1.6.2 (M-16): Pre-truncate site name to leave room for alarm details.
-    // Long site names can consume the entire 160-char SMS budget.
-    char shortSite[24];
-    strlcpy(shortSite, rec->site, sizeof(shortSite));
-    char message[160];
+    // The text is NAME + tail (TankAlarm_SensorName.h): site and label, plus " #N" only for a
+    // Display Number; never the internal sensorIndex. composeSensorText caps the site and
+    // label (BugFix v1.6.2 M-16: a long site must not eat the 160-char SMS budget) and keeps
+    // the tail's reading.
+    // S3: this note's reading, or the last one when the note carries none
+    char value[40];
+    sensorValueText(rec->sensorType, rec->currentValue, rec->measurementUnit, value, sizeof(value));
+    char tail[160];
     if (isRelayTimeout) {
-      snprintf(message, sizeof(message), "%s%s%d Relay safety timeout - relay forced OFF", shortSite, rec->userNumber > 0 ? " #" : " sensor ", rec->userNumber > 0 ? rec->userNumber : rec->sensorIndex);
+      snprintf(tail, sizeof(tail), " Relay safety timeout - relay forced OFF");
     } else if (isDigitalAlarm) {
       const char *stateDesc = (strcmp(type, "triggered") == 0) ? "ACTIVATED" : "NOT ACTIVATED";
-      snprintf(message, sizeof(message), "%s%s%d Float Switch %s", shortSite, rec->userNumber > 0 ? " #" : " sensor ", rec->userNumber > 0 ? rec->userNumber : rec->sensorIndex, stateDesc);
+      snprintf(tail, sizeof(tail), " Float Switch %s", stateDesc);
+    } else if (strcmp(type, "clear") == 0 && isDigitalSensorType(rec->sensorType)) {
+      // S3 (C-A04 B7): a float clear shows the switch state, not "clear alarm 0.0 in" ("1.0 in" for a
+      // not_activated float).
+      snprintf(tail, sizeof(tail), " Float Switch clear (%s)", value);
     } else {
-      snprintf(message, sizeof(message), "%s%s%d %s alarm %.1f %s", shortSite, rec->userNumber > 0 ? " #" : " sensor ", rec->userNumber > 0 ? rec->userNumber : rec->sensorIndex, rec->alarmType, level, rec->measurementUnit[0] ? rec->measurementUnit : "in");
+      snprintf(tail, sizeof(tail), " %s alarm%s %s", rec->alarmType, isfinite(rec->currentValue) ? "" : ",", value);
     }
+    char message[160];
+    composeSensorText(message, sizeof(message), "", rec->site, rec->label, rec->userNumber, tail);
     // CONTACT-2a: pass the alarm id so contacts with alarmAssociations only receive
     // the alarms they opted into (id format matches handleContactsGet).
     char alarmId[64];
@@ -17401,6 +17527,44 @@ static ClientMetadata *findOrCreateClientMetadata(const char *clientUid) {
   meta->signalBars = -1;  // as for a new entry: 0 would be shown as a signal of no bars
   gClientMetadataDirty = true;
   return meta;
+}
+
+// S3 (C-A04 B4): sensor k's "sensor" and "digitalTrigger" in the client's cached config, from one
+// parse, copied into sensorOut and triggerOut ("" when there is no snapshot, no such sensor or no
+// field). Both lengths must be non-zero.
+static void configSensorAndTriggerFor(const char *clientUid, uint8_t sensorIdx, char *sensorOut, size_t sensorLen,
+                                      char *triggerOut, size_t triggerLen) {
+  if (sensorLen == 0 || triggerLen == 0) return;
+  sensorOut[0] = '\0';
+  triggerOut[0] = '\0';
+  const ClientConfigSnapshot *snap = findClientConfigSnapshot(clientUid);
+  if (!snap || snap->payload[0] == '\0') return;
+  JsonDocument cfg;
+  if (deserializeJson(cfg, snap->payload) != DeserializationError::Ok) return;
+  for (JsonObjectConst ct : cfg["sensors"].as<JsonArrayConst>()) {
+    uint8_t ctn = ct["number"] | 0;
+    if (ctn == sensorIdx) {
+      strlcpy(sensorOut, ct["sensor"] | "", sensorLen);
+      strlcpy(triggerOut, ct["digitalTrigger"] | "", triggerLen);
+      return;
+    }
+  }
+}
+
+// A float's alarm that the server knows only from a daily report's list, which it took in before
+// anything said that the sensor is a float (no "y", no stored configuration, no "st" in that part),
+// stands in the record as "high". Once a report's entry for the sensor or its telemetry names the
+// type, it gets the name that a float's alarm has: the client of a float sends no "high" of its own.
+static void nameFloatAlarm(SensorRecord &rec) {
+  if (!rec.alarmActive || !isDigitalSensorType(rec.sensorType) || strcmp(rec.alarmType, "high") != 0) {
+    return;
+  }
+  char cfgSensor[16] = "";
+  char cfgTrigger[16] = "";
+  configSensorAndTriggerFor(rec.clientUid, rec.sensorIndex, cfgSensor, sizeof(cfgSensor), cfgTrigger,
+                            sizeof(cfgTrigger));
+  strlcpy(rec.alarmType, dailyReconcileAlarmType("", rec.sensorType, true, cfgTrigger), sizeof(rec.alarmType));
+  gSensorRegistryDirty = true;
 }
 
 static void handleDaily(JsonDocument &doc, double epoch) {
@@ -17541,20 +17705,41 @@ static void handleDaily(JsonDocument &doc, double epoch) {
   // absent/empty array on a first part means "no active alarms" — any server-side alarm for
   // this client is therefore orphaned (its clear note was lost) and must be reconciled.
   // The schema gate avoids misreading legacy (pre-schema) daily reports that never sent it.
-  bool runAlarmReconcile = isFirstPart && (dailyAlarms || dailySchema >= 2);
+  // listedAt: when the client wrote the list. A report that comes again days later (sent on again by
+  // hand, or by Notehub's reroute) says no more of its alarms than it did the first time. A list from
+  // as long ago as a silent sensor's record is kept says nothing of the alarms of today: it would
+  // bring one back in a record that the next sweep drops again, and end one that began since. (A server
+  // whose clock is not set yet counts from when Notehub passed the report on.)
+  const double listedAt = noteWrittenAt(doc, epoch);
+  bool runAlarmReconcile = isFirstPart && (dailyAlarms || dailySchema >= 2) &&
+                           fmax(currentEpoch(), epoch) - listedAt < ORPHAN_SENSOR_PRUNE_SECONDS;
   if (runAlarmReconcile) {
-    for (JsonObject a : dailyAlarms) {
-      uint8_t sensorIdx = a["k"] | 0;
+    // Twice over the list: the alarms of the sensors that have a record, then the others. In a full
+    // registry a new record takes the place of the stalest one, and that must not be the record of
+    // an alarm further down the list, whose reading, snooze and reminders would be lost with it.
+    const size_t listed = dailyAlarms.size();
+    for (size_t i = 0; i < 2 * listed; ++i) {
+      JsonObject a = dailyAlarms[i % listed];
+      // P326: an entry whose k is not 1-255 names no sensor (noteSensorNumber). The old `| 0`
+      // read into a uint8_t wrapped 257 and -255 to sensor 1.
+      JsonVariantConst ak = a["k"];
+      const uint8_t sensorIdx = noteSensorNumber(ak.is<int32_t>(), ak.is<int32_t>() ? ak.as<int32_t>() : 0);
+      if (sensorIdx == 0) continue;
+      if ((findSensorByHash(clientUid, sensorIdx) != nullptr) != (i < listed)) continue;
       bool hiAlarm = a["hi"] | false;
       bool loAlarm = a["lo"] | false;
+      // A report that comes late can list the alarm of a sensor that the client has no more
+      if (i >= listed && (hiAlarm || loAlarm) && clientHasSensorNoMore(clientUid, sensorIdx)) continue;
       if (hiAlarm || loAlarm) {
-        // Check if server already knows about this alarm (search without upserting)
-        SensorRecord *rec = nullptr;
-        for (uint8_t ri = 0; ri < gSensorRecordCount; ++ri) {
-          if (strcmp(gSensorRecords[ri].clientUid, clientUid) == 0 && gSensorRecords[ri].sensorIndex == sensorIdx) {
-            rec = &gSensorRecords[ri];
-            break;
-          }
+        // Check if server already knows about this alarm. R10: a latched alarm for a sensor the
+        // server has no record of yet (never reached the server, or a lost registry) creates the
+        // record here, as handleAlarm does, instead of being skipped until tomorrow's report. The
+        // sensors[] loop below fills in the rest. k is 1-based (see the sensors[] loop).
+        bool recCreated = false;
+        SensorRecord *rec = upsertSensorRecord(clientUid, sensorIdx, &recCreated);
+        if (rec && rec->site[0] == '\0') {
+          const char *noteSite = doc["s"] | "";
+          if (noteSite[0] != '\0') strlcpy(rec->site, noteSite, sizeof(rec->site));
         }
         if (rec && !rec->alarmActive) {
           Serial.print(F("WARNING: Client "));
@@ -17566,8 +17751,62 @@ static void handleDaily(JsonDocument &doc, double epoch) {
           addServerSerialLog("Missed alarm detected via daily report", "warn", "alarm");
           // Update server's alarm state from daily report backup data
           rec->alarmActive = true;
-          strlcpy(rec->alarmType, hiAlarm ? "high" : "low", sizeof(rec->alarmType));
-          rec->lastUpdateEpoch = (epoch > 0.0) ? epoch : currentEpoch();
+          // S3 (C-A04 B4): a float latches on "hi"; record its real type: "y" from newer clients,
+          // else the float's trigger from the cached config. rec->sensorType can be empty or stale
+          // here (this report's sensors[] loop below refreshes it), so classify by this part's "st"
+          // for k, then the config's "sensor", then the record. Where none of them knows a float,
+          // it is a "high" until the report's entry names the type (nameFloatAlarm()).
+          const char *reportSt = "";
+          double reportSensorEpoch = 0.0;  // this part's reading time for k (R02 below)
+          for (JsonObjectConst t : doc["sensors"].as<JsonArrayConst>()) {
+            if (t["k"].is<int>() && t["k"].as<int>() == sensorIdx) {
+              reportSt = t["st"] | "";
+              reportSensorEpoch = warmAcquisitionEpoch(t["t"] | 0.0, currentEpoch());
+              break;
+            }
+          }
+          if (strcmp(reportSt, "rpm") == 0) reportSt = "pulse";  // as the sensors[] loop stores it
+          // The snapshot is the last pushed config and can be ahead of the client until its ACK. So its
+          // type counts only once the client has taken it, or where no note has named one. A wrong
+          // float label heals when the client applies the config (it clears its latches and sends
+          // clear notes); CL-5's "y" is the real fix.
+          char cfgSensor[16] = "";
+          char cfgTrigger[16] = "";
+          configSensorAndTriggerFor(clientUid, sensorIdx, cfgSensor, sizeof(cfgSensor), cfgTrigger,
+                                    sizeof(cfgTrigger));
+          if (rec->sensorType[0] != '\0' && !clientHasTakenConfig(clientUid)) cfgSensor[0] = '\0';
+          const char *effType = dailyReconcileSensorType(reportSt, cfgSensor, rec->sensorType);
+          strlcpy(rec->alarmType, dailyReconcileAlarmType(a["y"] | "", effType, hiAlarm, cfgTrigger),
+                  sizeof(rec->alarmType));
+          // R02: the reconcile takes no reading, so an existing record keeps its time; the
+          // sensors[] loop below sets it from this report's reading for k. (A report-time stamp
+          // here would hide that reading's age and could clear an update request's badge, since
+          // the loop never moves the time back.) A record created just above holds only the
+          // server clock from upsertSensorRecord, so it takes this part's `t` for k. Without one
+          // (the client can send a metadata-only part 0 and defer k to a later part) it holds
+          // the report time and is marked pending, so the sensors[] loop for k, in this part or
+          // a later one, writes the reading's time even when older. (0 would read as "never
+          // reported" to the orphan prune and the registry eviction, which drop such a record.)
+          if (recCreated) {
+            rec->lastUpdateEpoch = dailyReconcileCreatedTime(reportSensorEpoch, listedAt,
+                                                             &rec->dailyTimePending);
+            // Nor has it a value (NaN) or a name, for long where the sensor has "daily" off. Until a
+            // note brings them the emails call it what the client's stored configuration does, as
+            // the pages do, and a float is known as one. The Display Number only where the client has
+            // taken that configuration: a wrong number would send someone to another tank.
+            ConfiguredSensorDisplay known;
+            getConfiguredSensorDisplay(clientUid, sensorIdx, known);
+            strlcpy(rec->label, known.name, sizeof(rec->label));
+            if (clientHasTakenConfig(clientUid)) rec->userNumber = known.userNumber;
+            if (isDigitalSensorType(effType)) strlcpy(rec->sensorType, effType, sizeof(rec->sensorType));
+          }
+          gSensorRegistryDirty = true;
+        }
+        // The client still has this alarm, whether the server knew of it or not, and however old
+        // the sensor's last reading is (one with "daily" off is not in the report's sensors[], and
+        // can send nothing for days while its alarm stands). This keeps the record.
+        if (rec && listedAt > rec->alarmSeenEpoch) {
+          rec->alarmSeenEpoch = listedAt;
           gSensorRegistryDirty = true;
         }
       }
@@ -17591,7 +17830,9 @@ static void handleDaily(JsonDocument &doc, double epoch) {
       // Check if this sensorIndex has an active alarm in the daily report
       bool foundInDaily = false;
       for (JsonObject a : dailyAlarms) {
-        uint8_t dailyIdx = a["k"] | 0;
+        JsonVariantConst ak = a["k"];
+        const uint8_t dailyIdx = noteSensorNumber(ak.is<int32_t>(), ak.is<int32_t>() ? ak.as<int32_t>() : 0);
+        if (dailyIdx == 0) continue;  // P326: not a sensor number 1-255 (see the reconcile above)
         if (dailyIdx == gSensorRecords[ri].sensorIndex) {
           bool hiAlarm = a["hi"] | false;
           bool loAlarm = a["lo"] | false;
@@ -17619,29 +17860,24 @@ static void handleDaily(JsonDocument &doc, double epoch) {
   // Process sensor records in the daily report
   JsonArray sensors = doc["sensors"];
   for (JsonObject t : sensors) {
-    // Fix #313-1a: skip entries without a valid 1-based sensor index (see handleTelemetry)
-    if (!t["k"].is<int>() || t["k"].as<int>() < 1) {
+    // Fix #313-1a: skip entries without a valid sensor index 1-255 (see handleTelemetry)
+    JsonVariantConst kv = t["k"];
+    const uint8_t sensorIndex = noteSensorNumber(kv.is<int32_t>(), kv.is<int32_t>() ? kv.as<int32_t>() : 0);
+    if (sensorIndex == 0) {
+      Serial.println(F("Daily sensor entry skipped: missing/invalid sensor index k (1-255)"));
       continue;
     }
-    uint8_t sensorIndex = t["k"].as<uint8_t>();
-    SensorRecord *rec = upsertSensorRecord(clientUid, sensorIndex);
+    bool recCreated = false;
+    SensorRecord *rec = upsertSensorRecord(clientUid, sensorIndex, &recCreated);
     if (!rec) {
       continue;
     }
-    
-    // Store optional user-assigned display number (0 = unset)
-    if (t.containsKey("un")) {
-      rec->userNumber = t["un"].as<uint8_t>();
-    }
 
-    strlcpy(rec->site, siteName, sizeof(rec->site));
-    const char *label = t["n"] | "";
-    if (label && strlen(label) > 0) {
-      strlcpy(rec->label, label, sizeof(rec->label));
-    } else if (rec->label[0] == '\0') {
-      strlcpy(rec->label, "Tank", sizeof(rec->label)); // Default only if empty
-    }
-    
+    // Optional user-assigned Display Number (0 = unset). Each daily sensors[] entry carries "un"
+    // whenever it is set, so an entry without it clears a removed number (TankAlarm_SensorName.h).
+    takeNoteDisplayNumber(*rec, t["un"], true, epoch);
+    takeNoteNames(*rec, siteName, t["n"] | "", epoch);
+
     // Store contents if provided - optional field (not used for RPM/engine monitors)
     const char *contents = t["cn"] | "";
     if (contents && strlen(contents) > 0) {
@@ -17665,6 +17901,7 @@ static void handleDaily(JsonDocument &doc, double epoch) {
       } else {
         strlcpy(rec->sensorType, sensorType, sizeof(rec->sensorType));
       }
+      nameFloatAlarm(*rec);
     }
     
     // Store measurement unit if provided
@@ -17677,12 +17914,14 @@ static void handleDaily(JsonDocument &doc, double epoch) {
     float mA = 0.0f;
     float voltage = 0.0f;
     
+    // R11: store the raw mA as handleTelemetry/handleAlarm do (Fix 13 dropped the legacy >=4.0
+    // gate there); a valid 3.6-3.99 mA live-zero reading is shown, not wiped to 0.
     if (t["ma"]) {
       mA = t["ma"].as<float>();
-      rec->sensorMa = (mA >= 4.0f) ? mA : 0.0f;
+      rec->sensorMa = mA;
     } else if (t["sensorMa"]) {
       mA = t["sensorMa"].as<float>();
-      rec->sensorMa = (mA >= 4.0f) ? mA : 0.0f;
+      rec->sensorMa = mA;
     } else if (strcmp(rec->sensorType, "currentLoop") == 0) {
       // Fix 13: a current-loop daily with NO raw mA means the last acquisition had no valid
       // reading — clear any stored mA so a stale value (e.g. a pegged 18.02) cannot linger.
@@ -17700,18 +17939,19 @@ static void handleDaily(JsonDocument &doc, double epoch) {
     // Prefer per-sensor acquisition epoch (client v2.0.53+); fall back to top-level
     // report epoch, then server-now. Resolves the orphaned-epoch bug where a stale
     // cached reading (ru/sf flagged) used to get bumped to report-time, masking the
-    // true age of the last successful acquisition on the dashboard.
+    // true age of the last successful acquisition on the dashboard. A time that cannot be the
+    // reading's (warmAcquisitionEpoch(): of before 2020, or more than an hour ahead of the server's
+    // clock) is none: it would stand in the way of every later one until that day came.
     double sensorEpoch = t["t"] | 0.0;
-    double now = (sensorEpoch > 0.0)
-                 ? sensorEpoch
-                 : ((epoch > 0.0) ? epoch : currentEpoch());
+    double now = warmAcquisitionEpoch(sensorEpoch, currentEpoch());
+    if (now <= 0.0) now = (epoch > 0.0) ? epoch : currentEpoch();
     
     // Fix 8: a current-loop daily "lvl" that the client flagged faulted (sf) or reused (ru) with
     // no valid raw mA is stale/fabricated (e.g. a reused lvl:0 after an I2C read failure). Do not
     // let it overwrite the last good level (or record a snapshot) on the dashboard.
     bool dailyFaulted = ((t["sf"] | 0) != 0) || ((t["ru"] | 0) != 0);
     bool isCurrentLoopSensor = (strcmp(rec->sensorType, "currentLoop") == 0);
-    bool trustLevel = !(isCurrentLoopSensor && dailyFaulted && mA < 4.0f);
+    bool trustLevel = !(isCurrentLoopSensor && dailyFaulted && !loopCurrentIsReading(mA));
     dailyReadingEndsFault(*rec, t);  // a healthy reading ends a fault that an earlier note left
     if (trustLevel) {
       rec->currentValue = newLevel;
@@ -17721,7 +17961,15 @@ static void handleDaily(JsonDocument &doc, double epoch) {
     if (mA != 0.0f) {
       rec->sensorMaEpoch = warmAcquisitionEpoch(sensorEpoch, currentEpoch());  // the current's, likewise
     }
-    rec->lastUpdateEpoch = now;
+    // R02: the per-sensor `t` is the last acquisition minute and can be at or before a telemetry
+    // reply already stored here (pollNotecard runs handleTelemetry before handleDaily), so it
+    // never moves the time back: that would bring back an update request's badge. A record made
+    // by this loop's upsert holds only the server clock, not a reading, so it takes `now`, as
+    // does one the missed-alarm reconcile made from a part without k's reading (report time), and
+    // one whose time is ahead of the clock (a client's wrong one, which was taken up to v2.5.0).
+    const bool noTimeYet = rec->dailyTimePending || warmAcquisitionEpoch(rec->lastUpdateEpoch, currentEpoch()) <= 0.0;
+    if (dailyUpdateTimeWins(recCreated, noTimeYet, now, rec->lastUpdateEpoch)) rec->lastUpdateEpoch = now;
+    rec->dailyTimePending = false;
     gSensorRegistryDirty = true;
     
     // Record historical snapshot from daily report so sparklines/charts have data
@@ -17729,9 +17977,15 @@ static void handleDaily(JsonDocument &doc, double epoch) {
     // S-D03: the per-sensor `t` is when the sensor's last valid reading was taken and
     // the value is that reading (ru/sf mean no newer one, not a value from another
     // time), so it is filed at `t` and the ring's dedupe drops a copy telemetry already
-    // brought. A current-loop value enters only from 4-20 mA, as in handleTelemetry.
-    const bool dailyMaInRange = !isCurrentLoopSensor || (mA >= 4.0f && mA <= 20.0f);
-    if (trustLevel && dailyMaInRange && newLevel > 0.0f) {
+    // brought. A current-loop value enters only from a current that is a reading
+    // (loopCurrentIsReading(), 3.6 to 21 mA), as in handleTelemetry.
+    // R03: admission tests that a value is present, never the value itself: a real 0 (empty
+    // tank, 0 psi, float OFF, engine stopped) is data; a missing reading is a gap.
+    const bool dailyMaPresent = !t["ma"].isNull() || !t["sensorMa"].isNull();
+    const bool dailyMaInRange = loopCurrentIsReading(mA);
+    const bool dailyValuePresent = !t["lvl"].isNull() || !t["fl"].isNull() || !t["rm"].isNull();
+    if (dailyReadingAdmissible(rec->sensorType, sensorEpoch > 0.0, trustLevel, dailyMaPresent,
+                               dailyMaInRange, dailyValuePresent)) {
       // Use client-reported capacity (cap) as the immutable tank height, never the level.
       float dailyCap = t["cap"] | 0.0f;
       if (dailyCap <= 0.0f) dailyCap = 48.0f;
@@ -18084,11 +18338,18 @@ static panelday::Settings panelSettingsFor(const char *clientUid, const panelday
   return panelday::readSettings(doc.as<JsonVariantConst>());
 }
 
-// The clock of the server for the shaded hours that the panel's words name: its time zone
-// setting, which the daily email's schedule goes by (scheduleNextDailyEmail()), in minutes ahead
-// of UTC. 0, and the words then say UTC, until one is set.
+// The server's own clock at the time `at` (UTC), in minutes ahead of UTC: the time zone and the
+// daylight saving setting of the Contacts page, which the daily email's schedule goes by too
+// (scheduleNextDailyEmail()). 0 until a zone is set, and the words of a time then say UTC. A time
+// that is told goes by the clock as it was at that time, not as it is now: the email of the
+// morning after a change tells of readings from before it.
+static int localOffsetMinutes(uint32_t at) {
+  return localclock::offsetAt(at, gConfig.dailyTzOffsetMinutes, gConfig.dailyDstMode);
+}
+
+// The same clock as it is now, for the shaded hours that the panel's words name.
 static int panelOffsetMinutes() {
-  return (int)gConfig.dailyTzOffsetMinutes + (gConfig.dailyDstEnabled ? 60 : 0);
+  return localOffsetMinutes((uint32_t)currentEpoch());
 }
 
 // The panel's day that a daily report carries, which ended at `end` (panelday::noteTime(): the
@@ -18730,7 +18991,7 @@ static void sendOwedPowerEmails() {
       char who[96];
       snprintf(who, sizeof(who), site[0] != '\0' ? "%s (%s)" : "%s%s", site, client.clientUid);
       char message[480];
-      supply.describe(who, panelOffsetMinutes(), message, sizeof(message));
+      supply.describe(who, localOffsetMinutes, message, sizeof(message));
       char messageId[sizeof(gServerUid) + sizeof(client.clientUid) + 27];
       snprintf(messageId, sizeof(messageId), "%s-power-%s-%lu-%08lx", gServerUid, client.clientUid,
                (unsigned long)supply.changedAt(), (unsigned long)fnv1a32(message, strlen(message)));
@@ -19052,7 +19313,8 @@ static void addPanelsToDailyEmail(JsonDocument &doc, double now) {
       continue;
     }
     char at[32];
-    clientpower::clockText(panelday::statusAt(held.panel), offsetMin, at, sizeof(at));
+    const uint32_t said = panelday::statusAt(held.panel);
+    clientpower::clockText(said, localOffsetMinutes(said), at, sizeof(at));
     const size_t used = strlen(text);
     snprintf(text + used, sizeof(text) - used, " (as of %s)", at);
     addPanelLine(doc, held.clientUid, text);
@@ -20088,9 +20350,8 @@ static void servicePanelWeather() {
 static void handleUnload(JsonDocument &doc, double epoch) {
   const char *clientUid = doc["c"] | "";
   const char *siteName = doc["s"] | "";
-  const char *tankLabel = doc["n"] | "Tank";
-  uint8_t sensorIndex = doc["k"].as<uint8_t>();
-  
+  const char *noteLabel = doc["n"] | "";  // the client's unload note does not send "n" today
+
   if (!clientUid || strlen(clientUid) == 0) {
     Serial.println(F("Unload event missing client UID"));
     return;
@@ -20098,7 +20359,16 @@ static void handleUnload(JsonDocument &doc, double epoch) {
   if (!isValidClientUid(clientUid)) {
     return;  // rejected and logged by the validator before any state or notification
   }
-  
+  // CR-7: the same guard as handleTelemetry (Fix #313-1a). A missing, non-integer or < 1 "k"
+  // would read as 0: an unload text/email routed as "<uid>_0" and a phantom sensor-0 record.
+  // P326: k must be 1-255 (noteSensorNumber).
+  JsonVariantConst kv = doc["k"];
+  const uint8_t sensorIndex = noteSensorNumber(kv.is<int32_t>(), kv.is<int32_t>() ? kv.as<int32_t>() : 0);
+  if (sensorIndex == 0) {
+    Serial.println(F("Unload dropped: missing/invalid sensor index k (1-255)"));
+    return;
+  }
+
   // Extract unload event data
   float peakInches = doc["pk"].as<float>();
   float emptyInches = doc["em"].as<float>();
@@ -20118,7 +20388,25 @@ static void handleUnload(JsonDocument &doc, double epoch) {
   
   // Get measurement unit if provided
   const char *unit = doc["mu"] | "inches";
-  
+
+  // Name the sensor from what the server already knows: the unload note carries neither "n"
+  // nor "un", so take the label and the Display Number from the sensor record when the note
+  // lacks them. CR-7: an unknown label stays empty (no "Tank" placeholder); the text then names
+  // the sensor by site (and Display Number) alone, and the unload log's "n" is empty too.
+  // P326: resolve the record once, before the log entry, with upsertSensorRecord: its linear scan
+  // recovers a record the hash table has lost (a bare findSensorByHash would miss it and log and
+  // notify without the stored label and number), and the same record takes the update below.
+  // It is null only when the registry cannot hold the sensor; the event is still logged and sent.
+  SensorRecord *rec = upsertSensorRecord(clientUid, sensorIndex);
+  const char *tankLabel = noteLabel;
+  if (tankLabel[0] == '\0' && rec != nullptr) {
+    tankLabel = rec->label;
+  }
+  JsonVariantConst un = doc["un"];
+  const int32_t unValue = un.is<int32_t>() ? un.as<int32_t>() : -1;
+  const uint8_t displayNumber = noteDisplayNumber(!un.isNull(), unValue,
+                                                  false, rec != nullptr ? rec->userNumber : 0);
+
   Serial.print(F("Unload event received: "));
   Serial.print(siteName);
   Serial.print(F(" #"));
@@ -20141,6 +20429,7 @@ static void handleUnload(JsonDocument &doc, double epoch) {
   strlcpy(entry.clientUid, clientUid, sizeof(entry.clientUid));
   strlcpy(entry.tankLabel, tankLabel, sizeof(entry.tankLabel));
   entry.sensorIndex = sensorIndex;
+  entry.userNumber = displayNumber;
   entry.peakInches = peakInches;
   entry.emptyInches = emptyInches;
   entry.peakSensorMa = peakSensorMa;
@@ -20167,19 +20456,28 @@ static void handleUnload(JsonDocument &doc, double epoch) {
     sendUnloadEmail(entry);
   }
   
-  // Update sensor record with current level
-  SensorRecord *rec = upsertSensorRecord(clientUid, sensorIndex);
+  // Update sensor record with current level (the record resolved above)
   if (rec) {
-    strlcpy(rec->site, siteName, sizeof(rec->site));
-    strlcpy(rec->label, tankLabel, sizeof(rec->label));
+    // A record that this note made is named by it. One that has its names keeps them, as with an
+    // alarm (takeNoteNames()): a new site comes with the sensor's next telemetry or daily report.
+    if (rec->site[0] == '\0') {
+      strlcpy(rec->site, siteName, sizeof(rec->site));
+    }
+    if (rec->label[0] == '\0') {
+      strlcpy(rec->label, noteLabel, sizeof(rec->label));
+    }
+    // A future note with a valid "un" sets the number; a missing or malformed one keeps the
+    // record's own.
+    takeNoteDisplayNumber(*rec, un, false, epoch);
     rec->currentValue = emptyInches;
     // The level's own time: the event's `t`, with no fallback to the note's arrival
     rec->readingEpoch = warmAcquisitionEpoch(doc["t"] | 0.0, currentEpoch());
     rec->lastUpdateEpoch = eventEpoch;
+    rec->dailyTimePending = false;
   }
   // What the update above wrote into a record the server already has is saved in the
-  // registry too: its level and the time of it. Only a new record is marked where it is
-  // made, so the file is marked here, in a statement of its own that stays in place
+  // registry too: its name, its level and the time of it. Only a new record is marked where
+  // it is made, so the file is marked here, in a statement of its own that stays in place
   // whatever the update comes to write.
   if (rec) {
     gSensorRegistryDirty = true;
@@ -20204,16 +20502,21 @@ static void logUnloadEvent(const UnloadLogEntry &entry) {
   Serial.println(entry.measurementUnit[0] != '\0' ? entry.measurementUnit : "inches");
 }
 
-static void sendUnloadSms(const UnloadLogEntry &entry) {
-  char message[160];
+// Unload SMS and email text: NAME + " unloaded: ..." (TankAlarm_SensorName.h: site and label,
+// plus " #N" only for a Display Number; never the internal sensorIndex).
+static void buildUnloadText(char *out, size_t outLen, const UnloadLogEntry &entry) {
   float delivered = entry.peakInches - entry.emptyInches;
   const char *u = entry.measurementUnit[0] != '\0' ? entry.measurementUnit : "in";
-  
-  snprintf(message, sizeof(message), 
-           "%s #%d unloaded: %.1f %s delivered (peak %.1f, now %.1f)",
-           entry.siteName, entry.sensorIndex, delivered, u,
-           entry.peakInches, entry.emptyInches);
-  
+  char tail[160];
+  snprintf(tail, sizeof(tail), " unloaded: %.1f %s delivered (peak %.1f, now %.1f)",
+           delivered, u, entry.peakInches, entry.emptyInches);
+  composeSensorText(out, outLen, "", entry.siteName, entry.tankLabel, entry.userNumber, tail);
+}
+
+static void sendUnloadSms(const UnloadLogEntry &entry) {
+  char message[160];
+  buildUnloadText(message, sizeof(message), entry);
+
   // CONTACT-2a: unload SMS respects per-contact alarm associations for this sensor.
   char alarmId[64];
   snprintf(alarmId, sizeof(alarmId), "%s_%d", entry.clientUid, (int)entry.sensorIndex);
@@ -20226,20 +20529,17 @@ static void sendUnloadSms(const UnloadLogEntry &entry) {
 // unload note was parsed but never acted on). Mirrors sendUnloadSms via the email channel.
 static void sendUnloadEmail(const UnloadLogEntry &entry) {
   char message[160];
-  float delivered = entry.peakInches - entry.emptyInches;
-  const char *u = entry.measurementUnit[0] != '\0' ? entry.measurementUnit : "in";
-
-  snprintf(message, sizeof(message),
-           "%s #%d unloaded: %.1f %s delivered (peak %.1f, now %.1f)",
-           entry.siteName, entry.sensorIndex, delivered, u,
-           entry.peakInches, entry.emptyInches);
+  buildUnloadText(message, sizeof(message), entry);
 
   char alarmId[64];
   snprintf(alarmId, sizeof(alarmId), "%s_%d", entry.clientUid, (int)entry.sensorIndex);
   sendEmailAlert("TankAlarm Unload Report", message, alarmId);
 }
 
-static SensorRecord *upsertSensorRecord(const char *clientUid, uint8_t sensorIndex) {
+static SensorRecord *upsertSensorRecord(const char *clientUid, uint8_t sensorIndex, bool *created) {
+  // *created is set only when a new record is made. Its lastUpdateEpoch is then the server clock,
+  // not a reading time (handleDaily uses this; see R02 there).
+  if (created) *created = false;
   // Validate UID length to prevent silent truncation issues
   if (!isValidClientUid(clientUid)) {
     Serial.println(F("ERROR: Invalid client UID, skipping sensor record"));
@@ -20275,24 +20575,26 @@ static SensorRecord *upsertSensorRecord(const char *clientUid, uint8_t sensorInd
   
   if (gSensorRecordCount >= MAX_SENSOR_RECORDS) {
     // Evict the stalest non-alarm sensor record (LRU policy).
-    // Alarmed records are protected only if updated within the last 72 hours;
-    // stale alarms (likely orphaned) lose their eviction protection.
+    // Alarmed records are protected only if heard of within the last 72 hours (a note, or
+    // the client's daily list of alarms); stale alarms (likely orphaned) lose their
+    // eviction protection.
     uint8_t evictIdx = 0xFF;
     double oldestEpoch = 1e18;
     double now = currentEpoch();
     for (uint8_t i = 0; i < gSensorRecordCount; ++i) {
-      bool recentAlarm = gSensorRecords[i].alarmActive &&
-                         (now - gSensorRecords[i].lastUpdateEpoch) < 259200.0;  // 72h
-      if (!recentAlarm && gSensorRecords[i].lastUpdateEpoch < oldestEpoch) {
-        oldestEpoch = gSensorRecords[i].lastUpdateEpoch;
+      const double heard = sensorHeardEpoch(gSensorRecords[i]);
+      bool recentAlarm = gSensorRecords[i].alarmActive && (now - heard) < 259200.0;  // 72h
+      if (!recentAlarm && heard < oldestEpoch) {
+        oldestEpoch = heard;
         evictIdx = i;
       }
     }
     if (evictIdx == 0xFF) {
       // All records have recent active alarms - evict absolute stalest
       for (uint8_t i = 0; i < gSensorRecordCount; ++i) {
-        if (gSensorRecords[i].lastUpdateEpoch < oldestEpoch) {
-          oldestEpoch = gSensorRecords[i].lastUpdateEpoch;
+        const double heard = sensorHeardEpoch(gSensorRecords[i]);
+        if (heard < oldestEpoch) {
+          oldestEpoch = heard;
           evictIdx = i;
         }
       }
@@ -20325,6 +20627,8 @@ static SensorRecord *upsertSensorRecord(const char *clientUid, uint8_t sensorInd
   memset(&rec, 0, sizeof(SensorRecord));
   strlcpy(rec.clientUid, clientUid, sizeof(rec.clientUid));
   rec.sensorIndex = sensorIndex;
+  rec.currentValue = NAN;  // no reading yet: a 0 would pass for one (an empty tank, a float that is OFF)
+  rec.readingEpoch = 0.0;
   rec.lastUpdateEpoch = currentEpoch();
   rec.firstSeenEpoch = rec.lastUpdateEpoch;
   rec.lastSmsAlertEpoch = 0.0;
@@ -20336,7 +20640,8 @@ static SensorRecord *upsertSensorRecord(const char *clientUid, uint8_t sensorInd
   // Insert into hash table
   insertSensorIntoHash(newIndex);
   gSensorRegistryDirty = true;
-  
+  if (created) *created = true;
+
   return &rec;
 }
 
@@ -20638,6 +20943,41 @@ static void sendWelcomeSmsForNewEnrollments(const JsonDocument &oldDoc, bool hav
   }
 }
 
+// True while the text that a client is silent stands for a client that the hourly look still
+// watches (checkStaleClients()). That look goes by a client's sensors. A client that has its mark
+// and none of whose sensors' records is left with a time (they were removed, or made room in a full
+// registry) is passed over there: its mark stays until a sensor of it is heard again, which brings
+// the text that it reports again. Until then no text of it is one that the look follows up.
+static bool silentClientTextStands() {
+  for (uint8_t i = 0; i < gClientMetadataCount; ++i) {
+    const ClientMetadata &meta = gClientMetadata[i];
+    if (meta.clientUid[0] == '\0' || !meta.staleAlertSent) {
+      continue;
+    }
+    for (uint8_t t = 0; t < gSensorRecordCount; ++t) {
+      const SensorRecord &rec = gSensorRecords[t];
+      if (strcmp(rec.clientUid, meta.clientUid) == 0 && sensorHeardEpoch(rec) > 0.0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// What a known contact is answered whose SNOOZE or UNSNOOZE found no alarm that texts their number.
+// While the text that a client is silent stands, a SNOOZE from a number that it went to may be an
+// answer to it. That text is no reminder: it goes out once for each silence, and the text that the
+// client reports again follows it. The answer then says that as well. It says first that no alarm
+// is active, as every such answer does: the server cannot tell which text was answered, and that
+// much is true of a SNOOZE that was meant for another one.
+static const char *answerWithoutAlarm(JsonDocument &contactsDoc, const char *phone, bool snooze) {
+  if (snooze && silentClientTextStands() && phoneReceivesServerTexts(contactsDoc, phone)) {
+    return "No active alarms are associated with this number. A \"Client stale\" text needs no "
+           "snooze: it is sent once, and one more follows when that client reports again.";
+  }
+  return "No active alarms are associated with this number.";
+}
+
 // Handle inbound SMS replies forwarded by the Twilio Function (see /sms-setup).
 // Note body: {from:"+1...", body:"STOP"}. STOP-family opts the number out,
 // START-family opts back in and re-welcomes, HELP is logged (Twilio auto-replies).
@@ -20702,7 +21042,7 @@ static void handleSmsInbound(JsonDocument &doc, double epoch) {
     }
     if (eligible == 0) {
       if (isKnownContactPhone(contactsDoc, from)) {
-        sendSingleSms(from, "No active alarms are associated with this number.");
+        sendSingleSms(from, answerWithoutAlarm(contactsDoc, from, snooze));
       }  // unknown numbers: log only — no replies to strangers
     } else if (changed == 0) {
       sendSingleSms(from, snooze ? "Reminders are already snoozed." : "Reminders are not snoozed.");
@@ -20917,14 +21257,15 @@ static_assert(MAX_SMS_RECIPIENTS_PER_ALERT + 2 <= charger::Texted::MAX, "a text 
 // dedicated serverSmsRecipients list when it has entries; otherwise they fall back to
 // the general alert list so existing installs keep alerting until the operator
 // populates the new list on the Server Settings page.
-static uint8_t sendServerSmsAlert(const char *message) {
+// `failed`, when given, is sendSmsAlert()'s: whether the text is worth another try later.
+static uint8_t sendServerSmsAlert(const char *message, bool *failed) {
   JsonDocument contactsDoc;
   if (loadContactsConfig(contactsDoc) &&
       contactsDoc["serverSmsRecipients"].is<JsonArray>() &&
       contactsDoc["serverSmsRecipients"].as<JsonArray>().size() > 0) {
-    return sendSmsAlert(message, nullptr, "serverSmsRecipients");
+    return sendSmsAlert(message, nullptr, "serverSmsRecipients", failed);
   }
-  return sendSmsAlert(message, nullptr);
+  return sendSmsAlert(message, nullptr, "smsAlertRecipients", failed);
 }
 
 // Returns how many recipients the text was queued for. `failed`, when given, says whether it is worth
@@ -21467,13 +21808,14 @@ static bool isKnownContactPhone(JsonDocument &contactsDoc, const char *phone) {
 }
 
 // True when this phone number is in the alarm's resolved SMS recipient set — i.e. a number
-// sendSmsAlert(message, alarmId) would text. Mirrors that resolution exactly (enrollment,
+// sendSmsAlert(message, alarmId, listKey) would text. Mirrors that resolution exactly (enrollment,
 // association filter, opt-out, legacy fallback) so SMS snooze commands are honored only
 // from numbers that were sent the alarm.
-static bool phoneReceivesAlarm(JsonDocument &contactsDoc, const char *phone, const char *alarmId) {
+static bool phoneReceivesAlarm(JsonDocument &contactsDoc, const char *phone, const char *alarmId,
+                               const char *listKey) {
   if (!phone || phone[0] == '\0') return false;
   bool anyResolved = false;
-  JsonArray recipients = contactsDoc["smsAlertRecipients"].as<JsonArray>();
+  JsonArray recipients = contactsDoc[listKey].as<JsonArray>();
   JsonArray contacts = contactsDoc["contacts"].as<JsonArray>();
   if (!recipients.isNull() && !contacts.isNull()) {
     for (JsonVariant recipientId : recipients) {
@@ -21511,21 +21853,31 @@ static bool phoneReceivesAlarm(JsonDocument &contactsDoc, const char *phone, con
   return false;
 }
 
+// True when this phone number is one that sendServerSmsAlert() would text: the list for the
+// server's own events when it has entries, the alarms' list otherwise. The text that a client
+// is silent goes to these numbers (checkStaleClients()).
+static bool phoneReceivesServerTexts(JsonDocument &contactsDoc, const char *phone) {
+  if (contactsDoc["serverSmsRecipients"].is<JsonArray>() &&
+      contactsDoc["serverSmsRecipients"].as<JsonArray>().size() > 0) {
+    return phoneReceivesAlarm(contactsDoc, phone, nullptr, "serverSmsRecipients");
+  }
+  return phoneReceivesAlarm(contactsDoc, phone, nullptr);
+}
+
 // One-time notice to the alarm's subscribed recipients when reminders are paused/resumed —
 // without it, reminder silence is indistinguishable from "fixed".
 static void broadcastSnoozeChange(const SensorRecord &rec, bool snoozed, const char *who) {
-  char shortSite[24];
-  strlcpy(shortSite, rec.site, sizeof(shortSite));
+  // Runs on the SMS reply path (handleSmsInbound -> applyReminderSnooze) on the main-thread
+  // stack: a 48-byte reading, one 160-byte message and composeSnoozeText's 160-byte tail.
+  // S3 (C-A04 B7): a float has no value or unit, only a state.
+  char reading[48];
+  sensorValueText(rec.sensorType, rec.currentValue, rec.measurementUnit, reading, sizeof(reading));
+  // CR-8: when the SNOOZED text does not fit, it is rebuilt with the short " Reply UNSNOOZE to
+  // resume." hint, and then also without the reading (P326), so the command is never the part
+  // that is cut (TankAlarm_SensorName.h).
   char message[160];
-  snprintf(message, sizeof(message),
-           "%s: %s%s%d reminders %s by %s. Still in %s alarm (%.1f %s).%s",
-           snoozed ? "SNOOZED" : "RESUMED",
-           shortSite, rec.userNumber > 0 ? " #" : " sensor ",
-           rec.userNumber > 0 ? rec.userNumber : rec.sensorIndex,
-           snoozed ? "paused" : "active again", who,
-           rec.alarmType, rec.currentValue,
-           rec.measurementUnit[0] ? rec.measurementUnit : "in",
-           snoozed ? " Auto-resumes on recovery; reply UNSNOOZE to resume now." : "");
+  composeSnoozeText(message, sizeof(message), snoozed, rec.site, rec.label, rec.userNumber, who,
+                    rec.alarmType, reading);
   char alarmId[64];
   snprintf(alarmId, sizeof(alarmId), "%s_%d", rec.clientUid, (int)rec.sensorIndex);
   sendSmsAlert(message, alarmId);
@@ -21634,18 +21986,21 @@ static void checkAlarmReminders() {
     if (isHighLike && !gConfig.smsOnHigh) continue;
     if (isLow && !gConfig.smsOnLow) continue;
 
-    char shortSite[24];
-    strlcpy(shortSite, rec.site, sizeof(shortSite));
     // The value is the last one that came, also from a client that has gone quiet since: the
-    // reminder says when it was read.
-    char readAt[32];
-    clientpower::clockText((uint32_t)rec.readingEpoch, panelOffsetMinutes(), readAt, sizeof(readAt));
+    // reminder says when it was read. S3 (C-A04 B7): a float has no value or unit, only a state.
+    char value[40];
+    sensorValueText(rec.sensorType, rec.currentValue, rec.measurementUnit, value, sizeof(value));
+    const bool hasReading = isfinite(rec.currentValue);
+    char readAt[32] = "";
+    if (hasReading) {
+      const uint32_t taken = (uint32_t)rec.readingEpoch;
+      clientpower::clockText(taken, localOffsetMinutes(taken), readAt, sizeof(readAt));
+    }
+    char tail[160];
+    snprintf(tail, sizeof(tail), " still in %s alarm (%s%s%s)", type, value,
+             hasReading ? ", read at " : "", readAt);
     char message[160];
-    snprintf(message, sizeof(message), "REMINDER: %s%s%d still in %s alarm (%.1f %s, read at %s)",
-             shortSite, rec.userNumber > 0 ? " #" : " sensor ",
-             rec.userNumber > 0 ? rec.userNumber : rec.sensorIndex,
-             type, rec.currentValue,
-             rec.measurementUnit[0] ? rec.measurementUnit : "in", readAt);
+    composeSensorText(message, sizeof(message), "REMINDER: ", rec.site, rec.label, rec.userNumber, tail);
 
     char alarmId[64];
     snprintf(alarmId, sizeof(alarmId), "%s_%d", rec.clientUid, (int)rec.sensorIndex);
@@ -21754,12 +22109,14 @@ static void oldReadingsMark(double now, char *out, size_t size) {
     if (name == nullptr) {
       continue;
     }
+    char whole[sizeof(SensorRecord::clientUid)];  // without a part of a character at its end, as in the list
+    utf8CompleteCopy(whole, sizeof(whole), name);
     const char *lead = used == 0 ? " - NO NEW READING: " : ", ";
-    if (used + strlen(lead) + strlen(name) + kRestSize > size) {
+    if (used + strlen(lead) + strlen(whole) + kRestSize > size) {
       ++rest;
       continue;
     }
-    used += snprintf(out + used, size - used, "%s%s", lead, name);
+    used += snprintf(out + used, size - used, "%s%s", lead, whole);
   }
   if (rest > 0) {
     snprintf(out + used, size - used, " +%u more", (unsigned)rest);
@@ -21898,8 +22255,14 @@ static void sendDailyEmail() {
   for (uint8_t i = 0; i < gSensorRecordCount; ++i) {
     JsonObject obj = sensors.add<JsonObject>();
     obj["client"] = gSensorRecords[i].clientUid;
-    obj["site"] = gSensorRecords[i].site;
-    obj["label"] = gSensorRecords[i].label;
+    // P326: the email routes name the sensor from site and label, so each goes without a partial
+    // UTF-8 character left at its end by a byte cut, as in SMS (TankAlarm_SensorName.h).
+    char dailySite[sizeof(gSensorRecords[i].site)];
+    char dailyLabel[sizeof(gSensorRecords[i].label)];
+    utf8CompleteCopy(dailySite, sizeof(dailySite), gSensorRecords[i].site);
+    utf8CompleteCopy(dailyLabel, sizeof(dailyLabel), gSensorRecords[i].label);
+    obj["site"] = dailySite;    // char[] assignment copies into the document
+    obj["label"] = dailyLabel;
     obj["sensorIndex"] = gSensorRecords[i].sensorIndex;
     if (gSensorRecords[i].userNumber > 0) {
       obj["userNumber"] = gSensorRecords[i].userNumber;
@@ -21908,14 +22271,28 @@ static void sendDailyEmail() {
     // even though the internal C++ field was renamed to `currentValue`. Renaming this wire
     // field would break existing SendGrid/SMTP email templates referencing {{levelInches}}.
     obj["levelInches"] = roundTo(gSensorRecords[i].currentValue, 1);
-    obj["sensorMa"] = roundTo(gSensorRecords[i].sensorMa, 2);
+    // R13: raw mA only for a current-loop sensor, where " (0 mA)" means no valid reading at the
+    // last report, plus a record with no stored type that holds a reading. Voltage, pulse and float
+    // sensors have no mA: without the key the email bridge prints no " (0 mA)".
+    if (strcmp(gSensorRecords[i].sensorType, "currentLoop") == 0 ||
+        (gSensorRecords[i].sensorType[0] == '\0' && gSensorRecords[i].sensorMa > 0.0f)) {
+      obj["sensorMa"] = roundTo(gSensorRecords[i].sensorMa, 2);
+    }
     obj["alarm"] = gSensorRecords[i].alarmActive;
     obj["alarmType"] = gSensorRecords[i].alarmType;
+    // S3 (C-A04 B8): the email bridge prints ON/OFF for floats.
+    if (isDigitalSensorType(gSensorRecords[i].sensorType)) {
+      obj["sensorType"] = "digital";
+    }
     // The level is the last one that came. When it was read, "1:15 AM on Dec 23", and of an old one
     // for how long there has been no other, "26 h 45 min": it must not pass for today's.
+    // Where none has come yet, the level is null and has no time.
     char words[32];
-    clientpower::clockText((uint32_t)gSensorRecords[i].readingEpoch, panelOffsetMinutes(), words, sizeof(words));
-    obj["readAt"] = words;
+    if (isfinite(gSensorRecords[i].currentValue)) {
+      const uint32_t taken = (uint32_t)gSensorRecords[i].readingEpoch;
+      clientpower::clockText(taken, localOffsetMinutes(taken), words, sizeof(words));
+      obj["readAt"] = words;
+    }
     const uint32_t oldFor = noNewReadingFor(gSensorRecords[i], now);
     if (oldFor > 0) {
       clientpower::spanText(oldFor, words, sizeof(words));
@@ -22503,6 +22880,7 @@ static ClientConfigSnapshot *findClientConfigSnapshot(const char *clientUid) {
 // defaults a client emits before it applies its configuration).
 static void getConfiguredSensorDisplay(const char *clientUid, uint8_t sensorIndex, ConfiguredSensorDisplay &out) {
   out.name[0] = '\0';
+  out.userNumber = 0;
   out.monitorType[0] = '\0';
   out.measurementUnit[0] = '\0';
   out.contents[0] = '\0';
@@ -22527,6 +22905,7 @@ static void getConfiguredSensorDisplay(const char *clientUid, uint8_t sensorInde
     uint8_t num = s["number"] | 0;
     if (num == sensorIndex) {
       strlcpy(out.name, s["name"] | "", sizeof(out.name));
+      out.userNumber = s["userNumber"] | (uint8_t)0;
       strlcpy(out.monitorType, s["monitorType"] | "", sizeof(out.monitorType));
       strlcpy(out.measurementUnit, s["measurementUnit"] | "", sizeof(out.measurementUnit));
       strlcpy(out.contents, s["contents"] | "", sizeof(out.contents));
@@ -22838,6 +23217,8 @@ static void saveSensorRegistry() {
       obj["c"] = rec.clientUid;
       obj["k"] = rec.sensorIndex;
       if (rec.userNumber > 0) obj["un"] = rec.userNumber;
+      if (rec.userNumberEpoch > 0) obj["ne"] = rec.userNumberEpoch;
+      if (rec.nameEpoch > 0) obj["nt"] = rec.nameEpoch;
       obj["s"] = rec.site;
       obj["n"] = rec.label;
       if (rec.contents[0] != '\0') obj["cn"] = rec.contents;
@@ -22852,6 +23233,8 @@ static void saveSensorRegistry() {
       if (rec.alarmType[0] != '\0') obj["at"] = rec.alarmType;
       // Integer epochs: a double that fits a float would be written with only 7 digits.
       obj["u"] = (uint32_t)rec.lastUpdateEpoch;
+      if (rec.dailyTimePending) obj["up"] = true;  // "u" is a report's time, and no reading's yet
+      if (rec.alarmSeenEpoch > 0.0) obj["as"] = (uint32_t)rec.alarmSeenEpoch;
       if (rec.readingEpoch > 0.0) obj["re"] = (uint32_t)rec.readingEpoch;
       if (rec.firstSeenEpoch > 0.0) obj["fs"] = rec.firstSeenEpoch;
       // Persist SMS rate-limit state to survive reboots
@@ -22927,14 +23310,18 @@ static void fillSensorRegistry(JsonArray arr) {
           strlcpy(existing->objectType, obj["ot"] | "", sizeof(existing->objectType));
           strlcpy(existing->sensorType, obj["st"] | "", sizeof(existing->sensorType));
           strlcpy(existing->measurementUnit, obj["mu"] | "", sizeof(existing->measurementUnit));
-          existing->currentValue = obj["l"] | 0.0f;
+          existing->currentValue = obj["l"] | (float)NAN;  // null: no reading yet
           existing->readingEpoch = warmAcquisitionEpoch(obj["re"] | 0.0, 0.0);  // as below
           existing->sensorMa = obj["ma"] | 0.0f;
           existing->sensorVoltage = obj["vt"] | 0.0f;
           existing->alarmActive = obj["a"] | false;
           strlcpy(existing->alarmType, obj["at"] | "", sizeof(existing->alarmType));
           existing->lastUpdateEpoch = loadedEpoch;
+          existing->dailyTimePending = obj["up"] | false;
+          existing->alarmSeenEpoch = obj["as"] | 0.0;
           existing->userNumber = obj["un"] | 0;
+          existing->userNumberEpoch = obj["ne"] | (uint32_t)0;
+          existing->nameEpoch = obj["nt"] | (uint32_t)0;
           // Preserve the earliest firstSeenEpoch across duplicates
           double loadedFs = obj["fs"] | 0.0;
           if (loadedFs > 0.0 && (existing->firstSeenEpoch <= 0.0 || loadedFs < existing->firstSeenEpoch)) {
@@ -22950,13 +23337,15 @@ static void fillSensorRegistry(JsonArray arr) {
       strlcpy(rec.clientUid, loadedUid, sizeof(rec.clientUid));
       rec.sensorIndex = loadedSensorIdx;
       rec.userNumber = obj["un"] | 0;
+      rec.userNumberEpoch = obj["ne"] | (uint32_t)0;
+      rec.nameEpoch = obj["nt"] | (uint32_t)0;
       strlcpy(rec.site, obj["s"] | "", sizeof(rec.site));
       strlcpy(rec.label, obj["n"] | "", sizeof(rec.label));
       strlcpy(rec.contents, obj["cn"] | "", sizeof(rec.contents));
       strlcpy(rec.objectType, obj["ot"] | "", sizeof(rec.objectType));
       strlcpy(rec.sensorType, obj["st"] | "", sizeof(rec.sensorType));
       strlcpy(rec.measurementUnit, obj["mu"] | "", sizeof(rec.measurementUnit));
-      rec.currentValue = obj["l"] | 0.0f;
+      rec.currentValue = obj["l"] | (float)NAN;  // null: no reading yet
       // When the level was measured. A file that an older version saved has no "re": there
       // is no falling back on "u", the time at which the note came, so the level has no 24
       // hour change until the sensor's next note brings one with its time. A time that is
@@ -22967,6 +23356,8 @@ static void fillSensorRegistry(JsonArray arr) {
       rec.alarmActive = obj["a"] | false;
       strlcpy(rec.alarmType, obj["at"] | "", sizeof(rec.alarmType));
       rec.lastUpdateEpoch = loadedEpoch;
+      rec.dailyTimePending = obj["up"] | false;
+      rec.alarmSeenEpoch = obj["as"] | 0.0;
       rec.firstSeenEpoch = obj["fs"] | 0.0;
       rec.lastSmsAlertEpoch = obj["se"] | 0.0;
       rec.smsAlertsInLastHour = obj["sa"] | 0;
@@ -23087,11 +23478,16 @@ static void saveClientMetadataCache() {
       if (meta.locationAskedEpoch > 0.0) {
         obj["la"] = (uint32_t)meta.locationAskedEpoch;  // integer epoch (see "u")
       }
+      // The text that this client is silent went out: a start that forgot it sent the text again an
+      // hour later, for as long as the client stayed silent (checkStaleClients()).
+      if (meta.staleAlertSent) {
+        obj["sas"] = true;
+      }
       if (meta.staleDeletionPending) {
         obj["sdp"] = true;
       }
-      // Note: staleAlertSent is runtime-only, not persisted. The outdoor temperature's weather
-      // stations and samples are saved separately (NWS_TEMP_FILE).
+      // Note: the outdoor temperature's weather stations and samples are saved separately
+      // (NWS_TEMP_FILE).
     }
     
     if (doc.overflowed()) {
@@ -23161,7 +23557,7 @@ static void fillClientMetadata(JsonArray arr) {
       meta.lastSystemAlarmEpoch = obj["sae"] | 0.0;
       strlcpy(meta.weather, obj["wx"] | "", sizeof(meta.weather));
       meta.locationAskedEpoch = obj["la"] | 0.0;
-      meta.staleAlertSent = false;
+      meta.staleAlertSent = obj["sas"] | false;
       meta.staleDeletionPending = obj["sdp"] | false;
     }
     // Complete: the outdoor temperature store may drop clients this table does not list
@@ -23202,12 +23598,19 @@ static void loadClientMetadataCache() {
 // reconfigured and old sensor records are orphaned. Only prunes sensors that
 // have been stale for at least ORPHAN_SENSOR_PRUNE_SECONDS (default 72h).
 static void pruneStaleOrphanSensors(const char *clientUid, double now) {
-  // First, try config-based pruning (safe, reuses existing logic)
-  pruneOrphanedSensorRecords(clientUid);
+  // First, try config-based pruning (safe, reuses existing logic), where the client uses that
+  // config. Until it does, a sensor that was taken out of it is still one of the client's, and its
+  // record can hold an alarm that the daily reports list.
+  if (clientHasTakenConfig(clientUid)) {
+    pruneOrphanedSensorRecords(clientUid);
+  }
 
   // Then, handle sensors stale beyond the orphan threshold even without
   // config data (e.g., client was reflashed externally)
-  // Safety check: ensure client still has at least one fresh sensor
+  // Safety check: ensure client still has at least one fresh sensor. By its notes, and not by a
+  // standing alarm that the daily reports list (sensorHeardEpoch()): where that is all that is heard
+  // of a client's sensors, the silent ones are as likely to be floats with "daily" off, which send
+  // nothing while nothing changes.
   bool hasFresh = false;
   for (uint8_t t = 0; t < gSensorRecordCount; ++t) {
     if (strcmp(gSensorRecords[t].clientUid, clientUid) == 0) {
@@ -23225,9 +23628,8 @@ static void pruneStaleOrphanSensors(const char *clientUid, double now) {
   for (uint8_t i = 0; i < gSensorRecordCount; ++i) {
     bool keep = true;
     if (strcmp(gSensorRecords[i].clientUid, clientUid) == 0) {
-      double age = (gSensorRecords[i].lastUpdateEpoch > 0.0)
-                       ? (now - gSensorRecords[i].lastUpdateEpoch)
-                       : now;  // Never reported — treat as maximally stale
+      const double heard = sensorHeardEpoch(gSensorRecords[i]);
+      double age = (heard > 0.0) ? (now - heard) : now;  // Never reported — treat as maximally stale
       if (age >= ORPHAN_SENSOR_PRUNE_SECONDS) {
         keep = false;
         pruned++;
@@ -23260,6 +23662,73 @@ static void pruneStaleOrphanSensors(const char *clientUid, double now) {
   }
 }
 
+// One try of one of the two texts of checkStaleClients(). What comes back is for how many of the
+// numbers on the list the Notecard took it, with two answers where it took it for none:
+//    0  nobody is there to get it: no number is on the list, or each of them opted out. Nothing
+//       was asked of the Notecard.
+//   -1  nobody has it, and a later try may bring it to somebody: the Notecard took it for no
+//       number, or the contacts could not be read and the server's first two numbers are not set.
+// A text that some of its recipients got is out: who got it is not kept, and another try would
+// bring it to them a second time. Every number on the list is asked at every try, as for the
+// server's other texts: a number after one that the Notecard did not answer would not get the
+// text at all where one before it did.
+static int staleSweepTextOut(const char *message) {
+  bool failed = false;
+  const uint8_t queued = sendServerSmsAlert(message, &failed);
+  return (queued == 0 && failed) ? -1 : (int)queued;
+}
+
+// Nothing is kept of a text that the sweep owes of this client no more: it is out, or what it
+// would have told is not so any longer.
+static void staleSweepTextOwedNoMore(ClientMetadata &meta) {
+  meta.staleTextLogged = false;
+  meta.staleTextTries = 0;
+}
+
+// Whether the sweep has given up the text that it owes of this client, for this run of the
+// server: STALE_TEXT_TRIES sweeps tried it, and each try reached nobody.
+static bool staleSweepTextGivenUp(const ClientMetadata &meta) {
+  return meta.staleTextTries >= STALE_TEXT_TRIES;
+}
+
+// One of the two texts, for a client that the sweep owes it of. What comes back is this sweep's
+// try (staleSweepTextOut()): above 0 when the text is out with it, 0 when nobody is there to get
+// it, and -1 when nobody has it, also where this sweep made no try. The dashboard's log has the
+// text's line from the first sweep that finds it owed, whether that sweep tries it or not, and
+// once: the log is not the text, and it works where the Notecard does not. `textsWait` is the
+// sweep's: no try while it is set, and a try that reached nobody sets it. Nor is a text tried
+// that is given up (staleSweepTextGivenUp()), which the log says once as well. A text that
+// nobody is there to get was no try: nothing was asked of the Notecard, so it is not counted,
+// nothing waits behind it, and what becomes of it is the caller's.
+static int staleSweepTextOutNow(ClientMetadata &meta, const char *message, const char *level, bool *textsWait) {
+  if (!meta.staleTextLogged) {
+    addServerSerialLog(message, level, "stale");
+    meta.staleTextLogged = true;
+  }
+  if (*textsWait || staleSweepTextGivenUp(meta)) {
+    return -1;
+  }
+  const int out = staleSweepTextOut(message);
+  if (out > 0) {
+    staleSweepTextOwedNoMore(meta);
+  }
+  if (out >= 0) {
+    return out;
+  }
+  *textsWait = true;
+  ++meta.staleTextTries;
+  if (staleSweepTextGivenUp(meta)) {
+    char detail[160];
+    snprintf(detail, sizeof(detail), "No text after %u tries: %s", (unsigned)STALE_TEXT_TRIES, message);
+    Serial.println(detail);
+    addServerSerialLog(detail, "warn", "stale");
+  } else {
+    Serial.print(F("Stale sweep: a text reached nobody, the next sweep tries again: "));
+    Serial.println(meta.clientUid);
+  }
+  return -1;
+}
+
 static void checkStaleClients() {
   double now = currentEpoch();
   if (now <= 0.0) return;  // No time sync yet
@@ -23275,6 +23744,17 @@ static void checkStaleClients() {
   // its end. gClientMetadataDirty does not tell that: it is also up while readings wait
   // for their periodic save (TankAlarm_FlashSave.h).
   bool metadataChangedHere = false;
+  // The sweep's two texts, that a client is silent and that it reports again, wait for the next
+  // sweep where nobody would get them now: while the Notecard is known not to answer, and from
+  // the first text of this sweep on that reached nobody though a later try may
+  // (staleSweepTextOut()). The mark says that somebody was told that a client is silent, so it
+  // is set only with a text that somebody got, and a text that waits is tried again an hour
+  // later, by STALE_TEXT_TRIES sweeps at the most (staleSweepTextOutNow()). After those it is
+  // given up until the server restarts, which starts the count of its tries over. One try in a
+  // sweep that reaches nobody is the most: it costs loop() the time that the Notecard's library
+  // takes to give its requests up, for every number on the list, and a server whose Notecard is
+  // silent hears of no client at all, so every client's text would be due at once.
+  bool textsWait = !gNotecardAvailable;
 
   for (uint8_t i = 0; i < gClientMetadataCount; ++i) {
     ClientMetadata &meta = gClientMetadata[i];
@@ -23290,13 +23770,13 @@ static void checkStaleClients() {
     for (uint8_t t = 0; t < gSensorRecordCount; ++t) {
       if (strcmp(gSensorRecords[t].clientUid, meta.clientUid) == 0) {
         totalSensors++;
-        if (gSensorRecords[t].lastUpdateEpoch > latestUpdate) {
-          latestUpdate = gSensorRecords[t].lastUpdateEpoch;
+        // The client was heard of with every report that listed an alarm, too
+        const double heard = sensorHeardEpoch(gSensorRecords[t]);
+        if (heard > latestUpdate) {
+          latestUpdate = heard;
           strlcpy(siteName, gSensorRecords[t].site, sizeof(siteName));
         }
-        double age = (gSensorRecords[t].lastUpdateEpoch > 0.0)
-                         ? (now - gSensorRecords[t].lastUpdateEpoch)
-                         : now;
+        double age = (heard > 0.0) ? (now - heard) : now;
         if (age >= ORPHAN_SENSOR_PRUNE_SECONDS) {
           staleSensors++;
         }
@@ -23316,17 +23796,33 @@ static void checkStaleClients() {
 
     // --- Phase 3: Existing stale client SMS alerting ---
     if (offlineSeconds >= STALE_CLIENT_THRESHOLD_SECONDS) {
+      char message[160];
+      double hours = offlineSeconds / 3600.0;
+      snprintf(message, sizeof(message),
+               "Client stale: %s (%s) - no data for %.1f hours.",
+               siteName, meta.clientUid, hours);
       if (!meta.staleAlertSent) {
-        char message[160];
-        double hours = offlineSeconds / 3600.0;
-        snprintf(message, sizeof(message),
-                 "Client stale: %s (%s) - no data for %.1f hours.",
-                 siteName, meta.clientUid, hours);
-        sendServerSmsAlert(message);
+        // Only a text that somebody got. One that nobody is there to get, with no number on the
+        // list or each of them opted out, stays owed without a mark: it goes out with the first
+        // sweep that finds somebody, while the client is still silent. (A text that is given up
+        // leaves no mark either: nobody was told, so no text follows when the client reports
+        // again, and the server's next start tries anew.)
+        if (staleSweepTextOutNow(meta, message, "warn", &textsWait) > 0) {
+          // Saved at this sweep's end. The text comes once for each silence: kept in memory
+          // alone, the mark was gone with every restart, and the first sweep after it, an hour
+          // later, sent the text again.
+          meta.staleAlertSent = true;
+          gClientMetadataDirty = true;
+          metadataChangedHere = true;
+          Serial.print(F("Stale alert sent for client: "));
+          Serial.println(meta.clientUid);
+        }
+      } else if (meta.staleTextLogged) {
+        // Silent again before the text that it reports again was out. That text is owed no more:
+        // the one that it is silent stands, and is so again. The log, which has said that the
+        // client reports again, says this as well.
         addServerSerialLog(message, "warn", "stale");
-        Serial.print(F("Stale alert sent for client: "));
-        Serial.println(meta.clientUid);
-        meta.staleAlertSent = true;
+        staleSweepTextOwedNoMore(meta);
       }
 
       // --- Phase 4: Flag fully stale clients for deletion instead of auto-removing ---
@@ -23349,17 +23845,31 @@ static void checkStaleClients() {
       }
     } else {
       // Client is reporting again — reset stale alert flag and deletion pending state
-      if (meta.staleAlertSent) {
-        meta.staleAlertSent = false;
+      if (meta.staleAlertSent || meta.staleTextLogged) {
         // BugFix v1.6.2 (M-5): Notify operator that a previously-stale client has recovered.
         char recoveryMsg[160];
         snprintf(recoveryMsg, sizeof(recoveryMsg),
                  "Client recovered: %s (%s) - reporting again.",
                  siteName, meta.clientUid);
-        sendServerSmsAlert(recoveryMsg);
-        addServerSerialLog(recoveryMsg, "info", "stale");
-        Serial.print(F("Stale alert cleared for client: "));
-        Serial.println(meta.clientUid);
+        if (!meta.staleAlertSent) {
+          // It reports again before the text that it was silent was out, or after that text was
+          // given up. The text is owed no more, and no text that the client reports again
+          // follows one that nobody got. The log, which has said that the client was silent,
+          // says this as well.
+          addServerSerialLog(recoveryMsg, "info", "stale");
+          staleSweepTextOwedNoMore(meta);
+        } else if (staleSweepTextOutNow(meta, recoveryMsg, "info", &textsWait) >= 0 || staleSweepTextGivenUp(meta)) {
+          // The mark is taken back with the text. So it is where nobody is there to get it, as
+          // those who were told that the client was silent are on the list no more, and with a
+          // text that is given up: the client's next silence is to have its own. (Until then the
+          // mark stays, in the file too, and with it the text that is owed.)
+          staleSweepTextOwedNoMore(meta);
+          meta.staleAlertSent = false;
+          gClientMetadataDirty = true;
+          metadataChangedHere = true;
+          Serial.print(F("Stale alert cleared for client: "));
+          Serial.println(meta.clientUid);
+        }
       }
       if (meta.staleDeletionPending) {
         meta.staleDeletionPending = false;
@@ -23397,8 +23907,8 @@ static void checkStaleClients() {
     gSensorRegistryDirty = false;
     saveOutdoorTemperature();
   }
-  // Persist metadata when a stale-deletion flag was set or cleared above (or a client was
-  // removed, which changes the metadata too).
+  // Persist metadata when the mark of the text that a client is silent, or a stale-deletion
+  // flag, was set or cleared above (or a client was removed, which changes the metadata too).
   // Flash wear: not for a raised gClientMetadataDirty alone. This sweep runs every hour,
   // and the flag is up for as long as readings wait for their periodic save: saving for
   // the flag would put those on the chip every hour, whatever
@@ -25927,7 +26437,7 @@ static void handleContactsGet(EthernetClient &client) {
     sched["hour"] = gConfig.dailyHour;
     sched["minute"] = gConfig.dailyMinute;
     sched["tzOffsetMinutes"] = gConfig.dailyTzOffsetMinutes;
-    sched["dst"] = gConfig.dailyDstEnabled;
+    sched["dstMode"] = gConfig.dailyDstMode;
   }
   
   addContactChoices(doc);
@@ -26095,14 +26605,14 @@ static void handleContactsPost(EthernetClient &client, const String &body) {
   }
 
   // v2.2.7: the daily report's schedule, when the page supplies it (the /contacts page is now the
-  // master; time is LOCAL + timezone offset + manual DST toggle). It belongs to the server's
-  // configuration (below): only the contacts and their lists go into the file, and a PIN sent
-  // along has no business in it.
+  // master; the time is read off the server's own clock, by its time zone and the daylight saving
+  // setting). It belongs to the server's configuration (below): only the contacts and their lists
+  // go into the file, and a PIN sent along has no business in it.
   const bool haveSchedule = doc["dailySchedule"].is<JsonObject>();
   int hour = doc["dailySchedule"]["hour"] | (int)gConfig.dailyHour;
   int minute = doc["dailySchedule"]["minute"] | (int)gConfig.dailyMinute;
   int tz = doc["dailySchedule"]["tzOffsetMinutes"] | (int)gConfig.dailyTzOffsetMinutes;
-  const bool dst = doc["dailySchedule"]["dst"] | gConfig.dailyDstEnabled;
+  int dstMode = doc["dailySchedule"]["dstMode"] | -1;
   doc.remove("dailySchedule");
   doc.remove("pin");
 
@@ -26138,13 +26648,18 @@ static void handleContactsPost(EthernetClient &client, const String &body) {
     if (minute > 59) minute = 59;
     if (tz < -720) tz = -720;
     if (tz > 840) tz = 840;
+    // A page that was opened before the update to this version names no daylight saving setting: it
+    // has the box of the older one ("dst"). The setting stays, unless the zone is another one.
+    if (dstMode < localclock::STANDARD_ALL_YEAR || dstMode > localclock::US_DATES) {
+      dstMode = tz == gConfig.dailyTzOffsetMinutes ? gConfig.dailyDstMode : localclock::usualSetting(tz);
+    }
     bool schedChanged = (hour != gConfig.dailyHour) || (minute != gConfig.dailyMinute) ||
-                        (tz != gConfig.dailyTzOffsetMinutes) || (dst != gConfig.dailyDstEnabled);
+                        (tz != gConfig.dailyTzOffsetMinutes) || (dstMode != gConfig.dailyDstMode);
     if (schedChanged) {
       gConfig.dailyHour = (uint8_t)hour;
       gConfig.dailyMinute = (uint8_t)minute;
       gConfig.dailyTzOffsetMinutes = (int16_t)tz;
-      gConfig.dailyDstEnabled = dst;
+      gConfig.dailyDstMode = (uint8_t)dstMode;
       scheduleUnsaved = true;
       scheduleNextDailyEmail();
       Serial.print(F("Daily report schedule updated: "));
@@ -26153,7 +26668,9 @@ static void handleContactsPost(EthernetClient &client, const String &body) {
       Serial.print(minute);
       Serial.print(F(" tz "));
       Serial.print(tz);
-      Serial.println(dst ? F(" DST") : F(""));
+      Serial.println(dstMode == localclock::US_DATES           ? F(", daylight saving time by the US dates")
+                     : dstMode == localclock::AHEAD_ALL_YEAR ? F(", an hour ahead all year")
+                                                             : F(", standard time all year"));
     }
   }
   // The schedule is part of the server's configuration, which saveConfig() does not save over
@@ -27117,6 +27634,22 @@ static bool clientConfigHasCalibration(const char *clientUid, uint8_t sensorInde
 static bool clientHasTakenConfig(const char *clientUid) {
   const ClientConfigSnapshot *snap = findClientConfigSnapshot(clientUid);
   return snap && clientConfigAnswered(*snap) && strcmp(snap->lastAckStatus, "applied") == 0;
+}
+
+// Whether the client uses the configuration that this server holds for it, and that one has no
+// sensor of this number: what pruneOrphanedSensorRecords() drops a record for. One without any
+// number, or that cannot be read now, says nothing.
+static bool clientHasSensorNoMore(const char *clientUid, uint8_t sensorIndex) {
+  if (!clientHasTakenConfig(clientUid)) return false;
+  JsonDocument doc;
+  if (deserializeJson(doc, findClientConfigSnapshot(clientUid)->payload) != DeserializationError::Ok) return false;
+  bool numbered = false;
+  for (JsonObjectConst sensor : doc["sensors"].as<JsonArrayConst>()) {
+    const uint8_t number = sensor["number"] | 0;
+    if (number == sensorIndex) return false;
+    if (number > 0) numbered = true;
+  }
+  return numbered;
 }
 
 // Re-push the client's cached configuration so freshly learned calibration coefficients reach
@@ -28392,7 +28925,7 @@ static void handleDebugSensors(EthernetClient &client, const String &method, con
     responseStr += ",\"st\":\"" + String(rec.sensorType) + "\"";
     responseStr += ",\"ot\":\"" + String(rec.objectType) + "\"";
     responseStr += ",\"mu\":\"" + String(rec.measurementUnit) + "\"";
-    responseStr += ",\"l\":" + String(rec.currentValue, 3);
+    responseStr += ",\"l\":" + (isfinite(rec.currentValue) ? String(rec.currentValue, 3) : String("null"));
     responseStr += ",\"ma\":" + String(rec.sensorMa, 2);
     responseStr += ",\"a\":" + String(rec.alarmActive ? "true" : "false");
     responseStr += ",\"at\":\"" + String(rec.alarmType) + "\"";

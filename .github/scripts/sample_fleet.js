@@ -134,7 +134,7 @@ function answersAt(now) {
       dailyReportRecipients: ['contact_1', 'contact_3'], serverSmsRecipients: ['contact_1'],
       adminEmailRecipients: ['contact_1'],
       smsOptOut: ['+15555550199'], emailOptOut: [],
-      dailySchedule: { hour: 6, minute: 0, tzOffsetMinutes: -360, dst: true },
+      dailySchedule: { hour: 6, minute: 0, tzOffsetMinutes: -360, dstMode: 2 },
       sites: ['North Lease', 'South Lease', 'Pump Station'],
       alarms: SENSORS.filter((s) => s.k !== 2 || s.c === NORTH).map((s) => (
         { id: s.c + '_' + s.k, site: s.s, label: s.n, type: s.k === 2 ? 'high' : 'high/low' })),

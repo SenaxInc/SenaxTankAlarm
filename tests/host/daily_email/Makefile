@@ -23,7 +23,9 @@ SERVER    ?= $(REPO_ROOT)/TankAlarm-112025-Server-BluesOpta/TankAlarm-112025-Ser
 UTILS_H   ?= $(REPO_ROOT)/TankAlarm-112025-Common/src/TankAlarm_Utils.h
 COMMON_H  ?= $(REPO_ROOT)/TankAlarm-112025-Common/src/TankAlarm_Common.h
 BUILD_DIR ?= $(SUITE_DIR)/build
-# The words for a time and for how long: TankAlarm_ClientPower.h, which the sketch takes them from
+# The words for a time and for how long, TankAlarm_ClientPower.h, for a float switch's state,
+# TankAlarm_DigitalDisplay.h, and for a sensor's name, TankAlarm_SensorName.h, which the sketch
+# takes them from
 HEADERS   := $(REPO_ROOT)/TankAlarm-112025-Server-BluesOpta
 
 ARDUINOJSON_DIR  ?=
@@ -52,8 +54,9 @@ SERVER_DEFINES   := OLD_READINGS_MARK_SIZE MAX_EMAIL_BUFFER OLD_READING_SECONDS 
                     MIN_DAILY_EMAIL_INTERVAL_SECONDS
 SERVER_STRUCTS   := SensorRecord
 SERVER_VARIABLES := gSensorRecords gSensorRecordCount gLastDailyEmailSentEpoch
-SERVER_FUNCTIONS := roundTo isRealEmailAddress emailListHas addToEmailList panelOffsetMinutes \
-                    noNewReadingFor oldReadingsMark dropReadingTimes sendDailyEmail checkAlarmReminders
+SERVER_FUNCTIONS := roundTo isRealEmailAddress emailListHas addToEmailList localOffsetMinutes \
+                    panelOffsetMinutes noNewReadingFor oldReadingsMark dropReadingTimes sendDailyEmail \
+                    checkAlarmReminders
 COMMON_DEFINES   := MAX_SENSOR_RECORDS
 # ... and out of the Common library's TankAlarm_Utils.h, which itself needs Arduino.
 UTILS_FUNCTIONS  := tankalarm_roundTo
@@ -63,7 +66,9 @@ LIFT_BLOCKS := $(SUITE_DIR)/../ftp_transfer/lift_blocks.py
 BLOCKS      := $(BUILD_DIR)/daily_email_blocks.inc
 LIFTED      := $(BUILD_DIR)/daily_email_server.inc
 SRC         := $(SUITE_DIR)/daily_email_test.cpp
-DEPS        := $(SRC) $(BLOCKS) $(LIFTED) $(STUB)/Arduino.h $(HEADERS)/TankAlarm_ClientPower.h
+DEPS        := $(SRC) $(BLOCKS) $(LIFTED) $(STUB)/Arduino.h $(HEADERS)/TankAlarm_ClientPower.h \
+               $(HEADERS)/TankAlarm_DigitalDisplay.h $(HEADERS)/TankAlarm_LocalClock.h \
+               $(HEADERS)/TankAlarm_SensorName.h
 
 STRING_SAN := $(BUILD_DIR)/String_san.o
 STRING_O2  := $(BUILD_DIR)/String_o2.o

@@ -1164,7 +1164,7 @@ check('commissioning restarts numbering at 1',
 // (0) is still refused.
 {
   const sketch = fs.readFileSync(SKETCH, 'utf8');
-  const sig = 'static SensorRecord *upsertSensorRecord(const char *clientUid, uint8_t sensorIndex) {';
+  const sig = 'static SensorRecord *upsertSensorRecord(const char *clientUid, uint8_t sensorIndex, bool *created) {';
   const at = sketch.indexOf(sig);
   const end = at < 0 ? -1 : sketch.indexOf('\n}\n', at);
   check('upsertSensorRecord found', at >= 0 && sketch.indexOf(sig, at + 1) < 0 && end > at);

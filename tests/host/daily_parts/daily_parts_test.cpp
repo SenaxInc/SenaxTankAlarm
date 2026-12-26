@@ -125,7 +125,7 @@ static DailyDecision decide(const char *json, Rule rule = RULE_SHIPPED) {
 
   JsonArray dailyAlarms = doc["alarms"];
   int dailySchema = doc["_sv"] | 0;
-  bool runAlarmReconcile = isFirstPart && (dailyAlarms || dailySchema >= 2);
+  bool runAlarmReconcile = isFirstPart && (dailyAlarms || dailySchema >= 2);  // of a list of today's
   // --- end ---
 
   d.isFirstPart = isFirstPart;
@@ -430,7 +430,9 @@ static void testServerSketchText(const char *path) {
   CHECK(countOf(text, "  noteClientSignal(") == 1 && countOf(text, "  logClientLinkGap(") == 1);
   CHECK(countOf(text, "  JsonArray dailyAlarms = doc[\"alarms\"];\n"
                       "  int dailySchema = doc[\"_sv\"] | 0;\n") == 1);
-  CHECK(countOf(text, "  bool runAlarmReconcile = isFirstPart && (dailyAlarms || dailySchema >= 2);\n"
+  // (a list of three days ago or more is left out as well: ../digital_display runs that)
+  CHECK(countOf(text, "  bool runAlarmReconcile = isFirstPart && (dailyAlarms || dailySchema >= 2) &&\n"
+                      "                           fmax(currentEpoch(), epoch) - listedAt < ORPHAN_SENSOR_PRUNE_SECONDS;\n"
                       "  if (runAlarmReconcile) {\n") == 1);
 
   // The voltage terms decide() mirrors.

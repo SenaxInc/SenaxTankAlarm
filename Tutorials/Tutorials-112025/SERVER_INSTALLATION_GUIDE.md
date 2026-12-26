@@ -115,7 +115,7 @@ Press **Save Settings** at the end. The FTP section has its own **Save FTP Setti
 People are set up on the **Contacts** page, not in the settings.
 
 - **+ Add Contact**: name, phone number (`+15551234567`), email address, and which alarms go to that contact. With no alarm ticked, a contact gets them all.
-- **Daily Report**: recipients, time and time zone of the daily email. Tick **Observe DST** while daylight saving time is in effect: the Server does not switch by itself.
+- **Daily Report**: recipients, time and time zone of the daily email, and whether the Server's clock changes with **Daylight Saving Time**: by itself on the US dates, or not at all, as in Arizona and Hawaii. The times in texts and emails go by this clock. (Up to v2.5.0 it does not change by itself: tick **Observe DST** in spring and untick it in fall.)
 - **Opt-out lists**: who has replied STOP. They get no texts, or no emails, until they reply START.
 
 The layout of the daily email is set in the **Daily Report Editor**.
@@ -126,6 +126,8 @@ The layout of the daily email is set in the **Daily Report Editor**.
 |---|---|---|---|
 | **Text** | #4 | Twilio | **SMS Setup Guide** on the settings page, and [the routes guide](NOTEHUB_ROUTES_SETUP.md#step-6-create-route-4--sms-alerts-optional) |
 | **Email** | #5 | SendGrid, or a Google Workspace account | **Email Setup Guide** on the settings page, and [the routes guide](NOTEHUB_ROUTES_SETUP.md#step-7-create-route-5--email-reports--alerts-optional) |
+
+**Replies to a text** (STOP, START, SNOOZE) come back through a small Twilio Function and Notehub: Step 3 of the **SMS Setup Guide**. If the Twilio number is a sender of a Messaging Service, set that service's inbound messages to **Defer to sender's webhook**, or Twilio keeps every reply.
 
 **A Client that loses its power** says so itself: its modem has a small backup capacitor, and sends a last note. Two things make an email of it, from v2.4.0 on: the route #6 ([Step 8 of the routes guide](NOTEHUB_ROUTES_SETUP.md#step-8-create-route-6--powertoserverrelay-optional)), and a contact ticked under **Admin Email Recipients** in the settings. Texts do not go out for it.
 

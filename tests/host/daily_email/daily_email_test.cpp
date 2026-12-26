@@ -47,6 +47,9 @@ char *dtostrf(double, signed char, unsigned char, char *) { abort(); }
 }
 
 #include "TankAlarm_ClientPower.h"
+#include "TankAlarm_DigitalDisplay.h"
+#include "TankAlarm_LocalClock.h"
+#include "TankAlarm_SensorName.h"
 
 static int failures = 0, checks = 0;
 // Counts a failure. The first ones are printed: a loop can bring thousands of the same.
@@ -161,7 +164,7 @@ struct Settings {
   char serverName[32];
   char dailyEmail[64];
   int16_t dailyTzOffsetMinutes;
-  bool dailyDstEnabled;
+  uint8_t dailyDstMode;
   uint8_t smsReminderHours;
   bool smsOnHigh;
   bool smsOnLow;
@@ -293,6 +296,86 @@ static void testTheSameReadingInTwoEmails() {
   CHECK_TEXT(subjectOf(back), "Daily Sensor Summary - 2026-12-31");
 }
 
+// A float switch has a state and no level: the script prints it as ON or OFF by its type, which no
+// other sensor names. When it was read is said of it as of any other.
+static void testAFloatSwitchInTheEmail() {
+  freshServer();
+  SensorRecord &rec = sensor("Silas", 1, cst(12, 23, 1, 15));
+  strlcpy(rec.sensorType, "digital", sizeof(rec.sensorType));
+  rec.currentValue = 1.0f;
+  strlcpy(sensor("Silas", 2, cst(12, 24, 1, 15)).sensorType, "currentLoop", sizeof(rec.sensorType));
+  const std::string email = emailAt(cst(12, 24, 4, 0));
+  CHECK_TEXT(said(email, 0, "sensorType"), "digital");
+  CHECK_TEXT(said(email, 0, "readAt"), "1:15 AM on Dec 23");
+  CHECK_TEXT(said(email, 0, "oldFor"), "26 h 45 min");
+  CHECK_TEXT(said(email, 1, "sensorType"), "-");
+}
+
+// What the script and the template of a route name a sensor by: its site and label, and its Display
+// Number if it has one. The internal number goes with it for the scripts of v2.5.0 and before.
+static void testWhatNamesASensorInTheEmail() {
+  freshServer();
+  const double at = cst(12, 24, 4, 0);
+  sensor("Silas", 5, at - HOUR);
+  sensor("Silas", 6, at - HOUR).userNumber = 7;
+  // A client cuts a long name at a byte, also in the middle of a character
+  SensorRecord &cut = sensor("Pozo Peque\xC3\xB1o", 7, at - HOUR);
+  strlcpy(cut.label, "Tanque Peque\xC3", sizeof(cut.label));
+  const std::string email = emailAt(at);
+  CHECK_TEXT(said(email, 0, "site") + "|" + said(email, 0, "label"), "Silas|Cox Wellhead");
+  CHECK_TEXT(said(email, 0, "userNumber") + "|" + said(email, 0, "sensorIndex"), "-|5");
+  CHECK_TEXT(said(email, 1, "userNumber") + "|" + said(email, 1, "sensorIndex"), "7|6");
+  CHECK_TEXT(said(email, 2, "site") + "|" + said(email, 2, "label"), "Pozo Peque\xC3\xB1o|Tanque Peque");
+}
+
+// The script prints a current behind each value that comes with one, so only a sensor that has a
+// current sends it: 0 then says that there was no valid reading.
+static void testWhichSensorsHaveACurrent() {
+  freshServer();
+  const double at = cst(12, 24, 4, 0);
+  struct Case {
+    const char *type;
+    float sensorMa;
+    const char *said;
+  };
+  const Case cases[] = {{"currentLoop", 14.15f, "14.15"}, {"currentLoop", 0.0f, "0"}, {"analog", 0.0f, "-"},
+                        {"digital", 0.0f, "-"},           {"pulse", 0.0f, "-"},       {"analog", 14.15f, "-"},
+                        {"", 14.15f, "14.15"},            {"", 0.0f, "-"}};  // no note named its type
+  uint8_t index = 1;
+  for (const Case &c : cases) {
+    SensorRecord &rec = sensor("Silas", index++, at - HOUR);
+    strlcpy(rec.sensorType, c.type, sizeof(rec.sensorType));
+    rec.sensorMa = c.sensorMa;
+  }
+  const std::string email = emailAt(at);
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) CHECK_TEXT(said(email, i, "sensorMa"), cases[i].said);
+}
+
+// A sensor that the server knows from a list of alarms alone has given no reading: the email says so
+// in place of a level (null, not a 0), and has no time for it. After a day the subject names its site.
+static void testNoReadingYet() {
+  freshServer();
+  SensorRecord &rec = sensor("Silas", 1, 0.0, cst(12, 23, 5, 0));
+  rec.currentValue = NAN;
+  rec.sensorMa = 0.0f;
+  rec.alarmActive = true;
+  strlcpy(rec.alarmType, "high", sizeof(rec.alarmType));
+  std::string email = emailAt(cst(12, 24, 4, 0));
+  CHECK(email.find("\"levelInches\":null") != std::string::npos);
+  CHECK_TEXT(said(email, 0, "readAt"), "-");
+  CHECK_TEXT(said(email, 0, "oldFor"), "-");
+  CHECK_TEXT(subjectOf(email), "Daily Sensor Summary");
+  email = emailAt(cst(12, 25, 4, 0));
+  CHECK(email.find("\"levelInches\":null") != std::string::npos);
+  CHECK_TEXT(said(email, 0, "readAt"), "-");
+  CHECK_TEXT(subjectOf(email), "Daily Sensor Summary - NO NEW READING: Silas");
+  rec.currentValue = 0.0f;  // a 0 is a reading
+  rec.readingEpoch = rec.lastUpdateEpoch = cst(12, 26, 1, 15);
+  email = emailAt(cst(12, 26, 4, 0));
+  CHECK_TEXT(said(email, 0, "levelInches"), "0");
+  CHECK_TEXT(said(email, 0, "readAt"), "1:15 AM on Dec 26");
+}
+
 static void testWhenAReadingIsOld() {
   const double at = cst(12, 24, 4, 0);
   struct Case {
@@ -336,15 +419,52 @@ static void testTheServersClock() {
   const double evening = utc(12, 25, 1, 0);
   CHECK_TEXT(subjectOf(emailAt(evening)), "2026-12-24");  // 7 PM in Tulsa
   CHECK_TEXT(said(emailAt(evening), 0, "readAt"), "5:30 PM on Dec 24");
-  gConfig.dailyDstEnabled = true;
+  gConfig.dailyDstMode = localclock::AHEAD_ALL_YEAR;
   CHECK_TEXT(said(emailAt(evening), 0, "readAt"), "6:30 PM on Dec 24");
-  gConfig.dailyDstEnabled = false;
+  gConfig.dailyDstMode = localclock::US_DATES;
+  CHECK_TEXT(said(emailAt(evening), 0, "readAt"), "5:30 PM on Dec 24");
+  gConfig.dailyDstMode = localclock::STANDARD_ALL_YEAR;
   gConfig.dailyTzOffsetMinutes = 0;
   CHECK_TEXT(subjectOf(emailAt(evening)), "2026-12-25");
   CHECK_TEXT(said(emailAt(evening), 0, "readAt"), "11:30 PM UTC on Dec 24");
   gConfig.dailyTzOffsetMinutes = 330;
   CHECK_TEXT(subjectOf(emailAt(evening)), "2026-12-25");
   CHECK_TEXT(said(emailAt(evening), 0, "readAt"), "5:00 AM on Dec 25");
+}
+
+// In the email of the morning after the clock changed, each reading's time is by the clock as it was
+// when that was read
+static void testTheMorningAfterTheChange() {
+  freshServer();
+  format = "{\"emailSubject\":\"{date}\"}";
+  gConfig.dailyDstMode = localclock::US_DATES;
+  // 2026-03-08, 2:00 AM in Tulsa, which is then 3:00 AM: 08:00 UTC
+  sensor("North", 1, utc(3, 8, 7, 45));
+  sensor("Silas", 1, utc(3, 8, 8, 15));
+  const std::string spring = emailAt(utc(3, 8, 9, 0));
+  CHECK_TEXT(said(spring, 0, "readAt"), "1:45 AM on Mar 8");
+  CHECK_TEXT(said(spring, 1, "readAt"), "3:15 AM on Mar 8");
+  CHECK_TEXT(subjectOf(emailAt(utc(3, 9, 5, 30))), "2026-03-09");  // half past midnight, no more 11:30 PM
+  // 2026-11-01, 2:00 AM, which is then 1:00 AM: 07:00 UTC. The hour from 1:00 on comes twice.
+  gSensorRecords[0].readingEpoch = gSensorRecords[0].lastUpdateEpoch = utc(11, 1, 6, 15);
+  gSensorRecords[1].readingEpoch = gSensorRecords[1].lastUpdateEpoch = utc(11, 1, 7, 15);
+  const std::string fall = emailAt(utc(11, 1, 10, 0));
+  CHECK_TEXT(said(fall, 0, "readAt"), "1:15 AM on Nov 1");
+  CHECK_TEXT(said(fall, 1, "readAt"), "1:15 AM on Nov 1");
+  gSensorRecords[0].readingEpoch = gSensorRecords[0].lastUpdateEpoch = utc(10, 31, 10, 15);
+  CHECK_TEXT(said(emailAt(utc(11, 1, 10, 0)), 0, "readAt"), "5:15 AM on Oct 31");
+  // 11:30 PM, no more half past midnight
+  CHECK_TEXT(subjectOf(emailAt(utc(11, 2, 5, 30))), "2026-11-01 - NO NEW READING: North");
+
+  // So does the reminder of an alarm that goes on
+  SensorRecord &rec = gSensorRecords[0];
+  rec.alarmActive = true;
+  strlcpy(rec.alarmType, "high", sizeof(rec.alarmType));
+  rec.lastSmsAlertEpoch = utc(11, 1, 6, 0);
+  now = utc(11, 1, 12, 0);
+  checkAlarmReminders();
+  CHECK_TEXT(alerts.empty() ? std::string() : alerts[0],
+             "sms dev:860000000000001_1: REMINDER: North Cox Wellhead still in high alarm (31.7 psi, read at 5:15 AM on Oct 31)");
 }
 
 static void testTheSubjectsSites() {
@@ -363,6 +483,13 @@ static void testTheSubjectsSites() {
   sensor("Silas", 1, old);  // another client's
   sensor("East", 1, 0.0, old);
   CHECK_TEXT(subjectOf(emailAt(at)), usual + " - NO NEW READING: Silas, West, East");
+  // A site that was cut within a character is named without the part that is left of it, as in the list
+  freshServer();
+  sensor("Norrk\xc3\xb6ping", 1, old);
+  sensor("Hall\xc3", 1, old);
+  sensor("Dock 5 \xe2\x82", 1, old);
+  sensor("Y\xc3\xa4", 1, old);
+  CHECK_TEXT(subjectOf(emailAt(at)), usual + " - NO NEW READING: Norrk\xc3\xb6ping, Hall, Dock 5 , Y\xc3\xa4");
   // A client that has sent no site name is named by its id
   freshServer();
   sensor("", 1, old);
@@ -592,13 +719,26 @@ static void testTheRemindersReading() {
   CHECK(alerts.empty());
   now = cst(12, 23, 7, 16);
   checkAlarmReminders();
-  const std::string words = "REMINDER: Silas sensor 1 still in high alarm (43.8 psi, read at 1:15 AM on Dec 23)";
+  const std::string words = "REMINDER: Silas Cox Wellhead still in high alarm (43.8 psi, read at 1:15 AM on Dec 23)";
   CHECK(alerts.size() == 2);
   if (alerts.size() == 2) {
     CHECK_TEXT(alerts[0], "sms dev:860000000000001_1: " + words);
     CHECK_TEXT(alerts[1], "TankAlarm Reminder dev:860000000000001_1: " + words);
   }
   CHECK(rec.lastSmsAlertEpoch == now && gSensorRegistryDirty);
+
+  // A float switch has a state, and neither a value nor a unit
+  alerts.clear();
+  strlcpy(rec.sensorType, "digital", sizeof(rec.sensorType));
+  strlcpy(rec.alarmType, "triggered", sizeof(rec.alarmType));
+  rec.currentValue = 1.0f;
+  now += 6 * HOUR;
+  checkAlarmReminders();
+  CHECK_TEXT(alerts.empty() ? std::string() : alerts[0],
+             "sms dev:860000000000001_1: REMINDER: Silas Cox Wellhead still in triggered alarm (ON, read at 1:15 AM on Dec 23)");
+  strlcpy(rec.sensorType, "", sizeof(rec.sensorType));
+  strlcpy(rec.alarmType, "high", sizeof(rec.alarmType));
+  rec.currentValue = 43.8f;
 
   // No note said when it was read
   alerts.clear();
@@ -607,13 +747,26 @@ static void testTheRemindersReading() {
   checkAlarmReminders();
   CHECK(!alerts.empty() && alerts[0].find("(43.8 psi, read at an unknown time)") != std::string::npos);
 
+  // Nor has one come yet, of a float switch either
+  for (int i = 0; i < 2; ++i) {
+    alerts.clear();
+    strlcpy(rec.sensorType, i == 0 ? "" : "digital", sizeof(rec.sensorType));
+    rec.currentValue = NAN;
+    now += 6 * HOUR;
+    checkAlarmReminders();
+    CHECK_TEXT(alerts.empty() ? std::string() : alerts[0],
+               "sms dev:860000000000001_1: REMINDER: Silas Cox Wellhead still in high alarm (no reading yet)");
+  }
+  strlcpy(rec.sensorType, "", sizeof(rec.sensorType));
+
   // The longest one is whole, in one text message
   alerts.clear();
   gConfig.dailyTzOffsetMinutes = 0;
   strlcpy(rec.site, std::string(sizeof(rec.site) - 1, 's').c_str(), sizeof(rec.site));
+  strlcpy(rec.label, std::string(sizeof(rec.label) - 1, 'l').c_str(), sizeof(rec.label));
   strlcpy(rec.alarmType, "not_triggered", sizeof(rec.alarmType));
   strlcpy(rec.measurementUnit, std::string(sizeof(rec.measurementUnit) - 1, 'u').c_str(), sizeof(rec.measurementUnit));
-  rec.sensorIndex = 255;
+  rec.sensorIndex = rec.userNumber = 255;
   rec.currentValue = -9999999.0f;
   rec.readingEpoch = utc(12, 23, 12, 15);
   now += 6 * HOUR;
@@ -621,16 +774,21 @@ static void testTheRemindersReading() {
   CHECK(!alerts.empty());
   if (!alerts.empty()) {
     const std::string text = alerts[0].substr(alerts[0].find("REMINDER"));
-    CHECK_TEXT(text, "REMINDER: " + std::string(23, 's') + " sensor 255 still in not_triggered alarm (-9999999.0 uuuuuuu, "
-                     "read at 12:15 PM UTC on Dec 23)");
+    CHECK_TEXT(text, "REMINDER: " + std::string(23, 's') + " " + std::string(23, 'l') + " #255 still in not_triggered alarm "
+                     "(-9999999.0 uuuuuuu, read at 12:15 PM UTC on Dec 23)");
     CHECK(text.size() < 160);
   }
 }
 
 int main() {
   testTheSameReadingInTwoEmails();
+  testAFloatSwitchInTheEmail();
+  testWhatNamesASensorInTheEmail();
+  testWhichSensorsHaveACurrent();
+  testNoReadingYet();
   testWhenAReadingIsOld();
   testTheServersClock();
+  testTheMorningAfterTheChange();
   testTheSubjectsSites();
   testAnEmailThatIsTooLarge();
   testMemoryRunsOut();

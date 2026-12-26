@@ -1429,6 +1429,9 @@ static void ftpsTraceCallback(const char *) {}
 
 #include <ftp_transfer_utils.inc>  // tankalarm_signalIsWeak() of the Common library, made the same way
 
+// As the sketch declares it: a caller that does not ask whether the record is new leaves that out
+static SensorRecord *upsertSensorRecord(const char *clientUid, uint8_t sensorIndex, bool *created = nullptr);
+
 // The memory that the sketch itself asks for
 static bool sketchHasMemory = true;
 static void *sketchMalloc(size_t size) { return sketchHasMemory ? hostMalloc(size) : nullptr; }
@@ -4141,6 +4144,52 @@ static void testSignalBesideTheBackup() {
   gScenario.clear();
 }
 
+// Whether the text went out that a client is silent (ClientMetadata.staleAlertSent, "sas" in the
+// file), beside the backup's word on it. For a client that the server knows, its own mark stays
+// whichever way the backup's says: it is the server's word on a silence that it watches itself,
+// whose text it has sent or has not. For a client that only the backup knows, the backup's mark
+// is all there is: the server that made the backup told of that silence, so the text does not go
+// out again, and the one that the client reports again follows when it does.
+static void testSilenceMarkBesideTheBackup() {
+  for (int backupMarks = 0; backupMarks < 2; ++backupMarks) {
+    std::map<std::string, std::string> backup = recordsBackup();
+    if (backupMarks) {
+      std::string &clients = backup["client_metadata.json"];
+      size_t entries = 0;
+      for (size_t at = clients.find("{\"c\":"); at != std::string::npos; at = clients.find("{\"c\":", at + 1)) {
+        clients.insert(at + 1, "\"sas\":true,");
+        ++entries;
+      }
+      CHECK(entries == 2);
+    }
+    for (int ownMark = 0; ownMark < 2; ++ownMark) {
+      for (int restarted = 0; restarted < 2; ++restarted) {
+        gScenario = std::string("a client's mark that it is silent beside the backup's: the backup ") +
+                    (backupMarks ? "has" : "has not") + ", the server " + (ownMark ? "has" : "has not") +
+                    (restarted ? ", and has restarted" : "");
+        resetWorld();
+        putBackupOnServer(backup);
+        ClientMetadata *meta = findOrCreateClientMetadata("dev:222");  // a client that the server knows
+        CHECK(meta != nullptr);
+        if (meta == nullptr) return;
+        meta->staleAlertSent = ownMark != 0;
+        saveClientMetadataCache();
+        gClientMetadataDirty = false;
+        if (restarted) restartServer();
+        CHECK(performFtpRestoreDetailed().success);
+        for (int again = 0; again < 2; ++again) {
+          if (again) restartServer();  // ... and what the restore saved says the same
+          meta = findClientMetadata("dev:222");
+          CHECK(meta && meta->staleAlertSent == (ownMark != 0));
+          meta = findClientMetadata("dev:111");  // only the backup knows this one
+          CHECK(meta && meta->staleAlertSent == (backupMarks != 0));
+        }
+      }
+    }
+  }
+  gScenario.clear();
+}
+
 // A server that has gone on since its backup, and knows more than it of each of the four files that
 // memory has a copy of.
 static const char *const kHeldFiles[] = {"contacts_config.json", "sensor_registry.json", "client_metadata.json",
@@ -5475,6 +5524,7 @@ int main() {
   testTakenUp();
   testTakenUpWeather();
   testSignalBesideTheBackup();
+  testSilenceMarkBesideTheBackup();
   testTakenUpShortOfMemory(false);
   testTakenUpShortOfMemory(true);
   testTakenUpUnwritten();

@@ -1,7 +1,9 @@
 # Host tests for how the server and the viewer send an answer to a browser:
 # TankAlarm-112025-Common/src/TankAlarm_WebAnswer.h, and the functions of the two sketches that send
 # their pages, the stylesheet and the pieces of a CSV file with it. A browser that goes silent in the
-# middle of an answer must not hold loop() until the watchdog restarts the device.
+# middle of an answer must not hold loop() until the watchdog restarts the device. And a connection on
+# which a browser asks for nothing gets no answer: lift_request.py copies the start of each sketch's
+# handleWebRequests() for that.
 #
 #   make -C tests/host/web_answer test ARDUINOJSON_DIR=/path/to/ArduinoJson/src   # v7.4.3
 #
@@ -41,10 +43,14 @@ SERVER_FUNCTIONS := serveCss serveFile sendChunk endChunkedResponse
 VIEWER_FUNCTIONS := sendHtmlPage
 
 LIFT          := $(SUITE_DIR)/../tools/lift_from_sketch.py
+LIFT_REQUEST  := $(SUITE_DIR)/lift_request.py
 SERVER_LIFTED := $(BUILD_DIR)/web_answer_server.inc
 VIEWER_LIFTED := $(BUILD_DIR)/web_answer_viewer.inc
+SERVER_TAKES  := $(BUILD_DIR)/web_answer_server_takes.inc
+VIEWER_TAKES  := $(BUILD_DIR)/web_answer_viewer_takes.inc
 SRC  := $(SUITE_DIR)/web_answer_test.cpp
-DEPS := $(SRC) $(SERVER_LIFTED) $(VIEWER_LIFTED) $(SUITE_DIR)/stub/Arduino.h $(COMMON_DIR)/TankAlarm_WebAnswer.h
+DEPS := $(SRC) $(SERVER_LIFTED) $(VIEWER_LIFTED) $(SERVER_TAKES) $(VIEWER_TAKES) $(SUITE_DIR)/stub/Arduino.h \
+        $(COMMON_DIR)/TankAlarm_WebAnswer.h
 
 TEST_SAN := $(BUILD_DIR)/web_answer_test_san
 TEST_O2  := $(BUILD_DIR)/web_answer_test_o2
@@ -67,6 +73,16 @@ $(SERVER_LIFTED): $(SERVER) $(LIFT) $(SUITE_DIR)/Makefile
 $(VIEWER_LIFTED): $(VIEWER) $(LIFT) $(SUITE_DIR)/Makefile
 	@mkdir -p $(BUILD_DIR)
 	$(PYTHON) $(LIFT) $(VIEWER) $@.part $(addprefix --function ,$(VIEWER_FUNCTIONS))
+	mv $@.part $@
+
+$(SERVER_TAKES): $(SERVER) $(LIFT_REQUEST) $(SUITE_DIR)/Makefile
+	@mkdir -p $(BUILD_DIR)
+	$(PYTHON) $(LIFT_REQUEST) $(SERVER) $@.part serverTakes
+	mv $@.part $@
+
+$(VIEWER_TAKES): $(VIEWER) $(LIFT_REQUEST) $(SUITE_DIR)/Makefile
+	@mkdir -p $(BUILD_DIR)
+	$(PYTHON) $(LIFT_REQUEST) $(VIEWER) $@.part viewerTakes
 	mv $@.part $@
 
 $(TEST_SAN): $(DEPS)

@@ -1854,10 +1854,14 @@ static void testDateText() {
   }
 }
 
-static std::string gapText(const Copy &copy, uint32_t from, uint32_t until, int offsetMin = 0) {
+// How many minutes a clock is ahead of UTC at a time
+static int utc(uint32_t) { return 0; }
+static int central(uint32_t) { return -360; }
+
+static std::string gapText(const Copy &copy, uint32_t from, uint32_t until, int (*offsetAt)(uint32_t) = utc) {
   char text[GAP_TEXT_MAX];
   snprintf(text, sizeof(text), "untouched");
-  const bool told = describeGap(copy, from, until, offsetMin, text, sizeof(text));
+  const bool told = describeGap(copy, from, until, offsetAt, text, sizeof(text));
   CHECK(told == (strcmp(text, "untouched") != 0));
   return told ? text : "";
 }
@@ -1881,12 +1885,21 @@ static void testDescribeGap() {
   CHECK_TEXT(gapText(copy, T0 - 36 * 3600 - 1, T0),
              "no daily report told of the solar charger between Dec 21 and Dec 23. By the charger's own log (2 days) the "
              "battery was between 11.00 and 12.80 V in that time, 13.5 Ah went into it and 19.0 Ah out of LOAD");
-  CHECK_TEXT(gapText(copy, T0 - 2 * day, T0, -360),
+  CHECK_TEXT(gapText(copy, T0 - 2 * day, T0, central),
              "no daily report told of the solar charger between Dec 20 and Dec 22. By the charger's own log (2 days) the "
              "battery was between 11.00 and 12.80 V in that time, 13.5 Ah went into it and 19.0 Ah out of LOAD");
   CHECK_TEXT(gapText(copy, T0 - 20 * day, T0 - 5 * day),
              "no daily report told of the solar charger between Dec 3 and Dec 18. By the charger's own log (1 day) the "
              "battery was between 12.00 and 14.00 V in that time, 0.0 Ah went into it and 9.5 Ah out of LOAD");
+  // Each date is on the clock of its own time. This clock goes ahead at 08:00 UTC on Mar 14, 2027, and the
+  // reports come at 05:30 UTC: half an hour before midnight in winter, half an hour after it in summer.
+  const auto changes = [](uint32_t at) { return at < 1805011200ul ? -360 : -300; };
+  const uint32_t night = 1805002200ul;
+  Copy spring;
+  CHECK(take(&spring, note, night + 2 * day));
+  CHECK_TEXT(gapText(spring, night, night + 2 * day, changes),
+             "no daily report told of the solar charger between Mar 13 and Mar 16. By the charger's own log (2 days) the "
+             "battery was between 11.00 and 12.80 V in that time, 13.5 Ah went into it and 19.0 Ah out of LOAD");
   // Nor is there where a report is not one, or the log has no day of the time.
   CHECK_TEXT(gapText(copy, 0, T0), "");
   CHECK_TEXT(gapText(copy, T0, T0 - 3 * day), "");
@@ -1911,7 +1924,7 @@ static void testDescribeGap() {
   CHECK(longest.size() < GAP_TEXT_MAX - 20);
   char small[40];
   memset(small, 'x', sizeof(small));
-  CHECK(describeGap(full, end - 35 * day, end, 0, small, 20));
+  CHECK(describeGap(full, end - 35 * day, end, utc, small, 20));
   CHECK_TEXT(small, longest.substr(0, 19));
   CHECK_NUM(small[20], 'x');
 }

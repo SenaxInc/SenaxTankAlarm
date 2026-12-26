@@ -63,7 +63,7 @@ The system is quiet by design, to save battery and data. These are normal:
 
 ## 3. A Client Does Not Report
 
-After 49 hours without a word the Server marks a Client as stale and sends one text. From v2.5.0 on the daily email tells sooner: its subject names each site whose last reading is a day old or more, after **NO NEW READING**.
+After 49 hours without a word the Server marks a Client as stale and sends one text, and one more when the Client reports again. (Up to v2.6.0 the first text came again an hour after every restart of the Server, for as long as the Client stayed silent.) From v2.5.0 on the daily email tells sooner: its subject names each site whose last reading is a day old or more, after **NO NEW READING**.
 
 1. **Notehub, Devices:** when was the Client there last?
    - *Never:* it does not know its project, or has no coverage. If its serial output says `WARNING: No Product UID configured!`, the firmware was built without one: [Config Files Guide](CONFIG_FILES_GUIDE.md).
@@ -143,7 +143,7 @@ A Client up to v2.3.1 with several of these sensors names the reason of the one 
 
 **"Sensor stuck":** ten readings in a row that differ by less than 0.05. A tank that nobody uses does that too. Switch **Stuck Sensor Detection** off for it. Up to v2.3.1, switch it off for every float switch: it holds the alarm back.
 
-**Float switches and pulse sensors** on the Opta's own inputs are not read up to v2.5.0: see [Known limitations](../../README.md#-known-limitations). **0-10V sensors** on them read about 8% low up to v2.3.1.
+**Float switches and pulse sensors** on the Opta's own inputs are not read up to v2.6.0: see [Known limitations](../../README.md#-known-limitations). **0-10V sensors** on them read about 8% low up to v2.3.1.
 
 ---
 
@@ -166,7 +166,15 @@ A Client up to v2.3.1 with several of these sensors names the reason of the one 
 
 **Test it without an alarm:** **Send Test SMS** and **Send Test Email** on the Server Settings page.
 
+**A reply does nothing** (STOP, START, SNOOZE): a reply comes back through Twilio and Notehub, as Step 3 of the **SMS Setup Guide** (`/sms-setup`) sets it up.
+1. **Twilio, messaging log:** did the reply come in? If not, it never reached Twilio: look at the number that it was sent to.
+2. **Notehub, Events:** is there an `sms_inbound.qi` of the Server at that time?
+   - *No:* Twilio kept the reply. Look whether the number is a sender of a **Messaging Service**: such a service comes before the number's own setting, and with its inbound messages on **Receive the message** it calls no webhook at all. Set it to **Defer to sender's webhook**. Otherwise the number's **A message comes in** does not name the Function, or the Function could not pass the reply on: check its four constants, and look in Twilio's error log for an error that stopped it.
+   - *Yes:* the Server had it. It answers SNOOZE and UNSNOOZE only for a number on the **Contacts** page, and it pauses only the reminders of an alarm that texts this number. With no such alarm it says so.
+
 **The daily email is missing:** its time and recipients are on the **Contacts** page. The Server must have been running and online at that time. **Firmware up to v2.3.1 sends none at all when the Server started before its Notecard had the time**, as at its first start and after a long power failure: restart the Server once it is online, or save another time on the Contacts page.
+
+**The daily email comes an hour early or late, or its times are an hour off:** look at **Time Zone** and **Daylight Saving Time** under *Daily Report* on the **Contacts** page. Up to v2.5.0 the Server's clock does not change by itself: tick **Observe DST** in spring and untick it in fall.
 
 **The daily email shows the same reading as the day before:** it has the last reading that came, and there has been none since. From v2.5.0 on the email says so: each reading with the time at which it was taken, one of a day or more marked **NO NEW READING**, and its site named in the subject. (Up to v2.4.0 nothing tells it from a new one: look at the time on the sensor's card.)
    - Nothing comes from the Client any more: go on with [Section 3](#3-a-client-does-not-report).
@@ -180,6 +188,7 @@ A Client up to v2.3.1 with several of these sensors names the reason of the one 
 - **A level that swings around the limit:** the alarm ends 2 units inside the limit. A bigger distance (`hysteresis`) can be set [from the browser](ADVANCED_CONFIGURATION_GUIDE.md#settings-without-a-field), or move the limit.
 - **Unsteady readings:** repair the wiring first ([Section 6](#6-readings-are-wrong)).
 - **Reminders every 6 hours:** **Snooze Reminders** on the card, or answer the text with SNOOZE.
+- **The text that a Client is stale, more than once:** up to v2.6.0 it came again an hour after every restart of the Server, for as long as the Client stayed silent. Later versions send it once for each silence, so there is nothing to snooze: a SNOOZE that answers it is told so.
 - **Texts about something nobody can change now:** untick **SMS Alerts** for that alarm. The dashboard still shows it.
 
 ---

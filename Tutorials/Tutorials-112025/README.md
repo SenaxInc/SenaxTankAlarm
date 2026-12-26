@@ -119,7 +119,7 @@ One Server serves up to 20 Clients. The devices never talk to each other directl
 
 ## Errors in These Guides
 
-The guides were written for firmware v2.3.1 and brought along for **firmware v2.5.0** (December 2026): they say so where the two differ. If a guide and your device disagree, please [open an issue](https://github.com/SenaxInc/SenaxTankAlarm/issues).
+The guides were written for firmware v2.3.1 and brought along for **firmware v2.6.0** (December 2026): they say so where the two differ. If a guide and your device disagree, please [open an issue](https://github.com/SenaxInc/SenaxTankAlarm/issues).
 
 - Arduino Opta: [documentation](https://docs.arduino.cc/hardware/opta), [forum](https://forum.arduino.cc/)
 - Blues Notecard and Notehub: [documentation](https://dev.blues.io), [forum](https://discuss.blues.com)

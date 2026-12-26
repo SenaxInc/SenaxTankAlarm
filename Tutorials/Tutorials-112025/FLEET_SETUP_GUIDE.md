@@ -94,7 +94,7 @@ There is no way to change a setting for all Clients at once. Each one is changed
 ## 5. Keeping an Eye on Many Clients
 
 - **Dashboard**: the figure "Stale" counts sensors without a reading for more than 49 hours. A yellow dot is a Client that is not heard, a red one a Client with an alarm.
-- **Text message**: the Server sends one text when a Client has been silent for 49 hours.
+- **Text message**: the Server sends one text when a Client has been silent for 49 hours, and one more when it reports again.
 - **Daily report**: a sensor that is missing or whose level has not moved for days deserves a look.
 - **Client Console**: a Client not heard for a week is marked STALE. Remove it with **Approve Deletion** if it is really gone.
 - **Notehub**: the device's last session and its events tell whether the Client is silent or the Server does not get its notes. See [Troubleshooting](TROUBLESHOOTING_GUIDE.md).

@@ -1,5 +1,6 @@
 // Host tests for TankAlarm_WebAnswer.h and for the functions of the server and the viewer sketch
-// that send with it: the pages, the stylesheet and the pieces of a CSV file. See ../README.md.
+// that send with it: the pages, the stylesheet and the pieces of a CSV file; and for what the two
+// do with a new connection until its request is read. See ../README.md.
 //
 // The browser is a stand-in for the core's EthernetClient that behaves as the Opta's does: a write
 // waits up to 1.5 s for room and comes back with what was taken, perhaps nothing. The clock moves by
@@ -32,6 +33,7 @@ unsigned long millis() { return clockMs; }
 static const unsigned long WRITE_WAIT_MS = 1500;  // SOCKET_TIMEOUT in the core's MbedClient.cpp
 static const size_t BLOCK = 512;                  // what goes out in one write
 static const size_t NEVER = (size_t)-1;
+static int stops = 0;  // how many connections were closed
 
 struct EthernetClient {
   std::string got;             // what the browser received
@@ -60,6 +62,18 @@ struct EthernetClient {
     return part;
   }
 
+  // What the browser asks for, and when that arrives (NEVER: it does not); when it closes the
+  // connection. One that was closed is still "connected" while there is something to read in it.
+  std::string asks;
+  unsigned long asksAtMs = 0;
+  unsigned long closesAtMs = NEVER;
+  bool there = true;  // false: no browser was waiting
+
+  explicit operator bool() const { return there; }
+  int available() const { return clockMs >= asksAtMs ? (int)asks.size() : 0; }
+  bool connected() const { return clockMs < closesAtMs || available() > 0; }
+  void stop() { ++stops; }
+
   // The head of an answer: it always finds room in the empty send buffer of a new connection.
   void print(const char *text) { head += text; }
   void print(const __FlashStringHelper *text) { print(reinterpret_cast<const char *>(text)); }
@@ -82,6 +96,53 @@ static const char STYLE_CSS[] = "body{margin:0}.spinner{width:40px}";
 
 #include <web_answer_server.inc>
 #include <web_answer_viewer.inc>
+
+// --- What the two sketches do with a new connection ---
+
+static unsigned long longestWaitMs = 0;  // between two kicks of the watchdog
+static void safeSleep(unsigned long ms) {
+  clockMs += ms;
+  if (ms > longestWaitMs) longestWaitMs = ms;
+}
+
+typedef std::string String;
+static EthernetClient arriving;  // the connection that waits at the server
+struct WebServer {
+  EthernetClient available() { return arriving; }
+};
+static WebServer gWebServer;
+static unsigned long gLastWebRequestMs = 0;
+static bool gBackupInProgress = false;
+
+static int statusSent = 0;  // 0: no answer
+static void respondStatus(EthernetClient &, int status, const char *) { statusSent = status; }
+// The sketches' own readHttpRequest() are tested in short_memory and in viewer_notes. This one takes
+// the first line, and nothing that is no whole line.
+static int requestsRead = 0;
+static unsigned long headersMayTake = 0;  // ms
+static bool readRequest(EthernetClient &client, String &method, String &path) {
+  ++requestsRead;
+  const size_t space = client.asks.find(' '), end = client.asks.find(' ', space + 1);
+  if (client.available() <= 0 || end == std::string::npos) return false;
+  method = client.asks.substr(0, space);
+  path = client.asks.substr(space + 1, end - space - 1);
+  return true;
+}
+static bool readHttpRequest(EthernetClient &client, unsigned long headersMs, String &method, String &path, String &,
+                            size_t &, bool &, char *, size_t) {
+  headersMayTake = headersMs;
+  return readRequest(client, method, path);
+}
+static bool readHttpRequest(EthernetClient &client, unsigned long headersMs, String &method, String &path, String &,
+                            size_t &, bool &) {
+  headersMayTake = headersMs;
+  return readRequest(client, method, path);
+}
+static std::string wentOn;  // the request that goes on to the pages' handlers
+static void requestGoesOn(EthernetClient &, const String &method, const String &path) { wentOn = method + " " + path; }
+
+#include <web_answer_server_takes.inc>
+#include <web_answer_viewer_takes.inc>
 
 // The same figures at every run
 static uint32_t seed = 1;
@@ -368,7 +429,79 @@ static void theViewersPageArrives() {
   CHECK(clockMs - before == TANKALARM_WEB_ANSWER_TRIES * WRITE_WAIT_MS);
 }
 
+// --- A new connection ---
+
+// What a sketch does with a browser that sends `asks` after so many ms: the ms that it takes
+static unsigned long takes(void (*sketch)(), const std::string &asks, unsigned long afterMs = 0,
+                           unsigned long closesAfterMs = NEVER) {
+  arriving = EthernetClient();
+  arriving.asks = asks;
+  arriving.asksAtMs = clockMs + afterMs;
+  if (closesAfterMs != NEVER) arriving.closesAtMs = clockMs + closesAfterMs;
+  stops = statusSent = requestsRead = 0;
+  longestWaitMs = 0;
+  wentOn.clear();
+  const unsigned long before = clockMs;
+  sketch();
+  return clockMs - before;
+}
+
+static const char kRequest[] = "GET /api/contacts HTTP/1.1\r\n\r\n";
+
+// The spare connection of a browser: nothing comes on it. It is closed without a word, for the
+// browser would take one for the answer to its next request.
+static void aSilentConnectionGetsNoAnswer() {
+  CHECK(TANKALARM_WEB_REQUEST_MAX_MS <= 5000UL);  // for so long loop() does nothing else
+  for (void (*sketch)() : {serverTakes, viewerTakes}) {
+    CHECK(takes(sketch, "") == TANKALARM_WEB_REQUEST_MAX_MS);
+    CHECK(statusSent == 0 && requestsRead == 0 && wentOn.empty() && stops == 1);
+    CHECK(longestWaitMs == 1);  // the watchdog is kicked all the while
+    // One that the browser closes meanwhile holds up nothing
+    CHECK(takes(sketch, "", 0, 300) == 300);
+    CHECK(statusSent == 0 && requestsRead == 0 && wentOn.empty() && stops == 1);
+    CHECK(takes(sketch, "", 0, 0) == 0);
+    CHECK(statusSent == 0 && requestsRead == 0 && wentOn.empty() && stops == 1);
+    // What comes later is too late: the browser asks again, on another connection
+    CHECK(takes(sketch, kRequest, TANKALARM_WEB_REQUEST_MAX_MS + 1) == TANKALARM_WEB_REQUEST_MAX_MS);
+    CHECK(statusSent == 0 && requestsRead == 0 && wentOn.empty() && stops == 1);
+  }
+}
+
+static void aRequestGoesOn() {
+  for (void (*sketch)() : {serverTakes, viewerTakes}) {
+    for (unsigned long afterMs : {0UL, 1UL, 250UL, 3000UL, 3999UL, 4000UL, 4001UL, 4900UL, TANKALARM_WEB_REQUEST_MAX_MS}) {
+      CHECK(takes(sketch, kRequest, afterMs) == afterMs);
+      CHECK(wentOn == "GET /api/contacts" && requestsRead == 1 && statusSent == 0 && stops == 0);
+      // The headers have what is left of the five seconds. One that begins late has a second all the same.
+      CHECK(headersMayTake == (afterMs < 4000 ? 5000 - afterMs : 1000));
+    }
+    // Also when the browser has closed its side by then
+    CHECK(takes(sketch, kRequest, 0, 0) == 0);
+    CHECK(wentOn == "GET /api/contacts" && requestsRead == 1 && statusSent == 0 && stops == 0);
+    // Something that is no request gets its answer
+    takes(sketch, "GET");
+    CHECK(statusSent == 400 && requestsRead == 1 && wentOn.empty() && stops == 1);
+    // Nobody there
+    arriving.there = false;
+    stops = requestsRead = statusSent = 0;
+    const unsigned long before = clockMs;
+    sketch();
+    CHECK(clockMs == before && stops == 0 && requestsRead == 0 && statusSent == 0);
+  }
+  // While a backup runs, the server sends the browser away at once.
+  gBackupInProgress = true;
+  CHECK(takes(serverTakes, kRequest) == 0 && stops == 1 && requestsRead == 0 && statusSent == 0);
+  CHECK(takes(serverTakes, "") == 0 && stops == 1 && requestsRead == 0 && statusSent == 0);
+  gBackupInProgress = false;
+  // A browser is about, whether it asks for something or not: the weather's request waits for quiet.
+  const unsigned long now = clockMs;
+  takes(serverTakes, "");
+  CHECK(gLastWebRequestMs == now);
+}
+
 int main() {
+  aSilentConnectionGetsNoAnswer();
+  aRequestGoesOn();
   everythingArrives();
   aDocumentArrives();
   aSilentBrowserIsGivenUp();

@@ -32,7 +32,7 @@ The unit at the site: an Arduino Opta with a Blues Notecard. It reads up to eigh
 
 Every message with its fields is in the [Firmware Communication Guide](../Tutorials/Tutorials-112025/FIRMWARE_COMMUNICATION_GUIDE.md).
 
-**What does not work yet in v2.5.0:** the Opta's relays do not switch, and float switches, pulse (Hall RPM) sensors and a clear button on the Opta's inputs are not read: the firmware addresses the wrong pins for them. See [Known Limitations](../README.md#-known-limitations). Up to v2.3.1, 0-10V sensors also read about 8% low, and a battery voltage over a resistor divider reads far too low.
+**What does not work yet in v2.6.0:** the Opta's relays do not switch, and float switches, pulse (Hall RPM) sensors and a clear button on the Opta's inputs are not read: the firmware addresses the wrong pins for them. See [Known Limitations](../README.md#-known-limitations). Up to v2.3.1, 0-10V sensors also read about 8% low, and a battery voltage over a resistor divider reads far too low.
 
 ## Solar Charger Monitoring (SunSaver MPPT)
 

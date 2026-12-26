@@ -88,6 +88,7 @@ struct ClientConfigSnapshot {
 
 struct ConfiguredSensorDisplay {
   char name[24];
+  uint8_t userNumber;
   char monitorType[16];
   char measurementUnit[8];
   char contents[24];

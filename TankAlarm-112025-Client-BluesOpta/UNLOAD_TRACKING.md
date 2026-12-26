@@ -50,7 +50,13 @@ If the Notecard cannot be reached, the note waits in the Client's buffer in flas
 
 ## The Server
 
-`handleUnload()` writes the unload into a list of the last 50 (`MAX_UNLOAD_LOG_ENTRIES`, in memory), sends the text and the email, and sets the sensor's present level to `em`.
+`handleUnload()` writes the unload into a list of the last 50 (`MAX_UNLOAD_LOG_ENTRIES`, in memory), sends the text and the email, and sets the sensor's present level to `em`. A note whose `k` is not a whole number from 1 to 255 is dropped.
+
+Text and email name the sensor by its site and label, with `#N` behind them only when it has a Display Number:
+
+```
+North Farm Fuel Tank #7 unloaded: 85.5 inches delivered (peak 90.0, now 4.5)
+```
 
 `GET /api/unloads` (needs a login) returns the list, newest first:
 
@@ -60,7 +66,7 @@ If the Notecard cannot be reached, the note waits in the Client's buffer in flas
   "unloads": [
     {
       "t": 1766354400, "pt": 1766300400,
-      "s": "North Farm", "c": "dev:864475044123456", "n": "Tank", "k": 1,
+      "s": "North Farm", "c": "dev:864475044123456", "n": "Fuel Tank", "k": 1, "un": 7,
       "pk": 90, "em": 4.5, "dl": 85.5,
       "pma": 19.2, "ema": 4.3,
       "mu": "inches",
@@ -70,4 +76,4 @@ If the Notecard cannot be reached, the note waits in the Client's buffer in flas
 }
 ```
 
-`dl` is `pk` less `em`. Two fields say less than their names: `n` is always `Tank`, because the note carries no label, and `sms` says that the Client asked for a text, not that one went out. Up to v2.3.1 `sms` is always `false`.
+`dl` is `pk` less `em`. The note carries no label and no Display Number, so `n` and `un` are what the Server knows of the sensor: `n` is empty when it has no label for it, and `un` is left out when the sensor has no Display Number. `sms` says that the Client asked for a text, not that one went out. Up to v2.5.0 `n` is always `Tank` and there is no `un`; up to v2.3.1 `sms` is always `false`.

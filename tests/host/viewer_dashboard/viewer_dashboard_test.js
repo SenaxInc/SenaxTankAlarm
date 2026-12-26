@@ -208,6 +208,16 @@ vm.runInContext(scripts[scripts.length - 1], ctx);
   const pre = elements.alarmGrid.children.map((c) => c.innerHTML).join('');
   check('pre-sync snooze shows no age', pre.includes('ALARM: triggered - reminders snoozed</div>'), pre);
 
+  // A float that is off, and one that has sent nothing yet.
+  const lowFloat = { c: 'dev:A1', s: 'Site A', n: 'Low Float', k: 4, ot: 'tank', st: 'digital', l: 0, mu: 'inches', a: false, at: 'clear', u: NOW - 300 };
+  apiSensors.sensors = [lowFloat, Object.assign({}, lowFloat, { n: 'New Float', k: 5, l: undefined })];
+  vm.runInContext(scripts[scripts.length - 1], ctx);
+  for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+  const floats = elements.siteSections.children[0].children[2].children.map((c) => c.innerHTML);
+  const cardOf = (name) => floats.find((c) => c.includes(name)) || 'no card of ' + name;
+  check('float OFF', cardOf('Low Float').includes('<div class="dc-value">OFF <small></small></div>'), cardOf('Low Float'));
+  check('float without a value', cardOf('New Float').includes('<div class="dc-value">-- <small></small></div>'), cardOf('New Float'));
+
   // A summary older than two publish periods is flagged.
   apiSensors.ge = NOW - 3 * 21600;
   apiSensors.sensors = [];

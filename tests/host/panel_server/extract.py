@@ -157,7 +157,7 @@ parts.append(between('static const uint8_t kPanelAlertOwed[PANEL_ALERT_KINDS] = 
 for name in ['isValidClientUid', 'fnv1a32', 'findClientMetadata', 'findOrCreateClientMetadata', 'findPanelClient',
              'findOrCreatePanelClient', 'panelEstimateGone', 'notePanelEstimateGone', 'removePanelClient',
              'panelSiteName', 'panelSettingsFor',
-             'panelOffsetMinutes', 'notePanelDay', 'holdPanelArrival',
+             'localOffsetMinutes', 'panelOffsetMinutes', 'notePanelDay', 'holdPanelArrival',
              'takePanelArrival', 'sendOwedPanelAlerts',
              'learnServerUid', 'retryOwedPanelAlerts', 'notePanelAlarm', 'panelSaidOtherwiseSince',
              'noteChargerAlarm', 'tellNewChargerAlarm', 'tellHeldChargerAlarms', 'tellChargerAlarm',
@@ -258,7 +258,7 @@ parts.append('static void dfuPanels() {\n' + dfu + '}\n')
 
 # handleAlarm(): the system alarms, up to where the sensor alarms begin.
 alarm = between('static void handleAlarm(JsonDocument &doc, double epoch) {\n',
-                '  uint8_t sensorIndex = doc["k"].as<uint8_t>();\n  SensorRecord *rec = upsertSensorRecord(clientUid, sensorIndex);\n')
+                '  JsonVariantConst kv = doc["k"];\n  const uint8_t sensorIndex = noteSensorNumber(')
 parts.append(alarm + '  sensorAlarms++;\n}\n')
 
 # handleDaily(): up to the alarm summary.
