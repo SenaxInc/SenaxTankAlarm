@@ -38,7 +38,7 @@ LIFTED_DEFINES   := SENSOR_REGISTRY_PATH CLIENT_METADATA_CACHE_PATH FLASH_REGIST
                     SMS_WELCOME_MESSAGE OPTOUT_NOT_RECORDED
 LIFTED_VARIABLES := gSensorRecords gSensorRecordCount gSensorHashTable gSensorRegistryDirty \
                     gClientMetadata gClientMetadataCount gClientMetadataDirty gRegistrySaveGate gMetadataSaveGate \
-                    gLastStaleCheckMillis
+                    gLastStaleCheckMillis gNotecardAvailable
 LIFTED_STRUCTS   := SensorRecord ClientMetadata
 LIFTED_FUNCTIONS := isValidClientUid \
                     hashSensorKey initSensorHashTable insertSensorIntoHash rebuildSensorHashTable \
@@ -48,7 +48,8 @@ LIFTED_FUNCTIONS := isValidClientUid \
                     findClientMetadata findOrCreateClientMetadata \
                     clientMetadataKeyHash flashMetadataSaveDue flashNoteRamImageSaved \
                     saveClientMetadataCache fillClientMetadata loadClientMetadataCache \
-                    deduplicateSensorRecordsLinear pruneStaleOrphanSensors checkStaleClients \
+                    deduplicateSensorRecordsLinear pruneStaleOrphanSensors \
+                    sendServerSmsAlert staleSweepTextOut checkStaleClients \
                     phoneDigits samePhoneNumber isRealPhoneNumber isSmsOptedOut \
                     resolveContactName isKnownContactPhone phoneReceivesAlarm phoneReceivesServerTexts \
                     applyReminderSnooze silentClientTextStands answerWithoutAlarm handleSmsInbound

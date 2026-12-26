@@ -9,6 +9,10 @@
 // later, sent the text again, and a restart in a silence lost the text that the client reports
 // again. The mark is saved now, in the sweep that sets or clears it.
 //
+// A saved mark says for good that the text is out. So it is set, or taken back, only with a text
+// that somebody got, or that nobody is there to get: one that the Notecard took for no number is
+// tried again by the next sweep, and none is tried while the Notecard does not answer.
+//
 // A SNOOZE reply pauses the reminders of an alarm (handleSmsInbound()). The text that a client is
 // silent is no reminder, so there is nothing to pause. Whoever answers it with SNOOZE was told "No
 // active alarms are associated with this number.", which says nothing of the text that was
@@ -18,8 +22,8 @@
 // The code under test is the sketch's own: ../tools/lift_from_sketch.py copies the sweep, the
 // record's save and load, the hash that decides which of its fields may not wait, the registry's
 // functions and the handler of a reply, and ../ftp_transfer/lift_blocks.py the two records. What
-// they talk to is here: the two files as the last save wrote them, the server's clock, the texts
-// that go out, and the contacts.
+// they talk to is here: the two files as the last save wrote them, the server's clock, what
+// becomes of a text that goes out, whether the Notecard answers, and the contacts.
 
 #include <ctype.h>
 #include <math.h>
@@ -52,6 +56,7 @@ static std::string gCase;  // the run that is under way, for a failed check's li
       if (gFailures <= 40) {                                                               \
         printf("FAIL %s:%d: %s%s%s\n", __FILE__, __LINE__, #cond, gCase.empty() ? "" : "   in: ", \
                gCase.c_str());                                                             \
+        fflush(stdout); /* so that the line is there if a sanitizer stops the run later */ \
       }                                                                                    \
     }                                                                                      \
   } while (0)
@@ -131,12 +136,24 @@ static void pruneOrphanedSensorRecords(const char *) {}
 static void archiveClientToFtp(const char *) {}
 static void removeClientData(const char *) {}
 
-// The texts that go out. To the recipients of the server's own events: the sweep's two.
-static std::vector<std::string> gServerTexts;
-static uint8_t sendServerSmsAlert(const char *message) {
-  gServerTexts.push_back(message);
-  return 1;
-}
+// The texts that go out. To the recipients of the server's own events: the sweep's two, through
+// the sketch's own sendServerSmsAlert(), which picks the list. What becomes of a text is set
+// here, and told as sendSmsAlert() tells it: for how many numbers the Notecard took the text, and
+// whether a later try is worth it.
+enum TextFate {
+  TEXT_OUT,         // the Notecard took it for the number on the list
+  TEXT_NOT_TAKEN,   // ... for no number: nobody has it, and a later try may bring it
+  TEXT_FOR_SOME,    // ... for one number and not for another, which a later try may reach
+  TEXT_FOR_NOBODY   // no number is on a list, which a later try would not change
+};
+static TextFate gTextFate = TEXT_OUT;
+static std::vector<std::string> gServerTexts;  // the texts that somebody got
+static std::vector<std::string> gTextLists;    // the list that each try went to
+static unsigned gTextTries = 0;                // every try, also one that reached nobody
+static unsigned gSweeps = 0;                   // how often the sweep has run (serverRuns())
+// (As the sketch declares it: testTheSketchIsAsTheTestTakesIt() holds this against the sketch's.)
+static uint8_t sendSmsAlert(const char *message, const char *alarmId = nullptr, const char *listKey = "smsAlertRecipients",
+                            bool *failed = nullptr, charger::Texted *texted = nullptr);
 // To one number: the answer to a reply.
 struct Answer {
   std::string to;
@@ -170,6 +187,7 @@ static HostConfig gConfig;
 
 #include <silent_client_blocks.inc>  // the #defines and the two records
 static SensorRecord *upsertSensorRecord(const char *clientUid, uint8_t sensorIndex, bool *created = nullptr);
+static uint8_t sendServerSmsAlert(const char *message, bool *failed = nullptr);
 static bool phoneReceivesAlarm(JsonDocument &contactsDoc, const char *phone, const char *alarmId,
                                const char *listKey = "smsAlertRecipients");
 // The times that the save of the clients' entries goes by, as the sketch has them
@@ -181,6 +199,23 @@ static const flashsave::GateTimes kMetadataSaveTimes = {
 
 static void broadcastSnoozeChange(const SensorRecord &rec, bool snoozed, const char *who) {
   gBroadcasts.push_back(std::string(snoozed ? "snoozed " : "resumed ") + rec.site + " by " + who);
+}
+
+static uint8_t sendSmsAlert(const char *message, const char *alarmId, const char *listKey, bool *failed,
+                            charger::Texted *texted) {
+  ++gTextTries;
+  gTextLists.push_back(listKey != nullptr ? listKey : "");
+  // A text of the server's own, of which nobody keeps who got it; the sweep asks whether a later
+  // try is worth it
+  CHECK(alarmId == nullptr && texted == nullptr && failed != nullptr);
+  if (failed != nullptr) {
+    *failed = gTextFate == TEXT_NOT_TAKEN || gTextFate == TEXT_FOR_SOME;
+  }
+  if (gTextFate == TEXT_NOT_TAKEN || gTextFate == TEXT_FOR_NOBODY) {
+    return 0;
+  }
+  gServerTexts.push_back(message);
+  return 1;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -220,6 +255,11 @@ static void start(const char *name) {
   gStored[STORE_REGISTRY] = TANKALARM_STORED_NONE;
   gStored[STORE_METADATA] = TANKALARM_STORED_NONE;
   gServerTexts.clear();
+  gTextLists.clear();
+  gTextTries = 0;
+  gTextFate = TEXT_OUT;
+  gSweeps = 0;
+  gNotecardAvailable = true;
   gAnswers.clear();
   gBroadcasts.clear();
   gContacts = kContacts;
@@ -253,6 +293,7 @@ static void serverRuns(double seconds) {
     const unsigned long now = millis();
     if (now - gLastStaleCheckMillis > STALE_CHECK_INTERVAL_MS) {
       gLastStaleCheckMillis = now;
+      ++gSweeps;
       checkStaleClients();
     }
     Serial.printed.clear();
@@ -265,6 +306,14 @@ static void serverRunsUntilTexts(size_t count) {
     serverRuns(MINUTE);
   }
   CHECK(gServerTexts.size() == count);
+}
+
+// ... until it has tried `count` texts in all, those that reached nobody too
+static void serverRunsUntilTries(unsigned count) {
+  for (int minute = 0; minute < 4 * 24 * 60 && gTextTries < count; ++minute) {
+    serverRuns(MINUTE);
+  }
+  CHECK(gTextTries == count);
 }
 
 // A client's daily report, as the handlers leave the server: its sensor's reading with its time,
@@ -304,6 +353,7 @@ static void restart() {
   gMetadataSaveGate = flashsave::SaveGate();
   hostMillis = 0;
   gLastStaleCheckMillis = 0;
+  gNotecardAvailable = true;
   loadSensorRegistry();
   loadClientMetadataCache();
   Serial.printed.clear();
@@ -560,7 +610,7 @@ static void testAMarkWhoseSaveFailed() {
   gMetadataSaveFails = true;
   serverRunsUntilTexts(1);
   gMetadataSaveFails = false;
-  CHECK(gServerTexts[0].compare(0, 27, "Client stale: North Lease (") == 0);
+  CHECK(gServerTexts.size() == 1 && gServerTexts[0].compare(0, 27, "Client stale: North Lease (") == 0);
   CHECK(marked(NORTH) && !markedInFile(NORTH) && gMetadataSaves == saves);
   serverRuns(30 * MINUTE);
   report(CREEK, "Creek Pad");  // a reading of another client's: the file's flag is up again
@@ -571,6 +621,247 @@ static void testAMarkWhoseSaveFailed() {
   restart();
   serverRuns(20 * HOUR);
   CHECK(gServerTexts.size() == 1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// A text that nobody got
+// ---------------------------------------------------------------------------------------------
+
+static std::string answerTo(const char *from, const char *words);  // (below, with the replies)
+
+static std::string silentFor(const char *site, const char *clientUid, double since) {
+  char text[160];
+  snprintf(text, sizeof(text), "Client stale: %s (%s) - no data for %.1f hours.", site, clientUid,
+           (gNow - since) / 3600.0);
+  return text;
+}
+
+// The mark says that the text is out. A text that the Notecard took for no number is not: the
+// mark stays as it was, and the next sweep tries again, an hour later, for as long as it takes.
+// With the mark saved, nothing else would bring such a text: before, a restart did, as it brought
+// every text again.
+static void testATextThatNobodyGot() {
+  start("a text that the Notecard did not take");
+  report(NORTH, "North Lease");
+  gTextFate = TEXT_NOT_TAKEN;
+  serverRunsUntilTries(1);
+  CHECK(gNow - T0 >= 49 * HOUR && gNow - T0 < 50 * HOUR + 2 * MINUTE);
+  // Nobody has it, and nothing says that anybody does, in memory or in the file
+  CHECK(gServerTexts.empty() && !marked(NORTH) && !markedInFile(NORTH));
+  // Every sweep tries once more
+  unsigned sweeps = gSweeps;
+  serverRunsUntilTries(4);
+  CHECK(gSweeps == sweeps + 3);
+  CHECK(gServerTexts.empty() && !marked(NORTH) && !markedInFile(NORTH));
+  CHECK(answerTo(DANA, "SNOOZE") == kNoAlarms);  // no text of the client's silence stands yet
+  // The Notecard takes it: the text is out, with the silence as long as it is by then, and the
+  // mark is set and saved in the same sweep
+  gTextFate = TEXT_OUT;
+  sweeps = gSweeps;
+  serverRunsUntilTries(5);
+  CHECK(gSweeps == sweeps + 1);
+  CHECK(gServerTexts.size() == 1 && gServerTexts[0] == silentFor("North Lease", NORTH, T0));
+  CHECK(gNow - T0 > 53 * HOUR);
+  CHECK(marked(NORTH) && markedInFile(NORTH));
+  CHECK(answerTo(DANA, "SNOOZE") == kNoAlarmsAndTheText);
+  // ... and that was this silence's last try
+  serverRuns(60 * HOUR);
+  CHECK(gTextTries == 5 && gServerTexts.size() == 1);
+
+  // A restart while the text waits loses nothing: the file has no mark, and the first sweep
+  // after the start tries again
+  start("a restart while a text waits");
+  report(NORTH, "North Lease");
+  gTextFate = TEXT_NOT_TAKEN;
+  serverRunsUntilTries(2);
+  restart();
+  CHECK(!marked(NORTH));
+  gTextFate = TEXT_OUT;
+  serverRunsUntilTries(3);
+  CHECK(gServerTexts.size() == 1 && gServerTexts[0] == silentFor("North Lease", NORTH, T0));
+  CHECK(marked(NORTH) && markedInFile(NORTH));
+  restart();
+  serverRuns(60 * HOUR);
+  CHECK(gTextTries == 3 && gServerTexts.size() == 1 && marked(NORTH));
+
+  // Nobody is there to send it to, which another try would not change: the mark is set, as it
+  // was before, and the sweep does not come back to it every hour
+  start("nobody to send the text to");
+  report(NORTH, "North Lease");
+  gTextFate = TEXT_FOR_NOBODY;
+  serverRunsUntilTries(1);
+  CHECK(gServerTexts.empty() && marked(NORTH) && markedInFile(NORTH));
+  serverRuns(60 * HOUR);
+  CHECK(gTextTries == 1);
+
+  // A text that one of its recipients got is out: who got it is not kept, and another try would
+  // bring it to that number again
+  start("a text that one of two numbers got");
+  report(NORTH, "North Lease");
+  gTextFate = TEXT_FOR_SOME;
+  serverRunsUntilTries(1);
+  CHECK(gServerTexts.size() == 1 && marked(NORTH) && markedInFile(NORTH));
+  serverRuns(60 * HOUR);
+  CHECK(gTextTries == 1 && gServerTexts.size() == 1);
+
+  // The text that the client reports again waits in the same way. Its mark stays until it is
+  // out, in memory and in the file, so that a restart does not lose it either
+  start("the text that the client reports again is not taken");
+  report(NORTH, "North Lease");
+  serverRunsUntilTexts(1);
+  CHECK(gTextTries == 1 && marked(NORTH));
+  report(NORTH, "North Lease");
+  gTextFate = TEXT_NOT_TAKEN;
+  sweeps = gSweeps;
+  serverRunsUntilTries(3);
+  CHECK(gSweeps == sweeps + 2);
+  CHECK(gServerTexts.size() == 1 && marked(NORTH) && markedInFile(NORTH));
+  restart();
+  CHECK(marked(NORTH));
+  serverRunsUntilTries(4);
+  CHECK(gServerTexts.size() == 1 && marked(NORTH) && markedInFile(NORTH));
+  gTextFate = TEXT_OUT;
+  sweeps = gSweeps;
+  serverRunsUntilTries(5);
+  CHECK(gSweeps == sweeps + 1);
+  CHECK(gServerTexts.size() == 2 && gServerTexts[1] == kNorthBack);
+  CHECK(!marked(NORTH) && !markedInFile(NORTH));
+  restart();
+  serverRuns(30 * HOUR);
+  CHECK(gTextTries == 5 && gServerTexts.size() == 2);
+}
+
+// While the Notecard does not answer, the sweep sends no text at all: each try would hold loop()
+// for as long as the Notecard's library takes to give its requests up, and a server whose
+// Notecard is silent hears of no client, so every client's text would come due. The texts wait
+// for the first sweep after the Notecard is back.
+static void testNoTextWhileTheNotecardIsSilent() {
+  start("no text while the Notecard does not answer");
+  report(NORTH, "North Lease");
+  report(CREEK, "Creek Pad");
+  serverRuns(40 * HOUR);
+  gNotecardAvailable = false;
+  serverRuns(40 * HOUR);
+  CHECK(gTextTries == 0 && !marked(NORTH) && !marked(CREEK));
+  CHECK(answerTo(DANA, "SNOOZE") == kNoAlarms);
+  // It is back, and nothing was heard of the two clients: both texts go out in the next sweep
+  gNotecardAvailable = true;
+  unsigned sweeps = gSweeps;
+  serverRunsUntilTries(2);
+  CHECK(gSweeps == sweeps + 1);
+  CHECK(gServerTexts.size() == 2 && gServerTexts[0] == silentFor("North Lease", NORTH, T0));
+  CHECK(gServerTexts.size() == 2 && gServerTexts[1] == silentFor("Creek Pad", CREEK, T0));
+  CHECK(marked(NORTH) && marked(CREEK) && markedInFile(NORTH) && markedInFile(CREEK));
+  // The text that a client reports again waits for the Notecard as well, with its mark
+  report(NORTH, "North Lease");
+  gNotecardAvailable = false;
+  serverRuns(5 * HOUR);
+  CHECK(gTextTries == 2 && marked(NORTH) && markedInFile(NORTH));
+  gNotecardAvailable = true;
+  sweeps = gSweeps;
+  serverRunsUntilTries(3);
+  CHECK(gSweeps == sweeps + 1);
+  CHECK(gServerTexts.size() == 3 && gServerTexts[2] == kNorthBack && !marked(NORTH) && marked(CREEK));
+
+  // A client that was heard of when the Notecard came back, before the sweep ran, was never
+  // silent to the server's knowledge beyond what it then knows: no text of it
+  start("heard again before the sweep after the Notecard is back");
+  report(NORTH, "North Lease");
+  serverRuns(40 * HOUR);
+  gNotecardAvailable = false;
+  serverRuns(40 * HOUR);
+  gNotecardAvailable = true;
+  report(NORTH, "North Lease");
+  serverRuns(10 * HOUR);
+  CHECK(gTextTries == 0 && !marked(NORTH));
+}
+
+// One try in a sweep that reaches nobody is the most. With two texts due, the second waits
+// behind the first that was not taken, whichever of the two kinds each is, and both go out in
+// the first sweep whose first try is taken.
+static void testOneLostTryInASweep() {
+  start("two texts are due and the first is not taken");
+  report(NORTH, "North Lease");
+  report(CREEK, "Creek Pad");
+  gTextFate = TEXT_NOT_TAKEN;
+  serverRunsUntilTries(1);
+  unsigned sweeps = gSweeps;
+  serverRunsUntilTries(4);
+  CHECK(gSweeps == sweeps + 3);  // one try each, not one for each client
+  CHECK(gServerTexts.empty() && !marked(NORTH) && !marked(CREEK));
+  gTextFate = TEXT_OUT;
+  sweeps = gSweeps;
+  serverRunsUntilTries(6);
+  CHECK(gSweeps == sweeps + 1);
+  CHECK(gServerTexts.size() == 2 && marked(NORTH) && marked(CREEK) && markedInFile(NORTH) && markedInFile(CREEK));
+  CHECK(gServerTexts.size() == 2 && gServerTexts[0] == silentFor("North Lease", NORTH, T0) &&
+        gServerTexts[1] == silentFor("Creek Pad", CREEK, T0));
+
+  // The first client's text that it reports again is owed, and the second client falls silent
+  start("a text is owed and another comes due");
+  report(NORTH, "North Lease");
+  serverRuns(10 * HOUR);
+  const double creekHeard = gNow;
+  report(CREEK, "Creek Pad");
+  serverRunsUntilTexts(1);
+  CHECK(marked(NORTH) && gTextTries == 1);
+  report(NORTH, "North Lease");
+  gTextFate = TEXT_NOT_TAKEN;
+  sweeps = gSweeps;
+  serverRuns(14 * HOUR);
+  CHECK(gNow - creekHeard > 50 * HOUR);  // the second one's silence is past its 49 hours
+  CHECK(gSweeps - sweeps >= 13 && gTextTries - 1 == gSweeps - sweeps);
+  CHECK(gServerTexts.size() == 1 && marked(NORTH) && !marked(CREEK));
+  gTextFate = TEXT_OUT;
+  sweeps = gSweeps;
+  serverRunsUntilTexts(3);
+  CHECK(gSweeps == sweeps + 1);
+  CHECK(gServerTexts.size() == 3 && gServerTexts[1] == kNorthBack &&
+        gServerTexts[2] == silentFor("Creek Pad", CREEK, creekHeard));
+  CHECK(!marked(NORTH) && marked(CREEK) && !markedInFile(NORTH) && markedInFile(CREEK));
+
+  // ... and the other way round: the second client's text is the one that is not taken, after
+  // the first one's went out in the same sweep
+  start("the second of two texts is not taken");
+  report(NORTH, "North Lease");
+  report(CREEK, "Creek Pad");
+  serverRuns(48 * HOUR);
+  gTextFate = TEXT_FOR_SOME;  // (out for the stand-in's count, with a number left that a later try may reach)
+  serverRunsUntilTries(2);
+  CHECK(gServerTexts.size() == 2 && marked(NORTH) && marked(CREEK));
+}
+
+// The sweep's texts go through the sketch's own sendServerSmsAlert(): to the list for the
+// server's events where it has an entry, to the alarms' list otherwise, also where the contacts
+// do not read. phoneReceivesServerTexts() finds the numbers of an answer in the same way.
+static void testTheListOfTheSweepsTexts() {
+  start("the list that the sweep's texts go to");
+  report(NORTH, "North Lease");
+  serverRunsUntilTexts(1);
+  CHECK(gTextLists.size() == 1 && gTextLists[0] == "serverSmsRecipients");
+  report(NORTH, "North Lease");
+  serverRunsUntilTexts(2);
+  CHECK(gTextLists.size() == 2 && gTextLists[1] == "serverSmsRecipients");
+
+  start("the alarms' list where the server's own is empty");
+  gContacts = "{\"contacts\":[{\"id\":\"c1\",\"name\":\"Dana\",\"phone\":\"+15555550101\"}],"
+              "\"smsAlertRecipients\":[\"c1\"],\"serverSmsRecipients\":[]}";
+  report(NORTH, "North Lease");
+  serverRunsUntilTexts(1);
+  CHECK(gTextLists.size() == 1 && gTextLists[0] == "smsAlertRecipients");
+
+  start("the alarms' list where there is no list of the server's own");
+  gContacts = "{\"contacts\":[{\"id\":\"c1\",\"name\":\"Dana\",\"phone\":\"+15555550101\"}],"
+              "\"smsAlertRecipients\":[\"c1\"]}";
+  report(NORTH, "North Lease");
+  serverRunsUntilTexts(1);
+  CHECK(gTextLists.size() == 1 && gTextLists[0] == "smsAlertRecipients");
+
+  start("the alarms' list where the contacts do not read");
+  gContacts = "{\"contacts\":[";
+  report(NORTH, "North Lease");
+  serverRunsUntilTexts(1);
+  CHECK(gTextLists.size() == 1 && gTextLists[0] == "smsAlertRecipients");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -701,7 +992,8 @@ static void testAMarkedClientWithoutSensors() {
   // The first client reports again: the text of that comes, and its mark is taken back
   report(NORTH, "North Lease");
   serverRunsUntilTexts(3);
-  CHECK(gServerTexts[2] == kNorthBack && !marked(NORTH) && !markedInFile(NORTH) && marked(CREEK));
+  CHECK(gServerTexts.size() == 3 && gServerTexts[2] == kNorthBack);
+  CHECK(!marked(NORTH) && !markedInFile(NORTH) && marked(CREEK));
   CHECK(answerTo(DANA, "SNOOZE") == kNoAlarmsAndTheText);
   report(CREEK, "Creek Pad");
   serverRunsUntilTexts(4);
@@ -834,14 +1126,21 @@ static void testTheSketchIsAsTheTestTakesIt() {
   // The sweep's two texts go to the recipients of the server's own events and nowhere else, so
   // those are the numbers that an answer about the text is for (phoneReceivesServerTexts())
   CHECK(countOf(text, "\"Client stale: %s (%s) - no data for %.1f hours.\",") == 1);
-  CHECK(countOf(text, "        sendServerSmsAlert(message);\n"
-                      "        addServerSerialLog(message, \"warn\", \"stale\");\n") == 1);
+  CHECK(countOf(text, "        if (!staleSweepTextOut(message)) {\n") == 1);
+  CHECK(countOf(text, "        if (!staleSweepTextOut(recoveryMsg)) {\n") == 1);
+  CHECK(countOf(text, "staleSweepTextOut(") == 4);  // with its own line and a comment: nothing else sends them
+  CHECK(countOf(text, "  const uint8_t queued = sendServerSmsAlert(message, &failed);\n") == 1);
+  // sendSmsAlert() as the test's stand-in takes it, with what is left out of a call
+  CHECK(countOf(text, "static uint8_t sendSmsAlert(const char *message, const char *alarmId = nullptr, "
+                      "const char *listKey = \"smsAlertRecipients\",\n"
+                      "                            bool *failed = nullptr, charger::Texted *texted = nullptr);\n") == 1);
+  CHECK(countOf(text, "static uint8_t sendServerSmsAlert(const char *message, bool *failed = nullptr);\n") == 1);
   // The clients that the sweep passes over, which silentClientTextStands() passes over as well
   CHECK(countOf(text, "    if (totalSensors == 0 || latestUpdate <= 0.0) continue;\n") == 1);
   // Nothing but the sweep sets or clears the mark, and a start takes it from the file
   CHECK(countOf(text, "staleAlertSent = ") == 3);
-  CHECK(countOf(text, "        meta.staleAlertSent = true;\n") == 1);
-  CHECK(countOf(text, "        meta.staleAlertSent = false;\n") == 1);
+  CHECK(countOf(text, "          meta.staleAlertSent = true;\n") == 1);
+  CHECK(countOf(text, "          meta.staleAlertSent = false;\n") == 1);
   CHECK(countOf(text, "      meta.staleAlertSent = obj[\"sas\"] | false;\n") == 1);
 }
 
@@ -853,6 +1152,10 @@ int main() {
   testAFileFromBeforeTheMark();
   testEachClientsOwnMark();
   testAMarkWhoseSaveFailed();
+  testATextThatNobodyGot();
+  testNoTextWhileTheNotecardIsSilent();
+  testOneLostTryInASweep();
+  testTheListOfTheSweepsTexts();
   testASnoozeThatAnswersTheText();
   testAMarkedClientWithoutSensors();
   testASnoozeOfAnAlarm();

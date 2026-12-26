@@ -131,7 +131,7 @@ static int gOrphanSearches = 0;  // how often the sweep went on to look for orph
 static void pruneOrphanedSensorRecords(const char *) { ++gOrphanSearches; }  // by the configuration: none
 static uint8_t gTexts = 0;
 static std::string gText;  // the last one
-static uint8_t sendServerSmsAlert(const char *message) {
+static uint8_t sendServerSmsAlert(const char *message, bool * = nullptr) {
   gText = message;
   return ++gTexts;
 }

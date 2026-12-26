@@ -3802,7 +3802,7 @@ static SerialRequestResult requestClientSerialLogs(const char *clientUid, String
 static SensorRecord *upsertSensorRecord(const char *clientUid, uint8_t sensorIndex, bool *created = nullptr);
 static uint8_t sendSmsAlert(const char *message, const char *alarmId = nullptr, const char *listKey = "smsAlertRecipients",
                             bool *failed = nullptr, charger::Texted *texted = nullptr);
-static uint8_t sendServerSmsAlert(const char *message);
+static uint8_t sendServerSmsAlert(const char *message, bool *failed = nullptr);
 static uint8_t sendEmailAlert(const char *subject, const char *message, const char *alarmId = nullptr,
                               bool *failed = nullptr, const char *messageId = nullptr,
                               const char *listKey = "emailAlertRecipients");
@@ -21080,14 +21080,15 @@ static_assert(MAX_SMS_RECIPIENTS_PER_ALERT + 2 <= charger::Texted::MAX, "a text 
 // dedicated serverSmsRecipients list when it has entries; otherwise they fall back to
 // the general alert list so existing installs keep alerting until the operator
 // populates the new list on the Server Settings page.
-static uint8_t sendServerSmsAlert(const char *message) {
+// `failed`, when given, is sendSmsAlert()'s: whether the text is worth another try later.
+static uint8_t sendServerSmsAlert(const char *message, bool *failed) {
   JsonDocument contactsDoc;
   if (loadContactsConfig(contactsDoc) &&
       contactsDoc["serverSmsRecipients"].is<JsonArray>() &&
       contactsDoc["serverSmsRecipients"].as<JsonArray>().size() > 0) {
-    return sendSmsAlert(message, nullptr, "serverSmsRecipients");
+    return sendSmsAlert(message, nullptr, "serverSmsRecipients", failed);
   }
-  return sendSmsAlert(message, nullptr);
+  return sendSmsAlert(message, nullptr, "smsAlertRecipients", failed);
 }
 
 // Returns how many recipients the text was queued for. `failed`, when given, says whether it is worth
@@ -23481,6 +23482,17 @@ static void pruneStaleOrphanSensors(const char *clientUid, double now) {
   }
 }
 
+// Sends one of the two texts of checkStaleClients(). False where nobody has it and a later try
+// may bring it to somebody: the Notecard took it for no number, or the contacts could not be read
+// and the server's first two numbers are not set. True also where there is nobody to send it to,
+// which a later try would not change. A text that some of its recipients got is out: who got it
+// is not kept, and another try would bring it to them a second time.
+static bool staleSweepTextOut(const char *message) {
+  bool failed = false;
+  const uint8_t queued = sendServerSmsAlert(message, &failed);
+  return queued > 0 || !failed;
+}
+
 static void checkStaleClients() {
   double now = currentEpoch();
   if (now <= 0.0) return;  // No time sync yet
@@ -23496,6 +23508,15 @@ static void checkStaleClients() {
   // its end. gClientMetadataDirty does not tell that: it is also up while readings wait
   // for their periodic save (TankAlarm_FlashSave.h).
   bool metadataChangedHere = false;
+  // The sweep's two texts, that a client is silent and that it reports again, wait for the next
+  // sweep where nobody would get them now: while the Notecard does not answer, and from the first
+  // text of this sweep on that reached nobody though a later try may (staleSweepTextOut()). The
+  // mark is set or taken back only with a text that is out, so a text that waits is tried again
+  // every hour, also after a restart. One try in a sweep that reaches nobody is the most: each
+  // costs loop() the time that the Notecard's library takes to give its requests up, for every
+  // number on the list, and a server whose Notecard is silent hears of no client at all, so
+  // every client's text would be due at once.
+  bool textsWait = !gNotecardAvailable;
 
   for (uint8_t i = 0; i < gClientMetadataCount; ++i) {
     ClientMetadata &meta = gClientMetadata[i];
@@ -23537,22 +23558,27 @@ static void checkStaleClients() {
 
     // --- Phase 3: Existing stale client SMS alerting ---
     if (offlineSeconds >= STALE_CLIENT_THRESHOLD_SECONDS) {
-      if (!meta.staleAlertSent) {
+      if (!meta.staleAlertSent && !textsWait) {
         char message[160];
         double hours = offlineSeconds / 3600.0;
         snprintf(message, sizeof(message),
                  "Client stale: %s (%s) - no data for %.1f hours.",
                  siteName, meta.clientUid, hours);
-        sendServerSmsAlert(message);
-        addServerSerialLog(message, "warn", "stale");
-        Serial.print(F("Stale alert sent for client: "));
-        Serial.println(meta.clientUid);
-        // Saved at this sweep's end. The text comes once for each silence: kept in memory alone,
-        // the mark was gone with every restart, and the first sweep after it, an hour later, sent
-        // the text again.
-        meta.staleAlertSent = true;
-        gClientMetadataDirty = true;
-        metadataChangedHere = true;
+        if (!staleSweepTextOut(message)) {
+          textsWait = true;
+          Serial.print(F("Stale alert not out, the next sweep tries again: "));
+          Serial.println(meta.clientUid);
+        } else {
+          addServerSerialLog(message, "warn", "stale");
+          Serial.print(F("Stale alert sent for client: "));
+          Serial.println(meta.clientUid);
+          // Saved at this sweep's end. The text comes once for each silence: kept in memory
+          // alone, the mark was gone with every restart, and the first sweep after it, an hour
+          // later, sent the text again.
+          meta.staleAlertSent = true;
+          gClientMetadataDirty = true;
+          metadataChangedHere = true;
+        }
       }
 
       // --- Phase 4: Flag fully stale clients for deletion instead of auto-removing ---
@@ -23575,19 +23601,24 @@ static void checkStaleClients() {
       }
     } else {
       // Client is reporting again — reset stale alert flag and deletion pending state
-      if (meta.staleAlertSent) {
-        meta.staleAlertSent = false;
-        gClientMetadataDirty = true;
-        metadataChangedHere = true;
+      if (meta.staleAlertSent && !textsWait) {
         // BugFix v1.6.2 (M-5): Notify operator that a previously-stale client has recovered.
         char recoveryMsg[160];
         snprintf(recoveryMsg, sizeof(recoveryMsg),
                  "Client recovered: %s (%s) - reporting again.",
                  siteName, meta.clientUid);
-        sendServerSmsAlert(recoveryMsg);
-        addServerSerialLog(recoveryMsg, "info", "stale");
-        Serial.print(F("Stale alert cleared for client: "));
-        Serial.println(meta.clientUid);
+        if (!staleSweepTextOut(recoveryMsg)) {
+          textsWait = true;  // the mark stays, and with it the text that is owed
+          Serial.print(F("Recovery text not out, the next sweep tries again: "));
+          Serial.println(meta.clientUid);
+        } else {
+          meta.staleAlertSent = false;
+          gClientMetadataDirty = true;
+          metadataChangedHere = true;
+          addServerSerialLog(recoveryMsg, "info", "stale");
+          Serial.print(F("Stale alert cleared for client: "));
+          Serial.println(meta.clientUid);
+        }
       }
       if (meta.staleDeletionPending) {
         meta.staleDeletionPending = false;
