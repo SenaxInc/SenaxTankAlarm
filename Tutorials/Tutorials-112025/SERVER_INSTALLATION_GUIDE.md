@@ -127,6 +127,8 @@ The layout of the daily email is set in the **Daily Report Editor**.
 | **Text** | #4 | Twilio | **SMS Setup Guide** on the settings page, and [the routes guide](NOTEHUB_ROUTES_SETUP.md#step-6-create-route-4--sms-alerts-optional) |
 | **Email** | #5 | SendGrid, or a Google Workspace account | **Email Setup Guide** on the settings page, and [the routes guide](NOTEHUB_ROUTES_SETUP.md#step-7-create-route-5--email-reports--alerts-optional) |
 
+**Replies to a text** (STOP, START, SNOOZE) come back through a small Twilio Function and Notehub: Step 3 of the **SMS Setup Guide**. If the Twilio number is a sender of a Messaging Service, set that service's inbound messages to **Defer to sender's webhook**, or Twilio keeps every reply.
+
 **A Client that loses its power** says so itself: its modem has a small backup capacitor, and sends a last note. Two things make an email of it, from v2.4.0 on: the route #6 ([Step 8 of the routes guide](NOTEHUB_ROUTES_SETUP.md#step-8-create-route-6--powertoserverrelay-optional)), and a contact ticked under **Admin Email Recipients** in the settings. Texts do not go out for it.
 
 **Limits that protect you from a flood of texts:** at most 2 per sensor and hour, at least 5 minutes apart. An alarm that goes on is repeated every 6 hours until it ends or you press **Snooze Reminders** on the dashboard. Sensor faults show on the dashboard and send neither a text nor an email.

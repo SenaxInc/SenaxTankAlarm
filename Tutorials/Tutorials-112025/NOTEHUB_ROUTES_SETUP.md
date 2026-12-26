@@ -429,6 +429,13 @@ recipient) appear when you click the event's error icon.
   Function** forwards each reply through the Notehub API into `sms_inbound.qi` on the
   server device (no new Notehub route needed).
 - **START replies** remove the number from the list and re-send the welcome message.
+- **SNOOZE / UNSNOOZE replies** (v2.2.13+) pause and resume the reminders of an alarm.
+  They come in the same way.
+- **A Messaging Service can keep the replies.** If the Twilio number is a sender of a
+  Messaging Service, that service's setting for inbound messages comes before the number's
+  own. Set it to **Defer to sender's webhook**. On **Receive the message** Twilio takes each
+  reply and calls no webhook: the Function never runs, and no STOP, START or SNOOZE reaches
+  the server. See [Twilio's guide to Messaging Services](https://www.twilio.com/docs/messaging/services).
 - **HELP replies** are answered by Twilio — set the text under Console → Messaging →
   Opt-out management.
 - Full step-by-step including the Function code: server dashboard → **Server Settings →
