@@ -36,9 +36,11 @@ HEADERS := $(SERVER_DIR)/TankAlarm_DigitalDisplay.h
 # header, the lifting stops the build and names it: these lists then follow the sketch.
 LIFTED_DEFINES   := SENSOR_REGISTRY_PATH CLIENT_METADATA_CACHE_PATH FLASH_REGISTRY_BEHIND_MAX_SECONDS \
                     SENSOR_HASH_TABLE_SIZE SENSOR_HASH_EMPTY MAX_CLIENT_METADATA \
-                    STALE_CLIENT_THRESHOLD_SECONDS ORPHAN_SENSOR_PRUNE_SECONDS STALE_CLIENT_PRUNE_SECONDS
+                    STALE_CLIENT_THRESHOLD_SECONDS ORPHAN_SENSOR_PRUNE_SECONDS STALE_CLIENT_PRUNE_SECONDS \
+                    STALE_TEXT_TRIES
 LIFTED_VARIABLES := gSensorRecords gSensorRecordCount gSensorHashTable gSensorRegistryDirty \
-                    gClientMetadata gClientMetadataCount gClientMetadataDirty gRegistrySaveGate gMetadataSaveGate
+                    gClientMetadata gClientMetadataCount gClientMetadataDirty gRegistrySaveGate gMetadataSaveGate \
+                    gNotecardAvailable
 LIFTED_STRUCTS   := SensorRecord ConfiguredSensorDisplay
 LIFTED_FUNCTIONS := isValidClientUid isValidMeasurementUnit readingUnit dailyReadingEndsFault \
                     configSensorAndTriggerFor getConfiguredSensorDisplay nameFloatAlarm noteWrittenAt \
@@ -48,7 +50,9 @@ LIFTED_FUNCTIONS := isValidClientUid isValidMeasurementUnit readingUnit dailyRea
                     findSensorByHash sensorHeardEpoch upsertSensorRecord takeNoteDisplayNumber takeNoteNames \
                     saveSensorRegistry fillSensorRegistry \
                     sensorRegistryKeyHash sensorRegistryBehind flashNoteRamImageSaved \
-                    deduplicateSensorRecordsLinear pruneStaleOrphanSensors checkStaleClients
+                    deduplicateSensorRecordsLinear pruneStaleOrphanSensors \
+                    staleSweepTextOut staleSweepTextOwedNoMore staleSweepTextGivenUp staleSweepTextOutNow \
+                    checkStaleClients
 # ... and out of the Common library's headers. TankAlarm_PanelDay.h is included as it stands.
 COMMON_DEFINES   := MAX_SENSOR_RECORDS
 CONFIG_DEFINES   := CURRENT_LOOP_FAULT_MA CURRENT_LOOP_OVER_RANGE_MA

@@ -213,6 +213,15 @@
 #define STALE_CHECK_INTERVAL_MS 3600000UL  // Check every hour
 #endif
 
+// How many of those checks try one text of a client ("Client stale", "Client recovered") that
+// nobody got, in one run of the server. After the third try that reaches nobody the text is
+// given up: each try can hold loop() for as long as the Notecard's library takes to give its
+// requests up, for every number on the list, and a try whose answer was lost may have gone out.
+#ifndef STALE_TEXT_TRIES
+#define STALE_TEXT_TRIES 3
+#endif
+static_assert(STALE_TEXT_TRIES >= 1 && STALE_TEXT_TRIES <= 255, "a text has a try, and the count of its tries fits a byte");
+
 // Orphaned sensor auto-prune threshold (72 hours / 3 days)
 // When a client has fresh AND stale sensors, sensors stale beyond this age
 // are considered orphans from a reconfiguration and are auto-pruned.
@@ -716,7 +725,15 @@ struct ClientMetadata {
   double otaStateEpoch;             // When the expectation was set (reference for stall timing)
   uint8_t otaAttempts;              // Count of failed OTA attempts reported by the client
   // Stale alerting state
-  bool staleAlertSent;       // Whether a stale alert has been sent for this client
+  bool staleAlertSent;       // Whether the text that this client is silent went out and no word
+                             // of the client has come since. Saved: the text comes once for each
+                             // silence, also across a restart, and the text that the client
+                             // reports again follows it.
+  bool staleTextLogged;      // Of the text that the hourly check owes of this client (that it is
+  uint8_t staleTextTries;    // silent, while staleAlertSent is not set; that it reports again,
+                             // while it is): whether the dashboard's log has its line, and how many
+                             // checks tried it without anybody getting it (staleSweepTextOutNow()).
+                             // RAM only: a restart starts both over.
   bool staleDeletionPending; // Whether deletion of this stale client is pending operator approval
   // Last system-level alarm (solar/battery/power) — stored here, not on SensorRecord
   char lastSystemAlarmType[16];  // "solar", "battery", "power", "battery_failure", "solar_sunset", "i2c-error-rate", or ""
@@ -1866,9 +1883,10 @@ static bool sensorRegistryBehind() {
 }
 
 // The same for client_metadata.json: which clients there are, their firmware and update
-// state, the last system alarm, a pending removal, where each client is, and whether a
-// voltage and a signal are known at all. The values of those two and their times are the
-// readings (FLASH_METADATA_READINGS_SAVE_MS): the clients' reports bring them again. A
+// state, the last system alarm, whether the text that a client is silent went out, a
+// pending removal, where each client is, and whether a voltage and a signal are known at
+// all. The values of those two and their times are the readings
+// (FLASH_METADATA_READINGS_SAVE_MS): the clients' reports bring them again. A
 // location comes only when it is asked for, so one that a restart took back would stay
 // wrong, and a new one does not wait. The time of a location is a reading, and so are its
 // weather grid (a cache that is looked up again when it is missing) and what was forecast there:
@@ -1889,6 +1907,7 @@ static uint32_t clientMetadataKeyHash() {
     h.number(meta.otaAttempts);
     h.text(meta.lastSystemAlarmType);
     h.number(meta.lastSystemAlarmEpoch);
+    h.flag(meta.staleAlertSent);
     h.flag(meta.staleDeletionPending);
     h.flag(meta.vinVoltage > 0.0f);
     h.number(meta.latitude);
@@ -2947,7 +2966,7 @@ static const char EMAIL_FORMAT_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang
 
 static const char EMAIL_SETUP_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Email Setup - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Email Delivery Setup &mdash; Google Workspace</h2><p>The server never contacts an email provider directly. Alarm and daily-report emails are published as <code>email.qo</code> notes to the Notecard, which syncs them to Blues Notehub even across cellular outages. A Notehub <b>Route</b> then delivers each note by HTTP. This guide wires that route to your <b>Google Workspace (Gmail)</b> account through a free Apps Script bridge, so alerts are sent from your real company mailbox. Nothing on this page changes server behavior &mdash; all setup happens at script.google.com and notehub.io.</p><p style="color:var(--muted);font-size:0.85rem;">Prefer a transactional provider instead? The SendGrid variant is documented in the repository tutorial <code>NOTEHUB_ROUTES_SETUP.md</code>, Step 7. Only the Route destination differs &mdash; the firmware and this server's settings are identical either way.</p></div><div class="card"><h2>Step 1 &mdash; Create the Apps Script</h2><ol style="line-height:1.7;"><li>Sign in at <b>script.google.com</b> with the Workspace account that should send the mail (e.g. <code>alerts@yourcompany.com</code>).</li><li>Click <b>New project</b> and name it <i>TankAlarm Email Bridge</i>.</li><li>Replace the contents of <code>Code.gs</code> with the script below.</li><li>Change <code>SECRET</code> to a long random string &mdash; it shields the endpoint from strangers who discover the URL.</li></ol><div class="actions" style="margin-bottom:8px;"><button type="button" class="secondary" id="copyBtn" onclick="copyCode()">Copy Script</button></div><pre id="code" style="background:var(--panel,#f6f8fa);border:1px solid var(--border,#d0d7de);padding:12px;border-radius:8px;overflow:auto;font-size:0.78rem;line-height:1.5;max-height:420px;"></pre><p style="color:var(--muted);font-size:0.85rem;"><b>Repeated calls:</b> Notehub retries a route call that has not answered within the route timeout, even while the script is still sending, and the server retries a note it could not confirm. The script remembers each email for 6 hours by its Notehub event ID and the server's message <code>id</code>. A repeat of an email already sent is answered <code>duplicate</code> instead of being sent again (the run's log under <b>Executions</b> shows <i>duplicate, not sent</i>). A repeat that arrives while the email is still being sent waits up to 20 seconds for that send. If the send fails, the repeat sends the email. If it is still running after 20 seconds, the repeat sends it too (log: <i>still sending elsewhere after 20 s, sent anyway</i>), because a rare duplicate beats a lost alert. <b>Installed the script some time ago?</b> This version starts with the line <code>// TankAlarm email bridge, as of December 2026 (Display Number, float ON/OFF)</code>. A copy without that line prints a sensor's internal number as <b>#N</b> in the daily email, where this one prints its <b>Display Number</b> if it has one, and a float switch as a number instead of ON or OFF. One without the words <code>NO NEW READING</code> also shows a reading of days ago like a new one, and one without a <code>CacheService</code> line sends every repeat. For any of these, paste this version over your old <code>SECRET</code> line and <code>doPost</code> function (keep any other functions in the project, such as <code>checkStopReplies</code>), set <code>SECRET</code> back to the value after <code>?key=</code> in your route URL, and save. Then use <b>Deploy &rarr; Manage deployments &rarr; edit (pencil) &rarr; Version: New version &rarr; Deploy</b> (not <b>New deployment</b>) so the <code>/exec</code> URL stays the same, and click <b>Send Test Email</b> (Step 4) to confirm.</p></div><div class="card"><h2>Step 2 &mdash; Deploy as a Web App</h2><ol style="line-height:1.7;"><li>Click <b>Deploy &rarr; New deployment</b>, choose type <b>Web app</b>.</li><li>Set <b>Execute as: Me</b> and <b>Who has access: Anyone</b>, then click <b>Deploy</b> and authorize when prompted.</li><li>Copy the <b>Web app URL</b> (it ends in <code>/exec</code>).</li></ol><p style="color:var(--muted);font-size:0.85rem;"><b>Updating later:</b> use <b>Deploy &rarr; Manage deployments &rarr; edit (pencil) &rarr; Version: New</b> so the URL stays the same. Creating a brand-new deployment issues a different URL and silently breaks the route.</p></div><div class="card"><h2>Step 3 &mdash; Create the Notehub Route</h2><ol style="line-height:1.7;"><li>In your Notehub project open <b>Routes &rarr; Create Route</b> and choose <b>General HTTP/HTTPS Request/Response</b>.</li><li>Name it <code>EmailRoute</code>.</li><li><b>URL:</b> paste the Web app URL and append <code>?key=YOUR_SECRET</code> (the same value as <code>SECRET</code> in the script).</li><li><b>Notefiles:</b> Selected Notefiles &rarr; <code>email.qo</code>.</li><li><b>Transform Data:</b> none required &mdash; the script reads the note <code>body</code> from the full event.</li><li>Optional: raise <b>Timeout</b> from the default 30 seconds to 60. Notehub retries a call that has not answered in time, and Apps Script sometimes takes longer than 30 seconds to send. The script skips a retry of an email it has already sent (see <b>Repeated calls</b> above), but a longer timeout avoids most retries.</li><li>Enable <b>Automatic reroute on failure</b> and save.</li></ol><p style="color:var(--muted);font-size:0.85rem;"><b>Route log shows HTTP 302?</b> That is normal &mdash; Apps Script answers every POST with a redirect. Actual send results live in the Apps Script editor under <b>Executions</b>.</p></div><div class="card"><h2>Step 4 &mdash; Verify</h2><ol style="line-height:1.7;"><li>Open <a href="/server-settings">Server Settings</a> and click <b>Send Test Email</b> (recipients need the <b>Email alerts</b> checkbox on the <a href="/contacts">Contacts</a> page).</li><li>Check the recipient inbox, the Apps Script <b>Executions</b> log, and the Notehub route log.</li></ol><p style="color:var(--muted);font-size:0.85rem;"><b>Quotas:</b> Google Workspace accounts may send to 1,500 recipients/day via Apps Script (consumer Gmail: 100/day) &mdash; far above normal alarm + daily-report volume. Daily-report layout options are on the <a href="/email-format">Daily Report Editor</a> page; the script receives them in the <code>fmt</code> field and the sample below prints company and server name from it.</p></div><div class="card"><h2>Optional &mdash; Reply-STOP unsubscribe handling</h2><p>Recipients can unsubscribe by replying <b>STOP</b> to any alert email. A second, time-driven Apps Script scans the sending mailbox and forwards STOP/START replies to this server, which maintains the <b>Email Opt-Out List</b> on the <a href="/contacts">Contacts</a> page and suppresses all email (including daily reports) to listed addresses. Without this, the admin manages the list manually on the Contacts page &mdash; fine for small teams.</p><ol style="line-height:1.7;"><li>In Notehub: <b>Settings &rarr; Programmatic API access</b> &rarr; create an OAuth client (or reuse the one from the SMS setup) and note the client ID and secret.</li><li>Add the function below to an Apps Script project on the <b>sending</b> account and fill in the four constants.</li><li>Add a trigger: <b>Triggers &rarr; Add Trigger &rarr; checkStopReplies &rarr; time-driven &rarr; every 15 minutes</b>.</li></ol><div class="actions" style="margin-bottom:8px;"><button type="button" class="secondary" id="copyBtn2" onclick="copyCode2()">Copy Script</button></div><pre id="code2" style="background:var(--panel,#f6f8fa);border:1px solid var(--border,#d0d7de);padding:12px;border-radius:8px;overflow:auto;font-size:0.78rem;line-height:1.5;max-height:420px;"></pre><p style="color:var(--muted);font-size:0.85rem;">Matched replies are marked read. STOP, UNSUBSCRIBE, CANCEL, END, QUIT, and REMOVE opt an address out; START, SUBSCRIBE, or YES opts it back in.</p></div></main><script>var CODE=["// TankAlarm email bridge, as of December 2026 (Display Number, float ON/OFF)","var SECRET = 'CHANGE-ME';","","function doPost(e) {","  try {","    if (!e || !e.parameter || e.parameter.key !== SECRET) {","      return ContentService.createTextOutput('forbidden');","    }","    var ev = JSON.parse(e.postData.contents);","    var b = ev.body || ev;","    var to = String(b.to || '').split(',').map(function(s){ return s.trim(); }).filter(String);","    if (!to.length) return ContentService.createTextOutput('no recipients');","    var subject = b.subject || 'TankAlarm';","    var text;","    if (b.message) {","      // Alarm / reminder / unload / test alert shape","      text = b.message;","    } else if ((b.sensors && b.sensors.length) || (b.panels && b.panels.length)) {","      // Daily report shape","      var lines = [];","      if (b.company) lines.push(b.company);","      if (b.serverName) lines.push(b.serverName);","      if (lines.length) lines.push('');","      (b.sensors || []).forEach(function(s){","        // The last reading that came, a float switch's as ON or OFF. readAt: when it was read.","        // oldFor: for how long there has been no other, once that is a day or more.","        // A sensor that has given none yet has no level.","        var none = s.levelInches === null || s.levelInches === undefined;","        var digital = s.sensorType === 'digital';","        var l = none ? 'no reading yet' : digital ? (s.levelInches > 0.5 ? 'ON' : 'OFF') : String(s.levelInches);","        if (!none && !digital && s.sensorMa !== undefined) l += ' (' + s.sensorMa + ' mA)';","        if (s.readAt) l += ', read at ' + s.readAt;","        if (s.oldFor && !none) l = 'NO NEW READING for ' + s.oldFor + '. Last: ' + l;","        if (s.alarm) l += '  ** ALARM: ' + (s.alarmType || '') + ' **';","        // Site and label, blanks left out; #N only for a Display Number (never the internal sensorIndex)","        var name = [s.site, s.label].map(function(p){ return String(p || '').trim(); }).filter(String).join(' ') || 'Sensor';","        if (s.userNumber > 0) name += ' #' + s.userNumber;","        lines.push(name + ': ' + l);","      });","      if (b.panels && b.panels.length) {","        if (b.sensors && b.sensors.length) lines.push('');","        lines.push('Solar panels:');","        b.panels.forEach(function(p){","          lines.push((p.site || p.client || '') + ': ' + (p.text || ''));","        });","      }","      text = lines.join('\\n');","    } else {","      text = JSON.stringify(b, null, 2);","    }","    // Notehub retries a call that has not answered within the route timeout","    // (30 s by default) even while this script is still sending, and the server","    // retries a note it could not confirm. Remember each email for 6 hours (the","    // cache maximum) by Notehub event ID and server message id; skip repeats.","    var keys = [];","    if (ev.event) keys.push('ev:' + ev.event);","    if (b.id) keys.push('id:' + b.id);","    var cache = null;","    var lock = null;","    var lockWait = 10000;  // ms; 2 s once this call waits for another","    // Runs fn(cached values) under the script lock and returns its result;","    // undefined if the lock stays busy for lockWait or the lock or cache fails.","    var locked = function(fn) {","      var result;","      try {","        cache = cache || CacheService.getScriptCache();","        lock = lock || LockService.getScriptLock();","        if (lock.tryLock(lockWait)) {","          try {","            result = fn(cache.getAll(keys));","          } finally {","            lock.releaseLock();","          }","        }","      } catch (dedupeErr) {","        // lock or cache unavailable","      }","      return result;","    };","    var mark = function(value) {","      var values = {};","      keys.forEach(function(k){ values[k] = value; });","      cache.putAll(values, 21600);","    };","    // 'sent': a repeat of a sent email. 'sending': another call is sending it.","    // 'claimed': this call sends it.","    var check = function(found) {","      var seen = keys.map(function(k){ return found[k]; });","      if (seen.indexOf('sent') >= 0) return 'sent';","      if (seen.indexOf('sending') >= 0) return 'sending';","      mark('sending');","      return 'claimed';","    };","    var state;","    if (keys.length) {","      var waitUntil = Date.now() + 20000;","      state = locked(check);","      // Wait up to 20 s for the other call, so this one still answers within","      // the route timeout. If that send fails, its claim goes and this call sends.","      // Each check waits 2 s at most for the lock, and a check that fails counts","      // as still sending.","      if (state === 'sending') lockWait = 2000;","      while (state === 'sending' && Date.now() < waitUntil) {","        Utilities.sleep(1000);","        state = locked(check) || 'sending';","      }","      if (state === 'sent') {","        console.log('duplicate, not sent: ' + keys.join(' '));","        return ContentService.createTextOutput('duplicate');","      }","      if (state === 'sending') {","        console.log('still sending elsewhere after 20 s, sent anyway: ' + keys.join(' '));","      }","    }","    // Lock busy, lock or cache service failing, or the other call still sending:","    // send anyway. A rare duplicate beats a lost alert.","    var mail = { to: to.join(','), subject: subject, body: text };","    try {","      try {","        MailApp.sendEmail(mail);","      } catch (firstErr) {","        // MailApp fails now and then, and Notehub does not retry a call that","        // answered in time: try once more.","        Utilities.sleep(2000);","        MailApp.sendEmail(mail);","      }","    } catch (sendErr) {","      if (state === 'claimed') {","        // Let a waiting or later repeat send it, unless one already has.","        locked(function(found){","          var mine = keys.filter(function(k){ return found[k] === 'sending'; });","          if (mine.length) cache.removeAll(mine);","        });","      }","      throw sendErr;","    }","    if (state === 'claimed' || state === 'sending') {","      locked(function(){ mark('sent'); });  // repeats from now on are duplicates","    }","    return ContentService.createTextOutput('ok');","  } catch (err) {","    return ContentService.createTextOutput('error: ' + String(err));","  }","}"];document.getElementById('code').textContent=CODE.join("\n");function copyCode(){var t=document.createElement('textarea');t.value=CODE.join("\n");document.body.appendChild(t);t.select();try{document.execCommand('copy');var btn=document.getElementById('copyBtn');btn.textContent='Copied!';setTimeout(function(){btn.textContent='Copy Script';},2000);}catch(e){}document.body.removeChild(t);}var CODE2=["// Optional: scan the sending mailbox for STOP/START replies and forward them","// to the TankAlarm server via Blues Notehub (time-driven trigger, every 15 min).","var CLIENT_ID = 'your-notehub-oauth-client-id';","var CLIENT_SECRET = 'your-notehub-oauth-client-secret';","var PROJECT_UID = 'app:00000000-0000-0000-0000-000000000000';","var DEVICE_UID = 'dev:000000000000000';","","function checkStopReplies() {","  var threads = GmailApp.search('in:inbox is:unread newer_than:2d');","  threads.forEach(function (t) {","    t.getMessages().forEach(function (m) {","      if (!m.isUnread()) return;","      var word = (m.getPlainBody() || '').trim().toUpperCase().split(/\\s+/)[0] || '';","      var keywords = ['STOP','UNSUBSCRIBE','CANCEL','END','QUIT','REMOVE','START','SUBSCRIBE','YES'];","      if (keywords.indexOf(word) >= 0) {","        var from = m.getFrom();","        var email = from.indexOf('<') >= 0 ? from.replace(/^.*</, '').replace(/>.*$/, '') : from;","        forwardToNotehub(email.trim(), word);","        m.markRead();","      }","    });","  });","}","","function forwardToNotehub(from, word) {","  var tok = UrlFetchApp.fetch('https://notehub.io/oauth2/token', {","    method: 'post',","    payload: { grant_type: 'client_credentials', client_id: CLIENT_ID, client_secret: CLIENT_SECRET }","  });","  var access = JSON.parse(tok.getContentText()).access_token;","  UrlFetchApp.fetch('https://api.notehub.io/v1/projects/' + PROJECT_UID +","      '/devices/' + DEVICE_UID + '/notes/email_inbound.qi', {","    method: 'post',","    contentType: 'application/json',","    headers: { Authorization: 'Bearer ' + access },","    payload: JSON.stringify({ body: { from: from, body: word } })","  });","}"];document.getElementById('code2').textContent=CODE2.join("\n");function copyCode2(){var t=document.createElement('textarea');t.value=CODE2.join("\n");document.body.appendChild(t);t.select();try{document.execCommand('copy');var btn=document.getElementById('copyBtn2');btn.textContent='Copied!';setTimeout(function(){btn.textContent='Copy Script';},2000);}catch(e){}document.body.removeChild(t);}</script></body></html>)HTML";
 
-static const char SMS_SETUP_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>SMS Setup - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>SMS Delivery Setup &mdash; Twilio</h2><p>The server never talks to Twilio directly. Each alert is published as one <code>sms.qo</code> note per recipient (<code>{message, to}</code>) to the Notecard, which syncs to Blues Notehub even across cellular outages. A Notehub <b>Twilio route</b> then delivers each note as a text message. This guide covers the outbound route, the inbound <b>STOP/START/HELP</b> reply webhook, and the automatic <b>welcome message</b> sent to newly enrolled recipients. Nothing on this page changes server behavior &mdash; setup happens at twilio.com and notehub.io.</p><p style="color:var(--muted);font-size:0.85rem;">If Twilio rejects your account or campaign, drop-in alternatives (Telnyx, Vonage, Plivo, AWS SNS) are cataloged in the repository doc <code>CODE REVIEW/EMAIL_DELIVERY_OPTIONS_07082026.md</code> &sect;A7 &mdash; only the Notehub route changes, never the firmware.</p></div><div class="card"><h2>Step 1 &mdash; Twilio account &amp; phone number</h2><ol style="line-height:1.7;"><li>Create an account at <b>twilio.com</b> and open the Console.</li><li>Buy an SMS-capable phone number. For automated alarm traffic a <b>Toll-Free number</b> is recommended: submit its <b>Toll-Free Verification</b> (a single use-case form, typically approved in days). Unverified/unregistered numbers get carrier-filtered in the US.</li><li>Note your <b>Account SID</b> and <b>Auth Token</b> from the Console home page.</li></ol></div><div class="card"><h2>Step 2 &mdash; Outbound route in Notehub (Route #4)</h2><ol style="line-height:1.7;"><li>In your Notehub project open <b>Routes &rarr; Create Route</b> and choose the <b>Twilio</b> route type.</li><li>Name it <code>TwilioSMS</code>.</li><li><b>Account SID</b> / <b>Auth Token</b>: from Step 1.</li><li><b>From Number:</b> your Twilio number in E.164 form (e.g. <code>+18005551234</code>).</li><li><b>To Number:</b> <code>[.body.to]</code> &nbsp;&mdash;&nbsp; <b>Message:</b> <code>[.body.message]</code> (the leading dot is required &mdash; without it Notehub passes the text through literally and Twilio fails with error 21265)</li><li><b>Notefiles:</b> Selected Notefiles &rarr; <code>sms.qo</code>.</li><li>Enable <b>Automatic reroute on failure</b> and save.</li></ol><p style="color:var(--muted);font-size:0.85rem;">The server queues <b>one note per recipient</b>, so <code>[.body.to]</code> fans out correctly &mdash; do not put a fixed number in the To field.</p></div><div class="card"><h2>Step 3 &mdash; Inbound replies (STOP / START / HELP)</h2><p>Replies to your Twilio number reach this server through a small <b>Twilio Function</b> that forwards each message to the Blues Notehub API, which drops it into <code>sms_inbound.qi</code> on this device.</p><ol style="line-height:1.7;"><li>In Notehub: <b>Settings &rarr; Programmatic API access</b> &rarr; create an OAuth client and copy the <b>client ID</b> and <b>client secret</b>.</li><li>In Twilio Console: <b>Functions &amp; Assets &rarr; Services &rarr; Create Service</b> (name it <i>tankalarm</i>), add a Function at path <code>/sms-inbound</code>, paste the code below, fill in the four constants, then <b>Deploy All</b>.</li><li>Under <b>Phone Numbers &rarr; your number &rarr; Messaging Configuration</b>, set <b>"A message comes in"</b> to <b>Function</b> and pick the service/function. Save.</li></ol><div class="actions" style="margin-bottom:8px;"><button type="button" class="secondary" id="copyBtn" onclick="copyCode()">Copy Function Code</button></div><pre id="code" style="background:var(--panel,#f6f8fa);border:1px solid var(--border,#d0d7de);padding:12px;border-radius:8px;overflow:auto;font-size:0.78rem;line-height:1.5;max-height:420px;"></pre><p style="color:var(--muted);font-size:0.85rem;"><code>PROJECT_UID</code> is on the Notehub project settings page (<code>app:...</code>); <code>DEVICE_UID</code> is <b>this server's</b> device UID (<code>dev:...</code>).</p></div><div class="card"><h2>Step 4 &mdash; What happens automatically</h2><ul style="line-height:1.8;"><li><b>Welcome message:</b> every newly enrolled SMS recipient (checkbox on <a href="/contacts">Contacts</a>, or a viewer-added contact) is texted: <i>&quot;You are now receiving alerts from TankAlarm. For help, reply HELP. To opt-out, reply STOP.&quot;</i></li><li><b>STOP</b> (also STOPALL/UNSUBSCRIBE/CANCEL/END/QUIT): Twilio blocks the number at the platform level, and this server adds it to the <b>SMS Opt-Out List</b> &mdash; the contact shows an <b>OPTED OUT</b> badge and all SMS to them is suppressed.</li><li><b>START</b> (also UNSTOP/YES): the server removes them from the list and re-sends the welcome message.</li><li><b>HELP</b>: answered by Twilio &mdash; set the reply text in Twilio Console &rarr; <b>Messaging &rarr; Opt-out management</b>. The server logs it.</li><li><b>SNOOZE / UNSNOOZE</b>: pauses/resumes the recurring reminder texts for every active alarm that texts the sender's number (alarm recipients only &mdash; unknown numbers are ignored). All of the alarm's recipients are notified of the change, and a snooze auto-resets when the sensor returns to normal.</li><li>The opt-out list is managed at the bottom of the <a href="/contacts">Contacts</a> page (admin can manually remove an entry).</li></ul></div><div class="card"><h2>Step 5 &mdash; Verify</h2><ol style="line-height:1.7;"><li>Open <a href="/server-settings">Server Settings</a> and click <b>Send Test SMS</b>.</li><li>Add your own number as a contact and tick its <b>SMS alerts</b> checkbox &mdash; the welcome text should arrive.</li><li>Reply <b>STOP</b>: within about a minute the <b>OPTED OUT</b> badge appears on the <a href="/contacts">Contacts</a> page and the number joins the opt-out list.</li><li>Reply <b>START</b>: the badge clears and the welcome message arrives again.</li></ol></div></main><script>var CODE=["// Twilio Function: forward inbound SMS to the TankAlarm server via Blues Notehub","// Wire it to your number's 'A message comes in' webhook (see Step 3).","const PROJECT_UID = 'app:00000000-0000-0000-0000-000000000000';","const DEVICE_UID = 'dev:000000000000000';","const CLIENT_ID = 'your-notehub-oauth-client-id';","const CLIENT_SECRET = 'your-notehub-oauth-client-secret';","","exports.handler = async function (context, event, callback) {","  const twiml = new Twilio.twiml.MessagingResponse();","  try {","    const tokenRes = await fetch('https://notehub.io/oauth2/token', {","      method: 'POST',","      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },","      body: 'grant_type=client_credentials&client_id=' + CLIENT_ID +","            '&client_secret=' + CLIENT_SECRET","    });","    const token = (await tokenRes.json()).access_token;","    await fetch('https://api.notehub.io/v1/projects/' + PROJECT_UID +","                '/devices/' + DEVICE_UID + '/notes/sms_inbound.qi', {","      method: 'POST',","      headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' },","      body: JSON.stringify({ body: { from: event.From, body: event.Body } })","    });","  } catch (err) {","    console.error('Notehub forward failed:', err);","  }","  return callback(null, twiml); // empty response - Twilio's opt-out engine sends STOP/HELP replies","};"];document.getElementById('code').textContent=CODE.join("\n");function copyCode(){var t=document.createElement('textarea');t.value=CODE.join("\n");document.body.appendChild(t);t.select();try{document.execCommand('copy');var btn=document.getElementById('copyBtn');btn.textContent='Copied!';setTimeout(function(){btn.textContent='Copy Function Code';},2000);}catch(e){}document.body.removeChild(t);}</script></body></html>)HTML";
+static const char SMS_SETUP_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>SMS Setup - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>SMS Delivery Setup &mdash; Twilio</h2><p>The server never talks to Twilio directly. Each alert is published as one <code>sms.qo</code> note per recipient (<code>{message, to}</code>) to the Notecard, which syncs to Blues Notehub even across cellular outages. A Notehub <b>Twilio route</b> then delivers each note as a text message. This guide covers the outbound route, the inbound <b>STOP/START/HELP</b> reply webhook, and the automatic <b>welcome message</b> sent to newly enrolled recipients. Nothing on this page changes server behavior &mdash; setup happens at twilio.com and notehub.io.</p><p style="color:var(--muted);font-size:0.85rem;">If Twilio rejects your account or campaign, drop-in alternatives (Telnyx, Vonage, Plivo, AWS SNS) are cataloged in the repository doc <code>CODE REVIEW/EMAIL_DELIVERY_OPTIONS_07082026.md</code> &sect;A7 &mdash; only the Notehub route changes, never the firmware.</p></div><div class="card"><h2>Step 1 &mdash; Twilio account &amp; phone number</h2><ol style="line-height:1.7;"><li>Create an account at <b>twilio.com</b> and open the Console.</li><li>Buy an SMS-capable phone number. For automated alarm traffic a <b>Toll-Free number</b> is recommended: submit its <b>Toll-Free Verification</b> (a single use-case form, typically approved in days). Unverified/unregistered numbers get carrier-filtered in the US.</li><li>Note your <b>Account SID</b> and <b>Auth Token</b> from the Console home page.</li></ol></div><div class="card"><h2>Step 2 &mdash; Outbound route in Notehub (Route #4)</h2><ol style="line-height:1.7;"><li>In your Notehub project open <b>Routes &rarr; Create Route</b> and choose the <b>Twilio</b> route type.</li><li>Name it <code>TwilioSMS</code>.</li><li><b>Account SID</b> / <b>Auth Token</b>: from Step 1.</li><li><b>From Number:</b> your Twilio number in E.164 form (e.g. <code>+18005551234</code>).</li><li><b>To Number:</b> <code>[.body.to]</code> &nbsp;&mdash;&nbsp; <b>Message:</b> <code>[.body.message]</code> (the leading dot is required &mdash; without it Notehub passes the text through literally and Twilio fails with error 21265)</li><li><b>Notefiles:</b> Selected Notefiles &rarr; <code>sms.qo</code>.</li><li>Enable <b>Automatic reroute on failure</b> and save.</li></ol><p style="color:var(--muted);font-size:0.85rem;">The server queues <b>one note per recipient</b>, so <code>[.body.to]</code> fans out correctly &mdash; do not put a fixed number in the To field.</p></div><div class="card"><h2>Step 3 &mdash; Inbound replies (STOP / START / HELP)</h2><p>Replies to your Twilio number reach this server through a small <b>Twilio Function</b> that forwards each message to the Blues Notehub API, which drops it into <code>sms_inbound.qi</code> on this device.</p><ol style="line-height:1.7;"><li>In Notehub: <b>Settings &rarr; Programmatic API access</b> &rarr; create an OAuth client and copy the <b>client ID</b> and <b>client secret</b>.</li><li>In Twilio Console: <b>Functions &amp; Assets &rarr; Services &rarr; Create Service</b> (name it <i>tankalarm</i>), add a Function at path <code>/sms-inbound</code>, paste the code below, fill in the four constants, then <b>Deploy All</b>.</li><li>Under <b>Phone Numbers &rarr; your number &rarr; Messaging Configuration</b>, set <b>"A message comes in"</b> to <b>Function</b> and pick the service/function. Save.</li><li>If the number is a sender of a <b>Messaging Service</b> (<b>Messaging &rarr; Services</b>), open that service's <b>Settings</b> (Twilio's guide calls the section <b>Integration</b>) and set <b>Inbound messages</b> to <b>Defer to sender's webhook</b>. Save. A service set to <b>Receive the message</b> keeps every reply and calls no webhook, whatever the number's own setting says: no STOP, START or SNOOZE reaches this server.</li></ol><div class="actions" style="margin-bottom:8px;"><button type="button" class="secondary" id="copyBtn" onclick="copyCode()">Copy Function Code</button></div><pre id="code" style="background:var(--panel,#f6f8fa);border:1px solid var(--border,#d0d7de);padding:12px;border-radius:8px;overflow:auto;font-size:0.78rem;line-height:1.5;max-height:420px;"></pre><p style="color:var(--muted);font-size:0.85rem;"><code>PROJECT_UID</code> is on the Notehub project settings page (<code>app:...</code>); <code>DEVICE_UID</code> is <b>this server's</b> device UID (<code>dev:...</code>).</p></div><div class="card"><h2>Step 4 &mdash; What happens automatically</h2><ul style="line-height:1.8;"><li><b>Welcome message:</b> every newly enrolled SMS recipient (checkbox on <a href="/contacts">Contacts</a>, or a viewer-added contact) is texted: <i>&quot;You are now receiving alerts from TankAlarm. For help, reply HELP. To opt-out, reply STOP.&quot;</i></li><li><b>STOP</b> (also STOPALL/UNSUBSCRIBE/CANCEL/END/QUIT): Twilio blocks the number at the platform level, and this server adds it to the <b>SMS Opt-Out List</b> &mdash; the contact shows an <b>OPTED OUT</b> badge and all SMS to them is suppressed.</li><li><b>START</b> (also UNSTOP/YES): the server removes them from the list and re-sends the welcome message.</li><li><b>HELP</b>: answered by Twilio &mdash; set the reply text in Twilio Console &rarr; <b>Messaging &rarr; Opt-out management</b>. The server logs it.</li><li><b>SNOOZE / UNSNOOZE</b>: pauses/resumes the recurring reminder texts for every active alarm that texts the sender's number (alarm recipients only &mdash; unknown numbers are ignored). All of the alarm's recipients are notified of the change, and a snooze auto-resets when the sensor returns to normal. A <i>Client stale</i> text has no reminders to pause: it comes once for each silence, and one more text tells that the client reports again. A SNOOZE that answers it is told so.</li><li>The opt-out list is managed at the bottom of the <a href="/contacts">Contacts</a> page (admin can manually remove an entry).</li></ul></div><div class="card"><h2>Step 5 &mdash; Verify</h2><ol style="line-height:1.7;"><li>Open <a href="/server-settings">Server Settings</a> and click <b>Send Test SMS</b>.</li><li>Add your own number as a contact and tick its <b>SMS alerts</b> checkbox &mdash; the welcome text should arrive.</li><li>Reply <b>STOP</b>: within about a minute the <b>OPTED OUT</b> badge appears on the <a href="/contacts">Contacts</a> page and the number joins the opt-out list.</li><li>Reply <b>START</b>: the badge clears and the welcome message arrives again.</li></ol><p style="color:var(--muted);font-size:0.85rem;">Nothing happens after a reply? Twilio's messaging log shows whether the reply came in, and Notehub's <b>Events</b> show an <code>sms_inbound.qi</code> note once the Function has passed it on. A reply that Twilio has and Notehub has not is kept by a Messaging Service (Step 3), or the Function could not pass it on: check its four constants, and look in Twilio's error log for an error that stopped it.</p></div></main><script>var CODE=["// Twilio Function: forward inbound SMS to the TankAlarm server via Blues Notehub","// Wire it to your number's 'A message comes in' webhook (see Step 3).","const PROJECT_UID = 'app:00000000-0000-0000-0000-000000000000';","const DEVICE_UID = 'dev:000000000000000';","const CLIENT_ID = 'your-notehub-oauth-client-id';","const CLIENT_SECRET = 'your-notehub-oauth-client-secret';","","exports.handler = async function (context, event, callback) {","  const twiml = new Twilio.twiml.MessagingResponse();","  try {","    const tokenRes = await fetch('https://notehub.io/oauth2/token', {","      method: 'POST',","      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },","      body: 'grant_type=client_credentials&client_id=' + CLIENT_ID +","            '&client_secret=' + CLIENT_SECRET","    });","    const token = (await tokenRes.json()).access_token;","    await fetch('https://api.notehub.io/v1/projects/' + PROJECT_UID +","                '/devices/' + DEVICE_UID + '/notes/sms_inbound.qi', {","      method: 'POST',","      headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' },","      body: JSON.stringify({ body: { from: event.From, body: event.Body } })","    });","  } catch (err) {","    console.error('Notehub forward failed:', err);","  }","  return callback(null, twiml); // empty response - Twilio's opt-out engine sends STOP/HELP replies","};"];document.getElementById('code').textContent=CODE.join("\n");function copyCode(){var t=document.createElement('textarea');t.value=CODE.join("\n");document.body.appendChild(t);t.select();try{document.execCommand('copy');var btn=document.getElementById('copyBtn');btn.textContent='Copied!';setTimeout(function(){btn.textContent='Copy Function Code';},2000);}catch(e){}document.body.removeChild(t);}</script></body></html>)HTML";
 
 static const char CONFIG_GENERATOR_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Client Configuration - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill secondary" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Client Configuration</h2>
 <div class="actions" style="margin-bottom:20px;justify-content:space-between;flex-wrap:wrap;gap:10px;">
@@ -3797,7 +3816,7 @@ static SerialRequestResult requestClientSerialLogs(const char *clientUid, String
 static SensorRecord *upsertSensorRecord(const char *clientUid, uint8_t sensorIndex, bool *created = nullptr);
 static uint8_t sendSmsAlert(const char *message, const char *alarmId = nullptr, const char *listKey = "smsAlertRecipients",
                             bool *failed = nullptr, charger::Texted *texted = nullptr);
-static uint8_t sendServerSmsAlert(const char *message);
+static uint8_t sendServerSmsAlert(const char *message, bool *failed = nullptr);
 static uint8_t sendEmailAlert(const char *subject, const char *message, const char *alarmId = nullptr,
                               bool *failed = nullptr, const char *messageId = nullptr,
                               const char *listKey = "emailAlertRecipients");
@@ -3906,7 +3925,9 @@ static uint8_t setSmsOptOut(const char *phone, bool optedOut);
 static bool sendSingleSms(const char *phone, const char *message);
 static void resolveContactName(JsonDocument &contactsDoc, const char *phone, char *out, size_t outLen);
 static bool isKnownContactPhone(JsonDocument &contactsDoc, const char *phone);
-static bool phoneReceivesAlarm(JsonDocument &contactsDoc, const char *phone, const char *alarmId);
+static bool phoneReceivesAlarm(JsonDocument &contactsDoc, const char *phone, const char *alarmId,
+                               const char *listKey = "smsAlertRecipients");
+static bool phoneReceivesServerTexts(JsonDocument &contactsDoc, const char *phone);
 static bool applyReminderSnooze(SensorRecord &rec, bool snooze, const char *who);
 static void handleAlarmSnoozePost(EthernetClient &client, const String &body);
 static uint8_t collectEnrolledPhones(const JsonDocument &doc, const char *out[], uint8_t maxOut);
@@ -20759,6 +20780,41 @@ static void sendWelcomeSmsForNewEnrollments(const JsonDocument &oldDoc, bool hav
   }
 }
 
+// True while the text that a client is silent stands for a client that the hourly look still
+// watches (checkStaleClients()). That look goes by a client's sensors. A client that has its mark
+// and none of whose sensors' records is left with a time (they were removed, or made room in a full
+// registry) is passed over there: its mark stays until a sensor of it is heard again, which brings
+// the text that it reports again. Until then no text of it is one that the look follows up.
+static bool silentClientTextStands() {
+  for (uint8_t i = 0; i < gClientMetadataCount; ++i) {
+    const ClientMetadata &meta = gClientMetadata[i];
+    if (meta.clientUid[0] == '\0' || !meta.staleAlertSent) {
+      continue;
+    }
+    for (uint8_t t = 0; t < gSensorRecordCount; ++t) {
+      const SensorRecord &rec = gSensorRecords[t];
+      if (strcmp(rec.clientUid, meta.clientUid) == 0 && sensorHeardEpoch(rec) > 0.0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// What a known contact is answered whose SNOOZE or UNSNOOZE found no alarm that texts their number.
+// While the text that a client is silent stands, a SNOOZE from a number that it went to may be an
+// answer to it. That text is no reminder: it goes out once for each silence, and the text that the
+// client reports again follows it. The answer then says that as well. It says first that no alarm
+// is active, as every such answer does: the server cannot tell which text was answered, and that
+// much is true of a SNOOZE that was meant for another one.
+static const char *answerWithoutAlarm(JsonDocument &contactsDoc, const char *phone, bool snooze) {
+  if (snooze && silentClientTextStands() && phoneReceivesServerTexts(contactsDoc, phone)) {
+    return "No active alarms are associated with this number. A \"Client stale\" text needs no "
+           "snooze: it is sent once, and one more follows when that client reports again.";
+  }
+  return "No active alarms are associated with this number.";
+}
+
 // Handle inbound SMS replies forwarded by the Twilio Function (see /sms-setup).
 // Note body: {from:"+1...", body:"STOP"}. STOP-family opts the number out,
 // START-family opts back in and re-welcomes, HELP is logged (Twilio auto-replies).
@@ -20823,7 +20879,7 @@ static void handleSmsInbound(JsonDocument &doc, double epoch) {
     }
     if (eligible == 0) {
       if (isKnownContactPhone(contactsDoc, from)) {
-        sendSingleSms(from, "No active alarms are associated with this number.");
+        sendSingleSms(from, answerWithoutAlarm(contactsDoc, from, snooze));
       }  // unknown numbers: log only — no replies to strangers
     } else if (changed == 0) {
       sendSingleSms(from, snooze ? "Reminders are already snoozed." : "Reminders are not snoozed.");
@@ -21038,14 +21094,15 @@ static_assert(MAX_SMS_RECIPIENTS_PER_ALERT + 2 <= charger::Texted::MAX, "a text 
 // dedicated serverSmsRecipients list when it has entries; otherwise they fall back to
 // the general alert list so existing installs keep alerting until the operator
 // populates the new list on the Server Settings page.
-static uint8_t sendServerSmsAlert(const char *message) {
+// `failed`, when given, is sendSmsAlert()'s: whether the text is worth another try later.
+static uint8_t sendServerSmsAlert(const char *message, bool *failed) {
   JsonDocument contactsDoc;
   if (loadContactsConfig(contactsDoc) &&
       contactsDoc["serverSmsRecipients"].is<JsonArray>() &&
       contactsDoc["serverSmsRecipients"].as<JsonArray>().size() > 0) {
-    return sendSmsAlert(message, nullptr, "serverSmsRecipients");
+    return sendSmsAlert(message, nullptr, "serverSmsRecipients", failed);
   }
-  return sendSmsAlert(message, nullptr);
+  return sendSmsAlert(message, nullptr, "smsAlertRecipients", failed);
 }
 
 // Returns how many recipients the text was queued for. `failed`, when given, says whether it is worth
@@ -21588,13 +21645,14 @@ static bool isKnownContactPhone(JsonDocument &contactsDoc, const char *phone) {
 }
 
 // True when this phone number is in the alarm's resolved SMS recipient set — i.e. a number
-// sendSmsAlert(message, alarmId) would text. Mirrors that resolution exactly (enrollment,
+// sendSmsAlert(message, alarmId, listKey) would text. Mirrors that resolution exactly (enrollment,
 // association filter, opt-out, legacy fallback) so SMS snooze commands are honored only
 // from numbers that were sent the alarm.
-static bool phoneReceivesAlarm(JsonDocument &contactsDoc, const char *phone, const char *alarmId) {
+static bool phoneReceivesAlarm(JsonDocument &contactsDoc, const char *phone, const char *alarmId,
+                               const char *listKey) {
   if (!phone || phone[0] == '\0') return false;
   bool anyResolved = false;
-  JsonArray recipients = contactsDoc["smsAlertRecipients"].as<JsonArray>();
+  JsonArray recipients = contactsDoc[listKey].as<JsonArray>();
   JsonArray contacts = contactsDoc["contacts"].as<JsonArray>();
   if (!recipients.isNull() && !contacts.isNull()) {
     for (JsonVariant recipientId : recipients) {
@@ -21630,6 +21688,17 @@ static bool phoneReceivesAlarm(JsonDocument &contactsDoc, const char *phone, con
         samePhoneNumber(gConfig.smsSecondary, phone)) return true;
   }
   return false;
+}
+
+// True when this phone number is one that sendServerSmsAlert() would text: the list for the
+// server's own events when it has entries, the alarms' list otherwise. The text that a client
+// is silent goes to these numbers (checkStaleClients()).
+static bool phoneReceivesServerTexts(JsonDocument &contactsDoc, const char *phone) {
+  if (contactsDoc["serverSmsRecipients"].is<JsonArray>() &&
+      contactsDoc["serverSmsRecipients"].as<JsonArray>().size() > 0) {
+    return phoneReceivesAlarm(contactsDoc, phone, nullptr, "serverSmsRecipients");
+  }
+  return phoneReceivesAlarm(contactsDoc, phone, nullptr);
 }
 
 // One-time notice to the alarm's subscribed recipients when reminders are paused/resumed —
@@ -23245,10 +23314,15 @@ static void saveClientMetadataCache() {
       if (meta.locationAskedEpoch > 0.0) {
         obj["la"] = (uint32_t)meta.locationAskedEpoch;  // integer epoch (see "u")
       }
+      // The text that this client is silent went out: a start that forgot it sent the text again an
+      // hour later, for as long as the client stayed silent (checkStaleClients()).
+      if (meta.staleAlertSent) {
+        obj["sas"] = true;
+      }
       if (meta.staleDeletionPending) {
         obj["sdp"] = true;
       }
-      // Note: cachedTemperatureF and staleAlertSent are runtime-only, not persisted
+      // Note: cachedTemperatureF is runtime-only, not persisted
     }
     
     if (doc.overflowed()) {
@@ -23319,7 +23393,7 @@ static void fillClientMetadata(JsonArray arr) {
       strlcpy(meta.weather, obj["wx"] | "", sizeof(meta.weather));
       meta.locationAskedEpoch = obj["la"] | 0.0;
       meta.cachedTemperatureF = TEMPERATURE_UNAVAILABLE;
-      meta.staleAlertSent = false;
+      meta.staleAlertSent = obj["sas"] | false;
       meta.staleDeletionPending = obj["sdp"] | false;
     }
     
@@ -23422,6 +23496,73 @@ static void pruneStaleOrphanSensors(const char *clientUid, double now) {
   }
 }
 
+// One try of one of the two texts of checkStaleClients(). What comes back is for how many of the
+// numbers on the list the Notecard took it, with two answers where it took it for none:
+//    0  nobody is there to get it: no number is on the list, or each of them opted out. Nothing
+//       was asked of the Notecard.
+//   -1  nobody has it, and a later try may bring it to somebody: the Notecard took it for no
+//       number, or the contacts could not be read and the server's first two numbers are not set.
+// A text that some of its recipients got is out: who got it is not kept, and another try would
+// bring it to them a second time. Every number on the list is asked at every try, as for the
+// server's other texts: a number after one that the Notecard did not answer would not get the
+// text at all where one before it did.
+static int staleSweepTextOut(const char *message) {
+  bool failed = false;
+  const uint8_t queued = sendServerSmsAlert(message, &failed);
+  return (queued == 0 && failed) ? -1 : (int)queued;
+}
+
+// Nothing is kept of a text that the sweep owes of this client no more: it is out, or what it
+// would have told is not so any longer.
+static void staleSweepTextOwedNoMore(ClientMetadata &meta) {
+  meta.staleTextLogged = false;
+  meta.staleTextTries = 0;
+}
+
+// Whether the sweep has given up the text that it owes of this client, for this run of the
+// server: STALE_TEXT_TRIES sweeps tried it, and each try reached nobody.
+static bool staleSweepTextGivenUp(const ClientMetadata &meta) {
+  return meta.staleTextTries >= STALE_TEXT_TRIES;
+}
+
+// One of the two texts, for a client that the sweep owes it of. What comes back is this sweep's
+// try (staleSweepTextOut()): above 0 when the text is out with it, 0 when nobody is there to get
+// it, and -1 when nobody has it, also where this sweep made no try. The dashboard's log has the
+// text's line from the first sweep that finds it owed, whether that sweep tries it or not, and
+// once: the log is not the text, and it works where the Notecard does not. `textsWait` is the
+// sweep's: no try while it is set, and a try that reached nobody sets it. Nor is a text tried
+// that is given up (staleSweepTextGivenUp()), which the log says once as well. A text that
+// nobody is there to get was no try: nothing was asked of the Notecard, so it is not counted,
+// nothing waits behind it, and what becomes of it is the caller's.
+static int staleSweepTextOutNow(ClientMetadata &meta, const char *message, const char *level, bool *textsWait) {
+  if (!meta.staleTextLogged) {
+    addServerSerialLog(message, level, "stale");
+    meta.staleTextLogged = true;
+  }
+  if (*textsWait || staleSweepTextGivenUp(meta)) {
+    return -1;
+  }
+  const int out = staleSweepTextOut(message);
+  if (out > 0) {
+    staleSweepTextOwedNoMore(meta);
+  }
+  if (out >= 0) {
+    return out;
+  }
+  *textsWait = true;
+  ++meta.staleTextTries;
+  if (staleSweepTextGivenUp(meta)) {
+    char detail[160];
+    snprintf(detail, sizeof(detail), "No text after %u tries: %s", (unsigned)STALE_TEXT_TRIES, message);
+    Serial.println(detail);
+    addServerSerialLog(detail, "warn", "stale");
+  } else {
+    Serial.print(F("Stale sweep: a text reached nobody, the next sweep tries again: "));
+    Serial.println(meta.clientUid);
+  }
+  return -1;
+}
+
 static void checkStaleClients() {
   double now = currentEpoch();
   if (now <= 0.0) return;  // No time sync yet
@@ -23437,6 +23578,17 @@ static void checkStaleClients() {
   // its end. gClientMetadataDirty does not tell that: it is also up while readings wait
   // for their periodic save (TankAlarm_FlashSave.h).
   bool metadataChangedHere = false;
+  // The sweep's two texts, that a client is silent and that it reports again, wait for the next
+  // sweep where nobody would get them now: while the Notecard is known not to answer, and from
+  // the first text of this sweep on that reached nobody though a later try may
+  // (staleSweepTextOut()). The mark says that somebody was told that a client is silent, so it
+  // is set only with a text that somebody got, and a text that waits is tried again an hour
+  // later, by STALE_TEXT_TRIES sweeps at the most (staleSweepTextOutNow()). After those it is
+  // given up until the server restarts, which starts the count of its tries over. One try in a
+  // sweep that reaches nobody is the most: it costs loop() the time that the Notecard's library
+  // takes to give its requests up, for every number on the list, and a server whose Notecard is
+  // silent hears of no client at all, so every client's text would be due at once.
+  bool textsWait = !gNotecardAvailable;
 
   for (uint8_t i = 0; i < gClientMetadataCount; ++i) {
     ClientMetadata &meta = gClientMetadata[i];
@@ -23478,17 +23630,33 @@ static void checkStaleClients() {
 
     // --- Phase 3: Existing stale client SMS alerting ---
     if (offlineSeconds >= STALE_CLIENT_THRESHOLD_SECONDS) {
+      char message[160];
+      double hours = offlineSeconds / 3600.0;
+      snprintf(message, sizeof(message),
+               "Client stale: %s (%s) - no data for %.1f hours.",
+               siteName, meta.clientUid, hours);
       if (!meta.staleAlertSent) {
-        char message[160];
-        double hours = offlineSeconds / 3600.0;
-        snprintf(message, sizeof(message),
-                 "Client stale: %s (%s) - no data for %.1f hours.",
-                 siteName, meta.clientUid, hours);
-        sendServerSmsAlert(message);
+        // Only a text that somebody got. One that nobody is there to get, with no number on the
+        // list or each of them opted out, stays owed without a mark: it goes out with the first
+        // sweep that finds somebody, while the client is still silent. (A text that is given up
+        // leaves no mark either: nobody was told, so no text follows when the client reports
+        // again, and the server's next start tries anew.)
+        if (staleSweepTextOutNow(meta, message, "warn", &textsWait) > 0) {
+          // Saved at this sweep's end. The text comes once for each silence: kept in memory
+          // alone, the mark was gone with every restart, and the first sweep after it, an hour
+          // later, sent the text again.
+          meta.staleAlertSent = true;
+          gClientMetadataDirty = true;
+          metadataChangedHere = true;
+          Serial.print(F("Stale alert sent for client: "));
+          Serial.println(meta.clientUid);
+        }
+      } else if (meta.staleTextLogged) {
+        // Silent again before the text that it reports again was out. That text is owed no more:
+        // the one that it is silent stands, and is so again. The log, which has said that the
+        // client reports again, says this as well.
         addServerSerialLog(message, "warn", "stale");
-        Serial.print(F("Stale alert sent for client: "));
-        Serial.println(meta.clientUid);
-        meta.staleAlertSent = true;
+        staleSweepTextOwedNoMore(meta);
       }
 
       // --- Phase 4: Flag fully stale clients for deletion instead of auto-removing ---
@@ -23511,17 +23679,31 @@ static void checkStaleClients() {
       }
     } else {
       // Client is reporting again — reset stale alert flag and deletion pending state
-      if (meta.staleAlertSent) {
-        meta.staleAlertSent = false;
+      if (meta.staleAlertSent || meta.staleTextLogged) {
         // BugFix v1.6.2 (M-5): Notify operator that a previously-stale client has recovered.
         char recoveryMsg[160];
         snprintf(recoveryMsg, sizeof(recoveryMsg),
                  "Client recovered: %s (%s) - reporting again.",
                  siteName, meta.clientUid);
-        sendServerSmsAlert(recoveryMsg);
-        addServerSerialLog(recoveryMsg, "info", "stale");
-        Serial.print(F("Stale alert cleared for client: "));
-        Serial.println(meta.clientUid);
+        if (!meta.staleAlertSent) {
+          // It reports again before the text that it was silent was out, or after that text was
+          // given up. The text is owed no more, and no text that the client reports again
+          // follows one that nobody got. The log, which has said that the client was silent,
+          // says this as well.
+          addServerSerialLog(recoveryMsg, "info", "stale");
+          staleSweepTextOwedNoMore(meta);
+        } else if (staleSweepTextOutNow(meta, recoveryMsg, "info", &textsWait) >= 0 || staleSweepTextGivenUp(meta)) {
+          // The mark is taken back with the text. So it is where nobody is there to get it, as
+          // those who were told that the client was silent are on the list no more, and with a
+          // text that is given up: the client's next silence is to have its own. (Until then the
+          // mark stays, in the file too, and with it the text that is owed.)
+          staleSweepTextOwedNoMore(meta);
+          meta.staleAlertSent = false;
+          gClientMetadataDirty = true;
+          metadataChangedHere = true;
+          Serial.print(F("Stale alert cleared for client: "));
+          Serial.println(meta.clientUid);
+        }
       }
       if (meta.staleDeletionPending) {
         meta.staleDeletionPending = false;
@@ -23558,8 +23740,8 @@ static void checkStaleClients() {
     saveSensorRegistry();
     gSensorRegistryDirty = false;
   }
-  // Persist metadata when a stale-deletion flag was set or cleared above (or a client was
-  // removed, which changes the metadata too).
+  // Persist metadata when the mark of the text that a client is silent, or a stale-deletion
+  // flag, was set or cleared above (or a client was removed, which changes the metadata too).
   // Flash wear: not for a raised gClientMetadataDirty alone. This sweep runs every hour,
   // and the flag is up for as long as readings wait for their periodic save: saving for
   // the flag would put those on the chip every hour, whatever

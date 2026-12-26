@@ -311,6 +311,7 @@ static const SetTest kMetadataSetTests[] = {
   {"lastSystemAlarmType", "[0]!='\\0'", "an empty text"},
   {"weather", "[0]!='\\0'", "an empty text"},
   {"locationAskedEpoch", ">0.0", "0: the client was not asked for its place"},
+  {"staleAlertSent", "", "false"},
   {"staleDeletionPending", "", "false"},
 };
 

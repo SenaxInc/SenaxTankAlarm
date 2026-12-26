@@ -278,7 +278,7 @@ The summary goes over the route **ServerToViewerRelay**, the Viewer's two files 
 
 The answers to the Server's requests and `relay_forward.qo` are not kept: when the Notecard does not take one, it is lost. A configuration's answer is tried again.
 
-The Server gives each text and email two tries. It keeps an alert about a solar panel or its battery until the Notecard has it, and sends a configuration again until the Client answers. Its other commands get one try; the page says when it failed.
+The Server gives each text and email two tries. It keeps an alert about a solar panel or its battery until the Notecard has it, tries the text that a Client is silent, and the one that it reports again, at up to three hourly looks until the Notecard has taken it for somebody, and sends a configuration again until the Client answers. Its other commands get one try; the page says when it failed.
 
 ## How a note is read
 

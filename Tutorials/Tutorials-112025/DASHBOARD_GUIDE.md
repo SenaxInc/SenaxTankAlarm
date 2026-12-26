@@ -150,7 +150,7 @@ Things to know:
 - **SMS Opt-Out List** and **Email Opt-Out List** show who has texted STOP or unsubscribed. The server sends them nothing. **Remove** takes somebody off the list, but the carrier may still block a number until its owner texts START.
 - **Daily Report** sets the time, the time zone and the recipients of the daily email, and with them the server's clock: the times in texts and emails go by it, too. **Daylight Saving Time** says whether that clock changes. *Changes by itself (US dates)* puts it an hour ahead on the second Sunday in March and back on the first Sunday in November. A time zone from US Eastern to US Alaska starts with that: choose *Off* for a place that does not change its clocks, such as Arizona. (Up to v2.5.0 there is the box **Observe DST** instead, to be ticked in spring and unticked in fall. After an update from such a version the clock of a server in one of these zones changes by itself, whether the box was ticked or not.)
 
-A person gets a welcome text when SMS is switched on for them. People can text SNOOZE, UNSNOOZE, STOP, START and HELP. How texts and emails leave the server is set up once: see the [Server Installation Guide, section 7](SERVER_INSTALLATION_GUIDE.md#7-contacts-texts-and-email).
+A person gets a welcome text when SMS is switched on for them. People can text SNOOZE, UNSNOOZE, STOP, START and HELP. SNOOZE and UNSNOOZE are for the reminders of an alarm: the text that a client is stale comes once and is not repeated. How texts and emails leave the server is set up once: see the [Server Installation Guide, section 7](SERVER_INSTALLATION_GUIDE.md#7-contacts-texts-and-email).
 
 ---
 
