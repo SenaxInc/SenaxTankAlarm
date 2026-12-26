@@ -1,0 +1,767 @@
+// The text that a client is silent ("Client stale: ..."), over restarts of the server, and what a
+// SNOOZE that answers that text is told.
+//
+// Once an hour the server looks at when each client's sensors were last heard of
+// (checkStaleClients()). A client that has been silent for 49 hours brings one text to the
+// recipients of server events, and one more when it reports again. Whether the first went out is
+// a mark in the client's record (ClientMetadata.staleAlertSent). That mark was kept in memory
+// alone: every restart of the server took it back, the first look after the restart, an hour
+// later, sent the text again, and a restart in a silence lost the text that the client reports
+// again. The mark is saved now, in the sweep that sets or clears it.
+//
+// A SNOOZE reply pauses the reminders of an alarm (handleSmsInbound()). The text that a client is
+// silent is no reminder, so there is nothing to pause. Whoever answers it with SNOOZE was told "No
+// active alarms are associated with this number.", which says nothing of the text that was
+// answered. While such a text stands, the answer now says that it is not repeated.
+//
+// The code under test is the sketch's own: ../tools/lift_from_sketch.py copies the sweep, the
+// record's save and load, the hash that decides which of its fields may not wait, the registry's
+// functions and the handler of a reply, and ../ftp_transfer/lift_blocks.py the two records. What
+// they talk to is here: the two files as the last save wrote them, the server's clock, the texts
+// that go out, and the contacts.
+
+#include <ctype.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+#include <string>
+#include <vector>
+
+#include <ArduinoJson.h>
+
+#include "Arduino.h"  // the day_change suite's stand-in: F(), a Serial that keeps what is printed, millis()
+
+#include "TankAlarm_FlashSave.h"     // the gates that a save goes by, and the hash of what may not wait
+#include "TankAlarm_ChargerWatch.h"  // what a client's record has of its solar charger
+#include "TankAlarm_PanelWeather.h"  // and of the weather at its site
+#include "WarmTierStore.h"           // warmAcquisitionEpoch(), for a reading's time in the registry's file
+
+static unsigned long gChecks = 0;
+static unsigned long gFailures = 0;
+static std::string gCase;  // the run that is under way, for a failed check's line
+#define CHECK(cond)                                                                        \
+  do {                                                                                     \
+    ++gChecks;                                                                             \
+    if (!(cond)) {                                                                         \
+      ++gFailures;                                                                         \
+      if (gFailures <= 40) {                                                               \
+        printf("FAIL %s:%d: %s%s%s\n", __FILE__, __LINE__, #cond, gCase.empty() ? "" : "   in: ", \
+               gCase.c_str());                                                             \
+      }                                                                                    \
+    }                                                                                      \
+  } while (0)
+
+// ---------------------------------------------------------------------------------------------
+// What the lifted code uses and this test stands in for
+// ---------------------------------------------------------------------------------------------
+
+#define FILESYSTEM_AVAILABLE
+#define ARDUINO_OPTA
+
+// strlcpy() is not in every PC's C library.
+static size_t hostStrlcpy(char *to, const char *from, size_t size) {
+  const size_t length = strlen(from);
+  if (size > 0) {
+    const size_t n = length < size - 1 ? length : size - 1;
+    memcpy(to, from, n);
+    to[n] = '\0';
+  }
+  return length;
+}
+#define strlcpy hostStrlcpy
+
+// The server's clock. The time since its start (millis(), the stand-in's hostMillis) goes on with
+// it: serverRuns().
+static double gNow = 0.0;
+static double currentEpoch() { return gNow; }
+
+// The two files: what the last save of each wrote, and how many saves there were. A save of the
+// clients' entries can be made to fail, as a full or a failing chip makes it.
+static std::string gRegistryFile;
+static std::string gMetadataFile;
+static unsigned gMetadataSaves = 0;
+static bool gMetadataSaveFails = false;
+static const char *const mbedFS = "";
+enum { STORE_REGISTRY = 0, STORE_METADATA, STORE_COUNT };
+enum TankAlarmStored { TANKALARM_STORED_NONE, TANKALARM_STORED_READ };
+static TankAlarmStored gStored[STORE_COUNT] = {TANKALARM_STORED_NONE, TANKALARM_STORED_NONE};
+static bool storeFits(uint8_t, size_t) { return true; }
+static bool storeMaySave(uint8_t) { return true; }
+static void flashNoteRamImageSaved(const char *path);  // the sketch's: what is saved needs no save
+static bool posix_write_file(const char *path, const char *data, size_t len) {
+  if (strcmp(path, "/fs/client_metadata.json") == 0) {
+    if (gMetadataSaveFails) {
+      return false;
+    }
+    gMetadataFile.assign(data, len);
+    ++gMetadataSaves;
+  } else {
+    CHECK(strcmp(path, "/fs/sensor_registry.json") == 0);
+    gRegistryFile.assign(data, len);
+  }
+  flashNoteRamImageSaved(path);
+  return true;
+}
+// A start's read of one of the two: the file's entries, or none where there is no file yet
+static bool loadStoreJson(uint8_t store, JsonDocument &doc, uint8_t, bool wantArray) {
+  const std::string &file = (store == STORE_REGISTRY) ? gRegistryFile : gMetadataFile;
+  CHECK(wantArray && (store == STORE_REGISTRY || store == STORE_METADATA));
+  if (file.empty()) {
+    gStored[store] = TANKALARM_STORED_NONE;
+    return false;
+  }
+  CHECK(deserializeJson(doc, file) == DeserializationError::Ok && doc.is<JsonArray>());
+  gStored[store] = TANKALARM_STORED_READ;
+  return true;
+}
+
+static void addServerSerialLog(const char *, const char *, const char *) {}
+static void logTransmission(const char *, const char *, const char *, const char *, const char *) {}
+static void serialPrintUntrusted(const char *) {}
+
+// The clients' stored configurations: none. The sweep's look for sensors that a new configuration
+// left behind (../digital_display has its cases) finds nothing to do, and no client is removed.
+static bool clientHasTakenConfig(const char *) { return false; }
+static void pruneOrphanedSensorRecords(const char *) {}
+static void archiveClientToFtp(const char *) {}
+static void removeClientData(const char *) {}
+
+// The texts that go out. To the recipients of the server's own events: the sweep's two.
+static std::vector<std::string> gServerTexts;
+static uint8_t sendServerSmsAlert(const char *message) {
+  gServerTexts.push_back(message);
+  return 1;
+}
+// To one number: the answer to a reply.
+struct Answer {
+  std::string to;
+  std::string text;
+};
+static std::vector<Answer> gAnswers;
+static bool sendSingleSms(const char *phone, const char *message) {
+  gAnswers.push_back(Answer{phone, message});
+  return true;
+}
+// To an alarm's recipients: that its reminders are paused, or go on.
+static std::vector<std::string> gBroadcasts;
+struct SensorRecord;
+static void broadcastSnoozeChange(const SensorRecord &rec, bool snoozed, const char *who);
+
+// The contacts, as the server has them stored
+static std::string gContacts;
+static bool loadContactsConfig(JsonDocument &doc) {
+  return deserializeJson(doc, gContacts) == DeserializationError::Ok;
+}
+// A STOP or a START that waits for the stored contacts: none does
+static int8_t heldOptOut(const char *, bool) { return -1; }
+static void holdOptOut(const char *, bool, bool) {}
+static uint8_t setSmsOptOut(const char *, bool) { return 1; }
+// The two numbers of the server's first settings, which get a text where no contact does
+struct HostConfig {
+  char smsPrimary[20];
+  char smsSecondary[20];
+};
+static HostConfig gConfig;
+
+#include <silent_client_blocks.inc>  // the #defines and the two records
+static SensorRecord *upsertSensorRecord(const char *clientUid, uint8_t sensorIndex, bool *created = nullptr);
+static bool phoneReceivesAlarm(JsonDocument &contactsDoc, const char *phone, const char *alarmId,
+                               const char *listKey = "smsAlertRecipients");
+// The times that the save of the clients' entries goes by, as the sketch has them
+// (testTheSketchIsAsTheTestTakesIt() holds these lines against the sketch's).
+static const flashsave::GateTimes kMetadataSaveTimes = {
+  REGISTRY_SAVE_INTERVAL_MS, FLASH_METADATA_READINGS_SAVE_MS, REGISTRY_SAVE_INTERVAL_MS, FLASH_SAVE_LOOK_MS
+};
+#include <silent_client_lifted.inc>  // the sweep, the entries' save and load, the registry, the reply's handler
+
+static void broadcastSnoozeChange(const SensorRecord &rec, bool snoozed, const char *who) {
+  gBroadcasts.push_back(std::string(snoozed ? "snoozed " : "resumed ") + rec.site + " by " + who);
+}
+
+// ---------------------------------------------------------------------------------------------
+// A server, its clients and its contacts
+// ---------------------------------------------------------------------------------------------
+
+static const char NORTH[] = "dev:864000000000011";  // the client at "North Lease"
+static const char CREEK[] = "dev:864000000000022";  // the client at "Creek Pad"
+static const double MINUTE = 60.0;
+static const double HOUR = 3600.0;
+static const double T0 = 1798000000.0;  // a day in December 2026
+
+// Dana gets the server's own texts and every alarm's, Lee the alarms' alone. Nobody has entered
+// the third number.
+static const char DANA[] = "+15555550101";
+static const char LEE[] = "+15555550102";
+static const char STRANGER[] = "+15555550199";
+static const char kContacts[] =
+    "{\"contacts\":[{\"id\":\"c1\",\"name\":\"Dana\",\"phone\":\"+15555550101\"},"
+    "{\"id\":\"c2\",\"name\":\"Lee\",\"phone\":\"(555) 555-0102\"}],"
+    "\"smsAlertRecipients\":[\"c1\",\"c2\"],\"serverSmsRecipients\":[\"c1\"]}";
+
+static const char kNoAlarms[] = "No active alarms are associated with this number.";
+static const char kNothingToSnooze[] =
+    "Nothing to snooze: a \"Client stale\" text is sent once and not repeated. "
+    "One more text follows when that client reports again.";
+
+// A new server: nothing in memory, no file yet
+static void start(const char *name) {
+  gCase = name;
+  gRegistryFile.clear();
+  gMetadataFile.clear();
+  gMetadataSaves = 0;
+  gMetadataSaveFails = false;
+  gStored[STORE_REGISTRY] = TANKALARM_STORED_NONE;
+  gStored[STORE_METADATA] = TANKALARM_STORED_NONE;
+  gServerTexts.clear();
+  gAnswers.clear();
+  gBroadcasts.clear();
+  gContacts = kContacts;
+  strlcpy(gConfig.smsPrimary, "+15555555555", sizeof(gConfig.smsPrimary));  // as a first start leaves them
+  strlcpy(gConfig.smsSecondary, "+15555555555", sizeof(gConfig.smsSecondary));
+  gNow = T0;
+  hostMillis = 0;
+  gLastStaleCheckMillis = 0;
+  gSensorRecordCount = 0;
+  memset(gSensorRecords, 0, sizeof(gSensorRecords));
+  initSensorHashTable();
+  gSensorRegistryDirty = false;
+  gClientMetadataCount = 0;
+  memset(gClientMetadata, 0, sizeof(gClientMetadata));
+  gClientMetadataDirty = false;
+  gRegistrySaveGate = flashsave::SaveGate();
+  gMetadataSaveGate = flashsave::SaveGate();
+  Serial.printed.clear();
+}
+
+// Time passes, a minute to a pass of loop(), with loop()'s own lines for the sweep
+// (testTheSketchIsAsTheTestTakesIt() holds them against the sketch's): the first sweep comes an
+// hour after a start. loop()'s periodic saves are not run here. So what a restart finds of the
+// clients' entries is what the sweep itself saved, and no save of another kind can stand in for
+// one that the sweep owes.
+static void serverRuns(double seconds) {
+  for (double left = seconds; left > 0.0; left -= MINUTE) {
+    const double step = left < MINUTE ? left : MINUTE;
+    gNow += step;
+    hostMillis += (unsigned long)(step * 1000.0);
+    const unsigned long now = millis();
+    if (now - gLastStaleCheckMillis > STALE_CHECK_INTERVAL_MS) {
+      gLastStaleCheckMillis = now;
+      checkStaleClients();
+    }
+    Serial.printed.clear();
+  }
+}
+
+// ... until the sweep has sent `count` texts in all, for four days at the most
+static void serverRunsUntilTexts(size_t count) {
+  for (int minute = 0; minute < 4 * 24 * 60 && gServerTexts.size() < count; ++minute) {
+    serverRuns(MINUTE);
+  }
+  CHECK(gServerTexts.size() == count);
+}
+
+// A client's daily report, as the handlers leave the server: its sensor's reading with its time,
+// and the client's supply voltage, both of which wait for their periodic saves.
+static void report(const char *clientUid, const char *site) {
+  SensorRecord *rec = upsertSensorRecord(clientUid, 1);
+  CHECK(rec != nullptr);
+  if (rec == nullptr) return;
+  strlcpy(rec->site, site, sizeof(rec->site));
+  strlcpy(rec->label, "Tank", sizeof(rec->label));
+  rec->currentValue = 31.7f;
+  rec->readingEpoch = gNow;
+  rec->lastUpdateEpoch = gNow;
+  gSensorRegistryDirty = true;
+  ClientMetadata *meta = findOrCreateClientMetadata(clientUid);
+  CHECK(meta != nullptr);
+  if (meta == nullptr) return;
+  meta->vinVoltage = 12.4f;
+  meta->vinVoltageEpoch = gNow;
+  gClientMetadataDirty = true;
+}
+
+// The server restarts. Memory is gone, and what it starts with is what the two files hold. The
+// registry's is saved here, as loop()'s periodic save has it within five minutes of a report: that
+// save is not what this test is about. Nothing saves the clients' entries here: a mark that only
+// memory had is gone, and one that the file has is back.
+static void restart() {
+  saveSensorRegistry();
+  memset(gSensorRecords, 0xA5, sizeof(gSensorRecords));
+  gSensorRecordCount = 0;
+  initSensorHashTable();
+  gSensorRegistryDirty = false;
+  memset(gClientMetadata, 0xA5, sizeof(gClientMetadata));
+  gClientMetadataCount = 0;
+  gClientMetadataDirty = false;
+  gRegistrySaveGate = flashsave::SaveGate();
+  gMetadataSaveGate = flashsave::SaveGate();
+  hostMillis = 0;
+  gLastStaleCheckMillis = 0;
+  loadSensorRegistry();
+  loadClientMetadataCache();
+  Serial.printed.clear();
+}
+
+// Whether the mark stands in a client's entry in memory, and in its entry in the file
+static bool marked(const char *clientUid) {
+  const ClientMetadata *meta = findClientMetadata(clientUid);
+  CHECK(meta != nullptr);
+  return meta != nullptr && meta->staleAlertSent;
+}
+static bool markedInFile(const char *clientUid) {
+  JsonDocument doc;
+  CHECK(deserializeJson(doc, gMetadataFile) == DeserializationError::Ok);
+  for (JsonObjectConst entry : doc.as<JsonArrayConst>()) {
+    if (strcmp(entry["c"] | "", clientUid) == 0) {
+      // (written as `true` and nothing else, and left out while it is not set)
+      CHECK(entry["sas"].isNull() || (entry["sas"].is<bool>() && entry["sas"].as<bool>()));
+      return !entry["sas"].isNull();
+    }
+  }
+  CHECK(false);  // no entry of that client in the file
+  return false;
+}
+
+static const char kNorthSilent[] = "Client stale: North Lease (dev:864000000000011) - no data for 49.8 hours.";
+static const char kNorthBack[] = "Client recovered: North Lease (dev:864000000000011) - reporting again.";
+
+// ---------------------------------------------------------------------------------------------
+
+// One silence, one text, and one more when the client reports again. The next silence is a new one.
+static void testOneTextForOneSilence() {
+  start("one text for one silence");
+  report(NORTH, "North Lease");
+  serverRuns(48 * HOUR + 59 * MINUTE);
+  CHECK(gServerTexts.empty() && !marked(NORTH));  // not before 49 hours have passed
+  serverRuns(2 * HOUR);
+  // (the sweeps come 61 minutes apart here, a minute to a pass: the first after 49 hours is the 49th)
+  CHECK(gServerTexts.size() == 1 && gServerTexts[0] == kNorthSilent);
+  CHECK(marked(NORTH));
+  serverRuns(200 * HOUR);
+  CHECK(gServerTexts.size() == 1);  // hour after hour of the same silence
+  report(NORTH, "North Lease");
+  serverRuns(2 * HOUR);
+  CHECK(gServerTexts.size() == 2 && gServerTexts.back() == kNorthBack);
+  CHECK(!marked(NORTH));
+  serverRuns(40 * HOUR);
+  CHECK(gServerTexts.size() == 2);
+  serverRuns(12 * HOUR);  // 54 hours since that report
+  CHECK(gServerTexts.size() == 3 && gServerTexts.back().compare(0, 27, "Client stale: North Lease (") == 0);
+  CHECK(marked(NORTH));
+}
+
+// The server restarts in the silence, once or often, at once after the text or days later: the text
+// does not come again. (It came again an hour after every restart: v2.5.0 sent it for a client that
+// had been silent for 49.9 hours, and v2.6.0, installed a day later, for the same silence at 81.0.)
+static void testARestartRepeatsNothing() {
+  static const int kMinutesToTheRestart[] = {0, 1, 59, 60, 61, 62, 300, 31 * 60, 6000};
+  for (int minutes : kMinutesToTheRestart) {
+    start(("a restart " + std::to_string(minutes) + " minutes after the text").c_str());
+    report(NORTH, "North Lease");
+    serverRunsUntilTexts(1);
+    serverRuns(minutes * MINUTE);
+    restart();
+    CHECK(marked(NORTH));
+    serverRuns(120 * HOUR);
+    CHECK(gServerTexts.size() == 1 && gServerTexts[0] == kNorthSilent);
+    // ... and the text that the client reports again follows it, once
+    report(NORTH, "North Lease");
+    serverRuns(3 * HOUR);
+    CHECK(gServerTexts.size() == 2 && gServerTexts.back() == kNorthBack);
+  }
+  start("a restart every seven hours");
+  report(NORTH, "North Lease");
+  for (int n = 0; n < 60; ++n) {  // 17 days, the text falls among them
+    serverRuns(7 * HOUR);
+    restart();
+  }
+  CHECK(gServerTexts.size() == 1 && gServerTexts[0].compare(0, 27, "Client stale: North Lease (") == 0);
+  CHECK(marked(NORTH));
+  start("a restart every half hour after the text");  // no sweep comes between two of them
+  report(NORTH, "North Lease");
+  serverRunsUntilTexts(1);
+  for (int n = 0; n < 20; ++n) {
+    serverRuns(30 * MINUTE);
+    restart();
+  }
+  serverRuns(5 * HOUR);
+  CHECK(gServerTexts.size() == 1);
+}
+
+// The sweep that sends the text saves the mark itself, in the same pass, whatever the wait of the
+// periodic save is at that moment: a restart may come before that save's turn. It saves once, and
+// nothing more for as long as the silence lasts.
+static void testTheSweepSavesTheMark() {
+  start("the sweep saves the mark");
+  report(NORTH, "North Lease");
+  serverRunsUntilTexts(1);
+  CHECK(marked(NORTH) && markedInFile(NORTH));
+  CHECK(!gClientMetadataDirty);
+  // (two saves so far: the client's first entry at the first sweep, and the mark)
+  CHECK(gMetadataSaves == 2);
+  serverRuns(100 * HOUR);
+  CHECK(gMetadataSaves == 2);  // four more days of the silence, hour after hour
+  // After seven days the sweep asks for the client's removal to be approved, and saves that as
+  // well. The two marks are apart: the text does not come again for it.
+  serverRuns(200 * HOUR);
+  const ClientMetadata *meta = findClientMetadata(NORTH);
+  CHECK(meta != nullptr && meta->staleDeletionPending && meta->staleAlertSent);
+  CHECK(gMetadataSaves == 3 && gServerTexts.size() == 1);
+  restart();
+  meta = findClientMetadata(NORTH);
+  CHECK(meta != nullptr && meta->staleDeletionPending && meta->staleAlertSent);
+
+  // The file was saved a moment before every pass, as a page's save of an entry does: by the gate
+  // alone a change would have to wait for five minutes after such a save.
+  start("the mark does not wait for the periodic save");
+  report(NORTH, "North Lease");
+  for (int minute = 0; minute < 60 * 60 && gServerTexts.empty(); ++minute) {
+    gClientMetadataDirty = true;
+    saveClientMetadataCache();
+    CHECK(!markedInFile(NORTH));
+    serverRuns(MINUTE);
+  }
+  CHECK(gServerTexts.size() == 1);
+  CHECK(marked(NORTH) && markedInFile(NORTH));
+  restart();
+  serverRuns(100 * HOUR);
+  CHECK(gServerTexts.size() == 1);
+}
+
+// The server restarts in the silence, and the client reports again after that: the text that it
+// does comes all the same (it was lost with the mark), once, and the sweep saves that the mark
+// is gone.
+static void testTheClientReportsAgainAfterARestart() {
+  for (int saveEachMinute = 0; saveEachMinute < 2; ++saveEachMinute) {
+    start(saveEachMinute ? "reports again after a restart, the file saved before every pass"
+                         : "reports again after a restart");
+    report(NORTH, "North Lease");
+    serverRunsUntilTexts(1);
+    serverRuns(10 * HOUR);
+    restart();
+    serverRuns(5 * HOUR);
+    report(NORTH, "North Lease");
+    for (int minute = 0; minute < 3 * 60 && gServerTexts.size() < 2; ++minute) {
+      if (saveEachMinute) {  // (as in testTheSweepSavesTheMark(): the sweep's save does not wait for the gate)
+        gClientMetadataDirty = true;
+        saveClientMetadataCache();
+        CHECK(markedInFile(NORTH));
+      }
+      serverRuns(MINUTE);
+    }
+    CHECK(gServerTexts.size() == 2 && gServerTexts.back() == kNorthBack);
+    CHECK(!marked(NORTH) && !markedInFile(NORTH));
+    restart();
+    CHECK(!marked(NORTH));
+    serverRuns(30 * HOUR);
+    CHECK(gServerTexts.size() == 2);  // neither text again
+  }
+  // The restart falls between the report and the sweep that sees it
+  start("a restart between the report and the sweep");
+  report(NORTH, "North Lease");
+  serverRunsUntilTexts(1);
+  serverRuns(10 * HOUR + 20 * MINUTE);
+  report(NORTH, "North Lease");
+  restart();
+  serverRuns(2 * HOUR);
+  CHECK(gServerTexts.size() == 2 && gServerTexts.back() == kNorthBack);
+  restart();
+  serverRuns(30 * HOUR);
+  CHECK(gServerTexts.size() == 2);
+}
+
+// A file that a server from before the mark was saved wrote has none. Nothing says whether the text
+// of a silence that is under way went out, and the text is not held back on a guess: it comes once
+// more, an hour after the start of the first build that saves the mark, and not after that.
+static void testAFileFromBeforeTheMark() {
+  start("a file from before the mark");
+  report(NORTH, "North Lease");
+  serverRunsUntilTexts(1);
+  serverRuns(30 * HOUR);
+  const std::string mark = ",\"sas\":true";
+  const size_t at = gMetadataFile.find(mark);
+  CHECK(at != std::string::npos && gMetadataFile.find(mark, at + 1) == std::string::npos);
+  if (at == std::string::npos) return;
+  gMetadataFile.erase(at, mark.size());  // as the older server wrote the entry
+  restart();
+  CHECK(!marked(NORTH));
+  serverRuns(59 * MINUTE);
+  CHECK(gServerTexts.size() == 1);
+  serverRuns(3 * MINUTE);
+  CHECK(gServerTexts.size() == 2 && gServerTexts.back().compare(0, 27, "Client stale: North Lease (") == 0);
+  CHECK(marked(NORTH) && markedInFile(NORTH));
+  restart();
+  serverRuns(100 * HOUR);
+  CHECK(gServerTexts.size() == 2);
+}
+
+// Two clients: the mark is its client's own, in memory and in the file.
+static void testEachClientsOwnMark() {
+  start("each client's own mark");
+  report(NORTH, "North Lease");
+  report(CREEK, "Creek Pad");
+  for (int day = 0; day < 3; ++day) {  // Creek Pad reports every day, North Lease is silent
+    serverRuns(24 * HOUR);
+    report(CREEK, "Creek Pad");
+  }
+  CHECK(gServerTexts.size() == 1 && gServerTexts[0] == kNorthSilent);
+  CHECK(marked(NORTH) && !marked(CREEK));
+  CHECK(markedInFile(NORTH) && !markedInFile(CREEK));
+  restart();
+  CHECK(marked(NORTH) && !marked(CREEK));
+  // Now Creek Pad is silent too
+  serverRuns(60 * HOUR);
+  CHECK(gServerTexts.size() == 2 && gServerTexts.back().compare(0, 25, "Client stale: Creek Pad (") == 0);
+  CHECK(markedInFile(NORTH) && markedInFile(CREEK));
+  restart();
+  report(NORTH, "North Lease");
+  serverRuns(2 * HOUR);
+  CHECK(gServerTexts.size() == 3 && gServerTexts.back() == kNorthBack);
+  CHECK(!markedInFile(NORTH) && markedInFile(CREEK));
+  restart();
+  CHECK(!marked(NORTH) && marked(CREEK));
+  serverRuns(20 * HOUR);
+  CHECK(gServerTexts.size() == 3);
+}
+
+// The mark is one of the fields that may not wait like a reading (clientMetadataKeyHash()). The
+// sweep's own save can fail. The text is not sent again for that while the server runs on. And
+// the mark is saved at the first sweep after anything raises the file's flag again, and not hours
+// later with the readings: until then a restart would bring the text again.
+static void testAMarkWhoseSaveFailed() {
+  start("the hash reads the mark");
+  report(NORTH, "North Lease");
+  report(CREEK, "Creek Pad");
+  ClientMetadata *meta = findClientMetadata(NORTH);
+  CHECK(meta != nullptr);
+  if (meta == nullptr) return;
+  const uint32_t without = clientMetadataKeyHash();
+  meta->staleAlertSent = true;
+  const uint32_t with = clientMetadataKeyHash();
+  meta->staleAlertSent = false;
+  CHECK(with != without && clientMetadataKeyHash() == without);
+
+  start("a mark whose save failed");
+  report(NORTH, "North Lease");
+  report(CREEK, "Creek Pad");
+  serverRuns(24 * HOUR);
+  report(CREEK, "Creek Pad");
+  serverRuns(23 * HOUR + 30 * MINUTE);
+  report(CREEK, "Creek Pad");
+  saveClientMetadataCache();  // a save of the file two hours before the text, which works
+  const unsigned saves = gMetadataSaves;
+  gMetadataSaveFails = true;
+  serverRunsUntilTexts(1);
+  gMetadataSaveFails = false;
+  CHECK(gServerTexts[0].compare(0, 27, "Client stale: North Lease (") == 0);
+  CHECK(marked(NORTH) && !markedInFile(NORTH) && gMetadataSaves == saves);
+  serverRuns(30 * MINUTE);
+  report(CREEK, "Creek Pad");  // a reading of another client's: the file's flag is up again
+  CHECK(!markedInFile(NORTH));
+  serverRuns(62 * MINUTE);  // the next sweep, three and a half hours after the file's last save
+  CHECK(markedInFile(NORTH) && gMetadataSaves == saves + 1);
+  CHECK(gServerTexts.size() == 1);
+  restart();
+  serverRuns(20 * HOUR);
+  CHECK(gServerTexts.size() == 1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// A SNOOZE that answers the text
+// ---------------------------------------------------------------------------------------------
+
+static void reply(const char *from, const char *words) {
+  JsonDocument doc;
+  doc["from"] = from;
+  doc["body"] = words;
+  handleSmsInbound(doc, gNow);
+}
+
+// The one answer that a reply brought, "" for none (and a failed check for more than one)
+static std::string answerTo(const char *from, const char *words) {
+  gAnswers.clear();
+  reply(from, words);
+  CHECK(gAnswers.size() <= 1);
+  if (gAnswers.empty()) return "";
+  CHECK(gAnswers[0].to == from);
+  return gAnswers[0].text;
+}
+
+static void testASnoozeThatAnswersTheText() {
+  start("a SNOOZE that answers the text");
+  report(NORTH, "North Lease");
+  report(CREEK, "Creek Pad");
+  // Nobody is silent
+  CHECK(answerTo(DANA, "SNOOZE") == kNoAlarms);
+  serverRuns(30 * HOUR);
+  report(CREEK, "Creek Pad");
+  CHECK(answerTo(DANA, "SNOOZE") == kNoAlarms);  // silent for 30 hours: no text of that has gone out
+  serverRuns(21 * HOUR);
+  CHECK(gServerTexts.size() == 1 && marked(NORTH));
+  // The text stands. Dana got it, and is told that there is nothing to pause
+  CHECK(answerTo(DANA, "SNOOZE") == kNothingToSnooze);
+  CHECK(answerTo(DANA, " snooze\n") == kNothingToSnooze);
+  CHECK(answerTo("5555550101", "Snooze please") == kNothingToSnooze);  // her number, written another way
+  // ... and the reply paused nothing and saved nothing of the client
+  CHECK(gBroadcasts.empty() && marked(NORTH) && gServerTexts.size() == 1);
+  // An UNSNOOZE is no answer to that text
+  CHECK(answerTo(DANA, "UNSNOOZE") == kNoAlarms);
+  // Lee gets the alarms' texts alone, so never got this one
+  CHECK(answerTo(LEE, "SNOOZE") == kNoAlarms);
+  // A number that nobody entered gets no answer at all
+  CHECK(answerTo(STRANGER, "SNOOZE") == "");
+  CHECK(answerTo(STRANGER, "UNSNOOZE") == "");
+  // Other words are as before
+  CHECK(answerTo(DANA, "HELP") == "" && answerTo(DANA, "thanks") == "");
+  // After a restart in the silence the answer is the same: the mark is back
+  restart();
+  CHECK(answerTo(DANA, "SNOOZE") == kNothingToSnooze);
+  // Dana has replied STOP: no text of the server's goes to her number
+  gContacts = std::string(kContacts);
+  gContacts.insert(gContacts.size() - 1, ",\"smsOptOut\":[\"+15555550101\"]");
+  CHECK(answerTo(DANA, "SNOOZE") == kNoAlarms);
+  gContacts = kContacts;
+  // The client reports again, and the sweep takes the mark back
+  report(NORTH, "North Lease");
+  serverRuns(2 * HOUR);
+  CHECK(gServerTexts.size() == 2 && !marked(NORTH));
+  CHECK(answerTo(DANA, "SNOOZE") == kNoAlarms);
+
+  // Where the server's own list is empty, its texts go to the alarms' list: Lee got this one too
+  start("the server's texts go to the alarms' list");
+  gContacts = "{\"contacts\":[{\"id\":\"c1\",\"name\":\"Dana\",\"phone\":\"+15555550101\"},"
+              "{\"id\":\"c2\",\"name\":\"Lee\",\"phone\":\"(555) 555-0102\"}],"
+              "\"smsAlertRecipients\":[\"c2\"],\"serverSmsRecipients\":[]}";
+  report(NORTH, "North Lease");
+  serverRunsUntilTexts(1);
+  CHECK(answerTo(LEE, "SNOOZE") == kNothingToSnooze);
+  CHECK(answerTo(DANA, "SNOOZE") == kNoAlarms);  // a contact who is on neither list
+  // ... and where no contact is on a list, to the two numbers of the server's first settings
+  gContacts = "{\"contacts\":[{\"id\":\"c1\",\"name\":\"Dana\",\"phone\":\"+15555550101\"},"
+              "{\"id\":\"c2\",\"name\":\"Lee\",\"phone\":\"(555) 555-0102\"}]}";
+  CHECK(answerTo(LEE, "SNOOZE") == kNoAlarms);
+  strlcpy(gConfig.smsSecondary, "555-555-0102", sizeof(gConfig.smsSecondary));
+  CHECK(answerTo(LEE, "SNOOZE") == kNothingToSnooze);
+  CHECK(answerTo(DANA, "SNOOZE") == kNoAlarms);
+
+  // The silent client is any one of the server's, not its first
+  start("the second client is the silent one");
+  report(NORTH, "North Lease");
+  report(CREEK, "Creek Pad");
+  for (int day = 0; day < 3; ++day) {
+    serverRuns(24 * HOUR);
+    report(NORTH, "North Lease");
+  }
+  CHECK(gServerTexts.size() == 1 && !marked(NORTH) && marked(CREEK));
+  CHECK(answerTo(DANA, "SNOOZE") == kNothingToSnooze);
+}
+
+// A SNOOZE from a number that an active alarm texts pauses that alarm's reminders, as before, also
+// while the text that a client is silent stands: the answer about that text is for a reply that
+// found no alarm.
+static void testASnoozeOfAnAlarm() {
+  start("a SNOOZE of an alarm");
+  report(NORTH, "North Lease");
+  report(CREEK, "Creek Pad");
+  serverRuns(30 * HOUR);
+  report(CREEK, "Creek Pad");
+  serverRuns(21 * HOUR);
+  CHECK(gServerTexts.size() == 1 && marked(NORTH));
+  SensorRecord *rec = findSensorByHash(CREEK, 1);
+  CHECK(rec != nullptr);
+  if (rec == nullptr) return;
+  rec->alarmActive = true;
+  strlcpy(rec->alarmType, "high", sizeof(rec->alarmType));
+  CHECK(answerTo(LEE, "SNOOZE") == "");
+  CHECK(gBroadcasts.size() == 1 && gBroadcasts[0] == "snoozed Creek Pad by Lee");
+  rec = findSensorByHash(CREEK, 1);
+  CHECK(rec != nullptr && rec->reminderSnoozeEpoch == gNow);
+  CHECK(answerTo(DANA, "SNOOZE") == "Reminders are already snoozed.");
+  CHECK(answerTo(DANA, "UNSNOOZE") == "");
+  CHECK(gBroadcasts.size() == 2 && gBroadcasts[1] == "resumed Creek Pad by Dana");
+  CHECK(marked(NORTH) && gServerTexts.size() == 1);
+  // The alarm is over: what is left to answer is the text
+  rec = findSensorByHash(CREEK, 1);
+  if (rec == nullptr) return;
+  rec->alarmActive = false;
+  CHECK(answerTo(DANA, "SNOOZE") == kNothingToSnooze);
+  CHECK(answerTo(LEE, "SNOOZE") == kNoAlarms);
+}
+
+// The answer is one text message's worth, in characters that every phone shows, and names the
+// text as the text names itself.
+static void testTheAnswersWords() {
+  gCase = "the answer's words";
+  CHECK(strlen(kNothingToSnooze) <= 160);
+  for (const char *c = kNothingToSnooze; *c != '\0'; ++c) {
+    CHECK(isalnum((unsigned char)*c) || *c == ' ' || *c == '"' || *c == ':' || *c == '.');
+  }
+  CHECK(strstr(kNothingToSnooze, "\"Client stale\"") != nullptr);
+  CHECK(strncmp(kNorthSilent, "Client stale: ", 14) == 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The sketch's text, where the test takes something of it for granted
+// ---------------------------------------------------------------------------------------------
+
+static size_t countOf(const std::string &text, const char *what) {
+  size_t count = 0;
+  for (size_t at = text.find(what); at != std::string::npos; at = text.find(what, at + 1)) {
+    ++count;
+  }
+  return count;
+}
+
+static void testTheSketchIsAsTheTestTakesIt() {
+  gCase = "the sketch's text";
+  std::string text;
+  FILE *file = fopen(SERVER_SKETCH, "rb");
+  CHECK(file != nullptr);
+  if (file == nullptr) return;
+  char block[65536];
+  for (size_t got; (got = fread(block, 1, sizeof(block), file)) > 0;) {
+    text.append(block, got);
+  }
+  fclose(file);
+  // The times of the gate, which the test writes out (kMetadataSaveTimes)
+  CHECK(countOf(text, "static const flashsave::GateTimes kMetadataSaveTimes = {\n"
+                      "  REGISTRY_SAVE_INTERVAL_MS, FLASH_METADATA_READINGS_SAVE_MS, REGISTRY_SAVE_INTERVAL_MS, "
+                      "FLASH_SAVE_LOOK_MS\n"
+                      "};\n") == 1);
+  // loop()'s lines for the sweep, which serverRuns() runs
+  CHECK(countOf(text, "  if (now - gLastStaleCheckMillis > STALE_CHECK_INTERVAL_MS) {\n"
+                      "    gLastStaleCheckMillis = now;\n"
+                      "    checkStaleClients();\n"
+                      "  }\n") == 1);
+  CHECK(countOf(text, "checkStaleClients();") == 2);  // with its declaration: nothing else runs the sweep
+  // The sweep's two texts go to the recipients of the server's own events and nowhere else, so
+  // those are the numbers that an answer about the text is for (phoneReceivesServerTexts())
+  CHECK(countOf(text, "\"Client stale: %s (%s) - no data for %.1f hours.\",") == 1);
+  CHECK(countOf(text, "        sendServerSmsAlert(message);\n"
+                      "        addServerSerialLog(message, \"warn\", \"stale\");\n") == 1);
+  // Nothing but the sweep sets or clears the mark, and a start takes it from the file
+  CHECK(countOf(text, "staleAlertSent = ") == 3);
+  CHECK(countOf(text, "        meta.staleAlertSent = true;\n") == 1);
+  CHECK(countOf(text, "        meta.staleAlertSent = false;\n") == 1);
+  CHECK(countOf(text, "      meta.staleAlertSent = obj[\"sas\"] | false;\n") == 1);
+}
+
+int main() {
+  testOneTextForOneSilence();
+  testARestartRepeatsNothing();
+  testTheSweepSavesTheMark();
+  testTheClientReportsAgainAfterARestart();
+  testAFileFromBeforeTheMark();
+  testEachClientsOwnMark();
+  testAMarkWhoseSaveFailed();
+  testASnoozeThatAnswersTheText();
+  testASnoozeOfAnAlarm();
+  testTheAnswersWords();
+  testTheSketchIsAsTheTestTakesIt();
+  printf("silent_client: %lu checks, %lu failures\n", gChecks, gFailures);
+  return gFailures == 0 ? 0 : 1;
+}

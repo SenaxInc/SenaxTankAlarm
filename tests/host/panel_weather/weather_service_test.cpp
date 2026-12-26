@@ -1377,7 +1377,7 @@ static void testSaved() {
     meta.vinVoltage = 12.3456789f;
     meta.vinVoltageEpoch = meta.locationEpoch = meta.otaStateEpoch = 1796371290.123456;
     meta.signalEpoch = meta.lastSystemAlarmEpoch = meta.locationAskedEpoch = 1796371290.123456;
-    meta.nwsGridValid = meta.staleDeletionPending = true;
+    meta.nwsGridValid = meta.staleAlertSent = meta.staleDeletionPending = true;
     meta.nwsGridX = meta.nwsGridY = 65535;
     meta.otaAttempts = 255;
     meta.signalBars = 4;

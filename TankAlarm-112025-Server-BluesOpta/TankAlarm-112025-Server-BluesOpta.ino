@@ -716,7 +716,10 @@ struct ClientMetadata {
   double otaStateEpoch;             // When the expectation was set (reference for stall timing)
   uint8_t otaAttempts;              // Count of failed OTA attempts reported by the client
   // Stale alerting state
-  bool staleAlertSent;       // Whether a stale alert has been sent for this client
+  bool staleAlertSent;       // Whether the text that this client is silent went out and no word
+                             // of the client has come since. Saved: the text comes once for each
+                             // silence, also across a restart, and the text that the client
+                             // reports again follows it.
   bool staleDeletionPending; // Whether deletion of this stale client is pending operator approval
   // Last system-level alarm (solar/battery/power) — stored here, not on SensorRecord
   char lastSystemAlarmType[16];  // "solar", "battery", "power", "battery_failure", "solar_sunset", "i2c-error-rate", or ""
@@ -1866,9 +1869,10 @@ static bool sensorRegistryBehind() {
 }
 
 // The same for client_metadata.json: which clients there are, their firmware and update
-// state, the last system alarm, a pending removal, where each client is, and whether a
-// voltage and a signal are known at all. The values of those two and their times are the
-// readings (FLASH_METADATA_READINGS_SAVE_MS): the clients' reports bring them again. A
+// state, the last system alarm, whether the text that a client is silent went out, a
+// pending removal, where each client is, and whether a voltage and a signal are known at
+// all. The values of those two and their times are the readings
+// (FLASH_METADATA_READINGS_SAVE_MS): the clients' reports bring them again. A
 // location comes only when it is asked for, so one that a restart took back would stay
 // wrong, and a new one does not wait. The time of a location is a reading, and so are its
 // weather grid (a cache that is looked up again when it is missing) and what was forecast there:
@@ -1889,6 +1893,7 @@ static uint32_t clientMetadataKeyHash() {
     h.number(meta.otaAttempts);
     h.text(meta.lastSystemAlarmType);
     h.number(meta.lastSystemAlarmEpoch);
+    h.flag(meta.staleAlertSent);
     h.flag(meta.staleDeletionPending);
     h.flag(meta.vinVoltage > 0.0f);
     h.number(meta.latitude);
@@ -3906,7 +3911,9 @@ static uint8_t setSmsOptOut(const char *phone, bool optedOut);
 static bool sendSingleSms(const char *phone, const char *message);
 static void resolveContactName(JsonDocument &contactsDoc, const char *phone, char *out, size_t outLen);
 static bool isKnownContactPhone(JsonDocument &contactsDoc, const char *phone);
-static bool phoneReceivesAlarm(JsonDocument &contactsDoc, const char *phone, const char *alarmId);
+static bool phoneReceivesAlarm(JsonDocument &contactsDoc, const char *phone, const char *alarmId,
+                               const char *listKey = "smsAlertRecipients");
+static bool phoneReceivesServerTexts(JsonDocument &contactsDoc, const char *phone);
 static bool applyReminderSnooze(SensorRecord &rec, bool snooze, const char *who);
 static void handleAlarmSnoozePost(EthernetClient &client, const String &body);
 static uint8_t collectEnrolledPhones(const JsonDocument &doc, const char *out[], uint8_t maxOut);
@@ -20759,6 +20766,29 @@ static void sendWelcomeSmsForNewEnrollments(const JsonDocument &oldDoc, bool hav
   }
 }
 
+// True while the text that a client is silent stands for one of the clients (checkStaleClients()).
+static bool silentClientTextStands() {
+  for (uint8_t i = 0; i < gClientMetadataCount; ++i) {
+    if (gClientMetadata[i].clientUid[0] != '\0' && gClientMetadata[i].staleAlertSent) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// What a known contact is answered whose SNOOZE or UNSNOOZE found no alarm that texts their number.
+// A SNOOZE from a number that the text that a client is silent goes to, while that text stands,
+// is most likely an answer to it. That text is no reminder: it goes out once for each silence, and
+// the text that the client reports again follows it. So there is nothing to pause, and the answer
+// says so, where "No active alarms" would say nothing of the text that was answered.
+static const char *answerWithoutAlarm(JsonDocument &contactsDoc, const char *phone, bool snooze) {
+  if (snooze && silentClientTextStands() && phoneReceivesServerTexts(contactsDoc, phone)) {
+    return "Nothing to snooze: a \"Client stale\" text is sent once and not repeated. "
+           "One more text follows when that client reports again.";
+  }
+  return "No active alarms are associated with this number.";
+}
+
 // Handle inbound SMS replies forwarded by the Twilio Function (see /sms-setup).
 // Note body: {from:"+1...", body:"STOP"}. STOP-family opts the number out,
 // START-family opts back in and re-welcomes, HELP is logged (Twilio auto-replies).
@@ -20823,7 +20853,7 @@ static void handleSmsInbound(JsonDocument &doc, double epoch) {
     }
     if (eligible == 0) {
       if (isKnownContactPhone(contactsDoc, from)) {
-        sendSingleSms(from, "No active alarms are associated with this number.");
+        sendSingleSms(from, answerWithoutAlarm(contactsDoc, from, snooze));
       }  // unknown numbers: log only — no replies to strangers
     } else if (changed == 0) {
       sendSingleSms(from, snooze ? "Reminders are already snoozed." : "Reminders are not snoozed.");
@@ -21588,13 +21618,14 @@ static bool isKnownContactPhone(JsonDocument &contactsDoc, const char *phone) {
 }
 
 // True when this phone number is in the alarm's resolved SMS recipient set — i.e. a number
-// sendSmsAlert(message, alarmId) would text. Mirrors that resolution exactly (enrollment,
+// sendSmsAlert(message, alarmId, listKey) would text. Mirrors that resolution exactly (enrollment,
 // association filter, opt-out, legacy fallback) so SMS snooze commands are honored only
 // from numbers that were sent the alarm.
-static bool phoneReceivesAlarm(JsonDocument &contactsDoc, const char *phone, const char *alarmId) {
+static bool phoneReceivesAlarm(JsonDocument &contactsDoc, const char *phone, const char *alarmId,
+                               const char *listKey) {
   if (!phone || phone[0] == '\0') return false;
   bool anyResolved = false;
-  JsonArray recipients = contactsDoc["smsAlertRecipients"].as<JsonArray>();
+  JsonArray recipients = contactsDoc[listKey].as<JsonArray>();
   JsonArray contacts = contactsDoc["contacts"].as<JsonArray>();
   if (!recipients.isNull() && !contacts.isNull()) {
     for (JsonVariant recipientId : recipients) {
@@ -21630,6 +21661,17 @@ static bool phoneReceivesAlarm(JsonDocument &contactsDoc, const char *phone, con
         samePhoneNumber(gConfig.smsSecondary, phone)) return true;
   }
   return false;
+}
+
+// True when this phone number is one that sendServerSmsAlert() would text: the list for the
+// server's own events when it has entries, the alarms' list otherwise. The text that a client
+// is silent goes to these numbers (checkStaleClients()).
+static bool phoneReceivesServerTexts(JsonDocument &contactsDoc, const char *phone) {
+  if (contactsDoc["serverSmsRecipients"].is<JsonArray>() &&
+      contactsDoc["serverSmsRecipients"].as<JsonArray>().size() > 0) {
+    return phoneReceivesAlarm(contactsDoc, phone, nullptr, "serverSmsRecipients");
+  }
+  return phoneReceivesAlarm(contactsDoc, phone, nullptr);
 }
 
 // One-time notice to the alarm's subscribed recipients when reminders are paused/resumed —
@@ -23245,10 +23287,15 @@ static void saveClientMetadataCache() {
       if (meta.locationAskedEpoch > 0.0) {
         obj["la"] = (uint32_t)meta.locationAskedEpoch;  // integer epoch (see "u")
       }
+      // The text that this client is silent went out: a start that forgot it sent the text again an
+      // hour later, for as long as the client stayed silent (checkStaleClients()).
+      if (meta.staleAlertSent) {
+        obj["sas"] = true;
+      }
       if (meta.staleDeletionPending) {
         obj["sdp"] = true;
       }
-      // Note: cachedTemperatureF and staleAlertSent are runtime-only, not persisted
+      // Note: cachedTemperatureF is runtime-only, not persisted
     }
     
     if (doc.overflowed()) {
@@ -23319,7 +23366,7 @@ static void fillClientMetadata(JsonArray arr) {
       strlcpy(meta.weather, obj["wx"] | "", sizeof(meta.weather));
       meta.locationAskedEpoch = obj["la"] | 0.0;
       meta.cachedTemperatureF = TEMPERATURE_UNAVAILABLE;
-      meta.staleAlertSent = false;
+      meta.staleAlertSent = obj["sas"] | false;
       meta.staleDeletionPending = obj["sdp"] | false;
     }
     
@@ -23488,7 +23535,12 @@ static void checkStaleClients() {
         addServerSerialLog(message, "warn", "stale");
         Serial.print(F("Stale alert sent for client: "));
         Serial.println(meta.clientUid);
+        // Saved at this sweep's end. The text comes once for each silence: kept in memory alone,
+        // the mark was gone with every restart, and the first sweep after it, an hour later, sent
+        // the text again.
         meta.staleAlertSent = true;
+        gClientMetadataDirty = true;
+        metadataChangedHere = true;
       }
 
       // --- Phase 4: Flag fully stale clients for deletion instead of auto-removing ---
@@ -23513,6 +23565,8 @@ static void checkStaleClients() {
       // Client is reporting again — reset stale alert flag and deletion pending state
       if (meta.staleAlertSent) {
         meta.staleAlertSent = false;
+        gClientMetadataDirty = true;
+        metadataChangedHere = true;
         // BugFix v1.6.2 (M-5): Notify operator that a previously-stale client has recovered.
         char recoveryMsg[160];
         snprintf(recoveryMsg, sizeof(recoveryMsg),
@@ -23558,8 +23612,8 @@ static void checkStaleClients() {
     saveSensorRegistry();
     gSensorRegistryDirty = false;
   }
-  // Persist metadata when a stale-deletion flag was set or cleared above (or a client was
-  // removed, which changes the metadata too).
+  // Persist metadata when the mark of the text that a client is silent, or a stale-deletion
+  // flag, was set or cleared above (or a client was removed, which changes the metadata too).
   // Flash wear: not for a raised gClientMetadataDirty alone. This sweep runs every hour,
   // and the flag is up for as long as readings wait for their periodic save: saving for
   // the flag would put those on the chip every hour, whatever
