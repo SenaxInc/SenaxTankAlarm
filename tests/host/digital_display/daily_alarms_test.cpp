@@ -96,6 +96,8 @@ static uint32_t clientMetadataKeyHash() { return 0; }
 struct ClientMetadata {
   char clientUid[48];
   bool staleAlertSent;
+  bool staleTextLogged;
+  uint8_t staleTextTries;
   bool staleDeletionPending;
 };
 

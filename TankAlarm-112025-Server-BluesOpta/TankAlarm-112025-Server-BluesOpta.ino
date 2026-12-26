@@ -213,6 +213,15 @@
 #define STALE_CHECK_INTERVAL_MS 3600000UL  // Check every hour
 #endif
 
+// How many of those checks try one text of a client ("Client stale", "Client recovered") that
+// nobody got, in one run of the server. After the third try that reaches nobody the text is
+// given up: each try can hold loop() for as long as the Notecard's library takes to give its
+// requests up, for every number on the list, and a try whose answer was lost may have gone out.
+#ifndef STALE_TEXT_TRIES
+#define STALE_TEXT_TRIES 3
+#endif
+static_assert(STALE_TEXT_TRIES >= 1 && STALE_TEXT_TRIES <= 255, "a text has a try, and the count of its tries fits a byte");
+
 // Orphaned sensor auto-prune threshold (72 hours / 3 days)
 // When a client has fresh AND stale sensors, sensors stale beyond this age
 // are considered orphans from a reconfiguration and are auto-pruned.
@@ -720,6 +729,11 @@ struct ClientMetadata {
                              // of the client has come since. Saved: the text comes once for each
                              // silence, also across a restart, and the text that the client
                              // reports again follows it.
+  bool staleTextLogged;      // Of the text that the hourly check owes of this client (that it is
+  uint8_t staleTextTries;    // silent, while staleAlertSent is not set; that it reports again,
+                             // while it is): whether the dashboard's log has its line, and how many
+                             // checks tried it without anybody getting it (staleSweepTextOutNow()).
+                             // RAM only: a restart starts both over.
   bool staleDeletionPending; // Whether deletion of this stale client is pending operator approval
   // Last system-level alarm (solar/battery/power) — stored here, not on SensorRecord
   char lastSystemAlarmType[16];  // "solar", "battery", "power", "battery_failure", "solar_sunset", "i2c-error-rate", or ""
@@ -23482,15 +23496,62 @@ static void pruneStaleOrphanSensors(const char *clientUid, double now) {
   }
 }
 
-// Sends one of the two texts of checkStaleClients(). False where nobody has it and a later try
-// may bring it to somebody: the Notecard took it for no number, or the contacts could not be read
-// and the server's first two numbers are not set. True also where there is nobody to send it to,
-// which a later try would not change. A text that some of its recipients got is out: who got it
-// is not kept, and another try would bring it to them a second time.
+// One try of one of the two texts of checkStaleClients(). False where nobody has it and a later
+// try may bring it to somebody: the Notecard took it for no number, or the contacts could not be
+// read and the server's first two numbers are not set. True also where there is nobody to send it
+// to, which a later try would not change. A text that some of its recipients got is out: who got
+// it is not kept, and another try would bring it to them a second time. Every number on the list
+// is asked at every try, as for the server's other texts: a number after one that the Notecard
+// did not answer would not get the text at all where one before it did.
 static bool staleSweepTextOut(const char *message) {
   bool failed = false;
   const uint8_t queued = sendServerSmsAlert(message, &failed);
   return queued > 0 || !failed;
+}
+
+// Nothing is kept of a text that the sweep owes of this client no more: it is out, or what it
+// would have told is not so any longer.
+static void staleSweepTextOwedNoMore(ClientMetadata &meta) {
+  meta.staleTextLogged = false;
+  meta.staleTextTries = 0;
+}
+
+// Whether the sweep has given up the text that it owes of this client, for this run of the
+// server: STALE_TEXT_TRIES sweeps tried it, and each try reached nobody.
+static bool staleSweepTextGivenUp(const ClientMetadata &meta) {
+  return meta.staleTextTries >= STALE_TEXT_TRIES;
+}
+
+// One of the two texts, for a client that the sweep owes it of. True when it is out with this
+// sweep's try (staleSweepTextOut()). The dashboard's log has the text's line from the first
+// sweep that finds it owed, whether that sweep tries it or not, and once: the log is not the
+// text, and it works where the Notecard does not. `textsWait` is the sweep's: no try while it is
+// set, and a try that reached nobody sets it. Nor is a text tried that is given up
+// (staleSweepTextGivenUp()), which the log says once as well.
+static bool staleSweepTextOutNow(ClientMetadata &meta, const char *message, const char *level, bool *textsWait) {
+  if (!meta.staleTextLogged) {
+    addServerSerialLog(message, level, "stale");
+    meta.staleTextLogged = true;
+  }
+  if (*textsWait || staleSweepTextGivenUp(meta)) {
+    return false;
+  }
+  if (staleSweepTextOut(message)) {
+    staleSweepTextOwedNoMore(meta);
+    return true;
+  }
+  *textsWait = true;
+  ++meta.staleTextTries;
+  if (staleSweepTextGivenUp(meta)) {
+    char detail[160];
+    snprintf(detail, sizeof(detail), "No text after %u tries: %s", (unsigned)STALE_TEXT_TRIES, message);
+    Serial.println(detail);
+    addServerSerialLog(detail, "warn", "stale");
+  } else {
+    Serial.print(F("Stale sweep: a text reached nobody, the next sweep tries again: "));
+    Serial.println(meta.clientUid);
+  }
+  return false;
 }
 
 static void checkStaleClients() {
@@ -23509,13 +23570,15 @@ static void checkStaleClients() {
   // for their periodic save (TankAlarm_FlashSave.h).
   bool metadataChangedHere = false;
   // The sweep's two texts, that a client is silent and that it reports again, wait for the next
-  // sweep where nobody would get them now: while the Notecard does not answer, and from the first
-  // text of this sweep on that reached nobody though a later try may (staleSweepTextOut()). The
-  // mark is set or taken back only with a text that is out, so a text that waits is tried again
-  // every hour, also after a restart. One try in a sweep that reaches nobody is the most: each
-  // costs loop() the time that the Notecard's library takes to give its requests up, for every
-  // number on the list, and a server whose Notecard is silent hears of no client at all, so
-  // every client's text would be due at once.
+  // sweep where nobody would get them now: while the Notecard is known not to answer, and from
+  // the first text of this sweep on that reached nobody though a later try may
+  // (staleSweepTextOut()). The mark says that the text that a client is silent is out, so it is
+  // set only with a text that is, and a text that waits is tried again an hour later, by
+  // STALE_TEXT_TRIES sweeps at the most (staleSweepTextOutNow()). After those it is given up
+  // until the server restarts, which starts the count of its tries over. One try in a sweep that
+  // reaches nobody is the most: it costs loop() the time that the Notecard's library takes to
+  // give its requests up, for every number on the list, and a server whose Notecard is silent
+  // hears of no client at all, so every client's text would be due at once.
   bool textsWait = !gNotecardAvailable;
 
   for (uint8_t i = 0; i < gClientMetadataCount; ++i) {
@@ -23558,27 +23621,30 @@ static void checkStaleClients() {
 
     // --- Phase 3: Existing stale client SMS alerting ---
     if (offlineSeconds >= STALE_CLIENT_THRESHOLD_SECONDS) {
-      if (!meta.staleAlertSent && !textsWait) {
-        char message[160];
-        double hours = offlineSeconds / 3600.0;
-        snprintf(message, sizeof(message),
-                 "Client stale: %s (%s) - no data for %.1f hours.",
-                 siteName, meta.clientUid, hours);
-        if (!staleSweepTextOut(message)) {
-          textsWait = true;
-          Serial.print(F("Stale alert not out, the next sweep tries again: "));
-          Serial.println(meta.clientUid);
-        } else {
-          addServerSerialLog(message, "warn", "stale");
-          Serial.print(F("Stale alert sent for client: "));
-          Serial.println(meta.clientUid);
+      char message[160];
+      double hours = offlineSeconds / 3600.0;
+      snprintf(message, sizeof(message),
+               "Client stale: %s (%s) - no data for %.1f hours.",
+               siteName, meta.clientUid, hours);
+      if (!meta.staleAlertSent) {
+        // (A text that is given up leaves no mark: nobody was told, so no text follows when the
+        // client reports again, and the server's next start tries anew.)
+        if (staleSweepTextOutNow(meta, message, "warn", &textsWait)) {
           // Saved at this sweep's end. The text comes once for each silence: kept in memory
           // alone, the mark was gone with every restart, and the first sweep after it, an hour
           // later, sent the text again.
           meta.staleAlertSent = true;
           gClientMetadataDirty = true;
           metadataChangedHere = true;
+          Serial.print(F("Stale alert sent for client: "));
+          Serial.println(meta.clientUid);
         }
+      } else if (meta.staleTextLogged) {
+        // Silent again before the text that it reports again was out. That text is owed no more:
+        // the one that it is silent stands, and is so again. The log, which has said that the
+        // client reports again, says this as well.
+        addServerSerialLog(message, "warn", "stale");
+        staleSweepTextOwedNoMore(meta);
       }
 
       // --- Phase 4: Flag fully stale clients for deletion instead of auto-removing ---
@@ -23601,21 +23667,27 @@ static void checkStaleClients() {
       }
     } else {
       // Client is reporting again — reset stale alert flag and deletion pending state
-      if (meta.staleAlertSent && !textsWait) {
+      if (meta.staleAlertSent || meta.staleTextLogged) {
         // BugFix v1.6.2 (M-5): Notify operator that a previously-stale client has recovered.
         char recoveryMsg[160];
         snprintf(recoveryMsg, sizeof(recoveryMsg),
                  "Client recovered: %s (%s) - reporting again.",
                  siteName, meta.clientUid);
-        if (!staleSweepTextOut(recoveryMsg)) {
-          textsWait = true;  // the mark stays, and with it the text that is owed
-          Serial.print(F("Recovery text not out, the next sweep tries again: "));
-          Serial.println(meta.clientUid);
-        } else {
+        if (!meta.staleAlertSent) {
+          // It reports again before the text that it was silent was out, or after that text was
+          // given up. The text is owed no more, and no text that the client reports again
+          // follows one that nobody got. The log, which has said that the client was silent,
+          // says this as well.
+          addServerSerialLog(recoveryMsg, "info", "stale");
+          staleSweepTextOwedNoMore(meta);
+        } else if (staleSweepTextOutNow(meta, recoveryMsg, "info", &textsWait) || staleSweepTextGivenUp(meta)) {
+          // The mark is taken back with the text, and with a text that is given up as well: the
+          // client's next silence is to have its own. (Until then the mark stays, in the file
+          // too, and with it the text that is owed.)
+          staleSweepTextOwedNoMore(meta);
           meta.staleAlertSent = false;
           gClientMetadataDirty = true;
           metadataChangedHere = true;
-          addServerSerialLog(recoveryMsg, "info", "stale");
           Serial.print(F("Stale alert cleared for client: "));
           Serial.println(meta.clientUid);
         }

@@ -11,7 +11,11 @@
 //
 // A saved mark says for good that the text is out. So it is set, or taken back, only with a text
 // that somebody got, or that nobody is there to get: one that the Notecard took for no number is
-// tried again by the next sweep, and none is tried while the Notecard does not answer.
+// tried again by the next sweep, and none is tried while the Notecard is known not to answer.
+// Three sweeps try a text at the most. One that is given up leaves the mark as the truth has
+// it: none for a silence that nobody was told of, and none any more for a client that reports
+// again. The dashboard's log has its line of a client that is silent, or back, from the first
+// sweep that finds it so, whatever becomes of the text.
 //
 // A SNOOZE reply pauses the reminders of an alarm (handleSmsInbound()). The text that a client is
 // silent is no reminder, so there is nothing to pause. Whoever answers it with SNOOZE was told "No
@@ -23,7 +27,8 @@
 // record's save and load, the hash that decides which of its fields may not wait, the registry's
 // functions and the handler of a reply, and ../ftp_transfer/lift_blocks.py the two records. What
 // they talk to is here: the two files as the last save wrote them, the server's clock, what
-// becomes of a text that goes out, whether the Notecard answers, and the contacts.
+// becomes of a text that goes out, whether the Notecard answers, the dashboard's log, and the
+// contacts.
 
 #include <ctype.h>
 #include <math.h>
@@ -125,7 +130,17 @@ static bool loadStoreJson(uint8_t store, JsonDocument &doc, uint8_t, bool wantAr
   return true;
 }
 
-static void addServerSerialLog(const char *, const char *, const char *) {}
+// The server's log on the dashboard, which is kept in memory: every line with its level and with
+// where it is from
+struct LogLine {
+  std::string text;
+  std::string level;
+  std::string source;
+};
+static std::vector<LogLine> gLog;
+static void addServerSerialLog(const char *message, const char *level, const char *source) {
+  gLog.push_back(LogLine{message, level, source});
+}
 static void logTransmission(const char *, const char *, const char *, const char *, const char *) {}
 static void serialPrintUntrusted(const char *) {}
 
@@ -205,8 +220,8 @@ static uint8_t sendSmsAlert(const char *message, const char *alarmId, const char
                             charger::Texted *texted) {
   ++gTextTries;
   gTextLists.push_back(listKey != nullptr ? listKey : "");
-  // A text of the server's own, of which nobody keeps who got it; the sweep asks whether a later
-  // try is worth it
+  // A text of the server's own, of which nobody keeps who got it, so that every number on the
+  // list is asked at every try; the sweep asks whether a later try is worth it
   CHECK(alarmId == nullptr && texted == nullptr && failed != nullptr);
   if (failed != nullptr) {
     *failed = gTextFate == TEXT_NOT_TAKEN || gTextFate == TEXT_FOR_SOME;
@@ -260,6 +275,7 @@ static void start(const char *name) {
   gTextFate = TEXT_OUT;
   gSweeps = 0;
   gNotecardAvailable = true;
+  gLog.clear();
   gAnswers.clear();
   gBroadcasts.clear();
   gContacts = kContacts;
@@ -354,6 +370,7 @@ static void restart() {
   hostMillis = 0;
   gLastStaleCheckMillis = 0;
   gNotecardAvailable = true;
+  gLog.clear();
   loadSensorRegistry();
   loadClientMetadataCache();
   Serial.printed.clear();
@@ -637,9 +654,9 @@ static std::string silentFor(const char *site, const char *clientUid, double sin
 }
 
 // The mark says that the text is out. A text that the Notecard took for no number is not: the
-// mark stays as it was, and the next sweep tries again, an hour later, for as long as it takes.
-// With the mark saved, nothing else would bring such a text: before, a restart did, as it brought
-// every text again.
+// mark stays as it was, and the next sweep tries again, an hour later (three sweeps at the most:
+// testThreeTriesAtTheMost()). With the mark saved, nothing else would bring such a text: before,
+// a restart did, as it brought every text again.
 static void testATextThatNobodyGot() {
   start("a text that the Notecard did not take");
   report(NORTH, "North Lease");
@@ -648,41 +665,44 @@ static void testATextThatNobodyGot() {
   CHECK(gNow - T0 >= 49 * HOUR && gNow - T0 < 50 * HOUR + 2 * MINUTE);
   // Nobody has it, and nothing says that anybody does, in memory or in the file
   CHECK(gServerTexts.empty() && !marked(NORTH) && !markedInFile(NORTH));
-  // Every sweep tries once more
+  // The next sweep tries once more
   unsigned sweeps = gSweeps;
-  serverRunsUntilTries(4);
-  CHECK(gSweeps == sweeps + 3);
+  serverRunsUntilTries(2);
+  CHECK(gSweeps == sweeps + 1);
   CHECK(gServerTexts.empty() && !marked(NORTH) && !markedInFile(NORTH));
   CHECK(answerTo(DANA, "SNOOZE") == kNoAlarms);  // no text of the client's silence stands yet
-  // The Notecard takes it: the text is out, with the silence as long as it is by then, and the
-  // mark is set and saved in the same sweep
+  // The Notecard takes it at the third: the text is out, with the silence as long as it is by
+  // then, and the mark is set and saved in the same sweep
   gTextFate = TEXT_OUT;
   sweeps = gSweeps;
-  serverRunsUntilTries(5);
+  serverRunsUntilTries(3);
   CHECK(gSweeps == sweeps + 1);
   CHECK(gServerTexts.size() == 1 && gServerTexts[0] == silentFor("North Lease", NORTH, T0));
-  CHECK(gNow - T0 > 53 * HOUR);
+  CHECK(gNow - T0 > 51 * HOUR);
   CHECK(marked(NORTH) && markedInFile(NORTH));
   CHECK(answerTo(DANA, "SNOOZE") == kNoAlarmsAndTheText);
   // ... and that was this silence's last try
   serverRuns(60 * HOUR);
-  CHECK(gTextTries == 5 && gServerTexts.size() == 1);
+  CHECK(gTextTries == 3 && gServerTexts.size() == 1);
 
   // A restart while the text waits loses nothing: the file has no mark, and the first sweep
-  // after the start tries again
+  // after the start tries again. The count of the tries is in memory and starts over: two more
+  // that reach nobody leave the text owed.
   start("a restart while a text waits");
   report(NORTH, "North Lease");
   gTextFate = TEXT_NOT_TAKEN;
   serverRunsUntilTries(2);
   restart();
   CHECK(!marked(NORTH));
+  serverRunsUntilTries(4);
+  CHECK(gServerTexts.empty() && !marked(NORTH) && !markedInFile(NORTH));
   gTextFate = TEXT_OUT;
-  serverRunsUntilTries(3);
+  serverRunsUntilTries(5);
   CHECK(gServerTexts.size() == 1 && gServerTexts[0] == silentFor("North Lease", NORTH, T0));
   CHECK(marked(NORTH) && markedInFile(NORTH));
   restart();
   serverRuns(60 * HOUR);
-  CHECK(gTextTries == 3 && gServerTexts.size() == 1 && marked(NORTH));
+  CHECK(gTextTries == 5 && gServerTexts.size() == 1 && marked(NORTH));
 
   // Nobody is there to send it to, which another try would not change: the mark is set, as it
   // was before, and the sweep does not come back to it every hour
@@ -786,18 +806,19 @@ static void testOneLostTryInASweep() {
   gTextFate = TEXT_NOT_TAKEN;
   serverRunsUntilTries(1);
   unsigned sweeps = gSweeps;
-  serverRunsUntilTries(4);
-  CHECK(gSweeps == sweeps + 3);  // one try each, not one for each client
+  serverRunsUntilTries(2);
+  CHECK(gSweeps == sweeps + 1);  // one try in a sweep, not one for each client
   CHECK(gServerTexts.empty() && !marked(NORTH) && !marked(CREEK));
   gTextFate = TEXT_OUT;
   sweeps = gSweeps;
-  serverRunsUntilTries(6);
+  serverRunsUntilTries(4);
   CHECK(gSweeps == sweeps + 1);
   CHECK(gServerTexts.size() == 2 && marked(NORTH) && marked(CREEK) && markedInFile(NORTH) && markedInFile(CREEK));
   CHECK(gServerTexts.size() == 2 && gServerTexts[0] == silentFor("North Lease", NORTH, T0) &&
         gServerTexts[1] == silentFor("Creek Pad", CREEK, T0));
 
-  // The first client's text that it reports again is owed, and the second client falls silent
+  // The first client's text that it reports again is owed, and the second client's silence is
+  // past its 49 hours at the same sweep
   start("a text is owed and another comes due");
   report(NORTH, "North Lease");
   serverRuns(10 * HOUR);
@@ -805,12 +826,14 @@ static void testOneLostTryInASweep() {
   report(CREEK, "Creek Pad");
   serverRunsUntilTexts(1);
   CHECK(marked(NORTH) && gTextTries == 1);
+  serverRuns(550 * MINUTE);  // to the minute after the last sweep before the second one's 49 hours are over
+  CHECK(gTextTries == 1 && gNow - creekHeard < 49 * HOUR && gNow + 60 * MINUTE - creekHeard > 49 * HOUR);
   report(NORTH, "North Lease");
   gTextFate = TEXT_NOT_TAKEN;
   sweeps = gSweeps;
-  serverRuns(14 * HOUR);
-  CHECK(gNow - creekHeard > 50 * HOUR);  // the second one's silence is past its 49 hours
-  CHECK(gSweeps - sweeps >= 13 && gTextTries - 1 == gSweeps - sweeps);
+  serverRunsUntilTries(3);
+  CHECK(gSweeps == sweeps + 2);  // the first client's text at each, and the second one's waits behind it
+  CHECK(gNow - creekHeard > 50 * HOUR);
   CHECK(gServerTexts.size() == 1 && marked(NORTH) && !marked(CREEK));
   gTextFate = TEXT_OUT;
   sweeps = gSweeps;
@@ -829,6 +852,336 @@ static void testOneLostTryInASweep() {
   gTextFate = TEXT_FOR_SOME;  // (out for the stand-in's count, with a number left that a later try may reach)
   serverRunsUntilTries(2);
   CHECK(gServerTexts.size() == 2 && marked(NORTH) && marked(CREEK));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Three sweeps try a text, and no more
+// ---------------------------------------------------------------------------------------------
+
+// How many lines of the log begin with these words. They are the sweep's, with this level.
+static size_t logged(const char *begins, const char *level) {
+  size_t count = 0;
+  for (const LogLine &line : gLog) {
+    if (line.text.compare(0, strlen(begins), begins) == 0) {
+      CHECK(line.level == level && line.source == "stale");
+      ++count;
+    }
+  }
+  return count;
+}
+
+// A text that reaches nobody is tried by the next sweep, and by the one after it. The third try
+// that reaches nobody is the last of this run of the server: the text is given up. Tried hour
+// after hour without an end, a text would hold loop() at every sweep for as long as the
+// Notecard's library takes to give its requests up; and a try whose answer was lost may have
+// gone out, so the same text would come hour after hour, which the mark is there to end.
+static void testThreeTriesAtTheMost() {
+  start("a text that nobody ever gets");
+  CHECK(STALE_TEXT_TRIES == 3);
+  report(NORTH, "North Lease");
+  gTextFate = TEXT_NOT_TAKEN;
+  serverRunsUntilTries(2);
+  unsigned sweeps = gSweeps;
+  serverRunsUntilTries(3);
+  CHECK(gSweeps == sweeps + 1);
+  // Given up. Nobody was told, and nothing says that anybody was: no mark, in memory or in the
+  // file, and a SNOOZE is answered as where nobody is silent. No sweep of this run tries
+  // again, also once the Notecard takes texts
+  CHECK(gServerTexts.empty() && !marked(NORTH) && !markedInFile(NORTH));
+  CHECK(answerTo(DANA, "SNOOZE") == kNoAlarms);
+  gTextFate = TEXT_OUT;
+  serverRuns(30 * HOUR);
+  CHECK(gTextTries == 3 && gServerTexts.empty() && !marked(NORTH));
+  // ... and no text follows when the client reports again: nobody was told that it was silent
+  report(NORTH, "North Lease");
+  serverRuns(5 * HOUR);
+  CHECK(gTextTries == 3 && gServerTexts.empty() && !marked(NORTH) && !markedInFile(NORTH));
+
+  // A restart of the server starts the count over. Its sweeps try the text of a silence that is
+  // still under way, three of them at the most again, and the mark follows the text that goes out
+  start("a restart after a text was given up");
+  report(NORTH, "North Lease");
+  gTextFate = TEXT_NOT_TAKEN;
+  serverRunsUntilTries(3);
+  serverRuns(10 * HOUR);
+  restart();
+  CHECK(!marked(NORTH));
+  sweeps = gSweeps;
+  serverRunsUntilTries(6);
+  CHECK(gSweeps == sweeps + 3);
+  serverRuns(30 * HOUR);
+  CHECK(gTextTries == 6 && gServerTexts.empty() && !marked(NORTH) && !markedInFile(NORTH));
+  restart();
+  gTextFate = TEXT_OUT;
+  serverRunsUntilTries(7);
+  CHECK(gServerTexts.size() == 1 && gServerTexts.back() == silentFor("North Lease", NORTH, T0));
+  CHECK(marked(NORTH) && markedInFile(NORTH));
+  report(NORTH, "North Lease");
+  serverRunsUntilTries(8);
+  CHECK(gServerTexts.size() == 2 && gServerTexts.back() == kNorthBack && !marked(NORTH) && !markedInFile(NORTH));
+
+  // The text that a client reports again is given up after three tries as well. Its mark, which
+  // says that the text of the silence went out, is taken back with the third: the client's next
+  // silence is to have its text
+  start("a text that the client reports again, which nobody ever gets");
+  report(NORTH, "North Lease");
+  serverRunsUntilTexts(1);
+  report(NORTH, "North Lease");
+  const double heard = gNow;
+  gTextFate = TEXT_NOT_TAKEN;
+  serverRunsUntilTries(3);
+  CHECK(marked(NORTH) && markedInFile(NORTH));
+  sweeps = gSweeps;
+  serverRunsUntilTries(4);
+  CHECK(gSweeps == sweeps + 1);
+  CHECK(gServerTexts.size() == 1 && !marked(NORTH) && !markedInFile(NORTH));
+  serverRuns(30 * HOUR);
+  CHECK(gTextTries == 4);
+  gTextFate = TEXT_OUT;
+  serverRunsUntilTries(5);
+  CHECK(gServerTexts.size() == 2 && gServerTexts.back() == silentFor("North Lease", NORTH, heard));
+  CHECK(marked(NORTH) && markedInFile(NORTH));
+
+  // The count is the client's own: the second client's text has its three tries after the
+  // first one's, one in a sweep
+  start("two clients' texts that nobody ever gets");
+  report(NORTH, "North Lease");
+  report(CREEK, "Creek Pad");
+  gTextFate = TEXT_NOT_TAKEN;
+  serverRunsUntilTries(1);
+  sweeps = gSweeps;
+  serverRunsUntilTries(3);
+  CHECK(gSweeps == sweeps + 2);
+  CHECK(logged("No text after 3 tries: Client stale: North Lease (", "warn") == 1 && logged("No text after ", "warn") == 1);
+  serverRunsUntilTries(5);
+  CHECK(gSweeps == sweeps + 4 && logged("No text after ", "warn") == 1);
+  serverRunsUntilTries(6);
+  CHECK(gSweeps == sweeps + 5);
+  CHECK(logged("No text after 3 tries: Client stale: Creek Pad (", "warn") == 1 && logged("No text after ", "warn") == 2);
+  serverRuns(30 * HOUR);
+  CHECK(gTextTries == 6 && gServerTexts.empty());
+  CHECK(!marked(NORTH) && !marked(CREEK) && !markedInFile(NORTH) && !markedInFile(CREEK));
+
+  // ... and of the text that is owed: each text begins at none, also after one that went out
+  // at its third try
+  start("the count starts over with every text");
+  report(NORTH, "North Lease");
+  gTextFate = TEXT_NOT_TAKEN;
+  serverRunsUntilTries(2);
+  gTextFate = TEXT_OUT;
+  serverRunsUntilTries(3);
+  CHECK(gServerTexts.size() == 1 && marked(NORTH));
+  report(NORTH, "North Lease");
+  gTextFate = TEXT_NOT_TAKEN;
+  serverRunsUntilTries(5);
+  CHECK(marked(NORTH) && markedInFile(NORTH));  // two tries of the next text that reached nobody
+  gTextFate = TEXT_OUT;
+  serverRunsUntilTries(6);
+  CHECK(gServerTexts.size() == 2 && gServerTexts.back() == kNorthBack && !marked(NORTH));
+
+  // A sweep that tries nothing counts nothing: while the Notecard is known not to answer, a
+  // text waits for as long as that lasts
+  start("sweeps without a try are not counted");
+  report(NORTH, "North Lease");
+  serverRuns(40 * HOUR);
+  gNotecardAvailable = false;
+  serverRuns(40 * HOUR);
+  CHECK(gTextTries == 0 && !marked(NORTH));
+  gNotecardAvailable = true;
+  gTextFate = TEXT_NOT_TAKEN;
+  serverRunsUntilTries(2);
+  CHECK(!marked(NORTH));
+  gNotecardAvailable = false;
+  serverRuns(10 * HOUR);
+  CHECK(gTextTries == 2 && !marked(NORTH) && !markedInFile(NORTH));
+  gNotecardAvailable = true;
+  gTextFate = TEXT_OUT;
+  serverRunsUntilTries(3);
+  CHECK(gServerTexts.size() == 1 && marked(NORTH) && markedInFile(NORTH));
+}
+
+// ---------------------------------------------------------------------------------------------
+// The dashboard's log
+// ---------------------------------------------------------------------------------------------
+
+// The server's log on the dashboard has a line for a client that is silent, and one for a client
+// that reports again, from the first sweep that finds it so: with the text where that goes out
+// at once, and without it where the text waits, for the Notecard or behind another client's.
+// The log is not the text, and works where the Notecard does not. One line each, not one with
+// every try, and one more for a text that is given up.
+static void testTheLogHasItsLineAtOnce() {
+  start("the log: a text that goes out at once");
+  report(NORTH, "North Lease");
+  serverRuns(49 * HOUR);
+  CHECK(gLog.empty());
+  serverRunsUntilTexts(1);
+  CHECK(gLog.size() == 1 && gLog.back().text == kNorthSilent && logged("Client stale: ", "warn") == 1);
+  serverRuns(30 * HOUR);
+  CHECK(gLog.size() == 1);
+  report(NORTH, "North Lease");
+  serverRunsUntilTexts(2);
+  CHECK(gLog.size() == 2 && gLog.back().text == kNorthBack && logged("Client recovered: ", "info") == 1);
+  serverRuns(30 * HOUR);
+  CHECK(gLog.size() == 2);
+
+  start("the log: a text that nobody ever gets");
+  report(NORTH, "North Lease");
+  gTextFate = TEXT_NOT_TAKEN;
+  serverRunsUntilTries(1);
+  CHECK(gLog.size() == 1 && gLog.back().text == kNorthSilent && logged("Client stale: ", "warn") == 1);
+  serverRunsUntilTries(2);
+  CHECK(gLog.size() == 1);
+  serverRunsUntilTries(3);  // given up, which the log says with the text as it then was
+  CHECK(gLog.size() == 2 && logged("Client stale: ", "warn") == 1);
+  CHECK(gLog.back().text == "No text after 3 tries: " + silentFor("North Lease", NORTH, T0) &&
+        logged("No text after ", "warn") == 1);
+  serverRuns(30 * HOUR);
+  CHECK(gLog.size() == 2);
+  report(NORTH, "North Lease");
+  serverRuns(3 * HOUR);  // back: the log says so, and no text does
+  CHECK(gLog.size() == 3 && gLog.back().text == kNorthBack && gLog.back().level == "info" && gTextTries == 3);
+  serverRuns(30 * HOUR);
+  CHECK(gLog.size() == 3);
+
+  start("the log: a text that the client reports again, which nobody ever gets");
+  report(NORTH, "North Lease");
+  serverRunsUntilTexts(1);
+  report(NORTH, "North Lease");
+  gTextFate = TEXT_NOT_TAKEN;
+  serverRunsUntilTries(4);
+  CHECK(gLog.size() == 3 && gLog[1].text == kNorthBack && logged("Client recovered: ", "info") == 1);
+  CHECK(gLog.back().text == std::string("No text after 3 tries: ") + kNorthBack && logged("No text after ", "warn") == 1);
+  serverRuns(30 * HOUR);
+  CHECK(gLog.size() == 3);
+
+  start("the log: a text that goes out at a later try");
+  report(NORTH, "North Lease");
+  gTextFate = TEXT_NOT_TAKEN;
+  serverRunsUntilTries(2);
+  gTextFate = TEXT_OUT;
+  serverRunsUntilTries(3);
+  // (the line is the first sweep's, with the hours of then)
+  CHECK(gServerTexts.size() == 1 && gLog.size() == 1 && gLog.back().text == kNorthSilent);
+
+  start("the log: while the Notecard is known not to answer");
+  report(NORTH, "North Lease");
+  serverRuns(48 * HOUR);
+  gNotecardAvailable = false;
+  serverRuns(10 * HOUR);
+  CHECK(gTextTries == 0 && gLog.size() == 1 && gLog.back().text == kNorthSilent && gLog.back().level == "warn");
+  gNotecardAvailable = true;
+  serverRunsUntilTexts(1);
+  CHECK(gLog.size() == 1);
+  report(NORTH, "North Lease");
+  gNotecardAvailable = false;
+  serverRuns(10 * HOUR);
+  CHECK(gTextTries == 1 && gLog.size() == 2 && gLog.back().text == kNorthBack && gLog.back().level == "info");
+  gNotecardAvailable = true;
+  serverRunsUntilTexts(2);
+  CHECK(gLog.size() == 2);
+
+  start("the log: behind another client's text");
+  report(NORTH, "North Lease");
+  report(CREEK, "Creek Pad");
+  gTextFate = TEXT_NOT_TAKEN;
+  serverRunsUntilTries(1);
+  // The first sweep tried the first client's text alone, and the log has both lines
+  CHECK(gLog.size() == 2 && logged("Client stale: North Lease (", "warn") == 1 &&
+        logged("Client stale: Creek Pad (", "warn") == 1);
+  gTextFate = TEXT_OUT;
+  serverRunsUntilTexts(2);
+  CHECK(gLog.size() == 2);
+
+  // The log is in memory. After a restart it has no line of a silence whose text is out, as
+  // nothing is owed of that; and of a text that is still owed it has this run's own line
+  start("the log after a restart");
+  report(NORTH, "North Lease");
+  serverRunsUntilTexts(1);
+  restart();
+  serverRuns(30 * HOUR);
+  CHECK(gLog.empty());
+  start("the log after a restart while a text waits");
+  report(NORTH, "North Lease");
+  gTextFate = TEXT_NOT_TAKEN;
+  serverRunsUntilTries(1);
+  restart();
+  CHECK(gLog.empty());
+  serverRunsUntilTries(2);
+  CHECK(gLog.size() == 1 && gLog.back().text == silentFor("North Lease", NORTH, T0));
+}
+
+// ---------------------------------------------------------------------------------------------
+// A text that is owed no more
+// ---------------------------------------------------------------------------------------------
+
+// What a text would have told can be over before the text is out.
+static void testATextThatIsOwedNoMore() {
+  // A client that reports again while the text that it was silent waits: that text is owed no
+  // more. The log, which had its line, says that the client is back. No text says so: nobody
+  // was told that it was silent. Its next silence is a new one, with a line and three tries.
+  start("heard again while the text that it is silent waits");
+  report(NORTH, "North Lease");
+  gTextFate = TEXT_NOT_TAKEN;
+  serverRunsUntilTries(2);
+  report(NORTH, "North Lease");
+  const double heard = gNow;
+  serverRuns(3 * HOUR);
+  CHECK(gTextTries == 2 && gServerTexts.empty() && !marked(NORTH) && !markedInFile(NORTH));
+  CHECK(gLog.size() == 2 && gLog.back().text == kNorthBack && gLog.back().level == "info");
+  serverRuns(40 * HOUR);
+  CHECK(gLog.size() == 2 && gTextTries == 2);
+  serverRunsUntilTries(4);  // two tries of the new silence's text reach nobody, and a third is made
+  CHECK(!marked(NORTH) && gLog.size() == 3 && logged("Client stale: ", "warn") == 2);
+  gTextFate = TEXT_OUT;
+  serverRunsUntilTries(5);
+  CHECK(gServerTexts.size() == 1 && gServerTexts.back() == silentFor("North Lease", NORTH, heard));
+  CHECK(marked(NORTH) && markedInFile(NORTH) && gLog.size() == 3);
+
+  // A client that falls silent again while the text that it reports again waits, which takes a
+  // Notecard that is known not to answer for those 49 hours: the text that it is silent stands,
+  // and is so again. Nothing more is owed, and the log says that the client is silent again.
+  start("silent again while the text that it reports again waits");
+  report(NORTH, "North Lease");
+  serverRunsUntilTexts(1);
+  report(NORTH, "North Lease");
+  gNotecardAvailable = false;
+  serverRuns(2 * HOUR);
+  CHECK(gLog.size() == 2 && gLog.back().text == kNorthBack && marked(NORTH));
+  serverRuns(50 * HOUR);
+  CHECK(gTextTries == 1 && marked(NORTH) && markedInFile(NORTH));
+  CHECK(gLog.size() == 3 && gLog.back().level == "warn" &&
+        gLog.back().text.compare(0, 27, "Client stale: North Lease (") == 0);
+  gNotecardAvailable = true;
+  serverRuns(10 * HOUR);
+  CHECK(gTextTries == 1 && gLog.size() == 3);  // no text and no line: the one of the first silence stands
+  CHECK(answerTo(DANA, "SNOOZE") == kNoAlarmsAndTheText);
+  report(NORTH, "North Lease");
+  serverRunsUntilTexts(2);
+  CHECK(gServerTexts.back() == kNorthBack && !marked(NORTH) && !markedInFile(NORTH));
+  // (with the reply's own line between them)
+  CHECK(gLog.size() == 5 && gLog[3].source != "stale" && gLog.back().text == kNorthBack);
+  CHECK(logged("Client stale: ", "warn") == 2 && logged("Client recovered: ", "info") == 2);
+
+  // ... and the tries that the text had are not counted against the one that follows the
+  // second silence
+  start("silent again after two tries of the text that it reports again");
+  report(NORTH, "North Lease");
+  serverRunsUntilTexts(1);
+  report(NORTH, "North Lease");
+  gTextFate = TEXT_NOT_TAKEN;
+  serverRunsUntilTries(3);
+  gNotecardAvailable = false;
+  serverRuns(52 * HOUR);
+  CHECK(gTextTries == 3 && marked(NORTH) && logged("Client stale: ", "warn") == 2);
+  gNotecardAvailable = true;
+  serverRuns(5 * HOUR);
+  CHECK(gTextTries == 3);
+  report(NORTH, "North Lease");
+  serverRunsUntilTries(5);
+  CHECK(marked(NORTH) && markedInFile(NORTH) && logged("Client recovered: ", "info") == 2);
+  gTextFate = TEXT_OUT;
+  serverRunsUntilTries(6);
+  CHECK(gServerTexts.size() == 2 && gServerTexts.back() == kNorthBack && !marked(NORTH));
 }
 
 // The sweep's texts go through the sketch's own sendServerSmsAlert(): to the list for the
@@ -1126,10 +1479,18 @@ static void testTheSketchIsAsTheTestTakesIt() {
   // The sweep's two texts go to the recipients of the server's own events and nowhere else, so
   // those are the numbers that an answer about the text is for (phoneReceivesServerTexts())
   CHECK(countOf(text, "\"Client stale: %s (%s) - no data for %.1f hours.\",") == 1);
-  CHECK(countOf(text, "        if (!staleSweepTextOut(message)) {\n") == 1);
-  CHECK(countOf(text, "        if (!staleSweepTextOut(recoveryMsg)) {\n") == 1);
-  CHECK(countOf(text, "staleSweepTextOut(") == 4);  // with its own line and a comment: nothing else sends them
+  CHECK(countOf(text, "        if (staleSweepTextOutNow(meta, message, \"warn\", &textsWait)) {\n") == 1);
+  CHECK(countOf(text, "        } else if (staleSweepTextOutNow(meta, recoveryMsg, \"info\", &textsWait) || "
+                      "staleSweepTextGivenUp(meta)) {\n") == 1);
+  CHECK(countOf(text, "staleSweepTextOutNow(") == 5);  // nothing else sends them
+  CHECK(countOf(text, "  if (staleSweepTextOut(message)) {\n") == 1);
+  CHECK(countOf(text, "staleSweepTextOut(") == 4);
   CHECK(countOf(text, "  const uint8_t queued = sendServerSmsAlert(message, &failed);\n") == 1);
+  // What is kept of a text that is owed, which nothing but the sweep's own functions touches
+  CHECK(countOf(text, "staleTextLogged = ") == 2 && countOf(text, "staleTextTries") == 4);
+  CHECK(countOf(text, "    meta.staleTextLogged = true;\n") == 1 && countOf(text, "  meta.staleTextLogged = false;\n") == 1);
+  CHECK(countOf(text, "  ++meta.staleTextTries;\n") == 1 && countOf(text, "  meta.staleTextTries = 0;\n") == 1 &&
+        countOf(text, "  return meta.staleTextTries >= STALE_TEXT_TRIES;\n") == 1);
   // sendSmsAlert() as the test's stand-in takes it, with what is left out of a call
   CHECK(countOf(text, "static uint8_t sendSmsAlert(const char *message, const char *alarmId = nullptr, "
                       "const char *listKey = \"smsAlertRecipients\",\n"
@@ -1155,6 +1516,9 @@ int main() {
   testATextThatNobodyGot();
   testNoTextWhileTheNotecardIsSilent();
   testOneLostTryInASweep();
+  testThreeTriesAtTheMost();
+  testTheLogHasItsLineAtOnce();
+  testATextThatIsOwedNoMore();
   testTheListOfTheSweepsTexts();
   testASnoozeThatAnswersTheText();
   testAMarkedClientWithoutSensors();

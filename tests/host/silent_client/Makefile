@@ -33,7 +33,7 @@ QUIET := -Wno-format-truncation
 LIFTED_DEFINES   := SENSOR_REGISTRY_PATH CLIENT_METADATA_CACHE_PATH FLASH_REGISTRY_BEHIND_MAX_SECONDS \
                     SENSOR_HASH_TABLE_SIZE SENSOR_HASH_EMPTY MAX_CLIENT_METADATA TEMPERATURE_UNAVAILABLE \
                     STALE_CLIENT_THRESHOLD_SECONDS ORPHAN_SENSOR_PRUNE_SECONDS STALE_CLIENT_PRUNE_SECONDS \
-                    STALE_CHECK_INTERVAL_MS \
+                    STALE_CHECK_INTERVAL_MS STALE_TEXT_TRIES \
                     REGISTRY_SAVE_INTERVAL_MS FLASH_METADATA_READINGS_SAVE_MS FLASH_SAVE_LOOK_MS \
                     SMS_WELCOME_MESSAGE OPTOUT_NOT_RECORDED
 LIFTED_VARIABLES := gSensorRecords gSensorRecordCount gSensorHashTable gSensorRegistryDirty \
@@ -49,7 +49,9 @@ LIFTED_FUNCTIONS := isValidClientUid \
                     clientMetadataKeyHash flashMetadataSaveDue flashNoteRamImageSaved \
                     saveClientMetadataCache fillClientMetadata loadClientMetadataCache \
                     deduplicateSensorRecordsLinear pruneStaleOrphanSensors \
-                    sendServerSmsAlert staleSweepTextOut checkStaleClients \
+                    sendServerSmsAlert staleSweepTextOut staleSweepTextOwedNoMore staleSweepTextGivenUp \
+                    staleSweepTextOutNow \
+                    checkStaleClients \
                     phoneDigits samePhoneNumber isRealPhoneNumber isSmsOptedOut \
                     resolveContactName isKnownContactPhone phoneReceivesAlarm phoneReceivesServerTexts \
                     applyReminderSnooze silentClientTextStands answerWithoutAlarm handleSmsInbound

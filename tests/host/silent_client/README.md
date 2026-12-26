@@ -43,13 +43,39 @@ sweep that sets or clears it. This suite tests that, and the answer to a SNOOZE:
   flag again. (Until then a restart brings the text once more. The sweep lowers the flag after a
   save that failed, as it did before this change, for the removal mark too.)
 - **A text that nobody got.** The mark says that the text is out. One that the Notecard took for
-  no number is not: the mark stays as it was, in memory and in the file, and every sweep tries
-  once more until the text is out, with the silence as long as it is by then, also after a
-  restart. With the mark saved nothing else would bring such a text, where a restart used to. The
-  same holds for the text that the client reports again, whose mark stays until it is out. Where
-  nobody is there to send a text to, the mark is set at once, and a text that one of two numbers
-  got is out: who got it is not kept (`staleSweepTextOut()`).
-- **No text while the Notecard does not answer.** The sweep tries none: each try would hold
+  no number is not: the mark stays as it was, in memory and in the file, and the next sweep tries
+  once more. The text that then goes out has the silence as long as it is by then. A restart
+  while a text waits loses nothing, and starts the count of its tries over. With the mark saved
+  nothing else would bring such a text, where a restart used to. The same holds for the text that
+  the client reports again, whose mark stays until it is out. Where nobody is there to send a
+  text to, the mark is set at once, and a text that one of two numbers got is out: who got it is
+  not kept (`staleSweepTextOut()`). Every number on the list is asked at every try, as for the
+  server's other texts.
+- **Three sweeps try a text, and no more** (`STALE_TEXT_TRIES`, `staleSweepTextOutNow()`). After
+  the third try that reaches nobody the text is given up for this run of the server: tried hour
+  after hour without an end, a text would hold `loop()` at every sweep, and a try whose answer
+  was lost may have gone out. A text that is given up leaves no mark, in memory or in the file:
+  nobody was told. A SNOOZE is answered as where nobody is silent, no text follows when the
+  client reports again, and a restart of the server tries anew, three sweeps at the most again,
+  with the mark for the text that goes out. The text that a client reports again is given up
+  after three tries as well, and its mark is taken back with the third, so that the client's
+  next silence has its text. The count is the client's own and of the text that is owed: a
+  second client's text has its three tries after the first one's, and each text begins at none.
+  A sweep that tries nothing, while the Notecard is known not to answer, counts nothing.
+- **The dashboard's log** has the line of a client that is silent, and of one that reports again,
+  from the first sweep that finds it so: with the text where that goes out at once, and without
+  it where the text reaches nobody, waits for the Notecard, or waits behind another client's.
+  One line each, not one with every try, with the hours of that first sweep; one more says that
+  a text was given up. After a restart the log, which is kept in memory, has no line of a silence
+  whose text is out, and this run's own line of a text that is still owed.
+- **A text that is owed no more.** A client that reports again while the text that it was silent
+  waits: no text of either kind goes out, the log says that the client is back, and its next
+  silence has a line and three tries of its own. A client that falls silent again while the text
+  that it reports again waits (which takes 49 hours in which no sweep could try that text: a
+  Notecard that is known not to answer, or other clients' texts before it): the text of the
+  first silence stands, nothing more is owed, the log says that the client is silent again, and
+  the text that it reports again follows when it does, with tries of its own.
+- **No text while the Notecard is known not to answer.** The sweep tries none: each try would hold
   `loop()` for as long as the Notecard's library takes to give its requests up, and a server
   whose Notecard is silent hears of no client, so every client's text would come due. Both kinds
   wait for the first sweep after the Notecard is back, and a client that is heard of before that
@@ -87,8 +113,10 @@ sweep that sets or clears it. This suite tests that, and the answer to a SNOOZE:
   gate, which the test writes out; `loop()`'s lines for the sweep, which the test runs; that
   nothing else runs the sweep; that its texts go to the recipients of the server's own events;
   the sweep's line for the clients that it passes over, which the answer passes over as well;
-  that nothing but `staleSweepTextOut()` sends the two texts; `sendSmsAlert()` as the test's
-  stand-in declares it; and that nothing but the sweep and a start's load sets the mark.
+  that nothing but `staleSweepTextOutNow()`, through `staleSweepTextOut()`, sends the two
+  texts; `sendSmsAlert()` as the test's stand-in declares it; that nothing but the sweep and a
+  start's load sets the mark; and that nothing but the sweep's own functions touches what is
+  kept of a text that is owed.
 
 The test runs the server sketch's own text: `../tools/lift_from_sketch.py` copies the functions,
 variables and `#define`s that the `Makefile` names out of the `.ino` file into the build folder,
@@ -96,7 +124,7 @@ and `../ftp_transfer/lift_blocks.py` the two structs. A name that is no longer f
 build. What the lifted code talks to is in the test: the two files as the last save of each wrote
 them (a save of the clients' entries can be made to fail), the server's clock, `sendSmsAlert()`
 with what becomes of a text (out, taken for no number, for one of two, nobody to send it to),
-whether the Notecard answers, and the stored contacts. `loop()`'s periodic saves are not run, so what a restart finds of
+whether the Notecard answers, the dashboard's log, and the stored contacts. `loop()`'s periodic saves are not run, so what a restart finds of
 a client's entry is what the sweep itself saved, and no save of another kind can stand in for one
 that the sweep owes. `../flash_save` has the cases of those saves, and its list of saved fields
 holds the mark against the hash.
