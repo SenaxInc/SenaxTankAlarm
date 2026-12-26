@@ -12,7 +12,8 @@
 // A SNOOZE reply pauses the reminders of an alarm (handleSmsInbound()). The text that a client is
 // silent is no reminder, so there is nothing to pause. Whoever answers it with SNOOZE was told "No
 // active alarms are associated with this number.", which says nothing of the text that was
-// answered. While such a text stands, the answer now says that it is not repeated.
+// answered. While such a text stands, the answer goes on to say what that text is: sent once, with
+// one more when the client reports again, so that it needs no snooze.
 //
 // The code under test is the sketch's own: ../tools/lift_from_sketch.py copies the sweep, the
 // record's save and load, the hash that decides which of its fields may not wait, the registry's
@@ -203,9 +204,11 @@ static const char kContacts[] =
     "\"smsAlertRecipients\":[\"c1\",\"c2\"],\"serverSmsRecipients\":[\"c1\"]}";
 
 static const char kNoAlarms[] = "No active alarms are associated with this number.";
-static const char kNothingToSnooze[] =
-    "Nothing to snooze: a \"Client stale\" text is sent once and not repeated. "
-    "One more text follows when that client reports again.";
+// ... and what the answer adds for a number that the text that a client is silent went to, while
+// that text stands
+static const char kNoAlarmsAndTheText[] =
+    "No active alarms are associated with this number. A \"Client stale\" text needs no "
+    "snooze: it is sent once, and one more follows when that client reports again.";
 
 // A new server: nothing in memory, no file yet
 static void start(const char *name) {
@@ -602,10 +605,10 @@ static void testASnoozeThatAnswersTheText() {
   CHECK(answerTo(DANA, "SNOOZE") == kNoAlarms);  // silent for 30 hours: no text of that has gone out
   serverRuns(21 * HOUR);
   CHECK(gServerTexts.size() == 1 && marked(NORTH));
-  // The text stands. Dana got it, and is told that there is nothing to pause
-  CHECK(answerTo(DANA, "SNOOZE") == kNothingToSnooze);
-  CHECK(answerTo(DANA, " snooze\n") == kNothingToSnooze);
-  CHECK(answerTo("5555550101", "Snooze please") == kNothingToSnooze);  // her number, written another way
+  // The text stands. Dana got it, and is told what that text is
+  CHECK(answerTo(DANA, "SNOOZE") == kNoAlarmsAndTheText);
+  CHECK(answerTo(DANA, " snooze\n") == kNoAlarmsAndTheText);
+  CHECK(answerTo("5555550101", "Snooze please") == kNoAlarmsAndTheText);  // her number, another way
   // ... and the reply paused nothing and saved nothing of the client
   CHECK(gBroadcasts.empty() && marked(NORTH) && gServerTexts.size() == 1);
   // An UNSNOOZE is no answer to that text
@@ -619,7 +622,7 @@ static void testASnoozeThatAnswersTheText() {
   CHECK(answerTo(DANA, "HELP") == "" && answerTo(DANA, "thanks") == "");
   // After a restart in the silence the answer is the same: the mark is back
   restart();
-  CHECK(answerTo(DANA, "SNOOZE") == kNothingToSnooze);
+  CHECK(answerTo(DANA, "SNOOZE") == kNoAlarmsAndTheText);
   // Dana has replied STOP: no text of the server's goes to her number
   gContacts = std::string(kContacts);
   gContacts.insert(gContacts.size() - 1, ",\"smsOptOut\":[\"+15555550101\"]");
@@ -638,14 +641,14 @@ static void testASnoozeThatAnswersTheText() {
               "\"smsAlertRecipients\":[\"c2\"],\"serverSmsRecipients\":[]}";
   report(NORTH, "North Lease");
   serverRunsUntilTexts(1);
-  CHECK(answerTo(LEE, "SNOOZE") == kNothingToSnooze);
+  CHECK(answerTo(LEE, "SNOOZE") == kNoAlarmsAndTheText);
   CHECK(answerTo(DANA, "SNOOZE") == kNoAlarms);  // a contact who is on neither list
   // ... and where no contact is on a list, to the two numbers of the server's first settings
   gContacts = "{\"contacts\":[{\"id\":\"c1\",\"name\":\"Dana\",\"phone\":\"+15555550101\"},"
               "{\"id\":\"c2\",\"name\":\"Lee\",\"phone\":\"(555) 555-0102\"}]}";
   CHECK(answerTo(LEE, "SNOOZE") == kNoAlarms);
   strlcpy(gConfig.smsSecondary, "555-555-0102", sizeof(gConfig.smsSecondary));
-  CHECK(answerTo(LEE, "SNOOZE") == kNothingToSnooze);
+  CHECK(answerTo(LEE, "SNOOZE") == kNoAlarmsAndTheText);
   CHECK(answerTo(DANA, "SNOOZE") == kNoAlarms);
 
   // The silent client is any one of the server's, not its first
@@ -657,7 +660,93 @@ static void testASnoozeThatAnswersTheText() {
     report(NORTH, "North Lease");
   }
   CHECK(gServerTexts.size() == 1 && !marked(NORTH) && marked(CREEK));
-  CHECK(answerTo(DANA, "SNOOZE") == kNothingToSnooze);
+  CHECK(answerTo(DANA, "SNOOZE") == kNoAlarmsAndTheText);
+}
+
+// The hourly look goes by a client's sensors, and passes a client over none of whose sensors is
+// left in the registry with a time: they were removed, or a full registry gave their places to
+// other sensors. Such a client's mark stays, and brings the text that it reports again once a
+// sensor of it is heard. Until then the look follows no text of it up, and a SNOOZE is answered
+// as it is where nobody is silent: a mark that nothing looks at does not change the answers.
+static void testAMarkedClientWithoutSensors() {
+  start("a marked client whose sensor made room");
+  report(NORTH, "North Lease");
+  report(CREEK, "Creek Pad");
+  serverRuns(30 * HOUR);
+  report(CREEK, "Creek Pad");
+  serverRuns(21 * HOUR);
+  CHECK(gServerTexts.size() == 1 && marked(NORTH) && markedInFile(NORTH));
+  CHECK(answerTo(DANA, "SNOOZE") == kNoAlarmsAndTheText);
+  // The other client's sensors fill the registry, and one more takes the place of the sensor that
+  // was heard of longest ago: the silent client's only one
+  for (unsigned sensor = 2; sensor <= MAX_SENSOR_RECORDS; ++sensor) {
+    SensorRecord *more = upsertSensorRecord(CREEK, (uint8_t)sensor);
+    CHECK(more != nullptr);
+    if (more == nullptr) return;
+    strlcpy(more->site, "Creek Pad", sizeof(more->site));
+  }
+  CHECK(gSensorRecordCount == MAX_SENSOR_RECORDS && findSensorByHash(NORTH, 1) == nullptr);
+  CHECK(marked(NORTH));
+  CHECK(answerTo(DANA, "SNOOZE") == kNoAlarms);
+  // The look passes the client over: no text of it, and its mark stays, over a restart too
+  serverRuns(30 * HOUR);
+  CHECK(gServerTexts.size() == 1 && marked(NORTH));
+  restart();
+  CHECK(marked(NORTH) && findSensorByHash(NORTH, 1) == nullptr);
+  CHECK(answerTo(DANA, "SNOOZE") == kNoAlarms);
+  // The other client falls silent in its turn. Its text stands, behind an entry that is passed over
+  serverRunsUntilTexts(2);
+  CHECK(marked(NORTH) && marked(CREEK));
+  CHECK(answerTo(DANA, "SNOOZE") == kNoAlarmsAndTheText);
+  // The first client reports again: the text of that comes, and its mark is taken back
+  report(NORTH, "North Lease");
+  serverRunsUntilTexts(3);
+  CHECK(gServerTexts[2] == kNorthBack && !marked(NORTH) && !markedInFile(NORTH) && marked(CREEK));
+  CHECK(answerTo(DANA, "SNOOZE") == kNoAlarmsAndTheText);
+  report(CREEK, "Creek Pad");
+  serverRunsUntilTexts(4);
+  CHECK(!marked(NORTH) && !marked(CREEK));
+  CHECK(answerTo(DANA, "SNOOZE") == kNoAlarms);
+
+  // A record without a time is no word of its client either: the look takes a client's silence
+  // from the latest time of its sensors, and passes a client over that has none
+  start("a marked client whose sensor has no time");
+  report(NORTH, "North Lease");
+  report(CREEK, "Creek Pad");
+  serverRuns(30 * HOUR);
+  report(CREEK, "Creek Pad");
+  serverRuns(21 * HOUR);
+  CHECK(gServerTexts.size() == 1 && marked(NORTH));
+  SensorRecord *rec = findSensorByHash(NORTH, 1);
+  CHECK(rec != nullptr);
+  if (rec == nullptr) return;
+  const double heard = rec->lastUpdateEpoch;
+  rec->lastUpdateEpoch = 0.0;
+  CHECK(sensorHeardEpoch(*rec) == 0.0);
+  CHECK(answerTo(DANA, "SNOOZE") == kNoAlarms);
+  serverRuns(2 * HOUR);
+  CHECK(gServerTexts.size() == 1 && marked(NORTH));
+  // One sensor with a time is enough, whichever of the client's it is: the look watches the
+  // client then, and the text stands
+  SensorRecord *second = upsertSensorRecord(NORTH, 2);
+  CHECK(second != nullptr);
+  if (second == nullptr) return;
+  second->lastUpdateEpoch = heard;
+  CHECK(answerTo(DANA, "SNOOZE") == kNoAlarmsAndTheText);
+  serverRuns(2 * HOUR);
+  CHECK(gServerTexts.size() == 1 && marked(NORTH));
+  rec = findSensorByHash(NORTH, 1);
+  second = findSensorByHash(NORTH, 2);
+  CHECK(rec != nullptr && second != nullptr);
+  if (rec == nullptr || second == nullptr) return;
+  rec->lastUpdateEpoch = heard;
+  second->lastUpdateEpoch = 0.0;
+  CHECK(answerTo(DANA, "SNOOZE") == kNoAlarmsAndTheText);
+  // ... and the time of a daily report that listed an alarm of the sensor is one
+  rec->lastUpdateEpoch = 0.0;
+  CHECK(answerTo(DANA, "SNOOZE") == kNoAlarms);
+  second->alarmSeenEpoch = heard;
+  CHECK(answerTo(DANA, "SNOOZE") == kNoAlarmsAndTheText);
 }
 
 // A SNOOZE from a number that an active alarm texts pauses that alarm's reminders, as before, also
@@ -688,19 +777,23 @@ static void testASnoozeOfAnAlarm() {
   rec = findSensorByHash(CREEK, 1);
   if (rec == nullptr) return;
   rec->alarmActive = false;
-  CHECK(answerTo(DANA, "SNOOZE") == kNothingToSnooze);
+  CHECK(answerTo(DANA, "SNOOZE") == kNoAlarmsAndTheText);
   CHECK(answerTo(LEE, "SNOOZE") == kNoAlarms);
 }
 
 // The answer is one text message's worth, in characters that every phone shows, and names the
-// text as the text names itself.
+// text as the text names itself. It begins with the whole of the answer that a reply gets which
+// found no alarm: the server cannot tell which of its texts a SNOOZE answers, and that much is
+// true of a SNOOZE that was meant for another one.
 static void testTheAnswersWords() {
   gCase = "the answer's words";
-  CHECK(strlen(kNothingToSnooze) <= 160);
-  for (const char *c = kNothingToSnooze; *c != '\0'; ++c) {
-    CHECK(isalnum((unsigned char)*c) || *c == ' ' || *c == '"' || *c == ':' || *c == '.');
+  CHECK(strlen(kNoAlarmsAndTheText) <= 160);
+  for (const char *c = kNoAlarmsAndTheText; *c != '\0'; ++c) {
+    CHECK(isalnum((unsigned char)*c) || *c == ' ' || *c == '"' || *c == ':' || *c == '.' || *c == ',');
   }
-  CHECK(strstr(kNothingToSnooze, "\"Client stale\"") != nullptr);
+  CHECK(strncmp(kNoAlarmsAndTheText, kNoAlarms, strlen(kNoAlarms)) == 0);
+  CHECK(kNoAlarmsAndTheText[strlen(kNoAlarms)] == ' ');
+  CHECK(strstr(kNoAlarmsAndTheText, "\"Client stale\"") != nullptr);
   CHECK(strncmp(kNorthSilent, "Client stale: ", 14) == 0);
 }
 
@@ -743,6 +836,8 @@ static void testTheSketchIsAsTheTestTakesIt() {
   CHECK(countOf(text, "\"Client stale: %s (%s) - no data for %.1f hours.\",") == 1);
   CHECK(countOf(text, "        sendServerSmsAlert(message);\n"
                       "        addServerSerialLog(message, \"warn\", \"stale\");\n") == 1);
+  // The clients that the sweep passes over, which silentClientTextStands() passes over as well
+  CHECK(countOf(text, "    if (totalSensors == 0 || latestUpdate <= 0.0) continue;\n") == 1);
   // Nothing but the sweep sets or clears the mark, and a start takes it from the file
   CHECK(countOf(text, "staleAlertSent = ") == 3);
   CHECK(countOf(text, "        meta.staleAlertSent = true;\n") == 1);
@@ -759,6 +854,7 @@ int main() {
   testEachClientsOwnMark();
   testAMarkWhoseSaveFailed();
   testASnoozeThatAnswersTheText();
+  testAMarkedClientWithoutSensors();
   testASnoozeOfAnAlarm();
   testTheAnswersWords();
   testTheSketchIsAsTheTestTakesIt();

@@ -88,6 +88,10 @@ This suite tests the code that now does it:
 - **`noteClientSignal()`** beside it: a weak signal in the backup, or in a daily report that comes
   late, is no news to a server that has a later report of the client, whatever that one said, and
   also when the server has restarted since.
+- **The mark that a client's silence was told of** (`staleAlertSent`) beside it: the server's own
+  mark stays for a client that it knows, whichever way the backup's says, and the backup's is
+  taken for a client that only the backup knows; what the restore saved says the same after a
+  restart (`../silent_client` has what the mark is for).
 - **`ftpJobBegin()`, `ftpJobEnd()`, `serviceTransferWatchdog()`, `ftpGuardTick()`** and the rest of
   the guard: while an FTP job runs the web server's listener is closed and a ticker kicks the
   watchdog, `FTP_GUARD_KICKS` times at most after the sketch's own last kick. A connect that is

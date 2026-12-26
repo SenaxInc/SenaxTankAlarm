@@ -43,8 +43,10 @@ sweep that sets or clears it. This suite tests that, and the answer to a SNOOZE:
   flag again. (Until then a restart brings the text once more. The sweep lowers the flag after a
   save that failed, as it did before this change, for the removal mark too.)
 - **A SNOOZE that answers the text.** While the text stands for one of the clients, a SNOOZE from
-  a number that the server's own texts go to is answered that there is nothing to snooze, in
-  whatever way the number or the word is written. Everything else is as before: an UNSNOOZE, a
+  a number that the server's own texts go to is told, after the words that no alarm is active,
+  what that text is: sent once, with one more when the client reports again, so that it needs no
+  snooze. That holds in whatever way the number or the word is written. Everything else is as
+  before: an UNSNOOZE, a
   contact who gets the alarms' texts alone, and one who replied STOP are told that no alarm is
   active; a number that nobody entered gets no answer; other words bring none; with an alarm that
   texts the sender, SNOOZE pauses its reminders and tells its recipients. After a restart the
@@ -52,11 +54,22 @@ sweep that sets or clears it. This suite tests that, and the answer to a SNOOZE:
   own texts go to are found as `sendServerSmsAlert()` finds them (`phoneReceivesServerTexts()`):
   the list for the server's events, the alarms' list where that one is empty, and the two numbers
   of the first settings where no contact is on a list.
-- **The answer's words:** one text message's worth, in characters that every phone shows, and the
-  text is named as it names itself.
+- **A marked client that the look passes over.** The hourly look goes by a client's sensors, and
+  passes a client over none of whose sensors is left in the registry with a time. The test fills
+  the registry with another client's sensors until the silent client's only one makes room for
+  one of them, and takes the time out of a record. Such a client's mark stays, over a restart
+  too, and brings the text that it reports again once a sensor of it is heard. Until then a
+  SNOOZE is answered as it is where nobody is silent, and for another client's text that stands
+  behind such an entry it is answered as above. One sensor with a time is enough, whichever of
+  the client's it is, and the time of a daily report that listed the sensor's alarm is one.
+- **The answer's words:** one text message's worth, in characters that every phone shows. It
+  begins with the whole answer of a reply that found no alarm: the server cannot tell which of
+  its texts a SNOOZE answers, and that much is true of a SNOOZE that was meant for another one.
+  The text is named as it names itself.
 - **The sketch's text**, where the test takes something of it for granted: the times of the save's
   gate, which the test writes out; `loop()`'s lines for the sweep, which the test runs; that
   nothing else runs the sweep; that its texts go to the recipients of the server's own events;
+  the sweep's line for the clients that it passes over, which the answer passes over as well;
   and that nothing but the sweep and a start's load sets the mark.
 
 The test runs the server sketch's own text: `../tools/lift_from_sketch.py` copies the functions,
@@ -78,4 +91,5 @@ with `-Werror`, and runs both.
 
 Not tested here: the text itself on its way out (`sendServerSmsAlert()` is a stand-in that counts
 it as sent), and the Twilio and Notehub side of a reply. The mark is set whether or not the
-Notecard took the text, as before: the text has one try.
+Notecard took the text, as before: the text has one try, and a restart no longer brings it a
+second time. What a restore from a backup does with the mark is in `../ftp_transfer`.

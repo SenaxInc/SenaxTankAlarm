@@ -20766,25 +20766,37 @@ static void sendWelcomeSmsForNewEnrollments(const JsonDocument &oldDoc, bool hav
   }
 }
 
-// True while the text that a client is silent stands for one of the clients (checkStaleClients()).
+// True while the text that a client is silent stands for a client that the hourly look still
+// watches (checkStaleClients()). That look goes by a client's sensors. A client that has its mark
+// and none of whose sensors' records is left with a time (they were removed, or made room in a full
+// registry) is passed over there: its mark stays until a sensor of it is heard again, which brings
+// the text that it reports again. Until then no text of it is one that the look follows up.
 static bool silentClientTextStands() {
   for (uint8_t i = 0; i < gClientMetadataCount; ++i) {
-    if (gClientMetadata[i].clientUid[0] != '\0' && gClientMetadata[i].staleAlertSent) {
-      return true;
+    const ClientMetadata &meta = gClientMetadata[i];
+    if (meta.clientUid[0] == '\0' || !meta.staleAlertSent) {
+      continue;
+    }
+    for (uint8_t t = 0; t < gSensorRecordCount; ++t) {
+      const SensorRecord &rec = gSensorRecords[t];
+      if (strcmp(rec.clientUid, meta.clientUid) == 0 && sensorHeardEpoch(rec) > 0.0) {
+        return true;
+      }
     }
   }
   return false;
 }
 
 // What a known contact is answered whose SNOOZE or UNSNOOZE found no alarm that texts their number.
-// A SNOOZE from a number that the text that a client is silent goes to, while that text stands,
-// is most likely an answer to it. That text is no reminder: it goes out once for each silence, and
-// the text that the client reports again follows it. So there is nothing to pause, and the answer
-// says so, where "No active alarms" would say nothing of the text that was answered.
+// While the text that a client is silent stands, a SNOOZE from a number that it went to may be an
+// answer to it. That text is no reminder: it goes out once for each silence, and the text that the
+// client reports again follows it. The answer then says that as well. It says first that no alarm
+// is active, as every such answer does: the server cannot tell which text was answered, and that
+// much is true of a SNOOZE that was meant for another one.
 static const char *answerWithoutAlarm(JsonDocument &contactsDoc, const char *phone, bool snooze) {
   if (snooze && silentClientTextStands() && phoneReceivesServerTexts(contactsDoc, phone)) {
-    return "Nothing to snooze: a \"Client stale\" text is sent once and not repeated. "
-           "One more text follows when that client reports again.";
+    return "No active alarms are associated with this number. A \"Client stale\" text needs no "
+           "snooze: it is sent once, and one more follows when that client reports again.";
   }
   return "No active alarms are associated with this number.";
 }

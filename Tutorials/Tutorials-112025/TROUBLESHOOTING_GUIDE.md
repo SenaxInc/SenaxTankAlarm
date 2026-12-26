@@ -167,7 +167,7 @@ A Client up to v2.3.1 with several of these sensors names the reason of the one 
 **Test it without an alarm:** **Send Test SMS** and **Send Test Email** on the Server Settings page.
 
 **A reply does nothing** (STOP, START, SNOOZE): a reply comes back through Twilio and Notehub, as Step 3 of the **SMS Setup Guide** (`/sms-setup`) sets it up.
-1. **Twilio, messaging log:** did the reply come in? If not, it was sent to another number.
+1. **Twilio, messaging log:** did the reply come in? If not, it never reached Twilio: look at the number that it was sent to.
 2. **Notehub, Events:** is there an `sms_inbound.qi` of the Server at that time?
    - *No:* Twilio kept the reply. Look whether the number is a sender of a **Messaging Service**: such a service comes before the number's own setting, and with its inbound messages on **Receive the message** it calls no webhook at all. Set it to **Defer to sender's webhook**. Otherwise the number's **A message comes in** does not name the Function, or the Function could not pass the reply on: check its four constants, and look in Twilio's error log for an error that stopped it.
    - *Yes:* the Server had it. It answers SNOOZE and UNSNOOZE only for a number on the **Contacts** page, and it pauses only the reminders of an alarm that texts this number. With no such alarm it says so.
