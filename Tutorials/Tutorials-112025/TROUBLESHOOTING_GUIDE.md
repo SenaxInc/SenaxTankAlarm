@@ -143,7 +143,7 @@ A Client up to v2.3.1 with several of these sensors names the reason of the one 
 
 **"Sensor stuck":** ten readings in a row that differ by less than 0.05. A tank that nobody uses does that too. Switch **Stuck Sensor Detection** off for it. Up to v2.3.1, switch it off for every float switch: it holds the alarm back.
 
-**Float switches and pulse sensors** on the Opta's own inputs are not read up to v2.6.0: see [Known limitations](../../README.md#-known-limitations). **0-10V sensors** on them read about 8% low up to v2.3.1.
+**Float switches and pulse sensors** on the Opta's own inputs are not read up to v2.7.0: see [Known limitations](../../README.md#-known-limitations). **0-10V sensors** on them read about 8% low up to v2.3.1.
 
 ---
 
@@ -188,7 +188,7 @@ A Client up to v2.3.1 with several of these sensors names the reason of the one 
 - **A level that swings around the limit:** the alarm ends 2 units inside the limit. A bigger distance (`hysteresis`) can be set [from the browser](ADVANCED_CONFIGURATION_GUIDE.md#settings-without-a-field), or move the limit.
 - **Unsteady readings:** repair the wiring first ([Section 6](#6-readings-are-wrong)).
 - **Reminders every 6 hours:** **Snooze Reminders** on the card, or answer the text with SNOOZE.
-- **The text that a Client is stale, more than once:** up to v2.6.0 it came again an hour after every restart of the Server, for as long as the Client stayed silent. Later versions send it once for each silence, so there is nothing to snooze: a SNOOZE that answers it is told so.
+- **The text that a Client is stale, more than once:** up to v2.6.0 it came again an hour after every restart of the Server, for as long as the Client stayed silent. From v2.7.0 on the Server sends it once for each silence, so there is nothing to snooze: a SNOOZE that answers it is told so.
 - **Texts about something nobody can change now:** untick **SMS Alerts** for that alarm. The dashboard still shows it.
 
 ---

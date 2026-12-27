@@ -1,7 +1,7 @@
-# TankAlarm v2.6.0 - Industrial Tank Monitoring System
+# TankAlarm v2.7.0 - Industrial Tank Monitoring System
 
-**Release Date:** December 25, 2026  
-**Version:** 2.6.0 ([release notes](release-notes/v2.6.0.md))  
+**Release Date:** December 27, 2026  
+**Version:** 2.7.0 ([release notes](release-notes/v2.7.0.md))  
 **Platform:** Arduino Opta + Blues Wireless Notecard
 
 A production-ready industrial monitoring system for remote tank level monitoring, alarm management, and fleet coordination using cellular IoT connectivity.
@@ -77,7 +77,7 @@ The system consists of three components:
 - **Calibration** - Learns a sensor's slope and offset from manual readings
 - **Remote Client Management** - Configure any client from the web pages
 - **Web API** - The JSON addresses that the pages use (`/api/...`), after signing in
-- **FTP/FTPS Backup/Restore** - Settings, contacts and client configurations
+- **FTP/FTPS Backup/Restore** - Settings, contacts and client configurations; from v2.7.0 on once a day by itself
 - **Client Console** - Client list, location request and removal of clients
 - **Serial Monitor** - Log messages of the server and of clients, on request
 - **PIN Authentication** - Constant-time comparison, back-off and lockout
@@ -95,7 +95,7 @@ The system consists of three components:
 
 ## 🚧 Known Limitations
 
-As of firmware v2.6.0:
+As of firmware v2.7.0:
 
 - **Relays R1-R4 do not switch.** The client drives them by the wrong pin numbers: a relay command lights a status LED and leaves the relay open. Do not rely on relay control for a shutoff. The fix is in preparation ([pull request 322](https://github.com/SenaxInc/SenaxTankAlarm/pull/322)).
 - **Float switches, Hall RPM sensors and a clear button on the Opta's inputs I1-I8 are not read**, for the same reason. 4-20mA sensors on the A0602 and the SunSaver MPPT over RS-485 are read correctly.
@@ -386,7 +386,7 @@ CLIENT                      BLUES NOTEHUB              SERVER
 
 - [ ] **Hardware Validation**
   - [ ] All sensors reading correctly
-  - [ ] Relay control: not usable up to v2.6.0 (see Known Limitations)
+  - [ ] Relay control: not usable up to v2.7.0 (see Known Limitations)
   - [ ] Cellular connectivity stable
   - [ ] Ethernet connectivity stable
   
@@ -480,6 +480,7 @@ Since v2.0.0 each release has its own file in [release-notes/](release-notes). T
 
 | Version | Date | What it brought |
 |---------|------|-----------------|
+| [2.7.0](release-notes/v2.7.0.md) | December 27, 2026 | A backup of the server once a day; a client's power state goes by battery readings, and a sleeping client takes its configuration; one "Client stale" text for each silence |
 | [2.6.0](release-notes/v2.6.0.md) | December 25, 2026 | The server's clock changes by itself in spring and fall; texts and emails name the sensor; a sensor keeps its number for good; float switches read ON and OFF; no more wrong "Not Found" |
 | [2.5.0](release-notes/v2.5.0.md) | December 24, 2026 | The daily email marks old readings; the solar charger's warnings and its own log; the weather forecast in the solar panel's alarm; an update at the press of a button |
 | [2.4.0](release-notes/v2.4.0.md) | December 22, 2026 | Power-loss emails, weak signal and a watch on a silent modem; the full review's fixes to readings, alarms, FTP restore, pages, viewer and updates |
