@@ -408,12 +408,15 @@ static ClientConfigSnapshot *findClientConfigSnapshot(const char *clientUid) {
   return nullptr;
 }
 // The server's settings, as far as the panel's code reads them: the time zone and the daylight saving
-// setting of its clock, which panelOffsetMinutes() gives the shaded hours on.
+// setting of its clock, which panelOffsetMinutes() gives the shaded hours on. (And whether the
+// server backs up to an FTP server, which the start's look at the stored files reads:
+// takeUpStoresStartedAnew().)
 struct ServerConfigStandIn {
   int16_t dailyTzOffsetMinutes;
   uint8_t dailyDstMode;
   char smsPrimary[20] = "";
   char smsSecondary[20] = "";
+  bool ftpEnabled = true;
 };
 static ServerConfigStandIn gConfig = {0, localclock::STANDARD_ALL_YEAR};
 struct SensorRecord {
@@ -795,6 +798,13 @@ static void storesAtStart() {
     gStored[i] = TANKALARM_STORED_NONE;
     gStoreMoveFailed[i] = false;
   }
+  gStoresStartedAnew = 0;  // (the marks for the backup, which are kept in memory alone)
+}
+
+// The mark that a store's file was moved aside and started anew in this run (storeMaySave()): an
+// automatic FTP backup does not send such a file over the FTP server's copy (tests/host/ftp_transfer).
+static uint16_t startedAnew(uint8_t store) {
+  return (uint16_t)(1u << store);
 }
 
 // What a start knows of the panel estimates (PR 348): nothing taken up, nothing to write, no client
@@ -6666,6 +6676,277 @@ static void testFileNotReadYet() {
 // that was given up is not written over, the next write moves it aside to .unread first; one of
 // which no line is a client's panel is damaged, settled at once, and moved aside to .bad by the
 // next write; and once a move aside failed, nothing is written to the file until a restart.
+// ---------------------------------------------------------------------------------------------
+// The marks of the files that were started anew, over a restart (takeUpStoresStartedAnew(),
+// settleStoresStartedAnew()): the sketch's two functions on the Common library's own look at a
+// path and its own move aside, with files of the PC. What the backups do with the marks is
+// tested in tests/host/ftp_transfer, on stand-ins for the two.
+// ---------------------------------------------------------------------------------------------
+static bool hostHas(const std::string &path) {
+  struct stat st;
+  return stat(hostPath(path.c_str()).c_str(), &st) == 0;
+}
+static void writeHostText(const std::string &path, const std::string &text) {
+  FILE *fp = fopen(hostPath(path.c_str()).c_str(), "wb");
+  if (!fp || fwrite(text.data(), 1, text.size(), fp) != text.size() || fclose(fp) != 0) {
+    printf("cannot write %s\n", path.c_str());
+    exit(2);
+  }
+}
+static void removeHost(const std::string &path) { remove(hostPath(path.c_str()).c_str()); }
+// What stands beside the stores' files in the cases below
+static const char *const kBesideAStore[] = {".bad", ".unread", ".bad.old", ".bad.tmp", ".tmp", ".bad.old.tmp", ".bad2"};
+static void nothingBesideTheStores() {
+  for (uint8_t store = 0; store < STORE_COUNT; ++store) {
+    for (const char *beside : kBesideAStore) {
+      removeHost(std::string(kServerStores[store].path) + beside);
+    }
+  }
+}
+static unsigned storeLogLines(const std::string &message, const char *level) {
+  unsigned n = 0;
+  for (const LogLine &l : gLog) {
+    n += (l.message == message && l.level == level && l.source == "storage") ? 1 : 0;
+  }
+  return n;
+}
+static std::string takenUpLine(uint8_t store) {
+  return std::string("Stored ") + kServerStores[store].name +
+         " file was started anew before this start: no automatic backup sends it until Backup Now or Restore Now";
+}
+static std::string notPutAwayLine(uint8_t store) {
+  return std::string("Stored ") + kServerStores[store].name +
+         " file: its .bad could not be put away, so after a restart no automatic backup sends the file until Backup Now";
+}
+
+static void testStartedAnewOverRestart() {
+  const size_t npos = std::string::npos;
+  freshServer();
+  mkdir(hostPath("/fs/history").c_str(), 0700);  // the hot tier's folder
+  // What a person set: the four, by the sketch's own table
+  static const uint8_t kPersonSet[] = {STORE_HISTORY_SETTINGS, STORE_CLIENT_CONFIGS, STORE_CALIBRATION, STORE_CONTACTS};
+  uint16_t personSet = 0;
+  for (uint8_t store : kPersonSet) {
+    personSet |= startedAnew(store);
+  }
+  for (uint8_t store = 0; store < STORE_COUNT; ++store) {
+    CHECK(kServerStores[store].refilled == ((personSet & startedAnew(store)) == 0));
+    CHECK(takenUpLine(store).size() < 160 && notPutAwayLine(store).size() < 160);
+  }
+  CHECK(std::string(kServerStores[STORE_CONTACTS].path) == kContactsFile);
+
+  // A start with nothing beside the files: no mark and no line. One look whose answer is not
+  // used, and one for each of the four.
+  nothingBesideTheStores();
+  noFaults();
+  storesAtStart();
+  gLog.clear();
+  gSerial.clear();
+  int stats = gStats;
+  int renames = gRenames, removes = gRemoves;
+  takeUpStoresStartedAnew();
+  CHECK(gStoresStartedAnew == 0 && gLog.empty() && gSerial.empty());
+  CHECK(gStats - stats == 5 && gRenames == renames && gRemoves == removes);
+
+  // A start takes up the .bad of a file that a person set, and nothing else: not the .unread or
+  // the .bad of a file that the clients fill again, not a .bad that was put away, not what a cut
+  // save left. Whether the file itself is there makes no difference. Nothing is changed.
+  for (uint8_t store = 0; store < STORE_COUNT; ++store) {
+    const std::string path = kServerStores[store].path;
+    for (const char *beside : kBesideAStore) {
+      for (int withFile = 0; withFile < 2; ++withFile) {
+        nothingBesideTheStores();
+        const std::string own = hostText(path);
+        if (!withFile) {
+          removeHost(path);
+        }
+        writeHostText(path + beside, "what was moved aside");
+        storesAtStart();
+        gLog.clear();
+        gSerial.clear();
+        stats = gStats;
+        renames = gRenames;
+        removes = gRemoves;
+        takeUpStoresStartedAnew();
+        const bool taken = (personSet & startedAnew(store)) != 0 && strcmp(beside, ".bad") == 0;
+        CHECK(gStoresStartedAnew == (taken ? startedAnew(store) : 0));
+        CHECK(gLog.size() == (taken ? 1u : 0u) && storeLogLines(takenUpLine(store), "warn") == (taken ? 1u : 0u));
+        CHECK((gSerial.find(takenUpLine(store) + "\n") != npos) == taken);
+        CHECK(gStats - stats == 5 && gRenames == renames && gRemoves == removes);
+        CHECK(hostText(path + beside) == "what was moved aside" && hostHas(path) == (withFile && own != "(no file)"));
+        if (!withFile && own != "(no file)") {
+          writeHostText(path, own);
+        }
+      }
+    }
+  }
+  nothingBesideTheStores();
+
+  // Every file has a .bad and a .unread beside it: the four marks, and a line for each
+  for (uint8_t store = 0; store < STORE_COUNT; ++store) {
+    writeHostText(std::string(kServerStores[store].path) + ".bad", "damaged");
+    writeHostText(std::string(kServerStores[store].path) + ".unread", "not read");
+  }
+  storesAtStart();
+  gLog.clear();
+  takeUpStoresStartedAnew();
+  CHECK(gStoresStartedAnew == personSet && gLog.size() == 4);
+  for (uint8_t store : kPersonSet) {
+    CHECK(storeLogLines(takenUpLine(store), "warn") == 1);
+  }
+  // A server without FTP makes no backup: it takes the marks up with the same looks and says
+  // nothing, at this start and at the next. With FTP on again the lines come.
+  gConfig.ftpEnabled = false;
+  for (int start = 0; start < 2; ++start) {
+    storesAtStart();
+    gLog.clear();
+    gSerial.clear();
+    stats = gStats;
+    renames = gRenames;
+    removes = gRemoves;
+    takeUpStoresStartedAnew();
+    CHECK(gStoresStartedAnew == personSet && gLog.empty() && gSerial.empty());
+    CHECK(gStats - stats == 5 && gRenames == renames && gRemoves == removes);
+  }
+  gConfig.ftpEnabled = true;
+  storesAtStart();
+  gLog.clear();
+  takeUpStoresStartedAnew();
+  CHECK(gStoresStartedAnew == personSet && gLog.size() == 4);
+  // A mark that is up by then stays (a save can come before, in a load of the start itself)
+  storesAtStart();
+  gStoresStartedAnew = startedAnew(STORE_PANEL_DAYS);
+  takeUpStoresStartedAnew();
+  CHECK(gStoresStartedAnew == (uint16_t)(personSet | startedAnew(STORE_PANEL_DAYS)));
+  // A look that cannot tell takes no mark up: the file is backed up as it was before this rule
+  storesAtStart();
+  gLog.clear();
+  gStatErrno = EIO;
+  takeUpStoresStartedAnew();
+  CHECK(gStoresStartedAnew == 0 && gLog.empty());
+  gStatErrno = ENOENT;
+  takeUpStoresStartedAnew();
+  CHECK(gStoresStartedAnew == 0 && gLog.empty());
+  noFaults();
+
+  // A person's word (Backup Now has sent the files, or a restore has taken them): the marks of
+  // these stores go, and no other. The .bad of what a person set is put away as .bad.old. What
+  // stands beside a file that the clients fill again is not touched, nor is the .unread.
+  storesAtStart();
+  gStoresStartedAnew = 0xFFFF;
+  gLog.clear();
+  gSerial.clear();
+  renames = gRenames;
+  removes = gRemoves;
+  const uint16_t some = (uint16_t)(startedAnew(STORE_CONTACTS) | startedAnew(STORE_CALIBRATION) | startedAnew(STORE_REGISTRY) |
+                                   startedAnew(STORE_PANEL_ESTIMATES));
+  settleStoresStartedAnew(some);
+  CHECK(gStoresStartedAnew == (uint16_t)(0xFFFF & ~some) && gLog.empty());
+  CHECK(gRenames - renames == 2 && gRemoves == removes);
+  for (uint8_t store = 0; store < STORE_COUNT; ++store) {
+    const std::string path = kServerStores[store].path;
+    const bool putAway = store == STORE_CONTACTS || store == STORE_CALIBRATION;
+    CHECK(hostHas(path + ".bad") == !putAway && hostHas(path + ".bad.old") == putAway);
+    CHECK(hostText(path + ".unread") == "not read");
+    CHECK(!putAway || hostText(path + ".bad.old") == "damaged");
+  }
+  CHECK(gSerial.find(std::string(kContactsFile) + ".bad.old") != npos);
+  // The next start takes up the two that are left
+  storesAtStart();
+  takeUpStoresStartedAnew();
+  CHECK(gStoresStartedAnew == (uint16_t)(startedAnew(STORE_HISTORY_SETTINGS) | startedAnew(STORE_CLIENT_CONFIGS)));
+  // No store named: nothing is done
+  renames = gRenames;
+  stats = gStats;
+  settleStoresStartedAnew(0);
+  CHECK(gRenames == renames && gStats == stats);
+  CHECK(gStoresStartedAnew == (uint16_t)(startedAnew(STORE_HISTORY_SETTINGS) | startedAnew(STORE_CLIENT_CONFIGS)));
+  // A second time: the newer .bad takes the place of the .bad.old (one is kept)
+  writeHostText(std::string(kContactsFile) + ".bad", "damaged the second time");
+  storesAtStart();
+  takeUpStoresStartedAnew();
+  CHECK((gStoresStartedAnew & startedAnew(STORE_CONTACTS)) != 0);
+  settleStoresStartedAnew(startedAnew(STORE_CONTACTS));
+  CHECK(!hostHas(std::string(kContactsFile) + ".bad"));
+  CHECK(hostText(std::string(kContactsFile) + ".bad.old") == "damaged the second time");
+  // The mark is up and nothing is beside the file: it goes, without a move and without a word
+  nothingBesideTheStores();
+  storesAtStart();
+  gStoresStartedAnew = personSet;
+  gLog.clear();
+  renames = gRenames;
+  settleStoresStartedAnew(personSet);
+  CHECK(gStoresStartedAnew == 0 && gLog.empty() && gRenames == renames);
+
+  // The .bad cannot be put away (the rename fails): the mark is down for this run of the server,
+  // the log says what the next start will do, and that start takes the mark up again. The next
+  // word of a person puts the .bad away.
+  for (uint8_t store : kPersonSet) {
+    const std::string path = kServerStores[store].path;
+    nothingBesideTheStores();
+    writeHostText(path + ".bad", "damaged");
+    storesAtStart();
+    takeUpStoresStartedAnew();
+    CHECK(gStoresStartedAnew == startedAnew(store));
+    gLog.clear();
+    gSerial.clear();
+    gRenamesToFail = 1;
+    renames = gRenames;
+    settleStoresStartedAnew(startedAnew(store));
+    CHECK(gStoresStartedAnew == 0 && gRenames - renames == 1 && gRenamesToFail == 0);
+    CHECK(hostText(path + ".bad") == "damaged" && !hostHas(path + ".bad.old"));
+    CHECK(gLog.size() == 1 && storeLogLines(notPutAwayLine(store), "warn") == 1);
+    CHECK(gSerial.find(notPutAwayLine(store) + "\n") != npos);
+    storesAtStart();
+    takeUpStoresStartedAnew();
+    CHECK(gStoresStartedAnew == startedAnew(store));
+    gLog.clear();
+    settleStoresStartedAnew(startedAnew(store));
+    CHECK(gStoresStartedAnew == 0 && gLog.empty());
+    CHECK(!hostHas(path + ".bad") && hostText(path + ".bad.old") == "damaged");
+    // ... and so where the folder cannot be looked at when the .bad is to be put away
+    writeHostText(path + ".bad", "damaged again");
+    storesAtStart();
+    gStoresStartedAnew = startedAnew(store);
+    gLog.clear();
+    gStatErrno = EIO;
+    renames = gRenames;
+    settleStoresStartedAnew(startedAnew(store));
+    noFaults();
+    CHECK(gStoresStartedAnew == 0 && gRenames == renames && storeLogLines(notPutAwayLine(store), "warn") == 1);
+    CHECK(hostText(path + ".bad") == "damaged again" && hostText(path + ".bad.old") == "damaged");
+  }
+  nothingBesideTheStores();
+
+  // The whole way, with the sketch's own rule for a save: the contacts are damaged, a save moves
+  // them aside and marks the file, the server restarts and has the mark again, and a person's
+  // word ends it for every start after that.
+  setContacts("{\"contacts\":[");
+  storesAtStart();
+  gLog.clear();
+  gStored[STORE_CONTACTS] = TANKALARM_STORED_DAMAGED;
+  gStoresStartedAnew = startedAnew(STORE_PANEL_DAYS);  // another file's mark of this run, which stays
+  CHECK(storeMaySave(STORE_CONTACTS));
+  CHECK(gStoresStartedAnew == (uint16_t)(startedAnew(STORE_CONTACTS) | startedAnew(STORE_PANEL_DAYS)));
+  CHECK(gStored[STORE_CONTACTS] == TANKALARM_STORED_NONE);
+  CHECK(!hostHas(kContactsFile) && hostText(std::string(kContactsFile) + ".bad") == "{\"contacts\":[");
+  setContacts(kContactsOne);  // the save's new file
+  storesAtStart();
+  takeUpStoresStartedAnew();
+  CHECK(gStoresStartedAnew == startedAnew(STORE_CONTACTS));
+  storesAtStart();
+  takeUpStoresStartedAnew();
+  CHECK(gStoresStartedAnew == startedAnew(STORE_CONTACTS));
+  settleStoresStartedAnew(startedAnew(STORE_CONTACTS));
+  CHECK(gStoresStartedAnew == 0 && hostText(kContactsFile) == kContactsOne);
+  CHECK(!hostHas(std::string(kContactsFile) + ".bad") && hostText(std::string(kContactsFile) + ".bad.old") == "{\"contacts\":[");
+  storesAtStart();
+  takeUpStoresStartedAnew();
+  CHECK(gStoresStartedAnew == 0);
+  nothingBesideTheStores();
+  freshServer();
+}
+
 static void testPanelDaysStoreRules() {
   const size_t npos = std::string::npos;
   // Two clients' lines, as a server wrote them.
@@ -6695,6 +6976,7 @@ static void testPanelDaysStoreRules() {
   CHECK(gRenames == 1 && hostText(unreadPath) == file);
   CHECK(storeLogHas("Stored panel days file could not be read: kept as .unread, a new file is started", "error"));
   CHECK(gSerial.find("Moved aside, a new file is started in its place: /fs/panel_days.ndjson.unread") != npos);
+  CHECK(gStoresStartedAnew == startedAnew(STORE_PANEL_DAYS));
   CHECK(linesIn(fileText()) == 1 && fileText().find("\"c\":\"dev:3\"") != npos && !gPanelDaysDirty);
   CHECK(gStored[STORE_PANEL_DAYS] == TANKALARM_STORED_READ);
   // The next write is a plain one.
@@ -6727,10 +7009,12 @@ static void testPanelDaysStoreRules() {
   CHECK(gSerial.find("WARNING: Panel day lines not read: 2\n") != npos);
   CHECK(storeLogHas("Stored panel days file is damaged: the next save moves it aside as .bad", "error"));
   CHECK_TEXT(fileText(), junk);
+  CHECK(gStoresStartedAnew == 0);  // not before the file has given way to a new one
   dailyReport("dev:1", "North", kDay0, 700);
   CHECK(gRenames == 1 && hostText(badPath) == junk && linesIn(fileText()) == 1);
   CHECK(storeLogHas("Stored panel days file was damaged: kept as .bad, a new file is started", "error"));
   CHECK(gStored[STORE_PANEL_DAYS] == TANKALARM_STORED_READ);
+  CHECK(gStoresStartedAnew == startedAnew(STORE_PANEL_DAYS));
   // A file with one line that is a panel's and one that is not is read: the line that is not is
   // lost at the next write, as before.
   writeFileText(junk + fileText());
@@ -6740,6 +7024,7 @@ static void testPanelDaysStoreRules() {
   CHECK(gStored[STORE_PANEL_DAYS] == TANKALARM_STORED_READ && gPanelClientCount == 1);
   dailyReport("dev:1", "North", kDay0 + kDaySec, 700);
   CHECK(gRenames == 0 && linesIn(fileText()) == 1);
+  CHECK(gStoresStartedAnew == 0);
 
   // The move aside fails: nothing is written to the file until a restart, however often loop()
   // tries, and the file stays as it is. What changed is lost at the restart (it was never
@@ -6754,6 +7039,7 @@ static void testPanelDaysStoreRules() {
   dailyReport("dev:1", "North", kDay0, 700);
   CHECK(gRenames == 1 && gRenamesToFail == 0 && gStoreMoveFailed[STORE_PANEL_DAYS]);
   CHECK(gPanelDaysDirty && fileText() == junk && hostText(badPath) == junk);
+  CHECK(gStoresStartedAnew == 0);  // no new file was started
   CHECK(storeLogHas("Not saved: the stored panel days file could not be moved aside, and nothing is saved to it until a restart", "error"));
   CHECK(gSerial.find("ERROR: Panel days not saved, trying again in 5 minutes") != npos);
   const int writes = gWrites;
@@ -6765,8 +7051,10 @@ static void testPanelDaysStoreRules() {
   remove(hostPath(badPath.c_str()).c_str());
   restartServer({});
   CHECK(gStored[STORE_PANEL_DAYS] == TANKALARM_STORED_DAMAGED && !gStoreMoveFailed[STORE_PANEL_DAYS]);
+  CHECK(gStoresStartedAnew == 0);
   dailyReport("dev:1", "North", kDay0 + kDaySec, 700);
   CHECK(gRenames == 2 && hostText(badPath) == junk && linesIn(fileText()) == 1 && !gPanelDaysDirty);
+  CHECK(gStoresStartedAnew == startedAnew(STORE_PANEL_DAYS));
 
   // A file whose only line reads as one, but whose id is not a client's (isValidClientUid()), as
   // in Copilot's review: no line of it is a client's panel either. It is damaged and kept as .bad
@@ -6894,6 +7182,7 @@ static void testEstimatesStoreRules() {
   CHECK(gRenames == 1 && hostText(unreadPath) == file);
   CHECK(storeLogHas("Stored panel estimates file could not be read: kept as .unread, a new file is started", "error"));
   CHECK(gSerial.find("Moved aside, a new file is started in its place: /fs/panel_estimates.ndjson.unread") != npos);
+  CHECK(gStoresStartedAnew == startedAnew(STORE_PANEL_ESTIMATES));
   CHECK(gEstimateWrites == 1 && !gPanelEstimatesDirty && gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_READ);
   const std::string rewritten = hostText(kEstimatesFile);
   CHECK(linesIn(rewritten) == 3 && rewritten.find("\"c\":\"dev:1\"") != npos && rewritten.find("\"c\":\"dev:2\"") != npos);
@@ -6959,9 +7248,11 @@ static void testEstimatesStoreRules() {
   CHECK(gSerial.find("WARNING: Panel estimates lines not read: 2\n") != npos);
   CHECK(storeLogHas("Stored panel estimates file is damaged: the next save moves it aside as .bad", "error"));
   CHECK(hostText(kEstimatesFile) == other && gPanelEstimatesDirty);
+  CHECK(gStoresStartedAnew == 0);
   dfuPanels();
   CHECK(gRenames == 1 && hostText(badPath) == other && gEstimateWrites == 1 && !gPanelEstimatesDirty);
   CHECK(storeLogHas("Stored panel estimates file was damaged: kept as .bad, a new file is started", "error"));
+  CHECK(gStoresStartedAnew == startedAnew(STORE_PANEL_ESTIMATES));
   CHECK(gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_READ && linesIn(hostText(kEstimatesFile)) == 3);
   // A head of version 1 alone is a file without a record, and an empty file is one as well: read.
   for (const char *text : {"{\"v\":1,\"t\":1796371240}\n", ""}) {
@@ -7040,6 +7331,7 @@ static void testEstimatesStoreRules() {
   gSerial.clear();
   dfuPanels();
   CHECK(gRenames == 1 && gRenamesToFail == 0 && gStoreMoveFailed[STORE_PANEL_ESTIMATES]);
+  CHECK(gStoresStartedAnew == 0);  // no new file was started
   CHECK(gEstimateWrites == 0 && gPanelEstimatesDirty && gPanelEstimatesFailed && hostText(kEstimatesFile) == other);
   CHECK(storeLogHas("Not saved: the stored panel estimates file could not be moved aside, and nothing is saved to it "
                     "until a restart", "error"));
@@ -7053,6 +7345,7 @@ static void testEstimatesStoreRules() {
   CHECK(gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_DAMAGED && !gStoreMoveFailed[STORE_PANEL_ESTIMATES]);
   dfuPanels();
   CHECK(gRenames == 2 && hostText(badPath) == other && gEstimateWrites == 1 && !gPanelEstimatesDirty);
+  CHECK(gStoresStartedAnew == startedAnew(STORE_PANEL_ESTIMATES));
 
   // A restore that brings the file while it is still to be read: the restored file is read at
   // once, merged, and written without a move (it is not the file that was not read, which the
@@ -17867,6 +18160,7 @@ int main() {
   testFileNotReadYet();
   testPanelDaysStoreRules();
   testEstimatesStoreRules();
+  testStartedAnewOverRestart();
   testEstimatesWaitForUnreadSettings();
   testEstimateSettingsWaitWhileUnread();
   testRemovedWhileEstimatesUnread();

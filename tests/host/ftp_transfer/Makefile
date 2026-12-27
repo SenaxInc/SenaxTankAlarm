@@ -3,8 +3,10 @@
 # size (ftpDownloadFile()), a restore that looks at a file before it lets it replace the local one
 # (ftpRestoredFileUsable()), folders made level by level (ftpMakeDirs()), a plain FTP session that
 # ends where a reply is lost (ftpSendCommand()), the watchdog's guard and the listener's pause
-# while an FTP job runs (ftpJobBegin(), ftpJobEnd()), and the automatic backup's wait after a save
-# (armFtpAutoBackup(), runFtpAutoBackupIfDue()), and what is archived on the FTP server: a month
+# while an FTP job runs (ftpJobBegin(), ftpJobEnd()), the automatic backup's wait after a save
+# (armFtpAutoBackup(), runFtpAutoBackupIfDue()), the backup once a day at its time of day
+# (serviceDailyFtpBackup()), a backup that leaves the FTP server's copy of a damaged file alone
+# (performFtpBackupDetailed()), and what is archived on the FTP server: a month
 # (archiveMonthToFtp()) and a removed client (archiveClientToFtp()). See README.md.
 #
 #   make -C tests/host/ftp_transfer test ARDUINOJSON_DIR=/path/to/ArduinoJson/src   # v7.4.3
@@ -13,6 +15,10 @@
 # named below into the build folder, and the test includes it from there. Builds the test twice
 # and runs both builds: with AddressSanitizer and UndefinedBehaviorSanitizer at -O1, and plain at
 # -O2. SERVER= takes another sketch (another branch's, for a trial).
+#
+# loop() calls serviceDailyFtpBackup() and runFtpAutoBackupIfDue(), and setup() calls
+# takeUpStoresStartedAnew(), which the test calls itself: loop_pins.py checks that the sketch's
+# loop() and setup() make these calls.
 #
 # The suite is compiled as C++14 because that is what the Opta's toolchain speaks.
 
@@ -56,6 +62,8 @@ DEFINES   := FTP_PATH_DEFAULT FTP_TIMEOUT_MS FTP_MAX_FILE_BYTES FTP_UPLOAD_PART_
              FTP_BACKUP_FORCE_PLAIN_FTP_DIAG FTP_BACKUP_PER_FILE_MAX_ATTEMPTS \
              FTP_BACKUP_MAX_CONSECUTIVE_FAIL_FILES FTP_BACKUP_RETRY_BACKOFF_1_MS \
              FTP_BACKUP_RETRY_BACKOFF_2_MS FTP_BACKUP_INTER_FILE_DELAY_MS FTP_AUTO_BACKUP_DELAY_MS \
+             FTP_DAILY_BACKUP_HOUR_DEFAULT FTP_DAILY_BACKUP_MINUTE_DEFAULT FTP_DAILY_BACKUP_LOOK_MS \
+             FTP_BACKUP_MARKER_PATH \
              FTP_BACKUP_TEST_FORCE_ONE_RETRY FTP_BACKUP_TEST_FORCE_ONE_RETRY_TARGET \
              MAX_CLIENT_CONFIG_SNAPSHOTS CLIENT_CONFIG_SNAPSHOT_PAYLOAD_MAX CLIENT_CONFIG_CACHE_LINE_MAX \
              SERVER_CONFIG_PATH CONTACTS_CONFIG_PATH CLIENT_CONFIG_CACHE_PATH CALIBRATION_LOG_PATH \
@@ -68,6 +76,9 @@ DEFINES   := FTP_PATH_DEFAULT FTP_TIMEOUT_MS FTP_MAX_FILE_BYTES FTP_UPLOAD_PART_
 VARIABLES := gFtpFileBuffer gFtpStoreNotTaken gFtpGuardKicksLeft gFtpGuardDepth gFtpGuardTicking \
              gBackupInProgress gClientConfigs gClientConfigCount gPanelEstimatesRestored \
              gPendingFtpBackup gPendingFtpBackupSinceMs \
+             gDailyFtpBackupSeenEpoch gDailyFtpBackupLookMs gPendingFtpBackupIsDaily gFtpBackupSinceDailyLook \
+             gFtpBackupMarkerOff \
+             gFtpBackupUnattended gStoresStartedAnew \
              gStoreNoMemory gStoreRetryMillis gStoreRetried \
              gContactsCache gContactsCacheValid gSensorRecords gSensorRecordCount gSensorHashTable \
              gSensorRegistryDirty gClientMetadata gClientMetadataCount gClientMetadataDirty \
@@ -78,6 +89,7 @@ FUNCTIONS := safeSleep \
              buildRemotePath clientConfigRemotePath ftpMakeDir ftpStoreBuffer ftpRetrieveBuffer ftpQuit \
              ftpGuardKickWatchdog ftpGuardTick serviceTransferWatchdog ftpGuardTickerRun ftpGuardStart \
              ftpGuardStop transferGuardBegin transferGuardEnd ftpJobBegin ftpJobEnd \
+             writeFtpBackupMarker \
              ftpsProgressKick ftpsErrorName ftpsSessionLikelyDead ftpsAppendDiagnostics \
              ftpsConnectAndLogin ftpsStoreBuffer ftpsRetrieveBuffer ftpsQuit \
              ftpRemoteSessionLost ftpRemoteStore ftpRemoteStoreNotTaken ftpRemoteRetrieve \
@@ -99,8 +111,10 @@ FUNCTIONS := safeSleep \
              findClientMetadata findOrCreateClientMetadata saveClientMetadataCache fillClientMetadata \
              loadClientMetadataCache \
              takeLaterClientMetadata restoreClientMetadata panelSiteName noteClientSignal \
-             ftpRestoreClientConfigs performFtpBackupDetailed performFtpRestoreDetailed \
-             performFtpBackup armFtpAutoBackup ftpAutoBackupDue runFtpAutoBackupIfDue \
+             ftpRestoreClientConfigs storeOfBackupFile takeUpStoresStartedAnew settleStoresStartedAnew \
+             performFtpBackupDetailed performFtpRestoreDetailed \
+             armFtpAutoBackup ftpAutoBackupDue serviceDailyFtpBackup noteFtpAutoBackupResult \
+             runFtpAutoBackupIfDue \
              warmBuildSeries addMonthSensors archiveMonthToFtp archiveClientToFtp
 # ... and out of the Common library's TankAlarm_Utils.h, which itself needs Arduino.
 UTILS_FUNCTIONS := tankalarm_signalIsWeak
@@ -120,18 +134,26 @@ UTILS   := $(BUILD_DIR)/ftp_transfer_utils.inc
 SRC     := $(SUITE_DIR)/ftp_transfer_test.cpp
 DEPS    := $(SRC) $(DEFINED) $(BLOCKS) $(LIFTED) $(UTILS) $(SUITE_DIR)/stub/Arduino.h $(SUITE_DIR)/stub/FtpsErrors.h \
            $(WARM_DIR)/WarmTierStore.h $(COMMON_DIR)/TankAlarm_ChargerWatch.h $(COMMON_DIR)/TankAlarm_Solar.h \
-           $(WARM_DIR)/TankAlarm_PanelWeather.h $(WARM_DIR)/NwsHttp.h $(COMMON_DIR)/TankAlarm_PanelDay.h
+           $(WARM_DIR)/TankAlarm_PanelWeather.h $(WARM_DIR)/NwsHttp.h $(COMMON_DIR)/TankAlarm_PanelDay.h \
+           $(WARM_DIR)/TankAlarm_LocalClock.h
 
+PINS     := $(BUILD_DIR)/ftp_transfer_loop_pins.stamp
 TEST_SAN := $(BUILD_DIR)/ftp_transfer_test_san
 TEST_O2  := $(BUILD_DIR)/ftp_transfer_test_o2
 
 .PHONY: test all clean
 
-all: $(TEST_SAN) $(TEST_O2)
+all: $(PINS) $(TEST_SAN) $(TEST_O2)
 
-test: $(TEST_SAN) $(TEST_O2)
+test: $(PINS) $(TEST_SAN) $(TEST_O2)
 	$(TEST_SAN)
 	$(TEST_O2)
+
+# The stamp is written only when every check holds: a sketch whose loop() or setup() no longer
+# makes its calls stops the build until it does again.
+$(PINS): $(SERVER) $(SUITE_DIR)/loop_pins.py $(LIFT)
+	@mkdir -p $(BUILD_DIR)
+	$(PYTHON) $(SUITE_DIR)/loop_pins.py $(SERVER) $@
 
 # Written under another name first: a run that stops part way leaves no lifted file behind.
 $(DEFINED): $(SERVER) $(LIFT) $(SUITE_DIR)/Makefile

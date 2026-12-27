@@ -442,6 +442,36 @@ static void testSettingsPage() {
   CHECK_TEXT(settingsPage("{\"productUid\":\"com.example:other\"}"), std::string(kSaved) + "notecard; ");
   CHECK_TEXT(settingsPage("{\"ftp\":{\"pass\":\"\"}}"), kSaved);
   CHECK_TEXT(gConfig.ftpPass, "");
+
+  // The daily backup's switch and its time of day are taken from the form, and saved. It asks for
+  // no backup by itself: the one after this save is "Auto-backup on save"'s.
+  setUpServer();
+  CHECK(!gConfig.ftpBackupDaily && gConfig.ftpBackupDailyHour == 0);
+  CHECK_TEXT(settingsPage("{\"ftp\":{\"backupDaily\":true,\"backupDailyHour\":4,\"backupDailyMinute\":30}}"),
+             std::string(kSaved) + "backup; ");
+  CHECK(gConfig.ftpBackupDaily && gConfig.ftpBackupDailyHour == 4 && gConfig.ftpBackupDailyMinute == 30);
+  CHECK(memcmp(&fileConfig, &gConfig, sizeof(gConfig)) == 0 && !gConfigDirty);
+  CHECK_TEXT(settingsPage("{\"ftp\":{\"backupOnChange\":false}}"), kSaved);
+  CHECK(gConfig.ftpBackupDaily && !gConfig.ftpBackupOnChange);  // each switch for itself
+  // A form that names neither (a page that was opened before the update) leaves them as they are.
+  settingsPage("{\"ftp\":{\"host\":\"nas\",\"backupOnChange\":true,\"restoreOnBoot\":false}}");
+  CHECK(gConfig.ftpBackupDaily && gConfig.ftpBackupDailyHour == 4 && gConfig.ftpBackupDailyMinute == 30);
+  // Every time of day is taken as it is: midnight, a full hour, the last minute of the day.
+  static const int kTimes[][2] = {{0, 0}, {0, 59}, {23, 0}, {23, 59}, {12, 30}};
+  for (const int *time : kTimes) {
+    char form[96];
+    snprintf(form, sizeof(form), "{\"ftp\":{\"backupDailyHour\":%d,\"backupDailyMinute\":%d}}", time[0], time[1]);
+    settingsPage(form);
+    CHECK(gConfig.ftpBackupDaily && gConfig.ftpBackupDailyHour == time[0] && gConfig.ftpBackupDailyMinute == time[1]);
+  }
+  // A time of day that is none is brought to one, as the daily email's is.
+  settingsPage("{\"ftp\":{\"backupDaily\":false,\"backupDailyHour\":24,\"backupDailyMinute\":-1}}");
+  CHECK(!gConfig.ftpBackupDaily && gConfig.ftpBackupDailyHour == 23 && gConfig.ftpBackupDailyMinute == 0);
+  settingsPage("{\"ftp\":{\"backupDailyHour\":-1,\"backupDailyMinute\":60}}");
+  CHECK(gConfig.ftpBackupDailyHour == 0 && gConfig.ftpBackupDailyMinute == 59);
+  settingsPage("{\"ftp\":{\"backupDailyHour\":\"5\",\"backupDailyMinute\":null}}");
+  CHECK(gConfig.ftpBackupDailyHour == 0 && gConfig.ftpBackupDailyMinute == 59);
+  CHECK(memcmp(&fileConfig, &gConfig, sizeof(gConfig)) == 0);
 }
 
 static void testSettingsRefused() {
