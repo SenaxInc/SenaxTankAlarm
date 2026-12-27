@@ -246,6 +246,14 @@ static int gSamples = 0;
 static void sampleMonitors() { ++gSamples; }
 static std::vector<std::string> gRegistrations;
 static void sendRegistration(const char *reason) { gRegistrations.push_back(reason); }
+// The looks for the server's notes that loop() makes (testInboundPollsByPowerState()): counted.
+static int gConfigPolls = 0, gRelayPolls = 0, gSerialPolls = 0, gLocationPolls = 0, gSyncPolls = 0, gTelemetryPolls = 0;
+static void pollForConfigUpdates() { ++gConfigPolls; }
+static void pollForRelayCommands() { ++gRelayPolls; }
+static void pollForSerialRequests() { ++gSerialPolls; }
+static void pollForLocationRequests() { ++gLocationPolls; }
+static void pollForSyncRequests() { ++gSyncPolls; }
+static void pollForTelemetryRequests() { ++gTelemetryPolls; }
 static float gMonitorHeightStub = 96.0f;
 static float getMonitorHeight(const MonitorConfig &) { return gMonitorHeightStub; }
 static bool gSolarOnly = false;
@@ -4926,6 +4934,52 @@ static void testChargerOnlyIsConfigured() {
   gSerialLogs.clear();
 }
 
+// The configuration is looked for in every power state, CRITICAL_HIBERNATE too; the server's other
+// notes are left where they are there, as the client reads no sensor and switches no relay. Up to
+// v2.6.0 a client in CRITICAL_HIBERNATE looked for nothing: one that slept by a wrong power
+// setting could not be given the right one. Run on loop()'s own lines (daily_extract.py).
+static void testInboundPollsByPowerState() {
+  const ClientConfig saved = gConfig;
+  const PowerState all[] = {POWER_STATE_NORMAL, POWER_STATE_ECO, POWER_STATE_LOW_POWER,
+                            POWER_STATE_CRITICAL_HIBERNATE};
+  // A configured client on the grid and on solar power, and one that awaits its configuration.
+  const struct {
+    uint8_t monitors;
+    bool solar;
+    unsigned long intervalMs;
+  } kinds[] = {{1, false, 600000UL}, {1, true, 3600000UL}, {0, false, 60000UL}, {0, true, 60000UL}};
+  for (const auto &kind : kinds) {
+    gConfig.monitorCount = kind.monitors;
+    gConfig.solarCharger.enabled = false;
+    gConfig.solarPowered = kind.solar;
+    for (PowerState state : all) {
+      gPowerState = state;
+      gLastConfigCheckMillis = gLastRelayCheckMillis = gLastSerialRequestCheckMillis = 0;
+      gLastLocationRequestCheckMillis = gLastTelemetryRequestCheckMillis = 0;
+      gConfigPolls = gRelayPolls = gSerialPolls = gLocationPolls = gSyncPolls = gTelemetryPolls = 0;
+      // A day of passes five minutes apart, which is how long CRITICAL_HIBERNATE sleeps.
+      const unsigned long passMs = 300000UL;
+      int passes = 0;
+      for (unsigned long now = passMs; now <= 24 * 3600000UL; now += passMs) {
+        inboundPollsPass(now);
+        ++passes;
+      }
+      CHECK_NUM(passes, 288);
+      const int want = kind.intervalMs <= passMs ? passes : (int)(24 * 3600000UL / kind.intervalMs);
+      const bool asleep = state == POWER_STATE_CRITICAL_HIBERNATE;
+      CHECK_NUM(gConfigPolls, want);
+      CHECK_NUM(gRelayPolls, asleep ? 0 : want);
+      CHECK_NUM(gSerialPolls, asleep ? 0 : want);
+      CHECK_NUM(gLocationPolls, asleep ? 0 : want);
+      CHECK_NUM(gTelemetryPolls, asleep ? 0 : want);
+      CHECK_NUM(gSyncPolls, asleep ? 0 : want);  // in the pass of the look for the configuration
+      CHECK_NUM(gLastConfigCheckMillis, want == passes ? 24 * 3600000UL : (unsigned long)want * kind.intervalMs);
+    }
+  }
+  gConfig = saved;
+  gPowerState = POWER_STATE_NORMAL;
+}
+
 // The hub settings asked for from loop() (Copilot's twenty-seventh review): a config update that
 // turns the solar charger alone on or off on a client without monitors asks for them again while
 // the watchdog runs, as do one that changes the hardware and a Notecard that answers again
@@ -5009,6 +5063,7 @@ int main() {
   testReportTriedAgain();
   testReportGivenUpForTheDay();
   testChargerOnlyIsConfigured();
+  testInboundPollsByPowerState();
   testHubSettingsKickTheWatchdog();
   // Every request that went to the Notecard in any case above was one that a check expected.
   CHECK_NUM(gRequestsEver, gRequestsExpected);

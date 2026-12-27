@@ -134,7 +134,7 @@ For the Client as a whole there is no `k`:
 | `solar` (from v2.5.0 on) | `alert` (`load_cut_near`, `load_cut`, `load_cut_clear`, `load_on`, `charger_fault`), the battery's voltage `bv`, and `lvd`, the voltage at which the charger switches its LOAD output off (where the Client knows it), or for `charger_fault` the faults that are new, `flt`. Also `up`, the seconds that the Client had run when it found the alarm (counted on where its `millis()` starts over after 49.7 days), and `run`, a mark of that run of the Client (made of the microseconds that it had run when it first said it, in an alarm of the charger or in a daily report, of its clock's second then where the clock was set, and of the run's number in the Client's count of its runs), and `rn`, that number itself where the Client keeps a count (the count in its lower 16 bits, a tag of the counting in its upper 16): of one run the Server takes the alarm with the greater `up` as the newer, whichever note reached it last and whether or not the Client's clock was set (`t` is 0 where it was not), and of two runs with numbers of one counting it takes all that the earlier one said as older than what the later one says |
 | `battery` | `alert` (`low`, `critical`, `high`, `declining`, `recovered`), `v` |
 | `battery_failure` | The battery stays empty, and the Client goes on as one without a battery: `v`, `failCount` |
-| `power` | A new power state: `from`, `to` (`NORMAL`, `ECO`, `LOW_POWER`, `CRITICAL_HIBERNATE`), `v`, `dur` (seconds in the old state) |
+| `power` | A new power state: `from`, `to` (`NORMAL`, `ECO`, `LOW_POWER`, `CRITICAL_HIBERNATE`), `v`, `dur` (seconds in the old state). There is no `v` when the Client has lost its battery reading and goes to `NORMAL` for that: this note starts no connection of its own and goes with the Notecard's next one. Up to v2.6.0 the Client sends no note then |
 | `solar_sunset` | A Client that runs only by day goes to sleep |
 | `i2c-error-rate` | Many errors on the way to the expansion module: `errs`, `recs`, `ok`, `or` |
 
@@ -294,7 +294,7 @@ So a restart in the middle loses nothing; the note is worked on again after the 
 |--------|----------------------|
 | Server | Every 5 seconds, at most 10 notes of a file each time |
 | Client on mains power | Every 10 minutes |
-| Client on solar | Every hour, and not at all in the lowest power state. Up to v2.3.1 only every 4 hours in `ECO` and every 12 in `LOW_POWER`. |
+| Client on solar | Every hour. In the lowest power state it looks only into `config.qi`; up to v2.6.0 it looks into no file there. Up to v2.3.1 only every 4 hours in `ECO` and every 12 in `LOW_POWER`. |
 | Viewer | Every 30 seconds. Up to v2.3.1 only at 0, 6, 12 and 18 h UTC, which is the moment the Server sends its summary, so the Viewer shows the one before it; and every 30 seconds for 5 minutes after **Request Update**. |
 
 A Client takes one configuration and one relay command at each look.
