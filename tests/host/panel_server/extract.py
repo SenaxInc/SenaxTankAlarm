@@ -170,6 +170,9 @@ for name in ['isValidClientUid', 'fnv1a32', 'findClientMetadata', 'findOrCreateC
              'findChargerLog', 'findOrCreateChargerLog', 'removeChargerLog', 'askForChargerLog',
              'handleChargerLogNote', 'addChargerLogsToDailyEmail', 'chargerLogLinesTold',
              'readPanelDays', 'settlePanelDays', 'loadPanelDays', 'retryPanelDaysLoad', 'storeNoteLoad', 'storeMaySave',
+             # The marks of the files that were started anew, over a restart (tests/host/ftp_transfer has
+             # what the backups do with them).
+             'takeUpStoresStartedAnew', 'settleStoresStartedAnew',
              'loadStoreJson', 'readContactsConfig', 'loadContactsConfig',
              'emailListHas', 'addToEmailList', 'sendEmailAlert', 'addPanelStatus', 'addPanelsToClientList',
              'addChargersToClientList',

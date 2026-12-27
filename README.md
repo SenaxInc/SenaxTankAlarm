@@ -419,7 +419,7 @@ CLIENT                      BLUES NOTEHUB              SERVER
 5. Test alarm notifications
 6. Verify web dashboard access
 7. Document device serial numbers and locations
-8. Set up FTP backups (Server Settings, "Auto-backup on save")
+8. Set up FTP backups (Server Settings, "Auto-backup on save" and "Daily backup")
 
 ---
 

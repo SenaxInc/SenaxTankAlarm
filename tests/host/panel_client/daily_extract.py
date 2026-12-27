@@ -278,7 +278,11 @@ for d in ['#define SOLAR_INBOUND_INTERVAL_MINUTES ', '#define SOLAR_OUTBOUND_INT
     types.append(line(d, config))
 for g in ['static unsigned long gLastTelemetryMillis = ', 'static unsigned long gLastHeartbeatMillis = ',
           'static unsigned long gServiceWindowUntil = ', 'static bool gServiceWindowActive = ',
-          'static int gNotecardInboundMinutes = ', 'static int gNotecardOutboundMinutes = ']:
+          'static int gNotecardInboundMinutes = ', 'static int gNotecardOutboundMinutes = ',
+          'static unsigned long gLastConfigCheckMillis = ', 'static unsigned long gLastRelayCheckMillis = ',
+          'static unsigned long gLastSerialRequestCheckMillis = ',
+          'static unsigned long gLastLocationRequestCheckMillis = ',
+          'static unsigned long gLastTelemetryRequestCheckMillis = ']:
     types.append(line(g))
 code.append(function('awaitingConfiguration'))
 code.append(function('notecardInboundMinutes'))
@@ -304,22 +308,39 @@ j = loop.index(gate)
 code.append('static void samplePass(unsigned long now) {\n' + loop[i:body_end(loop, j)] + '\n}\n')
 assert loop.count('sendRegistration(') == 1 and loop.count('sampleMonitors();') == 1
 # loop(): the interval for inbound notes, from its first line of code to where the polls begin.
+# The first poll is the configuration's, at loop()'s first level: made in every power state. The
+# others follow it in the block that CRITICAL_HIBERNATE leaves out, with comments alone between.
 first = '  unsigned long baseInboundInterval;\n'
+config_poll = ('  if (now - gLastConfigCheckMillis >= inboundInterval) {\n    gLastConfigCheckMillis = now;\n'
+               '    pollForConfigUpdates();\n  }\n')
 last = '  if (gPowerState != POWER_STATE_CRITICAL_HIBERNATE) {\n'
-assert loop.count(first) == 1 and last in loop[loop.index(first):]
+assert loop.count(first) == 1 and loop.count(config_poll) == 1 and last in loop[loop.index(first):]
+config_at = loop.index(config_poll)
 polls_at = loop.index(last, loop.index(first))
-interval = loop[loop.index(first):polls_at]
+assert loop.index(first) < config_at < polls_at, 'the configuration is looked for before the block of the other polls'
+interval = loop[loop.index(first):config_at]
 assert interval.count('unsigned long inboundInterval = baseInboundInterval;\n') == 1
+assert 'gPowerState' not in as_code(interval), 'the interval is the same in every power state'
 code.append('static unsigned long inboundIntervalPass() {\n' + interval + '  return inboundInterval;\n}\n')
+between_polls = loop[config_at + len(config_poll):polls_at]
+assert all(l.strip() == '' or l.lstrip().startswith('//') for l in between_polls.split('\n')), between_polls
+# The polls themselves: the harness counts them (testInboundPollsByPowerState()).
+code.append('static void inboundPollsPass(unsigned long now) {\n' + loop[loop.index(first):body_end(loop, polls_at)] +
+            '\n}\n')
 after = loop[polls_at:]
-# (config, relays, serial requests, location requests, telemetry requests)
-assert after.count('inboundInterval') == 5 and 'baseInboundInterval' not in after, 'the polls go by the interval alone'
+# (relays, serial requests, location requests, telemetry requests)
+assert after.count('inboundInterval') == 4 and 'baseInboundInterval' not in after, 'the polls go by the interval alone'
+assert loop.count('pollForConfigUpdates(') == 1, 'loop() looks for the configuration in one place'
 # The config update asks the Notecard for its hub settings again when the answer changes and the
 # hardware did not (reinitializeHardware() does then): the solar charger alone turned on or off.
 apply_code = '\n'.join(l for l in function('applyConfigUpdate').split('\n') if not l.lstrip().startswith('//'))
 once_in(apply_code, 'static void applyConfigUpdate(const JsonDocument &doc) {\n  bool hardwareChanged = false;\n'
                     '  const bool wasAwaiting = awaitingConfiguration();\n', 'applyConfigUpdate()')
-once_in(apply_code, '  if (hardwareChanged) {\n    reinitializeHardware();\n', 'applyConfigUpdate()')
+# (In CRITICAL_HIBERNATE the sensors' set-up waits for the end of the sleep, and the hub settings
+# are asked for in its place.)
+once_in(apply_code, '  if (hardwareChanged && gPowerState == POWER_STATE_CRITICAL_HIBERNATE) {\n'
+                    '    gSensorSetupOwed = true;\n    configureNotecardHubMode(true);\n'
+                    '  } else if (hardwareChanged) {\n    reinitializeHardware();\n', 'applyConfigUpdate()')
 once_in(apply_code,
         '  } else if (awaitingConfiguration() != wasAwaiting) {\n    configureNotecardHubMode(true);\n  }\n',
         'applyConfigUpdate()')
@@ -330,8 +351,8 @@ once_in(function('reinitializeHardware'), '  configureNotecardHubMode(true);\n',
 # testHubSettingsKickTheWatchdog()): every call but initializeNotecard()'s passes true, and setup()
 # makes that one before it starts the watchdog, its only call. setup() starts the watchdog with
 # startWatchdog() (master's, since PR 350), which nothing else calls; nothing else starts it.
-assert code_only.count('configureNotecardHubMode(') == 7, code_only.count('configureNotecardHubMode(')
-assert code_only.count('configureNotecardHubMode(true);') == 4
+assert code_only.count('configureNotecardHubMode(') == 8, code_only.count('configureNotecardHubMode(')
+assert code_only.count('configureNotecardHubMode(true);') == 5
 once_in(function('initializeNotecard'), '  configureNotecardHubMode(false);\n', 'initializeNotecard()')
 assert function('checkNotecardHealth').count('configureNotecardHubMode(true);') == 2
 assert code_only.count('initializeNotecard()') == 3, 'declared, defined, and called by setup() alone'

@@ -50,6 +50,7 @@ LIFT_DEFINES   := POWER_NORMAL_SLEEP_MS POWER_ECO_SLEEP_MS POWER_LOW_SLEEP_MS PO
 LIFT_VARIABLES := gChargerReadMillis gChargerRun gChargerRunNumber gRunLookMillis gRunMs \
                   gChargerLogNoteTime gChargerLogAsked gChargerLogAskedMillis gLastTelemetryRequestHandledMillis \
                   gPowerState gPreviousPowerState gEffectiveBatteryVoltage gPowerStateDebounce \
+                  gPowerStateAskedFor gPowerStateLastRead gPowerStateAfresh gSensorSetupOwed \
                   gBattery24VReads gBattery24VLastRead \
                   gPowerStateChangeMillis gLastPowerStateLogMillis gLastPowerStateTransitionLogMillis \
                   gSolarOnlyBatteryFailed gSolarOnlyBatFailCount gSolarOnlyBatFailLastIncrMillis \
@@ -58,8 +59,8 @@ LIFT_FUNCTIONS := chargerBattery noteChargerPoll noteChargerStartRead sendOwedCh
                   chargerRunNumber chargerRun noteChargerRun runMillis haveDeviceUid lookUpDeviceUid panelEpochAgo publishNote fillNoteRequest \
                   sendChargerLog sendChargerLogNews answerChargerLogRequest printChargerLog solarBlockInDailyReport \
                   pollForTelemetryRequests takeTelemetryRequest \
-                  loopSleepMs getPowerStateSleepMs getPowerStateDescription batteryIs24V \
-                  powerStateLimit updatePowerState
+                  loopSleepMs getPowerStateSleepMs getPowerStateDescription batteryReadAnew batteryIs24V \
+                  powerStateLimit changePowerState updatePowerState
 
 LIFT   := $(SUITE_DIR)/../tools/lift_from_sketch.py
 LIFTED := $(BUILD_DIR)/charger_client_lifted.inc

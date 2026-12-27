@@ -558,9 +558,9 @@ enum PowerState : uint8_t {
 // Inbound: how far apart its check-ins with Notehub for notes from the server come (hub.set
 // "inbound", SOLAR_INBOUND_INTERVAL_MINUTES). Each check-in is a session of the modem, which costs
 // energy. The client's own reads of what the Notecard holds cost no radio time, so loop() makes
-// them at the same pace in every power state but CRITICAL_HIBERNATE, which reads nothing: a note
-// from the server is acted on within one Notecard interval and one read interval of reaching
-// Notehub, as long as when the reads were slowed instead.
+// them at the same pace in every power state but CRITICAL_HIBERNATE, which reads its configuration
+// and nothing else: a note from the server is acted on within one Notecard interval and one read
+// interval of reaching Notehub, as long as when the reads were slowed instead.
 #ifndef POWER_ECO_INBOUND_MULTIPLIER
 #define POWER_ECO_INBOUND_MULTIPLIER       4    // 4x slower (4h instead of 1h)
 #endif
@@ -599,9 +599,19 @@ enum PowerState : uint8_t {
 #define POWER_LOW_SAMPLE_MULTIPLIER        4    // 4x slower
 #endif
 
-// Minimum consecutive readings before changing power state (debounce)
+// Readings of the battery in a row that have to ask for a change of the power state before it is
+// made (updatePowerState()). Readings, not passes of loop(): one reading is looked at many times.
 #ifndef POWER_STATE_DEBOUNCE_COUNT
 #define POWER_STATE_DEBOUNCE_COUNT         3
+#endif
+
+// Readings of the battery that are judged as those of a client in NORMAL are, by the limits below
+// which the states begin alone, after a configuration that changed a setting by which the client
+// came into the power state that it is in (startBatteryWatchOver()), or fewer: a change to a
+// worse state ends them, and so does NORMAL (changePowerState()). Three rows of readings: one or
+// two that are wrong still leave a row.
+#ifndef POWER_STATE_AFRESH_READINGS
+#define POWER_STATE_AFRESH_READINGS        (3 * POWER_STATE_DEBOUNCE_COUNT)
 #endif
 
 // Digital sensor (float switch) constants
@@ -1171,14 +1181,36 @@ static bool awaitingConfiguration() {
   return gConfig.monitorCount == 0 && !gConfig.solarCharger.enabled;
 }
 
+// The settings that the battery's readings are judged by for the power states: the limits below
+// which the states begin, those from which they are left, and the battery, which is its nominal
+// voltage and what its voltage is read with (the divider, its pin and its resistors, the charger
+// and its address on the line). applyConfigUpdate() tells by them whether a configuration changed
+// one of them at all, and whether it changed one by which the client came into the state that it
+// is in: the limit below which that state begins, or the battery (powerSettingsNow(),
+// startBatteryWatchOver()). No client is in a state by a limit to leave one. Volts and kilohms
+// are kept in thousandths (inThousandths()), so that a value which comes back from the flash in
+// other bits than the server sent it in is the same value.
+struct PowerSettings {
+  int32_t limits[3];  // below which ECO, LOW_POWER and CRITICAL_HIBERNATE begin, in the order of the states
+  int32_t exits[3];   // ... and from which each of them is left
+  struct Battery {
+    int32_t dividerKohm[2];
+    uint32_t choices[6];
+  } battery;
+};
+
 // Power conservation state machine
 static PowerState gPowerState = POWER_STATE_NORMAL;
 static PowerState gPreviousPowerState = POWER_STATE_NORMAL;
 static float gEffectiveBatteryVoltage = 0.0f;  // Best voltage from either source
 static const char *gEffectiveVoltageSource = nullptr;  // Fix 7: source of the last effective voltage ("mppt" | "vin-divider"); nullptr when none
-static uint8_t gPowerStateDebounce = 0;        // Consecutive readings at proposed new state
+static uint8_t gPowerStateDebounce = 0;        // Readings in a row that asked for a change of state, all for a worse one or all for a better one
+static PowerState gPowerStateAskedFor = POWER_STATE_NORMAL; // ... the state among those asked for that is nearest to the present one
+static uint32_t gPowerStateLastRead[2];        // ... and which reading of each reader was judged last (batteryReadAnew())
+static uint8_t gPowerStateAfresh = 0;          // Readings still to be judged as those of a client in NORMAL are (startBatteryWatchOver()); 0 in NORMAL, and after a change to a worse state
+static bool gSensorSetupOwed = false;          // A configuration taken in CRITICAL_HIBERNATE asked for the sensors' set-up: it is done after that state (changePowerState())
 static uint8_t gBattery24VReads = 0;           // Readings in a row like those of a 24 V battery (batteryIs24V())
-static uint32_t gBattery24VLastRead = 0;       // ... and which reading was the last one of them
+static uint32_t gBattery24VLastRead[2];        // ... and which reading of each reader was the last one of them
 static unsigned long gPowerStateChangeMillis = 0; // When the current power state was entered
 static unsigned long gLastPowerStateLogMillis = 0; // Rate-limit power state log messages
 static unsigned long gLastPowerStateTransitionLogMillis = 0; // Rate-limit transition log spam
@@ -1884,6 +1916,9 @@ static void sendBatteryAlarm(BatteryAlertType alertType, float voltage);
 static bool appendBatteryDataToDaily(JsonDocument &doc);
 // Power conservation
 static void updatePowerState();
+static void changePowerState(PowerState newState, float voltage);
+static PowerSettings powerSettingsNow();
+static void startBatteryWatchOver(const PowerSettings &before);
 static void sendPowerStateChange(PowerState oldState, PowerState newState, float voltage);
 static const char* getPowerStateDescription(PowerState state);
 static unsigned long getPowerStateSleepMs(PowerState state);
@@ -2591,14 +2626,21 @@ void loop() {
   // of the modem (notecardInboundMinutes()), and the polls take up what a check-in brought within
   // one interval, as in NORMAL.
   unsigned long inboundInterval = baseInboundInterval;
-  // In CRITICAL_HIBERNATE, skip all inbound polling
 
+  // The configuration is looked for in every power state, CRITICAL_HIBERNATE too: a client that
+  // sleeps by a wrong power setting has to take the configuration that puts it right. The look
+  // reads what the Notecard holds and costs no radio time; the answer to a configuration that was
+  // taken is one sync. On solar power the Notecard itself checks in for one twice a day in that
+  // state (notecardInboundMinutes()). Up to v2.6.0 a client in CRITICAL_HIBERNATE read none, so
+  // only a battery that recovered by itself, or a visit, got it out of a wrong setting.
+  if (now - gLastConfigCheckMillis >= inboundInterval) {
+    gLastConfigCheckMillis = now;
+    pollForConfigUpdates();
+  }
+
+  // In CRITICAL_HIBERNATE, skip the other inbound polls: the client reads no sensor and switches
+  // no relay there
   if (gPowerState != POWER_STATE_CRITICAL_HIBERNATE) {
-    if (now - gLastConfigCheckMillis >= inboundInterval) {
-      gLastConfigCheckMillis = now;
-      pollForConfigUpdates();
-    }
-
     if (now - gLastRelayCheckMillis >= inboundInterval) {
       gLastRelayCheckMillis = now;
       pollForRelayCommands();
@@ -4639,10 +4681,11 @@ static void configureNotecardHubMode(bool kickWatchdog) {
 // its syncs of notes that were sent without a sync of their own (hub.set "outbound"). An hour and
 // 6 hours in NORMAL; POWER_ECO_INBOUND_MULTIPLIER and POWER_ECO_OUTBOUND_MULTIPLIER times as long
 // in ECO, and POWER_LOW_*_MULTIPLIER times in LOW_POWER and CRITICAL_HIBERNATE (where the client
-// reads no inbound notes at all, but the day's firmware check makes a sync of its own). A note sent
-// with a sync of its own (an alarm, the daily report, a reading the server asked for) goes at once
-// in every state. While the client awaits its configuration the Notecard looks for it every
-// AWAITING_CONFIG_SOLAR_INBOUND_MINUTES in every state, and its outbound interval is NORMAL's.
+// reads its configuration alone of the inbound notes, and the day's firmware check makes a sync of
+// its own). A note sent with a sync of its own (an alarm, the daily report, a reading the server
+// asked for) goes at once in every state. While the client awaits its configuration the Notecard
+// looks for it every AWAITING_CONFIG_SOLAR_INBOUND_MINUTES in every state, and its outbound
+// interval is NORMAL's.
 static int notecardInboundMinutes(PowerState state) {
   if (awaitingConfiguration()) {
     return AWAITING_CONFIG_SOLAR_INBOUND_MINUTES;
@@ -5825,6 +5868,8 @@ static void takeConfigText(JsonVariantConst value, char *out, size_t outSize) {
 static void applyConfigUpdate(const JsonDocument &doc) {
   bool hardwareChanged = false;
   const bool wasAwaiting = awaitingConfiguration();
+  // The settings by which a client comes into a power state, as they are before this configuration
+  const PowerSettings powerSettingsBefore = powerSettingsNow();
   
   takeConfigText(doc["site"], gConfig.siteName, sizeof(gConfig.siteName));
   takeConfigText(doc["deviceLabel"], gConfig.deviceLabel, sizeof(gConfig.deviceLabel));
@@ -6202,22 +6247,38 @@ static void applyConfigUpdate(const JsonDocument &doc) {
     }
   }
 
-  // What was read under the old settings says nothing about the battery now: another voltage can
-  // be chosen, or a divider be described anew (batteryIs24V()).
-  gBattery24VReads = 0;
+  // Where this configuration changed a setting that the battery's readings are judged by, the
+  // row of readings that ask for another power state starts over, and where it changed one by
+  // which the client came into the state that it is in, the next readings decide the state anew.
+  // Called for every configuration, whatever it names: it tells which of them this one is.
+  startBatteryWatchOver(powerSettingsBefore);
 
   // A configuration from the server is saved, also over a saved one that could not be read (only a
   // whole one comes here then: pollForConfigUpdates()).
   gConfigUnread = false;
   gConfigDirty = true;
   
-  if (hardwareChanged) {
+  // The power state stays: the readings that follow decide (startBatteryWatchOver()), and a
+  // change goes the way of every other one (changePowerState()). Up to v2.6.0 the state was set
+  // to NORMAL here without a word for every configuration that names its sensors. A client whose
+  // battery still read low then said that it had just left NORMAL. Now that a client in
+  // CRITICAL_HIBERNATE takes a configuration too (loop()), it would wake with its relays left off
+  // and send its text again a few readings later, once for each copy of a configuration that the
+  // server sends again.
+  if (hardwareChanged && gPowerState == POWER_STATE_CRITICAL_HIBERNATE) {
+    // The client sleeps: it reads no sensor and says nothing of them. What a configuration does
+    // to the sensors waits until it is awake again (changePowerState()), as it did up to v2.6.0,
+    // when the configuration itself waited. Setting the sensors up again takes back every alarm
+    // that stands, at the server too, and only the readings after it raise an alarm again: in
+    // CRITICAL_HIBERNATE none follow, so the server would show a tank in alarm as in order for
+    // as long as the client sleeps. The relays that come back after the sleep go by the alarms
+    // too. The Notecard's settings do not wait (reinitializeHardware() sets them otherwise).
+    gSensorSetupOwed = true;
+    configureNotecardHubMode(true);
+  } else if (hardwareChanged) {
     reinitializeHardware();
     // Hardware change invalidates old sensor baselines — force fresh readings
     resetTelemetryBaselines();
-    // Reset power state so voltage thresholds are re-evaluated cleanly
-    gPowerState = POWER_STATE_NORMAL;
-    gPowerStateDebounce = 0;
   } else if (awaitingConfiguration() != wasAwaiting) {
     // The solar charger alone was turned on or off on a client without monitors: the Notecard's
     // inbound interval follows (reinitializeHardware() sets it whenever the hardware changed).
@@ -9767,7 +9828,10 @@ static void sendPowerStateChange(PowerState oldState, PowerState newState, float
   
   // Build alert description
   char alertDesc[96];
-  if (recovering) {
+  if (voltage <= 0.0f) {
+    // No reading decided: the battery is read no more, or its reading is lost (updatePowerState())
+    snprintf(alertDesc, sizeof(alertDesc), "Power state: %s -> %s (no battery reading)", oldDesc, newDesc);
+  } else if (recovering) {
     snprintf(alertDesc, sizeof(alertDesc), "Power recovered: %s -> %s (%.2fV)", oldDesc, newDesc, voltage);
   } else {
     snprintf(alertDesc, sizeof(alertDesc), "Power reduced: %s -> %s (%.2fV)", oldDesc, newDesc, voltage);
@@ -9789,7 +9853,9 @@ static void sendPowerStateChange(PowerState oldState, PowerState newState, float
   // State transition (compact: "from"/"to" encode direction, no need for "recovering" or "desc")
   doc["from"] = oldDesc;
   doc["to"] = newDesc;
-  doc["v"] = roundTo(voltage, 2);
+  if (voltage > 0.0f) {
+    doc["v"] = roundTo(voltage, 2);  // left out where no reading decided
+  }
   
   // Duration in previous state (seconds) — only if meaningful
   if (gPowerStateChangeMillis > 0) {
@@ -9801,7 +9867,10 @@ static void sendPowerStateChange(PowerState oldState, PowerState newState, float
     doc["se"] = true;
   }
   
-  publishNote(ALARM_FILE, doc, true);
+  // A change that a reading decided goes out at once. One for want of a reading goes with the
+  // client's next session: a charger's link that comes and goes makes one each time, and the
+  // way back into the state, which the next readings bring, is told at once in any case.
+  publishNote(ALARM_FILE, doc, voltage > 0.0f);
   Serial.println(F("Power state change sent to server"));
 }
 
@@ -10296,14 +10365,121 @@ static float getEffectiveBatteryVoltage() {
   return hasVoltage ? voltage : 0.0f;
 }
 
+// A voltage or a resistance of the configuration in thousandths (PowerSettings). A figure that is
+// no number, or beyond any voltage or resistance, counts as 0.
+static int32_t inThousandths(float figure) {
+  const bool sound = figure > -1.0e6f && figure < 1.0e6f;
+  return sound ? (int32_t)lroundf(figure * 1000.0f) : 0;
+}
+
+// The settings that the battery's readings are judged by, as the configuration has them now
+// (PowerSettings).
+static PowerSettings powerSettingsNow() {
+  const PowerSettings now = {
+      {inThousandths(gConfig.powerEcoEnterV), inThousandths(gConfig.powerLowEnterV),
+       inThousandths(gConfig.powerCriticalEnterV)},
+      {inThousandths(gConfig.powerEcoExitV), inThousandths(gConfig.powerLowExitV),
+       inThousandths(gConfig.powerCriticalExitV)},
+      {{inThousandths(gConfig.vinMonitor.r1Kohm), inThousandths(gConfig.vinMonitor.r2Kohm)},
+       {gConfig.batteryMonitor.nominalVoltage, gConfig.vinMonitor.enabled,
+        gConfig.vinMonitor.analogPin,          gConfig.solarCharger.enabled,
+        gConfig.solarCharger.modbusSlaveId,    gConfig.solarCharger.modbusBaudRate}}};
+  return now;
+}
+
+// What a configuration from the server does to the watch on the battery. applyConfigUpdate() ends
+// with it for every configuration, and hands it the settings as they were before
+// (powerSettingsNow()). The power state itself stays: only readings change it
+// (updatePowerState()).
+//
+// A configuration that changes none of these settings changes nothing here: the readings are
+// judged as they were, and a row of them that asks for another power state goes on. Nearly every
+// configuration is such a one, and each copy that the server sends again of one is: it sends one
+// each hour until it has the client's answer, and the client takes them one a poll. A row takes
+// three readings, up to half an hour with a divider. A row that started over with each of these
+// would hold a client in its state for as long as configurations come as often as readings, and
+// the copies would use up the nine readings below before three of them stood in a row: a client
+// that sleeps by a wrong setting would sleep on with the setting put right.
+//
+// Where the configuration changed one of them, a limit or the battery, the row starts over: its
+// readings were judged by settings that hold no more.
+//
+// Where the configuration changed a setting by which the client came into the state that it is
+// in (the limit below which that state begins, or the battery), the state was reached by settings
+// that hold no more: wrong ones, it may be, which the configuration puts right. The next
+// POWER_STATE_AFRESH_READINGS readings are then judged as those of a client in NORMAL are, by the
+// limits below which the states begin alone. A client that the new settings would not have put
+// where it is so leaves that state by three readings in a row, as ever, without the wait for the
+// higher voltage that the way back asks for otherwise. Without this a client that slept by a
+// divider described wrong would sleep on with the divider put right, while its battery reads
+// between the two limits of CRITICAL_HIBERNATE. A change to a worse state ends these readings
+// (changePowerState()): the client is then in a state by the limit below which that state
+// begins, as the settings are now, and its readings are judged as ever from there on. A battery
+// that stands at a limit would otherwise take the client to and fro across it, without the wait
+// in between, for as long as the nine readings last. A client in NORMAL is in no state by a
+// setting, and has nothing to be judged afresh.
+//
+// The limit of another state says nothing about the one that the client is in. The readings go by
+// it from the next one on, as they go by a new limit to leave a state, and are judged as ever: a
+// battery that sank below the limit of its state stays there until it reads what the way back
+// asks for, as that wait is there for.
+//
+// Where it changed the battery among these settings, what was read before says nothing about the
+// battery now: another voltage can be chosen, or a divider be described anew. Whether the battery
+// reads as a 24 V one is then counted anew as well (batteryIs24V()). A new limit alone leaves that
+// count: the battery is read as before, and a 24 V battery that has sunk to
+// SOLAR_24V_SYSTEM_MIN_V or less would be taken for a 12 V one that is charged.
+static void startBatteryWatchOver(const PowerSettings &before) {
+  const PowerSettings now = powerSettingsNow();
+  static_assert(sizeof(PowerSettings) == 14 * sizeof(uint32_t) &&
+                    sizeof(PowerSettings::Battery) == 8 * sizeof(uint32_t),
+                "PowerSettings and its battery are compared byte by byte");
+  if (memcmp(&now, &before, sizeof(now)) == 0) {
+    return;
+  }
+  gPowerStateDebounce = 0;
+  const bool otherBattery = memcmp(&now.battery, &before.battery, sizeof(now.battery)) != 0;
+  if (otherBattery) {
+    gBattery24VReads = 0;
+  }
+  if (gPowerState == POWER_STATE_NORMAL) {
+    return;
+  }
+  static_assert(POWER_STATE_ECO == 1 && POWER_STATE_LOW_POWER == 2 && POWER_STATE_CRITICAL_HIBERNATE == 3,
+                "PowerSettings::limits is in the order of the power states");
+  const bool otherLimit = now.limits[gPowerState - 1] != before.limits[gPowerState - 1];
+  if (otherBattery || otherLimit) {
+    gPowerStateAfresh = POWER_STATE_AFRESH_READINGS;
+  }
+}
+
+// Whether the battery voltage in use is a reading that `lastRead` has not had yet
+// (getEffectiveBatteryVoltage() names its reader): the charger's is told by its time, the
+// divider's by its number (as in batteryReadSinceDayStart()). loop() comes by far more often than
+// the battery is read, so whoever counts readings asks here, with a memory of its own that keeps
+// the last reading of each reader. A client that has both goes by the divider while the charger's
+// link is down, and the reading that it finds there when it comes back to the divider is one that
+// it has counted, until the divider is read again. (One memory for both readers took it for a new
+// one: a link that came and went had one reading of the divider counted each time.)
+static bool batteryReadAnew(uint32_t lastRead[2]) {
+  const bool fromCharger = gEffectiveVoltageSource != nullptr && strcmp(gEffectiveVoltageSource, "mppt") == 0;
+  const uint32_t reading = fromCharger ? gSolarManager.getData().lastReadMillis : gVinReadCount;
+  uint32_t &last = lastRead[fromCharger ? 1 : 0];
+  const bool anew = reading != last;
+  last = reading;
+  return anew;
+}
+
 // Whether the power states take the battery for a 24 V one: 24 V is chosen, and the battery has
 // read like it (above SOLAR_24V_SYSTEM_MIN_V). With a 12 V battery and 24 V chosen by mistake the
-// client would go to sleep, and asleep it takes no configuration that puts it right.
+// client would go to sleep, and asleep it hears of the configuration that puts it right only with
+// the Notecard's next check-in, which can be half a day away (notecardInboundMinutes()).
 // Each reading decides for itself until POWER_STATE_DEBOUNCE_COUNT of them in a row were those of
 // a 24 V battery. From then on it is one however far it sinks: by the limits of a 12 V battery the
-// client would wake up while the battery gets worse. A configuration starts the count over
-// (applyConfigUpdate()), and so does a restart: a client that starts at SOLAR_24V_SYSTEM_MIN_V or
-// less cannot tell the two batteries apart, and stays awake.
+// client would wake up while the battery gets worse. A configuration that changes the battery's
+// voltage, or what the battery is read with, starts the count over (startBatteryWatchOver()), and
+// so does a restart: a client that starts at SOLAR_24V_SYSTEM_MIN_V or less cannot tell the two
+// batteries apart, and stays awake.
 static bool batteryIs24V(float voltage) {
   if (gConfig.batteryMonitor.nominalVoltage != 24) return false;
   if (gBattery24VReads >= POWER_STATE_DEBOUNCE_COUNT) return true;
@@ -10311,12 +10487,8 @@ static bool batteryIs24V(float voltage) {
     gBattery24VReads = 0;
     return false;
   }
-  // loop() comes here more often than the battery is read: the charger's reading is told by its
-  // time, the divider's by its number (as in batteryReadSinceDayStart()).
-  const bool fromCharger = gEffectiveVoltageSource != nullptr && strcmp(gEffectiveVoltageSource, "mppt") == 0;
-  const uint32_t reading = fromCharger ? gSolarManager.getData().lastReadMillis : gVinReadCount;
-  if (reading != gBattery24VLastRead) {
-    gBattery24VLastRead = reading;
+  // loop() comes here more often than the battery is read
+  if (batteryReadAnew(gBattery24VLastRead)) {
     ++gBattery24VReads;
   }
   return true;
@@ -10330,31 +10502,162 @@ static float powerStateLimit(float configured, float for12V, bool is24V) {
 }
 
 /**
+ * Takes the client to another power state. gPowerState changes here and nowhere else, so that
+ * every change does all of this: the server is told (sendPowerStateChange()), the relays go off
+ * for CRITICAL_HIBERNATE, those that an alarm holds come back after it, the sensors are set up
+ * again where a configuration that came in that state left it owed, and the row of readings
+ * starts over. `voltage` is the reading that decided, or 0 where there is none: the
+ * client has lost its battery reading, or its battery is watched no more (updatePowerState()).
+ */
+static void changePowerState(PowerState newState, float voltage) {
+  const PowerState oldState = gPowerState;
+  if (newState == oldState) {
+    return;
+  }
+  gPowerState = newState;
+  gPowerStateDebounce = 0;
+  // The readings that are judged afresh after a configuration (startBatteryWatchOver()) end
+  // with a change to a worse state: the client is in the new state by the limit below which it
+  // begins, and leaves it by the limit that the way back asks for. They end in NORMAL, where
+  // there is nothing to judge afresh. After a change to a better state short of NORMAL they go
+  // on: three readings that did not agree took the client to the lowest state among those that
+  // they asked for, and a single one that dipped among them, while the modem sent the answer to
+  // the configuration, would otherwise leave a client with a good battery in LOW_POWER until it
+  // reads what the way back from there asks for.
+  if (newState > oldState || newState == POWER_STATE_NORMAL) {
+    gPowerStateAfresh = 0;
+  }
+  bool powerChangeSent = false;
+
+  // Handle relay safety on entering CRITICAL
+  if (gPowerState == POWER_STATE_CRITICAL_HIBERNATE) {
+    sendPowerStateChange(oldState, gPowerState, voltage);
+    powerChangeSent = true;
+    // De-energize all relays to eliminate coil current draw (~100mA each)
+    for (uint8_t i = 0; i < MAX_RELAYS; i++) {
+      setRelayState(i, false);
+    }
+    Serial.println(F("CRITICAL HIBERNATE: All relays de-energized for battery protection"));
+    addSerialLog("Relays off - critical battery");
+  }
+
+  // BugFix 04022026 (MED-15): Restore relay state when recovering FROM critical hibernate.
+  // Relays forced OFF during hibernate should be reactivated if the alarm condition
+  // that triggered them (UNTIL_CLEAR / MANUAL_RESET) is still latched. Asleep the client reads no
+  // sensor, so no alarm ends or is raised there, and a configuration that it took in its sleep
+  // has not set the sensors up again yet (gSensorSetupOwed, at the end): the alarms are those
+  // that stood when the client went to sleep.
+  //
+  // Not where the client leaves that state because its battery reading is lost (`voltage` is 0)
+  // while the configuration still has something to read the battery with: the battery was too low
+  // for the relays when it was last read, and nothing says that it is better. They stay off then,
+  // as they did up to v2.6.0, until their alarms end and come again, or are taken back and raised
+  // again: by the set-up that a configuration left owed, at the end, as up to v2.6.0 by a
+  // configuration that had waited through the sleep. (Which is right for a site is its owner's
+  // to say: CODE REVIEW/TODO.md, C-P03.) A client whose configuration reads the battery no more
+  // has no power states to keep, and has its relays back.
+  if (oldState == POWER_STATE_CRITICAL_HIBERNATE && gPowerState != POWER_STATE_CRITICAL_HIBERNATE) {
+    const bool batteryWatched = gConfig.solarCharger.enabled || gConfig.vinMonitor.enabled;
+    for (uint8_t i = 0; (voltage > 0.0f || !batteryWatched) && i < gConfig.monitorCount; i++) {
+      const MonitorConfig &cfg = gConfig.monitors[i];
+      if (cfg.relayTargetClient[0] == '\0' || cfg.relayMask == 0) continue;
+      if (cfg.relayMode == RELAY_MODE_MOMENTARY) continue;  // Momentary expired during hibernate
+
+      bool alarmStillActive = gMonitorState[i].highAlarmLatched || gMonitorState[i].lowAlarmLatched;
+      if (alarmStillActive && isMonitorRelayActive(i)) {
+        triggerRemoteRelays(cfg.relayTargetClient, cfg.relayMask, true);
+        activateRelayForMonitor(i, cfg.relayMask, RELAY_SRC_ALARM, millis());
+        Serial.print(F("Relay restored after hibernate recovery for monitor "));
+        Serial.println(cfg.name);
+      }
+    }
+  }
+
+  // Notify server of the state change (entry or recovery)
+  if (!powerChangeSent) {
+    sendPowerStateChange(oldState, gPowerState, voltage);
+  }
+  unsigned long transitionNow = millis();
+  gPowerStateChangeMillis = transitionNow;
+  gPreviousPowerState = oldState;
+  gLastPowerStateLogMillis = transitionNow;
+
+  // Log transition with rate limiting to prevent serial/log flooding near thresholds
+  if (gLastPowerStateTransitionLogMillis == 0 ||
+      (transitionNow - gLastPowerStateTransitionLogMillis) >= POWER_STATE_TRANSITION_LOG_MIN_MS) {
+    gLastPowerStateTransitionLogMillis = transitionNow;
+    Serial.print(F("Power state: "));
+    Serial.print(getPowerStateDescription(oldState));
+    Serial.print(F(" -> "));
+    Serial.print(getPowerStateDescription(gPowerState));
+    Serial.print(F(" ("));
+    Serial.print(voltage, 2);
+    Serial.println(F("V)"));
+  }
+
+  // The sensors' part of a configuration that the client took in CRITICAL_HIBERNATE
+  // (applyConfigUpdate()), now that it reads its sensors again: they are set up anew, which takes
+  // back the alarms that stand, and the readings that follow raise them again where they still
+  // hold. After the relays above, which go by those alarms: the order that these two had when the
+  // configuration itself waited for the end of the sleep.
+  if (gSensorSetupOwed && gPowerState != POWER_STATE_CRITICAL_HIBERNATE) {
+    gSensorSetupOwed = false;
+    reinitializeHardware();
+    resetTelemetryBaselines();
+  }
+}
+
+/**
  * Evaluate battery voltage and update the power conservation state.
  * Uses hysteresis thresholds to prevent rapid oscillation:
  *   - Enter a worse state at the ENTER threshold (falling voltage)
  *   - Exit back to a better state at the EXIT threshold (rising voltage, higher than enter)
- * Requires POWER_STATE_DEBOUNCE_COUNT consecutive readings at the new state before transitioning.
+ * Requires POWER_STATE_DEBOUNCE_COUNT readings in a row that ask for a change before it is made.
  *
  * Called once per loop iteration, after battery/solar polling.
  */
 static void updatePowerState() {
-  // Passes are counted here, and stand for time: those in a row that ask for another state, and
-  // those in CRITICAL_HIBERNATE toward a failed battery. One that ends with a shorter sleep than the
-  // state's (loopSleepMs()) is not one of them. The pass that ends the charger's poll is.
+  // Passes are counted here, and stand for time: those in CRITICAL_HIBERNATE toward a failed
+  // battery. One that ends with a shorter sleep than the state's (loopSleepMs()) is not one of
+  // them. The pass that ends the charger's poll is. (What asks for another state is counted by
+  // readings, further down; a reading that such a pass leaves out is judged by the next whole one.)
   if (loopSleepMs() < getPowerStateSleepMs(gPowerState)) {
     return;
   }
 
   float voltage = getEffectiveBatteryVoltage();
   
-  // If no battery monitoring is active, stay in NORMAL
+  // If no battery monitoring is active, stay in NORMAL. A client in another state goes there at
+  // once, as it always did: its battery is read no more, or the reading is lost (the charger's
+  // link is down and there is no divider), and a client that waited in CRITICAL_HIBERNATE for a
+  // reading that never comes could not be woken from afar. It goes as by every other change: the
+  // server is told, where up to v2.6.0 it went without a word. What becomes of the relays that
+  // CRITICAL_HIBERNATE switched off is changePowerState()'s to say.
   if (voltage <= 0.0f) {
-    gPowerState = POWER_STATE_NORMAL;
+    // A charger whose reader was started anew and has not answered yet is not one whose link is
+    // down: that takes SOLAR_COMM_FAILURE_THRESHOLD polls in a row without an answer, as while
+    // the reader runs. Until then the state stays. The reader is started anew by a configuration
+    // that changes its line settings (applyConfigUpdate()) and after a firmware update that
+    // failed, also for a client in CRITICAL_HIBERNATE: one answer that is missed would otherwise
+    // wake it, until the next readings put it back to sleep and it tells the server once more.
+    // (The reader's count starts over after 255 such polls. A client that goes by its divider
+    // through a link down for that long, and then loses the divider's reading too, can so keep
+    // its state for five polls at the most.)
+    const SolarData &charger = gSolarManager.getData();
+    if (gSolarManager.isEnabled() && !charger.communicationOk &&
+        charger.consecutiveErrors < SOLAR_COMM_FAILURE_THRESHOLD) {
+      return;
+    }
+    gPowerStateDebounce = 0;
+    changePowerState(POWER_STATE_NORMAL, 0.0f);
     return;
   }
   
   gEffectiveBatteryVoltage = voltage;
+
+  // Each reading is judged once, however often loop() comes by before the next one: in NORMAL
+  // some hundred times for one reading of the charger.
+  const bool readAnew = batteryReadAnew(gPowerStateLastRead);
   
   // Use remote-tunable thresholds if configured, otherwise compile-time defaults
   const bool is24V          = batteryIs24V(voltage);
@@ -10365,10 +10668,17 @@ static void updatePowerState() {
   const float lowExit       = powerStateLimit(gConfig.powerLowExitV, POWER_LOW_EXIT_VOLTAGE, is24V);
   const float criticalExit  = powerStateLimit(gConfig.powerCriticalExitV, POWER_CRITICAL_EXIT_VOLTAGE, is24V);
   
-  // Determine the proposed state based on current voltage and hysteresis direction
+  // Determine the proposed state based on current voltage and hysteresis direction. After a
+  // configuration that changed a setting by which the client came into its power state, the
+  // readings are judged as those of a client in NORMAL are, whatever state the client is in
+  // (startBatteryWatchOver()).
+  const PowerState judgedFrom = gPowerStateAfresh > 0 ? POWER_STATE_NORMAL : gPowerState;
+  if (readAnew && gPowerStateAfresh > 0) {
+    --gPowerStateAfresh;  // this reading is one of them
+  }
   PowerState proposed;
   
-  if (gPowerState == POWER_STATE_NORMAL) {
+  if (judgedFrom == POWER_STATE_NORMAL) {
     // Currently NORMAL — check if we should degrade
     if (voltage < criticalEnter) {
       proposed = POWER_STATE_CRITICAL_HIBERNATE;
@@ -10379,7 +10689,7 @@ static void updatePowerState() {
     } else {
       proposed = POWER_STATE_NORMAL;
     }
-  } else if (gPowerState == POWER_STATE_ECO) {
+  } else if (judgedFrom == POWER_STATE_ECO) {
     // Currently ECO — can degrade further or recover
     if (voltage < criticalEnter) {
       proposed = POWER_STATE_CRITICAL_HIBERNATE;
@@ -10390,7 +10700,7 @@ static void updatePowerState() {
     } else {
       proposed = POWER_STATE_ECO;     // Stay in ECO
     }
-  } else if (gPowerState == POWER_STATE_LOW_POWER) {
+  } else if (judgedFrom == POWER_STATE_LOW_POWER) {
     // Currently LOW_POWER — can degrade to CRITICAL or recover
     if (voltage < criticalEnter) {
       proposed = POWER_STATE_CRITICAL_HIBERNATE;
@@ -10408,71 +10718,28 @@ static void updatePowerState() {
     }
   }
   
-  // Debounce: require consecutive readings at the proposed new state
-  if (proposed != gPowerState) {
-    gPowerStateDebounce++;
-    if (gPowerStateDebounce >= POWER_STATE_DEBOUNCE_COUNT) {
-      // State transition confirmed
-      PowerState oldState = gPowerState;
-      gPowerState = proposed;
-      gPowerStateDebounce = 0;
-      bool powerChangeSent = false;
-      
-      // Handle relay safety on entering CRITICAL
-      if (gPowerState == POWER_STATE_CRITICAL_HIBERNATE) {
-        sendPowerStateChange(oldState, gPowerState, voltage);
-        powerChangeSent = true;
-        // De-energize all relays to eliminate coil current draw (~100mA each)
-        for (uint8_t i = 0; i < MAX_RELAYS; i++) {
-          setRelayState(i, false);
-        }
-        Serial.println(F("CRITICAL HIBERNATE: All relays de-energized for battery protection"));
-        addSerialLog("Relays off - critical battery");
-      }
-      
-      // BugFix 04022026 (MED-15): Restore relay state when recovering FROM critical hibernate.
-      // Relays forced OFF during hibernate should be reactivated if the alarm condition
-      // that triggered them (UNTIL_CLEAR / MANUAL_RESET) is still latched.
-      if (oldState == POWER_STATE_CRITICAL_HIBERNATE && gPowerState != POWER_STATE_CRITICAL_HIBERNATE) {
-        for (uint8_t i = 0; i < gConfig.monitorCount; i++) {
-          const MonitorConfig &cfg = gConfig.monitors[i];
-          if (cfg.relayTargetClient[0] == '\0' || cfg.relayMask == 0) continue;
-          if (cfg.relayMode == RELAY_MODE_MOMENTARY) continue;  // Momentary expired during hibernate
-          
-          bool alarmStillActive = gMonitorState[i].highAlarmLatched || gMonitorState[i].lowAlarmLatched;
-          if (alarmStillActive && isMonitorRelayActive(i)) {
-            triggerRemoteRelays(cfg.relayTargetClient, cfg.relayMask, true);
-            activateRelayForMonitor(i, cfg.relayMask, RELAY_SRC_ALARM, millis());
-            Serial.print(F("Relay restored after hibernate recovery for monitor "));
-            Serial.println(cfg.name);
-          }
-        }
-      }
-      
-      // Notify server of the state change (entry or recovery)
-      if (!powerChangeSent) {
-        sendPowerStateChange(oldState, gPowerState, voltage);
-      }
-      unsigned long transitionNow = millis();
-      gPowerStateChangeMillis = transitionNow;
-      gPreviousPowerState = oldState;
-      gLastPowerStateLogMillis = transitionNow;
-      
-      // Log transition with rate limiting to prevent serial/log flooding near thresholds
-      if (gLastPowerStateTransitionLogMillis == 0 ||
-          (transitionNow - gLastPowerStateTransitionLogMillis) >= POWER_STATE_TRANSITION_LOG_MIN_MS) {
-        gLastPowerStateTransitionLogMillis = transitionNow;
-        Serial.print(F("Power state: "));
-        Serial.print(getPowerStateDescription(oldState));
-        Serial.print(F(" -> "));
-        Serial.print(getPowerStateDescription(gPowerState));
-        Serial.print(F(" ("));
-        Serial.print(voltage, 2);
-        Serial.println(F("V)"));
-      }
+  // A change needs POWER_STATE_DEBOUNCE_COUNT readings in a row that ask for one, all for a worse
+  // state or all for a better one, and goes to the state among those asked for that is nearest to
+  // the present one. So one reading that is wrong (the sag while the modem sends, a bad read)
+  // neither changes the state nor takes a change further: after two readings that ask for ECO and
+  // one below the limit of CRITICAL_HIBERNATE the client is in ECO.
+  // Up to v2.6.0 the passes of loop() were counted, and the third decided alone: in NORMAL a
+  // single reading, looked at three times within a second, put a client into CRITICAL_HIBERNATE.
+  if (proposed == gPowerState) {
+    gPowerStateDebounce = 0;  // the battery reads as the present state has it
+  } else if (readAnew) {
+    const bool worse = proposed > gPowerState;
+    if (gPowerStateDebounce == 0 || worse != (gPowerStateAskedFor > gPowerState)) {
+      gPowerStateDebounce = 0;  // the first of a row, or the first that asks for the other direction
+      gPowerStateAskedFor = proposed;
+    } else if (worse ? proposed < gPowerStateAskedFor : proposed > gPowerStateAskedFor) {
+      // The nearest to the present state of those asked for. (A better state is the next one up,
+      // with nothing to choose, but for readings that are judged as those of a client in NORMAL.)
+      gPowerStateAskedFor = proposed;
     }
-  } else {
-    gPowerStateDebounce = 0;  // Reset debounce if proposed matches current
+    if (++gPowerStateDebounce >= POWER_STATE_DEBOUNCE_COUNT) {
+      changePowerState(gPowerStateAskedFor, voltage);
+    }
   }
   
   // Periodic power state log (every 30 minutes, only when not NORMAL)

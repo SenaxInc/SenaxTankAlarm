@@ -75,6 +75,7 @@ static void *hostRealloc(void *held, size_t size) {
 #include <WarmTierStore.h>  // the server's own: the readings kept in memory, and the daily summaries' rows
 #include <TankAlarm_ChargerWatch.h>  // and what a client's record has of its solar charger
 #include <TankAlarm_PanelWeather.h>  // the server's own: the forecasts that a client's entry holds
+#include <TankAlarm_LocalClock.h>  // the server's own: the time of day that the daily backup goes by
 
 static int failures = 0, checks = 0;
 static std::string gScenario;  // the run that is under way, for a failed check's line
@@ -105,6 +106,12 @@ static size_t hostStrlcpy(char *dst, const char *src, size_t size) {
   return length;
 }
 #define strlcpy hostStrlcpy
+// ... and strlcat() neither.
+static size_t hostStrlcat(char *dst, const char *src, size_t size) {
+  const size_t held = strnlen(dst, size);
+  return held == size ? size + strlen(src) : held + hostStrlcpy(dst + held, src, size - held);
+}
+#define strlcat hostStrlcat
 
 static bool isPrefix(const std::string &part, const std::string &whole) {
   return part.size() <= whole.size() && whole.compare(0, part.size(), part) == 0;
@@ -1208,8 +1215,21 @@ struct ServerConfig {
   uint8_t ftpsTrustMode;
   char ftpsFingerprint[65];
   char ftpsTlsServerName[128];
+  // The daily backup: its switch and time of day, and the server's time zone
+  bool ftpBackupDaily;
+  uint8_t ftpBackupDailyHour;
+  uint8_t ftpBackupDailyMinute;
+  int16_t dailyTzOffsetMinutes;
+  uint8_t dailyDstMode;
+  // What the daily backup does not go by: the switch of the backup after a save, and the daily
+  // email's time of day. They stand here with other values than the daily backup's, so that code
+  // which came to read them in its place is found out by a check.
+  bool ftpBackupOnChange;
+  uint8_t dailyHour;
+  uint8_t dailyMinute;
 };
 static ServerConfig gConfig;
+static bool gPaused = false;  // "Pause Server": the daily backup waits it out
 static char gServerUid[48] = {0};
 static FtpsClient gFtpsClient;
 
@@ -1236,6 +1256,7 @@ enum ServerStoreId : uint8_t {
   STORE_HISTORY_SETTINGS,
   STORE_CALIBRATION,
   STORE_CONTACTS,
+  STORE_PANEL_ESTIMATES,
   STORE_COUNT
 };
 static TankAlarmStored gStored[STORE_COUNT];
@@ -1250,6 +1271,7 @@ static std::map<std::string, std::string> restoredFiles;  // ... and what was wr
 static bool localWriteFails = false;
 static std::string localWriteFailsAt;  // of this file alone
 static std::string localMoveFailsAt;   // this file cannot be moved aside
+static std::string localAsideFailsAt;  // this file, which was moved aside, cannot be put away
 static bool writeLocal(const std::string &name, const std::string &text) {
   if (localWriteFails || name == localWriteFailsAt) {
     return false;
@@ -1261,16 +1283,22 @@ static bool writeLocal(const std::string &name, const std::string &text) {
 }
 static unsigned markerWrites = 0;
 
-static bool readFileToBuffer(const char *relativePath, char *out, size_t outMax, size_t &outLen, bool &readFailed) {
+static bool readFileToBuffer(const char *relativePath, char *out, size_t outMax, size_t &outLen, bool &readFailed,
+                             bool &tooLarge) {
   readFailed = false;
+  tooLarge = false;
   outLen = 0;
   if (localUnreadable.count(relativePath)) {
     readFailed = true;
     return false;
   }
   const std::map<std::string, std::string>::const_iterator it = localFiles.find(relativePath);
-  if (it == localFiles.end() || it->second.size() >= outMax) {
-    return false;  // not there, or it does not fit
+  if (it == localFiles.end()) {
+    return false;  // not there
+  }
+  if (it->second.size() >= outMax) {
+    tooLarge = true;  // there, and it does not fit
+    return false;
   }
   memcpy(out, it->second.data(), it->second.size());
   outLen = it->second.size();
@@ -1288,6 +1316,12 @@ static const char *localName(const char *fullPath) {
   return strcmp(fullPath, "/fs" CLIENT_CONFIG_CACHE_PATH) != 0 ? fullPath + 3 : fullPath;
 }
 static bool serverWriteFileAtomic(const char *fullPath, const char *data, size_t len) {
+  if (strcmp(fullPath, "/fs" FTP_BACKUP_MARKER_PATH) == 0) {
+    // The backup's marker (the sketch's writeFtpBackupMarker()): counted, and kept out of the
+    // files that the tests look at.
+    ++markerWrites;
+    return true;
+  }
   return writeLocal(localName(fullPath), std::string(data, len));
 }
 static void noteSaved(const char *path);
@@ -1303,24 +1337,44 @@ struct ServerStoreDef {
   const char *path;
   const char *name;
   uint32_t maxBytes;
+  bool refilled;  // true: the clients fill it again. false: a person set it.
 };
+// (The paths are the sketch's, by which a backup finds a file's store: storeOfBackupFile(), and so
+// is which of them a person set: takeUpStoresStartedAnew(). The client configurations, the
+// calibration data and the panel estimates are read elsewhere.)
 static const ServerStoreDef kServerStores[STORE_COUNT] = {
-  {"", "client configurations", 0},  // these two are read elsewhere
-  {"/fs" SENSOR_REGISTRY_PATH, "sensor registry", 32768},
-  {"/fs" CLIENT_METADATA_CACHE_PATH, "client metadata", 16384},
-  {"/fs/history_settings.json", "history settings", 2048},
-  {"", "calibration data", 0},
-  {"/fs" CONTACTS_CONFIG_PATH, "contacts", 32768},
+  {"/fs" CLIENT_CONFIG_CACHE_PATH, "client configurations", 0, false},
+  {"/fs" SENSOR_REGISTRY_PATH, "sensor registry", 32768, true},
+  {"/fs" CLIENT_METADATA_CACHE_PATH, "client metadata", 16384, true},
+  {"/fs/history_settings.json", "history settings", 2048, false},
+  {"/fs/calibration_data.txt", "calibration data", 0, false},
+  {"/fs" CONTACTS_CONFIG_PATH, "contacts", 32768, false},
+  {"/fs" PANEL_ESTIMATES_PATH, "panel estimates", 0, true},
 };
 static bool storeFits(uint8_t store, size_t bytes) { return bytes <= kServerStores[store].maxBytes; }
+// The sketch's mark that a file was started anew (gStoresStartedAnew, among its variables below).
+static void markStartedAnew(uint8_t store);
 // The sensors' and the clients' file, which the clients fill again, is moved aside when it was not
-// read or is damaged. Others that were not read stay.
+// read or is damaged. Others that were not read stay, and one of them that is damaged is moved
+// aside as .bad. As the sketch's own, it marks a file that gave way to a new one.
 static bool storeMaySave(uint8_t store) {
   if (gStored[store] != TANKALARM_STORED_UNREAD && gStored[store] != TANKALARM_STORED_DAMAGED) {
     return true;
   }
   if (store != STORE_REGISTRY && store != STORE_METADATA) {
-    return gStored[store] == TANKALARM_STORED_DAMAGED;
+    if (gStored[store] == TANKALARM_STORED_DAMAGED) {
+      // (By the name that the backup reads the file with, which for the cache of the clients'
+      // configurations is not the one that localName() gives: see there.)
+      const std::string own = kServerStores[store].path + 3;
+      if (localFiles.count(own)) {
+        localFiles[own + ".bad"] = localFiles[own];
+        localFiles.erase(own);
+      }
+      gStored[store] = TANKALARM_STORED_NONE;
+      markStartedAnew(store);
+      return true;
+    }
+    return false;
   }
   const std::string name = localName(kServerStores[store].path);
   if (name == localMoveFailsAt) {
@@ -1330,11 +1384,34 @@ static bool storeMaySave(uint8_t store) {
   localFiles.erase(name);
   localUnreadable.erase(name);
   gStored[store] = TANKALARM_STORED_NONE;
+  markStartedAnew(store);
   return true;
 }
 static void loadClientConfigSnapshots() {}
 static void loadCalibrationData() {}
 #define POSIX_FILE_IO_AVAILABLE
+// The Common library's look at a path and its move aside (TankAlarm_Platform.h,
+// TankAlarm_StoredFile.h), on the test's files: by them the sketch finds at a start what was
+// moved aside before it, and puts that away (takeUpStoresStartedAnew(), settleStoresStartedAnew()).
+// ../panel_server runs the two on the library's own.
+static unsigned pathLooks = 0;
+static int tankalarm_posix_path_state(const char *path) {
+  ++pathLooks;
+  return localFiles.count(localName(path)) ? 1 : 0;
+}
+static std::vector<std::string> putAway;  // what was moved aside, as "<file> <suffix>"
+static bool tankalarm_posix_set_aside(const char *path, const char *suffix) {
+  const std::string name = localName(path);
+  putAway.push_back(name + " " + suffix);
+  if (name == localAsideFailsAt) {
+    return false;
+  }
+  if (localFiles.count(name)) {
+    localFiles[name + suffix] = localFiles[name];
+    localFiles.erase(name);
+  }
+  return true;
+}
 static TankAlarmStored tankalarm_posix_read_saved(const char *path, size_t maxBytes, char **outText, size_t *outLen,
                                                   bool *noMemory) {
   *outText = nullptr;
@@ -1361,9 +1438,43 @@ static TankAlarmStored tankalarm_posix_read_saved(const char *path, size_t maxBy
 static int hostFileSystem;
 static int *mbedFS = &hostFileSystem;
 static double hostEpoch = 1766360000.0;  // 2025-12-21
-static double currentEpoch() { return hostEpoch; }
+// The server's clock stands still in most tests. Those of the daily backup let it run (setClock()):
+// it then goes on from hostEpoch as millis() does.
+static bool hostClockRuns = false;
+static unsigned long hostClockSetMs = 0;
+static double currentEpoch() {
+  return hostClockRuns ? hostEpoch + (double)(hostNowMs - hostClockSetMs) / 1000.0 : hostEpoch;
+}
 static void serialPrintUntrusted(const char *text) { Serial.print(text); }
-static void addServerSerialLog(const char *message, const char *, const char *) { Serial.println(message); }
+// The dashboard's log: the test prints each line (printed(), timesPrinted()) and keeps its level
+// and its source beside it (levelOf()).
+struct DashboardLine {
+  std::string message, level, source;
+};
+static std::vector<DashboardLine> dashboardLog;
+static void addServerSerialLog(const char *message, const char *level, const char *source) {
+  dashboardLog.push_back(DashboardLine{message ? message : "", level ? level : "", source ? source : ""});
+  Serial.println(message);
+}
+
+// The level of the dashboard's lines that begin with these words: all of them at one level and
+// from this part of the sketch (the FTP code, unless another is named), or "" (also where there
+// is no such line).
+static std::string levelOf(const std::string &begins, const char *source = "ftp") {
+  std::string level;
+  bool any = false;
+  for (const DashboardLine &line : dashboardLog) {
+    if (line.message.compare(0, begins.size(), begins) != 0) {
+      continue;
+    }
+    if (line.source != source || (any && line.level != level)) {
+      return "";
+    }
+    level = line.level;
+    any = true;
+  }
+  return level;
+}
 static uint32_t gFlashWritesSkippedHash = 0;
 static HistorySettings gHistorySettings;
 // The backup's look at which of its files are there, for its log alone
@@ -1424,7 +1535,6 @@ static bool nwsForgetClient(NwsTempStore &store, const char *uid) {
 }
 
 static bool prepareLocalBackupFilesForFtp(FtpResult &) { return true; }
-static void writeFtpBackupMarker(const char *) { ++markerWrites; }
 static void ftpsTraceCallback(const char *) {}
 
 #include <ftp_transfer_utils.inc>  // tankalarm_signalIsWeak() of the Common library, made the same way
@@ -1437,6 +1547,10 @@ static bool sketchHasMemory = true;
 static void *sketchMalloc(size_t size) { return sketchHasMemory ? hostMalloc(size) : nullptr; }
 #define malloc sketchMalloc
 #include <ftp_transfer_lifted.inc>  // the sketch's variables and functions, made the same way
+
+static void markStartedAnew(uint8_t store) {
+  gStoresStartedAnew |= (uint16_t)(1u << store);
+}
 #undef malloc
 
 // As the sketch's flashNoteRamImageSaved(), which ../flash_save tests: the file holds what memory
@@ -1461,6 +1575,7 @@ static void resetWorld() {
   gFtpsClient.reset();  // closes a session that a test left open, on the server it was made on
   server = FakeFtpServer();
   Serial.printed.clear();
+  dashboardLog.clear();
   localFiles.clear();
   localUnreadable.clear();
   localWrites.clear();
@@ -1468,6 +1583,9 @@ static void resetWorld() {
   localWriteFails = false;
   localWriteFailsAt.clear();
   localMoveFailsAt.clear();
+  localAsideFailsAt.clear();
+  putAway.clear();
+  pathLooks = 0;
   markerWrites = 0;
   gWebServer = EthernetServer();
   Ethernet.up = true;
@@ -1511,11 +1629,25 @@ static void resetWorld() {
   listedArchives.clear();
   archiveListFails = false;
   hostEpoch = 1766360000.0;
+  hostClockRuns = false;
   gSensorRegistryDirty = false;
   gClientMetadataDirty = false;
   gBackupInProgress = false;
   gPendingFtpBackup = false;
   gPendingFtpBackupSinceMs = 0;
+  // The daily backup: off, as in a server's first settings, and the server has just started
+  gConfig.ftpBackupDailyHour = FTP_DAILY_BACKUP_HOUR_DEFAULT;
+  gConfig.ftpBackupDailyMinute = FTP_DAILY_BACKUP_MINUTE_DEFAULT;
+  gConfig.dailyHour = 6;  // the daily email's, another time of day
+  gConfig.dailyMinute = 30;
+  gDailyFtpBackupSeenEpoch = 0.0;
+  gDailyFtpBackupLookMs = hostNowMs;
+  gPendingFtpBackupIsDaily = false;
+  gFtpBackupSinceDailyLook = false;
+  gFtpBackupMarkerOff = false;
+  gFtpBackupUnattended = false;
+  gStoresStartedAnew = 0;
+  gPaused = false;
   memset(gFtpFileBuffer, '#', sizeof(gFtpFileBuffer));
 }
 
@@ -3398,6 +3530,7 @@ static void testClientConfigRestore() {
     gScenario = useFtps ? "client configs over FTPS" : "client configs over plain FTP";
     char err[128];
     uint8_t restored = 99;
+    uint16_t missing = 99;  // clients of the list that the rebuilt cache has no line for
 
     // The three of the list come whole: the cache is their three lines.
     resetWorld();
@@ -3413,8 +3546,8 @@ static void testClientConfigRestore() {
       FtpSession session;
       CHECK(login(useFtps, session));
       err[0] = '\0';
-      CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored));
-      CHECK(restored == 3);
+      CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored, missing));
+      CHECK(restored == 3 && missing == 0);
       CHECK(localFiles[kCachePath] == "dev:111\t" + cfgA + "\ndev:222\t" + cfgB + "\ndev:333\t" + cfgC + "\n");
       CHECK(cachedConfigOf(localFiles[kCachePath], "dev:111") == cfgA);
       CHECK(cachedConfigOf(localFiles[kCachePath], "dev:222") == cfgB);
@@ -3432,7 +3565,7 @@ static void testClientConfigRestore() {
       FtpSession session;
       CHECK(login(useFtps, session));
       server.log.clear();
-      CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored));
+      CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored, missing));
       CHECK(restored == 3);
       CHECK(localFiles[kCachePath] == "dev:111\t" + cfgA + "\ndev:222\t" + cfgB + "\ndev:333\t" + cfgC + "\n");
       CHECK(printed("FTP restore client config: " + kBase + "/clients/dev:333.json"));
@@ -3442,7 +3575,9 @@ static void testClientConfigRestore() {
       // an older configuration, and is not taken in its place. The copy held here stays.
       addSnapshot("dev:222", "South", "{\"site\":\"South\",\"held\":true}");
       server.refusesRetr.insert(kBase + "/clients/dev_222.json");
-      CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored) && restored == 2);
+      missing = 99;
+      CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored, missing) && restored == 2);
+      CHECK(missing == 0);  // the copy held here has its line
       CHECK(cachedConfigOf(localFiles[kCachePath], "dev:222") == "{\"site\":\"South\",\"held\":true}");
       CHECK(logged("RETR " + kBase + "/clients/dev:222.json") == 0);
       server.refusesRetr.clear();
@@ -3464,8 +3599,8 @@ static void testClientConfigRestore() {
     {
       FtpSession session;
       CHECK(login(useFtps, session));
-      CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored));
-      CHECK(restored == 1);
+      CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored, missing));
+      CHECK(restored == 1 && missing == 1);  // dev:333 came, dev:111 is kept, dev:222 has no line
       char line[CLIENT_CONFIG_CACHE_LINE_MAX];
       CHECK(formatClientConfigLine(gClientConfigs[0], line, sizeof(line)) > 0);
       CHECK(localFiles[kCachePath] == std::string(line) + "dev:333\t" + cfgC + "\n");
@@ -3474,8 +3609,9 @@ static void testClientConfigRestore() {
       // The cache that was not read holds what memory does not: it stays where a client is missing.
       localFiles.clear();
       gStored[STORE_CLIENT_CONFIGS] = TANKALARM_STORED_UNREAD;
-      CHECK(!ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored));
-      CHECK(restored == 0 && localFiles.count(kCachePath) == 0);
+      missing = 99;
+      CHECK(!ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored, missing));
+      CHECK(restored == 0 && missing == 0 && localFiles.count(kCachePath) == 0);  // (not rebuilt)
       CHECK(strcmp(err, "1 client config(s) not retrieved; cache left as it is") == 0);
       gStored[STORE_CLIENT_CONFIGS] = TANKALARM_STORED_READ;
       // As long as a snapshot's room, less the 0: taken, also by FTPS library 0.3.0, which fails
@@ -3484,12 +3620,12 @@ static void testClientConfigRestore() {
       std::string longest = "{\"pad\":\"" + std::string(CLIENT_CONFIG_SNAPSHOT_PAYLOAD_MAX - 11, 'x') + "\"}";
       CHECK(longest.size() == CLIENT_CONFIG_SNAPSHOT_PAYLOAD_MAX - 1);
       server.files[kBase + "/clients/dev_222.json"] = longest;
-      CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored) && restored == 2);
+      CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored, missing) && restored == 2);
       CHECK(localFiles[kCachePath].find("dev:222\t" + longest + "\n") != std::string::npos);
       longest.insert(9, "x");
       server.files[kBase + "/clients/dev_222.json"] = longest;
-      CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored) && restored == 1);
-      CHECK(localFiles[kCachePath].find("dev:222") == std::string::npos);
+      CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored, missing) && restored == 1);
+      CHECK(missing == 1 && localFiles[kCachePath].find("dev:222") == std::string::npos);
 
       // A tab in a configuration. A line of the cache is "uid<tab>config", and its reader takes a
       // config up to the first tab: a file with one between two of its values is JSON all the
@@ -3504,7 +3640,7 @@ static void testClientConfigRestore() {
       server.files[kBase + "/clients/dev_333.json"] = "{\"site\":\"West\",\r\"monitors\":[]}";
       CHECK(ftpIsWholeJson(server.files[kBase + "/clients/dev_111.json"].data(), 31));  // what the JSON check lets by
       CHECK(ftpIsWholeJson(server.files[kBase + "/clients/dev_333.json"].data(), 30));
-      CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored) && restored == 1);
+      CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored, missing) && restored == 1);
       CHECK(localFiles[kCachePath] == std::string(line) + "dev:222\t" + ownText + "\n");
       CHECK(printed("FTP restore: client config not retrieved, local copy kept: dev:111"));
       CHECK(printed("FTP restore: client config not retrieved: dev:333"));
@@ -3523,7 +3659,7 @@ static void testClientConfigRestore() {
       server.files[kBase + "/clients/dev_111.json"] = hidden;
       server.files[kBase + "/clients/dev_222.json"] = ownText;
       server.files[kBase + "/clients/dev_333.json"] = cfgC + '\0';
-      CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored) && restored == 1);
+      CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored, missing) && restored == 1);
       CHECK(localFiles[kCachePath] == std::string(line) + "dev:222\t" + ownText + "\n");
       CHECK(cachedConfigOf(localFiles[kCachePath], "dev:111") == "{\"site\":\"North\",\"held\":true}");
       CHECK(printed("FTP restore: client config not retrieved, local copy kept: dev:111"));
@@ -3534,7 +3670,7 @@ static void testClientConfigRestore() {
         std::string zeroIn = cfgC;
         zeroIn.insert(at, 1, '\0');
         server.files[kBase + "/clients/dev_333.json"] = zeroIn;
-        CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored) && restored == 1);
+        CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored, missing) && restored == 1);
         CHECK(cachedConfigOf(localFiles[kCachePath], "dev:333") == "(no line)");
         CHECK(localFiles[kCachePath].find('\0') == std::string::npos);
       }
@@ -3542,20 +3678,20 @@ static void testClientConfigRestore() {
                                              std::string(1, '\0'), std::string(" \n") + '\0'};
       for (size_t i = 0; i < sizeof(zeroAmongBlanks) / sizeof(zeroAmongBlanks[0]); ++i) {
         server.files[kBase + "/clients/dev_333.json"] = zeroAmongBlanks[i];
-        CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored) && restored == 1);
+        CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored, missing) && restored == 1);
         CHECK(cachedConfigOf(localFiles[kCachePath], "dev:333") == "(no line)");
       }
       // Without the byte the same text is taken, with the blanks at its ends dropped, and nothing
       // of the files before it is left in what is taken.
       server.files[kBase + "/clients/dev_333.json"] = "\n " + cfgC + " \r\n";
-      CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored) && restored == 2);
+      CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored, missing) && restored == 2);
       CHECK(localFiles[kCachePath] == std::string(line) + "dev:222\t" + ownText + "\ndev:333\t" + cfgC + "\n");
       // A file of blanks alone, and an empty one, take no line.
       server.files[kBase + "/clients/dev_333.json"] = " \r\n\t ";
-      CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored) && restored == 1);
+      CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored, missing) && restored == 1);
       CHECK(cachedConfigOf(localFiles[kCachePath], "dev:333") == "(no line)");
       server.files[kBase + "/clients/dev_333.json"] = "";
-      CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored) && restored == 1);
+      CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored, missing) && restored == 1);
       CHECK(cachedConfigOf(localFiles[kCachePath], "dev:333") == "(no line)");
       logout(useFtps, session);
     }
@@ -3572,7 +3708,7 @@ static void testClientConfigRestore() {
       server.cutTransfer = 1;
       server.cutKeeps = 14;  // "dev:111\tNorth\n": one client of three
       err[0] = '\0';
-      CHECK(!ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored));
+      CHECK(!ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored, missing));
       CHECK(restored == 0 && localFiles[kCachePath] == "the cache as it was");
       CHECK(strcmp(err, "Download incomplete: 14 of 41 bytes") == 0);
       CHECK(server.transfers == 1);  // no client's file was asked for
@@ -3589,7 +3725,7 @@ static void testClientConfigRestore() {
         server.arm(0, NO_FAULT);
         err[0] = '\0';
         restored = 99;
-        CHECK(!ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored));
+        CHECK(!ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored, missing));
         CHECK(restored == 0 && localFiles[kCachePath] == "the cache as it was");
         CHECK(strcmp(err, "The list of clients on the server is damaged") == 0);
         CHECK(server.transfers == 1);
@@ -3598,13 +3734,14 @@ static void testClientConfigRestore() {
       server.files[kBase + "/clients_manifest.txt"] = manifest;
       server.files[kBase + "/clients/dev_333.json"] = cfgC;
       server.arm(0, NO_FAULT);
-      CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored) && restored == 3);
-      CHECK(server.transfers == 4);
+      missing = 99;
+      CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored, missing) && restored == 3);
+      CHECK(missing == 0 && server.transfers == 4);
       localFiles[kCachePath] = "the cache as it was";
 
       // The list's size cannot be asked for any more: the same.
       server.arm(4, DROP_AFTER);
-      CHECK(!ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored));
+      CHECK(!ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored, missing));
       CHECK(localFiles[kCachePath] == "the cache as it was");
       logout(useFtps, session);
     }
@@ -3614,12 +3751,13 @@ static void testClientConfigRestore() {
     {
       FtpSession session;
       CHECK(login(useFtps, session));
-      CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored) && restored == 0);
-      CHECK(localFiles[kCachePath] == "the cache as it was");
+      missing = 99;
+      CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored, missing) && restored == 0);
+      CHECK(missing == 0 && localFiles[kCachePath] == "the cache as it was");
       // The same question on a session that has ended is a failure: nothing was looked at.
       logout(useFtps, session);
       err[0] = '\0';
-      CHECK(!ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored));
+      CHECK(!ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored, missing));
       CHECK(strcmp(err, "Connection lost before the client configs") == 0);
     }
 
@@ -3635,7 +3773,7 @@ static void testClientConfigRestore() {
       FtpSession session;
       CHECK(login(useFtps, session));
       server.arm(0, NO_FAULT);
-      CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored) && restored == 1);
+      CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored, missing) && restored == 1);
       CHECK(localFiles[kCachePath] == "dev:333\t" + cfgC + "\n");
       for (size_t i = 0; i < server.log.size(); ++i) {
         CHECK(server.log[i].find("xxx") == std::string::npos);
@@ -3653,7 +3791,9 @@ static void testClientConfigRestore() {
     {
       FtpSession session;
       CHECK(login(useFtps, session));
-      CHECK(!ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored));
+      missing = 99;
+      CHECK(!ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored, missing));
+      CHECK(missing == 0);  // (the cache was not rebuilt)
       CHECK(strcmp(err, "No client config could be retrieved") == 0);
       CHECK(localFiles[kCachePath] == "the cache as it was");
       logout(useFtps, session);
@@ -5256,6 +5396,10 @@ static void testAutoBackupAfterSave() {
     checkBackupOnServer("saved", false);
     CHECK(partFilesOnServer() == 0 && !anyStorOntoAName());
     CHECK(Serial.printed.find("FTP auto-backup failed") == std::string::npos);
+    // The dashboard's log has what it did (the test prints the log's lines)
+    char told[64];
+    snprintf(told, sizeof(told), "Backup after a save: %u files uploaded\n", (unsigned)kBackupFileCount);
+    CHECK(printed(told) && !printed("Daily backup"));
     CHECK(!hostDog.bitten);
     checkNoJobLeft();
     hostPass(FTP_AUTO_BACKUP_DELAY_MS);
@@ -5312,6 +5456,8 @@ static void testAutoBackupAfterSave() {
     const int connects = server.ctrlConnects;
     CHECK(!gPendingFtpBackup && connects >= 1);
     CHECK(Serial.printed.find("FTP auto-backup failed: ") != std::string::npos);
+    CHECK(printed("Backup after a save failed: ") && !printed("files uploaded"));
+    CHECK(levelOf("Backup after a save failed: ") == "error");
     CHECK(!hostDog.bitten);
     checkNoJobLeft();
     hostPass(FTP_AUTO_BACKUP_DELAY_MS);
@@ -5377,6 +5523,2437 @@ static void testAutoBackupAfterSave() {
   hostPass(FTP_AUTO_BACKUP_DELAY_MS);
   restOfLoopPass();
   CHECK(Serial.printed.size() == printed && server.ctrlConnects == 0);
+  gScenario.clear();
+}
+
+// ============================================================================
+// The daily backup ("Daily backup")
+// ============================================================================
+// Once a day, at the time of day that the settings page has for it on the server's own clock,
+// loop() asks for the automatic backup (serviceDailyFtpBackup(), called at each pass before
+// runFtpAutoBackupIfDue()). Before, only a save of the server's settings or of its PIN asked for
+// one: a changed Client configuration, contact or calibration was in no backup until someone
+// pressed Backup Now.
+
+// A time of the clock, UTC.
+static double utc(int year, int month, int day, int hour, int minute, int second) {
+  struct tm when;
+  memset(&when, 0, sizeof(when));
+  when.tm_year = year - 1900;
+  when.tm_mon = month - 1;
+  when.tm_mday = day;
+  when.tm_hour = hour;
+  when.tm_min = minute;
+  when.tm_sec = second;
+  return (double)timegm(&when);
+}
+
+// The clock is set to this time, and goes on from here as millis() does.
+static void setClock(double epoch) {
+  hostEpoch = epoch;
+  hostClockSetMs = hostNowMs;
+  hostClockRuns = true;
+}
+
+// A pass of loop() as far as the backups go, ten seconds after the one before.
+static void backupPass() {
+  hostPass(10000);
+  mbedWatchdog.kick();
+  serviceDailyFtpBackup();
+  runFtpAutoBackupIfDue();
+}
+
+// Passes until the clock has reached this time: the last of them is made at it, or just after.
+static void passUntil(double epoch) {
+  while (currentEpoch() < epoch) {
+    backupPass();
+  }
+}
+
+// Passes for this long, where the clock is not set.
+static void passFor(unsigned long seconds) {
+  for (unsigned long passed = 0; passed < seconds; passed += 10) {
+    backupPass();
+  }
+}
+
+// How often the dashboard's log (which the test prints) has this.
+static unsigned timesPrinted(const std::string &what) {
+  unsigned count = 0;
+  for (size_t at = Serial.printed.find(what); at != std::string::npos; at = Serial.printed.find(what, at + 1)) {
+    ++count;
+  }
+  return count;
+}
+
+static void testDailyBackup() {
+  const double kDay = 86400.0;
+  const double two = utc(2026, 1, 15, 2, 0, 0);  // the time of day of a server's first settings
+  // By this long after its time of day a backup has begun: the look comes once a minute, the
+  // backup ten seconds after it, and the passes here are ten seconds apart.
+  const double kBegun = 90.0;
+  char line[96];
+
+  for (int ftps = 0; ftps < 2; ++ftps) {
+    const bool useFtps = ftps != 0;
+    gScenario = useFtps ? "daily backup over FTPS" : "daily backup over plain FTP";
+
+    // The server runs with the switch on, and the time of day comes round: one backup, begun ten
+    // seconds after the look that found the time, of every file and of the clients' configurations.
+    // The pages are served up to then.
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    gConfig.ftpBackupDaily = true;
+    setClock(two - 600);
+    putLocalFiles("day1");
+    addSnapshot("dev:111", "North", "{\"site\":\"North\"}");
+    addSnapshot("dev:222", "South", "{\"site\":\"South\"}");
+    passUntil(two - 10);
+    CHECK(gDailyFtpBackupSeenEpoch == two - 60);  // the look of 1:59:00
+    CHECK(!gPendingFtpBackup && server.ctrlConnects == 0 && gWebServer.ends == 0);
+    backupPass();  // 2:00:00
+    CHECK(gPendingFtpBackup && gPendingFtpBackupIsDaily && server.ctrlConnects == 0 && gWebServer.listening);
+    CHECK(gDailyFtpBackupSeenEpoch == two);
+    backupPass();  // 2:00:10
+    CHECK(!gPendingFtpBackup && !gPendingFtpBackupIsDaily && server.ctrlConnects == 1);
+    CHECK(gWebServer.ends == 1 && gWebServer.begins == 1);
+    checkBackupOnServer("day1", true);
+    CHECK(partFilesOnServer() == 0 && !anyStorOntoAName());
+    snprintf(line, sizeof(line), "Daily backup: %u files uploaded\n", (unsigned)(kBackupFileCount + 3));
+    CHECK(timesPrinted(line) == 1 && levelOf("Daily backup: ") == "info");
+    CHECK(!printed("FTP auto-backup failed") && !printed("Backup after a save"));
+    // It keeps no marker of its steps on flash: over FTPS a backup saves one for the connection
+    // and for every file, twice each, which a backup every night must not do.
+    CHECK(markerWrites == 0 && !gFtpBackupMarkerOff && !gFtpBackupUnattended);
+    CHECK(!hostDog.bitten);
+    checkNoJobLeft();
+
+    // No other that day, whatever is saved on the server meanwhile: the next day's backup has it.
+    putLocalFiles("day2");
+    passUntil(two + kDay - 10);
+    CHECK(server.ctrlConnects == 1 && !gPendingFtpBackup);
+    checkBackupOnServer("day1", true);
+    passUntil(two + kDay + kBegun);
+    CHECK(server.ctrlConnects == 2);
+    checkBackupOnServer("day2", true);
+    passUntil(two + 2 * kDay - 10);
+    CHECK(server.ctrlConnects == 2);
+    passUntil(two + 2 * kDay + kBegun);
+    CHECK(server.ctrlConnects == 3 && gWebServer.ends == 3 && gWebServer.begins == 3);
+    CHECK(timesPrinted("Daily backup: ") == 3 && markerWrites == 0);
+    CHECK(!hostDog.bitten);
+    checkNoJobLeft();
+
+    // A backup after a save keeps the marker as before, and is told apart in the log.
+    putLocalFiles("saved");
+    armFtpAutoBackup();
+    backupPass();
+    CHECK(server.ctrlConnects == 4 && !gPendingFtpBackup);
+    snprintf(line, sizeof(line), "Backup after a save: %u files uploaded\n", (unsigned)(kBackupFileCount + 3));
+    CHECK(timesPrinted(line) == 1 && timesPrinted("Daily backup: ") == 3);
+    CHECK(levelOf("Backup after a save: ") == "info" && levelOf("Daily backup: ") == "info");
+    // Twice for the connection, and twice for each file, the list of clients and each client
+    CHECK(markerWrites == (useFtps ? 2 + 2 * (kBackupFileCount + 3) : 0));
+    checkNoJobLeft();
+
+    // The FTP server does not answer at that time: the backup fails once, the log says so, and it
+    // is not tried again that day. The next day's is made.
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    gConfig.ftpBackupDaily = true;
+    setClock(two - 600);
+    putLocalFiles("day1");
+    server.reachable = false;
+    passUntil(two + 10);
+    const int tries = server.ctrlConnects;
+    CHECK(tries >= 1 && !gPendingFtpBackup && !gPendingFtpBackupIsDaily);
+    CHECK(timesPrinted("Daily backup failed: ") == 1 && printed("FTP auto-backup failed: "));
+    CHECK(levelOf("Daily backup failed: ") == "error" && levelOf("Daily backup: ").empty());
+    CHECK(!gFtpBackupMarkerOff && !gFtpBackupUnattended && markerWrites == 0);
+    CHECK(!hostDog.bitten);
+    checkNoJobLeft();
+    passUntil(two + kDay - 10);
+    CHECK(server.ctrlConnects == tries && timesPrinted("Daily backup failed: ") == 1);
+    server.reachable = true;
+    passUntil(two + kDay + kBegun);
+    CHECK(server.ctrlConnects == tries + 1);
+    checkBackupOnServer("day1", false);
+    snprintf(line, sizeof(line), "Daily backup: %u files uploaded\n", (unsigned)kBackupFileCount);
+    CHECK(timesPrinted(line) == 1);
+    checkNoJobLeft();
+
+    // A file that could not be read: the others are sent, and the log names it.
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    gConfig.ftpBackupDaily = true;
+    setClock(two - 600);
+    putLocalFiles("day1");
+    localUnreadable.insert(CONTACTS_CONFIG_PATH);
+    passUntil(two + 10);
+    snprintf(line, sizeof(line), "Daily backup: %u files uploaded, 1 not: contacts_config.json\n",
+             (unsigned)(kBackupFileCount - 1));
+    CHECK(timesPrinted(line) == 1 && server.ctrlConnects == 1);
+    CHECK(levelOf("Daily backup: ") == "warn" && levelOf("Daily backup failed").empty());
+    CHECK(server.files.count(kBase + "/contacts_config.json") == 0);
+    checkNoJobLeft();
+  }
+
+  // The switch is off, as in a server's first settings: no backup, whatever the time.
+  gScenario = "daily backup, switched off";
+  resetWorld();
+  gConfig.ftpBackupOnChange = true;  // the backup after a save is another switch
+  setClock(two - 600);
+  putLocalFiles("day1");
+  passUntil(two + kDay + 600);
+  CHECK(server.ctrlConnects == 0 && !gPendingFtpBackup && gDailyFtpBackupSeenEpoch == 0.0);
+  // Switched on after the time of day: nothing is owed for it, and the next day's is the first.
+  gConfig.ftpBackupDaily = true;
+  passUntil(two + 2 * kDay - 10);
+  CHECK(server.ctrlConnects == 0 && !gPendingFtpBackup && gDailyFtpBackupSeenEpoch == two + 2 * kDay - 60);
+  passUntil(two + 2 * kDay + kBegun);
+  CHECK(server.ctrlConnects == 1);
+  checkBackupOnServer("day1", false);
+  // Switched off again: no time is waited for any more.
+  gConfig.ftpBackupDaily = false;
+  passUntil(two + 3 * kDay + 600);
+  CHECK(server.ctrlConnects == 1 && gDailyFtpBackupSeenEpoch == 0.0);
+  // Off over the time of day and on again a minute after it: that day's is not made.
+  gConfig.ftpBackupDaily = true;
+  passUntil(two + 4 * kDay - 60);
+  gConfig.ftpBackupDaily = false;
+  passUntil(two + 4 * kDay + 60);
+  gConfig.ftpBackupDaily = true;
+  passUntil(two + 5 * kDay - 10);
+  CHECK(server.ctrlConnects == 1 && !gPendingFtpBackup);
+  passUntil(two + 5 * kDay + kBegun);
+  CHECK(server.ctrlConnects == 2);
+  checkNoJobLeft();
+
+  // FTP itself is off: none, and none is owed when it is turned on.
+  gScenario = "daily backup, FTP off";
+  resetWorld();
+  gConfig.ftpBackupDaily = true;
+  gConfig.ftpEnabled = false;
+  setClock(two - 600);
+  putLocalFiles("day1");
+  passUntil(two + 600);
+  CHECK(server.ctrlConnects == 0 && !gPendingFtpBackup && gDailyFtpBackupSeenEpoch == 0.0);
+  CHECK(Serial.printed.empty());
+  gConfig.ftpEnabled = true;
+  passUntil(two + kDay - 10);
+  CHECK(server.ctrlConnects == 0 && gDailyFtpBackupSeenEpoch == two + kDay - 60);
+  passUntil(two + kDay + kBegun);
+  CHECK(server.ctrlConnects == 1);
+
+  // A server that starts after the time of day makes no backup at its start: the next day's.
+  gScenario = "daily backup, started after the time";
+  resetWorld();
+  gConfig.ftpBackupDaily = true;
+  setClock(two + 30);
+  putLocalFiles("day1");
+  passUntil(two + kDay - 10);
+  CHECK(server.ctrlConnects == 0 && gDailyFtpBackupSeenEpoch == two + kDay - 30);
+  passUntil(two + kDay + kBegun);
+  CHECK(server.ctrlConnects == 1);
+
+  // The clock is not set (the Notecard has no time yet): no backup and no time that is due,
+  // however long that lasts. Once it is set, the time of day is waited for as after a start.
+  gScenario = "daily backup, clock not set";
+  resetWorld();
+  gConfig.ftpBackupDaily = true;
+  hostEpoch = 0.0;
+  putLocalFiles("day1");
+  passFor(2 * 86400UL);
+  CHECK(server.ctrlConnects == 0 && !gPendingFtpBackup && gDailyFtpBackupSeenEpoch == 0.0);
+  setClock(two - 90);
+  passUntil(two - 10);
+  CHECK(server.ctrlConnects == 0 && gDailyFtpBackupSeenEpoch == two - 30);  // its first look with a clock
+  passUntil(two + kBegun);
+  CHECK(server.ctrlConnects == 1);
+  checkBackupOnServer("day1", false);
+  // Set only after the time of day: that day's is not made
+  resetWorld();
+  gConfig.ftpBackupDaily = true;
+  hostEpoch = 0.0;
+  putLocalFiles("day1");
+  passFor(600);
+  setClock(two + 5);
+  passUntil(two + kDay - 10);
+  CHECK(server.ctrlConnects == 0 && !gPendingFtpBackup);
+  passUntil(two + kDay + kBegun);
+  CHECK(server.ctrlConnects == 1);
+
+  // loop() looks once a minute: the passes between two looks do nothing, though the time has come.
+  gScenario = "daily backup, the look";
+  resetWorld();
+  gConfig.ftpBackupDaily = true;
+  setClock(two - 600 + 25);  // the looks fall on the 25th second of each minute
+  putLocalFiles("day1");
+  passUntil(two + 15);
+  CHECK(!gPendingFtpBackup && server.ctrlConnects == 0 && gDailyFtpBackupSeenEpoch == two - 35);
+  backupPass();  // 2:00:25
+  CHECK(gPendingFtpBackup && gPendingFtpBackupIsDaily && gDailyFtpBackupSeenEpoch == two + 25);
+  backupPass();
+  CHECK(server.ctrlConnects == 1 && !gPendingFtpBackup);
+
+  // Another time of day, set on the settings page while the server runs: followed at the next
+  // look. One that is still to come is used that same day.
+  gScenario = "daily backup, another time of day";
+  resetWorld();
+  gConfig.ftpBackupDaily = true;
+  setClock(two - 600);
+  putLocalFiles("day1");
+  passUntil(two + 10);
+  CHECK(server.ctrlConnects == 1);
+  passUntil(two + 8 * 3600);  // 10:00
+  gConfig.ftpBackupDailyHour = 10;
+  gConfig.ftpBackupDailyMinute = 5;
+  passUntil(two + 8 * 3600 + 290);
+  CHECK(server.ctrlConnects == 1 && !gPendingFtpBackup);
+  passUntil(two + 8 * 3600 + 300 + kBegun);
+  CHECK(server.ctrlConnects == 2);
+  // ... and one that has passed that day waits for the next: not at 2:00 any more
+  passUntil(two + kDay + 600);
+  CHECK(server.ctrlConnects == 2 && !gPendingFtpBackup);
+  gConfig.ftpBackupDailyHour = 9;
+  gConfig.ftpBackupDailyMinute = 0;
+  passUntil(two + kDay + 7 * 3600 - 10);
+  CHECK(server.ctrlConnects == 2);
+  passUntil(two + kDay + 7 * 3600 + kBegun);  // 9:00 of the second day, which was still to come
+  CHECK(server.ctrlConnects == 3);
+  gConfig.ftpBackupDailyHour = 3;  // 3:00 has passed
+  passUntil(two + 2 * kDay + 3600 - 10);
+  CHECK(server.ctrlConnects == 3);
+  passUntil(two + 2 * kDay + 3600 + kBegun);
+  CHECK(server.ctrlConnects == 4);
+  CHECK(timesPrinted("Daily backup: ") == 4);
+  checkNoJobLeft();
+  // Changed in the last minute before it, after the look that was to be the last one before
+  // the backup: the old time of day is not waited for any more. No backup at 2:00, one at 10:05.
+  resetWorld();
+  gConfig.ftpBackupDaily = true;
+  setClock(two - 600);
+  putLocalFiles("day1");
+  passUntil(two - 20);  // 1:59:40: the look of 1:59:00 is made
+  CHECK(gDailyFtpBackupSeenEpoch == two - 60);
+  gConfig.ftpBackupDailyHour = 10;
+  gConfig.ftpBackupDailyMinute = 5;
+  passUntil(two + 8 * 3600 + 290);
+  CHECK(server.ctrlConnects == 0 && !gPendingFtpBackup);
+  passUntil(two + 8 * 3600 + 300 + kBegun);
+  CHECK(server.ctrlConnects == 1);
+  // ... the minute alone, the same way
+  resetWorld();
+  gConfig.ftpBackupDaily = true;
+  setClock(two - 600);
+  putLocalFiles("day1");
+  passUntil(two - 20);
+  gConfig.ftpBackupDailyMinute = 30;
+  passUntil(two + 1800 - 10);
+  CHECK(server.ctrlConnects == 0 && !gPendingFtpBackup);
+  passUntil(two + 1800 + kBegun);
+  CHECK(server.ctrlConnects == 1);
+  // Set to the minute that comes next, as someone does who tries the daily backup out: made at it.
+  resetWorld();
+  gConfig.ftpBackupDaily = true;
+  setClock(utc(2026, 1, 15, 14, 0, 0));
+  putLocalFiles("day1");
+  passUntil(utc(2026, 1, 15, 14, 6, 40));  // 14:06:40, after the look of 14:06:00
+  gConfig.ftpBackupDailyHour = 14;
+  gConfig.ftpBackupDailyMinute = 7;
+  passUntil(utc(2026, 1, 15, 14, 6, 50));
+  CHECK(server.ctrlConnects == 0 && !gPendingFtpBackup);
+  backupPass();  // 14:07:00
+  CHECK(gPendingFtpBackup && gPendingFtpBackupIsDaily);
+  backupPass();
+  CHECK(server.ctrlConnects == 1);
+  // ... and to the minute that has just begun: that has passed, so the next day's is the first.
+  resetWorld();
+  gConfig.ftpBackupDaily = true;
+  setClock(utc(2026, 1, 15, 14, 0, 0));
+  putLocalFiles("day1");
+  passUntil(utc(2026, 1, 15, 14, 6, 40));
+  gConfig.ftpBackupDailyHour = 14;
+  gConfig.ftpBackupDailyMinute = 6;
+  passUntil(utc(2026, 1, 16, 14, 5, 50));
+  CHECK(server.ctrlConnects == 0 && !gPendingFtpBackup);
+  passUntil(utc(2026, 1, 16, 14, 6, 0) + kBegun);
+  CHECK(server.ctrlConnects == 1);
+  checkNoJobLeft();
+
+  // The server is paused, as a new board is from its start and as one is for a restore: no
+  // backup, whatever the time, and none is owed when it runs again.
+  gScenario = "daily backup, paused";
+  resetWorld();
+  gConfig.ftpBackupDaily = true;
+  gPaused = true;
+  setClock(two - 600);
+  putLocalFiles("day1");
+  passUntil(two + kDay + 600);
+  CHECK(server.ctrlConnects == 0 && !gPendingFtpBackup && gDailyFtpBackupSeenEpoch == 0.0);
+  CHECK(Serial.printed.empty());
+  gPaused = false;
+  passUntil(two + 2 * kDay - 10);
+  CHECK(server.ctrlConnects == 0 && !gPendingFtpBackup && gDailyFtpBackupSeenEpoch == two + 2 * kDay - 60);
+  passUntil(two + 2 * kDay + kBegun);
+  CHECK(server.ctrlConnects == 1);
+  checkBackupOnServer("day1", false);
+  // Paused a minute before the time of day and running again a minute after it: not made
+  passUntil(two + 3 * kDay - 60);
+  gPaused = true;
+  passUntil(two + 3 * kDay + 60);
+  gPaused = false;
+  passUntil(two + 4 * kDay - 10);
+  CHECK(server.ctrlConnects == 1 && !gPendingFtpBackup);
+  passUntil(two + 4 * kDay + kBegun);
+  CHECK(server.ctrlConnects == 2);
+  // A backup after a save is the word of someone at a page, and is made while paused
+  gPaused = true;
+  armFtpAutoBackup();
+  backupPass();
+  CHECK(server.ctrlConnects == 3 && timesPrinted("Backup after a save: ") == 1);
+  checkNoJobLeft();
+
+  // The time of day is one of the server's own clock: the time zone of the Contacts page, with
+  // its daylight saving time. 2:00 in US Central is 8:00 UTC in January and 7:00 UTC in July.
+  gScenario = "daily backup, time zone";
+  resetWorld();
+  gConfig.ftpBackupDaily = true;
+  gConfig.dailyTzOffsetMinutes = -360;
+  gConfig.dailyDstMode = localclock::US_DATES;
+  setClock(utc(2026, 1, 15, 1, 50, 0));
+  putLocalFiles("day1");
+  passUntil(utc(2026, 1, 15, 7, 59, 50));
+  CHECK(server.ctrlConnects == 0 && !gPendingFtpBackup && gDailyFtpBackupSeenEpoch == utc(2026, 1, 15, 7, 59, 0));
+  passUntil(utc(2026, 1, 15, 8, 0, 0) + kBegun);
+  CHECK(server.ctrlConnects == 1);
+  passUntil(utc(2026, 1, 16, 7, 59, 50));
+  CHECK(server.ctrlConnects == 1 && !gPendingFtpBackup);
+  passUntil(utc(2026, 1, 16, 8, 0, 0) + kBegun);
+  CHECK(server.ctrlConnects == 2);
+  resetWorld();
+  gConfig.ftpBackupDaily = true;
+  gConfig.dailyTzOffsetMinutes = -360;
+  gConfig.dailyDstMode = localclock::US_DATES;
+  setClock(utc(2026, 7, 15, 6, 0, 0));
+  putLocalFiles("day1");
+  passUntil(utc(2026, 7, 15, 6, 59, 50));
+  CHECK(server.ctrlConnects == 0 && !gPendingFtpBackup && gDailyFtpBackupSeenEpoch == utc(2026, 7, 15, 6, 59, 0));
+  passUntil(utc(2026, 7, 15, 7, 0, 0) + kBegun);
+  CHECK(server.ctrlConnects == 1);
+  // Another time zone, set while the server runs, is followed at the next look: US Eastern
+  gConfig.dailyTzOffsetMinutes = -300;
+  passUntil(utc(2026, 7, 16, 5, 59, 50));
+  CHECK(server.ctrlConnects == 1 && !gPendingFtpBackup);
+  passUntil(utc(2026, 7, 16, 6, 0, 0) + kBegun);
+  CHECK(server.ctrlConnects == 2);
+  // ... and the kind of daylight time: without it, 2:00 in US Eastern is 7:00 UTC in July too,
+  // which is still to come that day
+  gConfig.dailyDstMode = localclock::STANDARD_ALL_YEAR;
+  passUntil(utc(2026, 7, 16, 6, 59, 50));
+  CHECK(server.ctrlConnects == 2 && !gPendingFtpBackup);
+  passUntil(utc(2026, 7, 16, 7, 0, 0) + kBegun);
+  CHECK(server.ctrlConnects == 3);
+  passUntil(utc(2026, 7, 17, 6, 59, 50));
+  CHECK(server.ctrlConnects == 3 && !gPendingFtpBackup);
+  passUntil(utc(2026, 7, 17, 7, 0, 0) + kBegun);
+  CHECK(server.ctrlConnects == 4);
+  // A zone that is set in the last minute before the old zone's 2:00: that one is not waited for
+  resetWorld();
+  gConfig.ftpBackupDaily = true;
+  setClock(two - 600);  // UTC, as before a zone is set on the Contacts page
+  putLocalFiles("day1");
+  passUntil(two - 20);
+  gConfig.dailyTzOffsetMinutes = -360;
+  gConfig.dailyDstMode = localclock::US_DATES;
+  passUntil(utc(2026, 1, 15, 7, 59, 50));
+  CHECK(server.ctrlConnects == 0 && !gPendingFtpBackup);
+  passUntil(utc(2026, 1, 15, 8, 0, 0) + kBegun);
+  CHECK(server.ctrlConnects == 1);
+  checkNoJobLeft();
+
+  // The clock is put forward past the time of day (the Notecard's time corrects the server's):
+  // the backup is made, once. Put back before it, the time of day is waited for again.
+  gScenario = "daily backup, the clock is corrected";
+  resetWorld();
+  gConfig.ftpBackupDaily = true;
+  setClock(two - 3600);
+  putLocalFiles("day1");
+  passUntil(two - 1800);
+  CHECK(server.ctrlConnects == 0 && gDailyFtpBackupSeenEpoch == two - 1800);
+  setClock(two + 1800);
+  passUntil(two + 1800 + kBegun);
+  CHECK(server.ctrlConnects == 1);
+  passUntil(two + 3600);
+  CHECK(server.ctrlConnects == 1 && !gPendingFtpBackup);
+  setClock(two - 1800);
+  passUntil(two - 10);
+  CHECK(server.ctrlConnects == 1 && !gPendingFtpBackup);
+  passUntil(two + kBegun);
+  CHECK(server.ctrlConnects == 2);
+  // Put forward by days: one backup, not one for each day that it passed
+  setClock(two + 5 * kDay + 1800);
+  passUntil(two + 5 * kDay + 3600);
+  CHECK(server.ctrlConnects == 3 && !gPendingFtpBackup);
+  passUntil(two + 6 * kDay - 10);
+  CHECK(server.ctrlConnects == 3);
+  passUntil(two + 6 * kDay + kBegun);
+  CHECK(server.ctrlConnects == 4);
+  checkNoJobLeft();
+
+  // A save just before the time of day, whose backup still waits: the two give one backup.
+  gScenario = "daily backup beside a save's";
+  resetWorld();
+  gConfig.ftpBackupDaily = true;
+  setClock(two - 600);
+  putLocalFiles("day1");
+  passUntil(two - 10);
+  armFtpAutoBackup();
+  backupPass();  // 2:00:00: the daily time asks too, and the wait starts again
+  CHECK(gPendingFtpBackup && gPendingFtpBackupIsDaily && server.ctrlConnects == 0);
+  backupPass();
+  CHECK(server.ctrlConnects == 1 && !gPendingFtpBackup);
+  passUntil(two + 600);
+  CHECK(server.ctrlConnects == 1 && timesPrinted("Daily backup: ") == 1 && !printed("Backup after a save"));
+  // ... and so do the daily time and a save just after it
+  resetWorld();
+  gConfig.ftpBackupDaily = true;
+  setClock(two - 600);
+  putLocalFiles("day1");
+  passUntil(two);
+  CHECK(gPendingFtpBackup && gPendingFtpBackupIsDaily);
+  hostPass(5000);
+  armFtpAutoBackup();
+  hostPass(5000);
+  mbedWatchdog.kick();
+  runFtpAutoBackupIfDue();  // ten seconds after the daily time asked, five after the save
+  CHECK(gPendingFtpBackup && server.ctrlConnects == 0);
+  passUntil(two + 600);
+  CHECK(server.ctrlConnects == 1 && timesPrinted("Daily backup: ") == 1 && !printed("Backup after a save"));
+  checkNoJobLeft();
+
+  // Backup Now in the wait of the daily one: the files are sent by it, and not once more. The
+  // backup after the next save is that save's, not the daily one, and keeps its marker.
+  gScenario = "daily backup, Backup Now in its wait";
+  resetWorld();
+  gConfig.ftpsEnabled = true;
+  gConfig.ftpBackupDaily = true;
+  setClock(two - 600);
+  putLocalFiles("day1");
+  passUntil(two);
+  CHECK(gPendingFtpBackup && gPendingFtpBackupIsDaily);
+  FtpResult result = performFtpBackupDetailed();
+  CHECK(result.success && result.filesProcessed == kBackupFileCount && result.filesFailed == 0);
+  CHECK(!gPendingFtpBackup && !gPendingFtpBackupIsDaily && server.ctrlConnects == 1);
+  CHECK(markerWrites == 2 + 2 * kBackupFileCount);
+  passUntil(two + 600);
+  CHECK(server.ctrlConnects == 1 && !printed("Daily backup"));
+  markerWrites = 0;
+  armFtpAutoBackup();
+  backupPass();
+  CHECK(server.ctrlConnects == 2 && timesPrinted("Backup after a save: ") == 1 && !printed("Daily backup"));
+  CHECK(markerWrites == 2 + 2 * kBackupFileCount);
+  checkNoJobLeft();
+
+  // A backup that runs when the time of day comes is the day's: no second one is made right
+  // after it. Over FTPS a backup takes about ten minutes, in which the pages are not served and
+  // alarms wait, and the second one would send the same files. The log says that none was made.
+  const std::string kNotMade = "Daily backup not made: another backup ran at its time of day and stands for it\n";
+  for (int who = 0; who < 2; ++who) {
+    gScenario = who == 0 ? "Backup Now runs over the daily backup's time, FTPS"
+                         : "the backup after a save runs over the daily backup's time, FTPS";
+    resetWorld();
+    gConfig.ftpsEnabled = true;
+    gConfig.ftpBackupDaily = true;
+    setClock(two - 600);
+    putLocalFiles("day1");
+    passUntil(two - 300);
+    CHECK(server.ctrlConnects == 0 && !gFtpBackupSinceDailyLook);
+    if (who == 0) {
+      result = performFtpBackupDetailed();
+      CHECK(result.success && result.filesProcessed == kBackupFileCount && result.filesFailed == 0);
+    } else {
+      armFtpAutoBackup();
+      backupPass();
+      CHECK(timesPrinted("Backup after a save: ") == 1);
+    }
+    CHECK(server.ctrlConnects == 1 && currentEpoch() > two + 60 && currentEpoch() < two + 600);
+    CHECK(gFtpBackupSinceDailyLook && !printed(kNotMade));
+    putLocalFiles("day2");  // saved after that backup: the next day's has it
+    backupPass();
+    CHECK(!gFtpBackupSinceDailyLook && !gPendingFtpBackup && !gPendingFtpBackupIsDaily);
+    CHECK(timesPrinted(kNotMade) == 1 && levelOf("Daily backup not made") == "info");
+    passUntil(two + kDay - 10);
+    CHECK(server.ctrlConnects == 1 && timesPrinted(kNotMade) == 1 && !printed("Daily backup: "));
+    checkBackupOnServer("day1", false);
+    passUntil(two + kDay + kBegun);
+    CHECK(server.ctrlConnects == 2 && timesPrinted("Daily backup: ") == 1 && timesPrinted(kNotMade) == 1);
+    checkBackupOnServer("day2", false);
+    CHECK(!hostDog.bitten);
+    checkNoJobLeft();
+  }
+  // Over plain FTP a backup takes seconds. One that was made since the last look, which is
+  // within the minute before the time of day, is the day's as well...
+  gScenario = "Backup Now within the minute before the daily backup's time";
+  resetWorld();
+  gConfig.ftpBackupDaily = true;
+  setClock(two - 600);
+  putLocalFiles("day1");
+  passUntil(two - 30);
+  CHECK(gDailyFtpBackupSeenEpoch == two - 60);
+  result = performFtpBackupDetailed();
+  CHECK(result.success && server.ctrlConnects == 1 && gFtpBackupSinceDailyLook);
+  passUntil(two + 600);
+  CHECK(server.ctrlConnects == 1 && timesPrinted(kNotMade) == 1 && !printed("Daily backup: "));
+  CHECK(!gFtpBackupSinceDailyLook && !gPendingFtpBackup);
+  passUntil(two + kDay + kBegun);
+  CHECK(server.ctrlConnects == 2 && timesPrinted("Daily backup: ") == 1 && timesPrinted(kNotMade) == 1);
+  checkNoJobLeft();
+  // ...and one that a look has come after is not: the daily one is made at its time.
+  gScenario = "Backup Now more than a minute before the daily backup's time";
+  resetWorld();
+  gConfig.ftpBackupDaily = true;
+  setClock(two - 600);
+  putLocalFiles("day1");
+  passUntil(two - 90);
+  result = performFtpBackupDetailed();
+  CHECK(result.success && server.ctrlConnects == 1 && gFtpBackupSinceDailyLook);
+  passUntil(two - 60);
+  CHECK(!gFtpBackupSinceDailyLook);  // the look of 1:59:00
+  passUntil(two + 600);
+  CHECK(server.ctrlConnects == 2 && timesPrinted("Daily backup: ") == 1 && !printed(kNotMade));
+  checkNoJobLeft();
+  // A backup that sent nothing does not stand for the daily one, which is made and whose result
+  // the log has: the FTP server did not answer Backup Now, and answers again at the time of day.
+  gScenario = "Backup Now fails within the minute before the daily backup's time";
+  resetWorld();
+  gConfig.ftpBackupDaily = true;
+  setClock(two - 600);
+  putLocalFiles("day1");
+  passUntil(two - 30);
+  server.reachable = false;
+  result = performFtpBackupDetailed();
+  CHECK(!result.success && !gFtpBackupSinceDailyLook);
+  server.reachable = true;
+  const int triesBefore = server.ctrlConnects;
+  passUntil(two + 600);
+  CHECK(server.ctrlConnects == triesBefore + 1 && timesPrinted("Daily backup: ") == 1 && !printed(kNotMade));
+  checkBackupOnServer("day1", false);
+  checkNoJobLeft();
+  // The same where the FTP server answered and took no file: that backup ran to its end.
+  gScenario = "Backup Now sends no file within the minute before the daily backup's time";
+  resetWorld();
+  gConfig.ftpBackupDaily = true;
+  setClock(two - 600);
+  putLocalFiles("day1");
+  passUntil(two - 30);
+  for (size_t i = 0; i < kBackupFileCount; ++i) {
+    server.refusesStor.insert(kBase + "/" + kBackupFiles[i].remoteName);
+    server.refusesStor.insert(kBase + "/" + kBackupFiles[i].remoteName + FTP_UPLOAD_PART_SUFFIX);
+  }
+  result = performFtpBackupDetailed();
+  CHECK(!result.success && result.filesFailed == kBackupFileCount && server.ctrlConnects == 1);
+  CHECK(!gFtpBackupSinceDailyLook);
+  server.refusesStor.clear();
+  passUntil(two + 600);
+  CHECK(server.ctrlConnects == 2 && timesPrinted("Daily backup: ") == 1 && !printed(kNotMade));
+  checkBackupOnServer("day1", false);
+  checkNoJobLeft();
+  // Nor do the cases in which no file is there to send, or FTP is off: the look goes by the
+  // clock alone after them.
+  gScenario = "Backup Now with FTP off, then the daily backup's time";
+  resetWorld();
+  gConfig.ftpBackupDaily = true;
+  setClock(two - 600);
+  putLocalFiles("day1");
+  passUntil(two - 30);
+  gConfig.ftpEnabled = false;
+  result = performFtpBackupDetailed();
+  CHECK(!result.success && !gFtpBackupSinceDailyLook && server.ctrlConnects == 0);
+  gConfig.ftpEnabled = true;
+  passUntil(two + 600);
+  CHECK(server.ctrlConnects == 1 && timesPrinted("Daily backup: ") == 1 && !printed(kNotMade));
+  checkNoJobLeft();
+  // A restore is no backup: after one that ends within the minute before the time of day, the
+  // daily backup is made (it sends the restored files back, as the backup after a save does
+  // when a restore comes in its wait).
+  gScenario = "a restore within the minute before the daily backup's time";
+  resetWorld();
+  gConfig.ftpBackupDaily = true;
+  setClock(two - 600);
+  putLocalFiles("day1");
+  passUntil(two - 300);
+  result = performFtpBackupDetailed();
+  CHECK(result.success && gFtpBackupSinceDailyLook);
+  passUntil(two - 30);
+  CHECK(!gFtpBackupSinceDailyLook && server.ctrlConnects == 1);
+  result = performFtpRestoreDetailed();
+  CHECK(result.success && result.filesProcessed == kBackupFileCount && !gFtpBackupSinceDailyLook);
+  CHECK(server.ctrlConnects == 2);
+  passUntil(two + 600);
+  CHECK(server.ctrlConnects == 3 && timesPrinted("Daily backup: ") == 1 && !printed(kNotMade));
+  checkNoJobLeft();
+  // A backup that sent a part counts, as a daily one that sent a part is not made again that day.
+  gScenario = "Backup Now sends a part within the minute before the daily backup's time";
+  resetWorld();
+  gConfig.ftpBackupDaily = true;
+  setClock(two - 600);
+  putLocalFiles("day1");
+  localUnreadable.insert(CONTACTS_CONFIG_PATH);
+  passUntil(two - 30);
+  result = performFtpBackupDetailed();
+  CHECK(result.success && result.filesFailed == 1 && gFtpBackupSinceDailyLook);
+  passUntil(two + 600);
+  CHECK(server.ctrlConnects == 1 && timesPrinted(kNotMade) == 1 && !printed("Daily backup: "));
+  checkNoJobLeft();
+  // The mark of a backup is read by the next look whatever that look finds: with the daily
+  // backup off, with the clock not set, and at the first look of its kind it goes without a
+  // word, and does not stand for a time of day of days later.
+  for (int how = 0; how < 3; ++how) {
+    static const char *const kLook[] = {"the daily backup is off", "the clock is not set", "the first look of its kind"};
+    gScenario = std::string("a backup, and the next look finds that ") + kLook[how];
+    resetWorld();
+    putLocalFiles("day1");
+    if (how == 0) {
+      setClock(two - 600);
+    } else if (how == 2) {
+      gConfig.ftpBackupDaily = true;
+      setClock(two - 600);
+    }
+    result = performFtpBackupDetailed();
+    CHECK(result.success && gFtpBackupSinceDailyLook);
+    if (how == 1) {
+      gConfig.ftpBackupDaily = true;
+      hostEpoch = 0.0;
+      passFor(120);
+      CHECK(!gFtpBackupSinceDailyLook && gDailyFtpBackupSeenEpoch == 0.0);
+      setClock(two - 600);
+    } else {
+      passUntil(two - 480);
+      CHECK(!gFtpBackupSinceDailyLook);
+      gConfig.ftpBackupDaily = true;
+    }
+    passUntil(two + 600);
+    CHECK(server.ctrlConnects == 2 && timesPrinted("Daily backup: ") == 1 && !printed(kNotMade));
+    checkNoJobLeft();
+  }
+
+  // FTP is turned off in the ten seconds between the look and the backup: it ends at "FTP
+  // disabled", once, and the marker's switch is not left on.
+  gScenario = "daily backup, FTP turned off in its wait";
+  resetWorld();
+  gConfig.ftpBackupDaily = true;
+  setClock(two - 600);
+  putLocalFiles("day1");
+  passUntil(two);
+  CHECK(gPendingFtpBackup && gPendingFtpBackupIsDaily);
+  gConfig.ftpEnabled = false;
+  passUntil(two + 600);
+  CHECK(server.ctrlConnects == 0 && !gPendingFtpBackup && !gPendingFtpBackupIsDaily && !gFtpBackupMarkerOff);
+  CHECK(timesPrinted("Daily backup failed: FTP disabled\n") == 1);
+  checkNoJobLeft();
+  gScenario.clear();
+}
+
+// ============================================================================
+// A backup leaves the FTP server's copy of a file that is damaged on the server's flash
+// ============================================================================
+// A restore refuses a file with a 0 byte in it, and a .json file that is not one whole JSON text
+// (ftpRestoredFileUsable()). A backup used to send such a file over the last copy that a restore
+// could use. With a backup every day that would be done within a day of the damage.
+static void testBackupLeavesGoodCopy() {
+  for (int ftps = 0; ftps < 2; ++ftps) {
+    const bool useFtps = ftps != 0;
+    gScenario = useFtps ? "backup of a damaged file over FTPS" : "backup of a damaged file over plain FTP";
+
+    // The contacts were cut on flash (a .json file that ends early), and the calibration log has a
+    // 0 byte in it. Neither is sent: the FTP server keeps the copies of the backup before, with no
+    // part beside them. Every other file is the new one. Both are counted and named.
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    std::map<std::string, std::string> older;
+    for (size_t i = 0; i < kBackupFileCount; ++i) {
+      older[kBackupFiles[i].remoteName] = fileText("older", kBackupFiles[i].remoteName);
+    }
+    putBackupOnServer(older);
+    putLocalFiles("new");
+    const std::string contacts = fileText("new", "contacts_config.json");
+    localFiles[CONTACTS_CONFIG_PATH] = contacts.substr(0, contacts.size() - 1);
+    localFiles[CALIBRATION_LOG_PATH] = std::string("new cal", 7) + std::string(1, '\0') + "ibration\n";
+    server.log.clear();
+    FtpResult result = performFtpBackupDetailed();
+    CHECK(result.success && result.filesProcessed == kBackupFileCount - 2 && result.filesFailed == 2);
+    CHECK(strcmp(result.failedFiles, "contacts_config.json, calibration_log.txt") == 0);
+    char want[64];
+    snprintf(want, sizeof(want), "%u files uploaded, 2 failed", (unsigned)(kBackupFileCount - 2));
+    CHECK(strcmp(result.errorMessage, want) == 0);
+    for (size_t i = 0; i < kBackupFileCount; ++i) {
+      const std::string name = kBackupFiles[i].remoteName;
+      const bool kept = name == "contacts_config.json" || name == "calibration_log.txt";
+      CHECK(server.files[kBase + "/" + name] == fileText(kept ? "older" : "new", name));
+    }
+    CHECK(server.files.size() == kBackupFileCount && partFilesOnServer() == 0);
+    CHECK(logged("STOR ") == kBackupFileCount - 2 && !anyStorOntoAName() && !anyDeleOfAName());
+    CHECK(printed("Backup: contacts_config.json is damaged (not a whole JSON file) and was not sent over the "
+                  "FTP server's copy\n"));
+    CHECK(printed("Backup: calibration_log.txt is damaged (a 0 byte in the file) and was not sent over the "
+                  "FTP server's copy\n"));
+    CHECK(levelOf("Backup: contacts_config.json is damaged") == "error");
+    CHECK(levelOf("Backup: calibration_log.txt is damaged") == "error");
+    checkNoJobLeft();
+    CHECK(!hostDog.bitten);
+
+    // What the FTP server holds after it is a backup that a restore takes whole: the two files
+    // come back as they were before the damage.
+    result = performFtpRestoreDetailed();
+    CHECK(result.success && result.filesProcessed == kBackupFileCount && result.filesFailed == 0);
+    CHECK(localFiles[CONTACTS_CONFIG_PATH] == fileText("older", "contacts_config.json"));
+    CHECK(localFiles[CALIBRATION_LOG_PATH] == fileText("older", "calibration_log.txt"));
+    checkNoJobLeft();
+
+    // A file that must be in every backup (the server's settings) is no exception, and neither is
+    // a .json file with something after its end.
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    putBackupOnServer(older);
+    putLocalFiles("new");
+    localFiles[SERVER_CONFIG_PATH] = fileText("new", "server_config.json") + "{\"from\":";
+    result = performFtpBackupDetailed();
+    CHECK(result.success && result.filesProcessed == kBackupFileCount - 1 && result.filesFailed == 1);
+    CHECK(strcmp(result.failedFiles, "server_config.json") == 0);
+    CHECK(server.files[kBase + "/server_config.json"] == fileText("older", "server_config.json"));
+    CHECK(server.files[kBase + "/history_settings.json"] == fileText("new", "history_settings.json"));
+    checkNoJobLeft();
+
+    // Every file is damaged: nothing is sent, and the backup tells of failure.
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    putBackupOnServer(older);
+    for (size_t i = 0; i < kBackupFileCount; ++i) {
+      localFiles[kBackupFiles[i].localPath] = std::string("{\"cut\":", 7) + std::string(1, '\0');
+    }
+    server.log.clear();
+    result = performFtpBackupDetailed();
+    CHECK(!result.success && result.filesProcessed == 0 && result.filesFailed == kBackupFileCount);
+    CHECK(result.errorMessage[0] != '\0' && logged("STOR ") == 0);
+    for (size_t i = 0; i < kBackupFileCount; ++i) {
+      CHECK(server.files[kBase + "/" + kBackupFiles[i].remoteName] == fileText("older", kBackupFiles[i].remoteName));
+    }
+    checkNoJobLeft();
+
+    // An empty file is not sent either, as before (the upload refuses it).
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    putBackupOnServer(older);
+    putLocalFiles("new");
+    localFiles["/email_format.json"] = "";
+    result = performFtpBackupDetailed();
+    CHECK(result.success && result.filesProcessed == kBackupFileCount - 1 && result.filesFailed == 1);
+    CHECK(strcmp(result.failedFiles, "email_format.json") == 0 && !printed("is damaged"));
+    CHECK(server.files[kBase + "/email_format.json"] == fileText("older", "email_format.json"));
+    checkNoJobLeft();
+
+    // The daily backup of such a server: the log names the file, night after night, and the FTP
+    // server still has the copy from before the damage.
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    gConfig.ftpBackupDaily = true;
+    putBackupOnServer(older);
+    putLocalFiles("new");
+    localFiles[CONTACTS_CONFIG_PATH] = contacts.substr(0, contacts.size() - 1);
+    const double two = utc(2026, 1, 15, 2, 0, 0);
+    setClock(two - 600);
+    passUntil(two + 86400.0 + 90);
+    snprintf(want, sizeof(want), "Daily backup: %u files uploaded, 1 not: contacts_config.json\n",
+             (unsigned)(kBackupFileCount - 1));
+    CHECK(server.ctrlConnects == 2 && timesPrinted(want) == 2);
+    CHECK(server.files[kBase + "/contacts_config.json"] == fileText("older", "contacts_config.json"));
+    CHECK(server.files[kBase + "/server_config.json"] == fileText("new", "server_config.json"));
+    checkNoJobLeft();
+  }
+  gScenario.clear();
+}
+
+// ============================================================================
+// A backup that nobody started leaves the FTP server's copy of a file that this server started anew
+// ============================================================================
+// A stored file that is damaged, or one of the clients' that was not read, is moved aside at the
+// next save, and a new file is started in its place (storeMaySave()). The new file holds what came
+// after: of what stood in the old one, the FTP server's copy is the last that a restore can take.
+// The daily backup and the backup after a save do not send the new file over it. Backup Now does,
+// and a restore that takes the file ends it too.
+static void testStartedAnew() {
+  const double two = utc(2026, 1, 15, 2, 0, 0);
+  struct Marked {
+    uint8_t store;
+    const char *remoteName;
+  };
+  static const Marked kMarked[] = {
+      {STORE_CONTACTS, "contacts_config.json"},        {STORE_CLIENT_CONFIGS, "client_config_cache.txt"},
+      {STORE_CALIBRATION, "calibration_data.txt"},     {STORE_REGISTRY, "sensor_registry.json"},
+      {STORE_METADATA, "client_metadata.json"},        {STORE_HISTORY_SETTINGS, "history_settings.json"},
+      {STORE_PANEL_ESTIMATES, "panel_estimates.ndjson"}};
+  const size_t kMarkedCount = sizeof(kMarked) / sizeof(kMarked[0]);
+  std::map<std::string, std::string> older;
+  for (size_t i = 0; i < kBackupFileCount; ++i) {
+    older[kBackupFiles[i].remoteName] = fileText("older", kBackupFiles[i].remoteName);
+  }
+  char line[224];
+
+  // The table of the backup's files and the stores: each of these files is its store's, and the
+  // server's settings, the daily email's layout and the calibration log have none.
+  gScenario = "the store of a file of the backup";
+  resetWorld();
+  size_t withStore = 0;
+  for (size_t i = 0; i < kBackupFileCount; ++i) {
+    const int8_t store = storeOfBackupFile(kBackupFiles[i].localPath);
+    bool marked = false;
+    for (size_t m = 0; m < kMarkedCount; ++m) {
+      if (strcmp(kMarked[m].remoteName, kBackupFiles[i].remoteName) == 0) {
+        marked = true;
+        CHECK(store == (int8_t)kMarked[m].store);
+      }
+    }
+    CHECK(marked == (store >= 0));
+    withStore += store >= 0 ? 1 : 0;
+  }
+  CHECK(withStore == kMarkedCount && kBackupFileCount == kMarkedCount + 3);
+  CHECK(storeOfBackupFile(SERVER_CONFIG_PATH) == -1 && storeOfBackupFile("/email_format.json") == -1);
+  CHECK(storeOfBackupFile(CALIBRATION_LOG_PATH) == -1 && storeOfBackupFile("") == -1);
+  CHECK(storeOfBackupFile("/contacts_config.json.bad") == -1 && storeOfBackupFile("/fs") == -1);
+
+  for (int ftps = 0; ftps < 2; ++ftps) {
+    const bool useFtps = ftps != 0;
+    for (size_t m = 0; m < kMarkedCount; ++m) {
+      const std::string name = kMarked[m].remoteName;
+      const uint16_t bit = (uint16_t)(1u << kMarked[m].store);
+      for (int daily = 0; daily < 2; ++daily) {
+        gScenario = std::string(daily ? "daily backup" : "backup after a save") + " of a server that started " + name +
+                    " anew" + (useFtps ? ", FTPS" : "");
+        resetWorld();
+        gConfig.ftpsEnabled = useFtps;
+        gConfig.ftpBackupDaily = daily != 0;
+        putBackupOnServer(older);
+        putLocalFiles("new");
+        gStoresStartedAnew = bit;
+        setClock(two - 600);
+        if (daily) {
+          passUntil(two + 10);
+        } else {
+          armFtpAutoBackup();
+          backupPass();
+        }
+        // The FTP server has its copy of that file as before, and the new one of every other
+        CHECK(server.ctrlConnects == 1);
+        for (size_t i = 0; i < kBackupFileCount; ++i) {
+          const std::string file = kBackupFiles[i].remoteName;
+          CHECK(server.files[kBase + "/" + file] == fileText(file == name ? "older" : "new", file.c_str()));
+        }
+        CHECK(server.files.size() == kBackupFileCount && partFilesOnServer() == 0);
+        CHECK(logged("STOR ") == kBackupFileCount - 1 && !anyStorOntoAName() && !anyDeleOfAName());
+        snprintf(line, sizeof(line),
+                 "Backup: %s was started anew here, so it was not sent: the FTP server keeps its copy "
+                 "(Restore Now takes it, Backup Now replaces it)\n",
+                 name.c_str());
+        CHECK(timesPrinted(line) == 1 && strlen(line) - 1 < 160);
+        CHECK(levelOf("Backup: " + name + " was started anew") == "error");
+        snprintf(line, sizeof(line), "%s: %u files uploaded, 1 not: %s\n", daily ? "Daily backup" : "Backup after a save",
+                 (unsigned)(kBackupFileCount - 1), name.c_str());
+        CHECK(timesPrinted(line) == 1 && levelOf(daily ? "Daily backup: " : "Backup after a save: ") == "warn");
+        CHECK(gStoresStartedAnew == bit && !gFtpBackupUnattended);
+        checkNoJobLeft();
+        CHECK(!hostDog.bitten);
+
+        // ... and so the next one, whatever asked for it. The restore takes the older copy.
+        putLocalFiles("newer");
+        armFtpAutoBackup();
+        backupPass();
+        CHECK(server.ctrlConnects == 2 && gStoresStartedAnew == bit);
+        CHECK(server.files[kBase + "/" + name] == fileText("older", name.c_str()));
+        CHECK(server.files[kBase + "/server_config.json"] == fileText("newer", "server_config.json"));
+
+        // Backup Now sends the file: whoever presses it says that this server's files are the
+        // ones to keep. From then on it is backed up as any other.
+        putLocalFiles("kept");
+        FtpResult result = performFtpBackupDetailed();
+        CHECK(result.success && result.filesProcessed == kBackupFileCount && result.filesFailed == 0);
+        CHECK(gStoresStartedAnew == 0);
+        checkBackupOnServer("kept", false);
+        putLocalFiles("after");
+        armFtpAutoBackup();
+        backupPass();
+        checkBackupOnServer("after", false);
+        CHECK(timesPrinted("was started anew") == 2);
+        checkNoJobLeft();
+      }
+
+      // Backup Now that could not send the file leaves it marked: the FTP server has its copy still.
+      gScenario = "Backup Now of a server that started " + name + " anew, the upload fails" + (useFtps ? ", FTPS" : "");
+      resetWorld();
+      gConfig.ftpsEnabled = useFtps;
+      putBackupOnServer(older);
+      putLocalFiles("new");
+      gStoresStartedAnew = bit;
+      server.reachable = false;
+      FtpResult result = performFtpBackupDetailed();
+      CHECK(!result.success && gStoresStartedAnew == bit);
+      server.reachable = true;
+      armFtpAutoBackup();
+      backupPass();
+      CHECK(server.files[kBase + "/" + name] == fileText("older", name.c_str()) && gStoresStartedAnew == bit);
+      checkNoJobLeft();
+      // ... and so where the FTP server takes every file but this one
+      resetWorld();
+      gConfig.ftpsEnabled = useFtps;
+      putBackupOnServer(older);
+      putLocalFiles("new");
+      gStoresStartedAnew = (uint16_t)(bit | 0x8000);
+      server.refusesStor.insert(kBase + "/" + name + FTP_UPLOAD_PART_SUFFIX);
+      result = performFtpBackupDetailed();
+      CHECK(result.success && result.filesFailed == 1 && failedHas(result, name.c_str()));
+      CHECK(gStoresStartedAnew == (uint16_t)(bit | 0x8000));
+      CHECK(server.files[kBase + "/" + name] == fileText("older", name.c_str()));
+      server.refusesStor.clear();
+      result = performFtpBackupDetailed();
+      CHECK(result.success && result.filesFailed == 0 && gStoresStartedAnew == 0x8000);
+      checkBackupOnServer("new", false);
+      checkNoJobLeft();
+    }
+
+    // Every store is marked (also bits that are no store's): the files that have no store are
+    // sent, and no other.
+    gScenario = useFtps ? "every file started anew, FTPS" : "every file started anew";
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    putBackupOnServer(older);
+    putLocalFiles("new");
+    gStoresStartedAnew = 0xFFFF;
+    armFtpAutoBackup();
+    backupPass();
+    for (size_t i = 0; i < kBackupFileCount; ++i) {
+      const std::string file = kBackupFiles[i].remoteName;
+      const bool sent = storeOfBackupFile(kBackupFiles[i].localPath) < 0;
+      CHECK(server.files[kBase + "/" + file] == fileText(sent ? "new" : "older", file.c_str()));
+    }
+    CHECK(logged("STOR ") == 3 && gStoresStartedAnew == 0xFFFF);
+    snprintf(line, sizeof(line), "Backup after a save: 3 files uploaded, %u not: ", (unsigned)kMarkedCount);
+    CHECK(timesPrinted(line) == 1 && timesPrinted("was started anew") == kMarkedCount);
+    // Backup Now takes down the marks of the files that it sent, and no other bit
+    FtpResult all = performFtpBackupDetailed();
+    CHECK(all.success && all.filesFailed == 0);
+    uint16_t stores = 0;
+    for (size_t m = 0; m < kMarkedCount; ++m) {
+      stores |= (uint16_t)(1u << kMarked[m].store);
+    }
+    CHECK(gStoresStartedAnew == (uint16_t)(0xFFFF & ~stores));
+    checkBackupOnServer("new", false);
+    checkNoJobLeft();
+
+    // The cache of the clients' configurations was started anew, and one client has reported
+    // since. The FTP server's list of the clients, which a restore rebuilds the cache from, names
+    // them all: it stays, as do the clients' files. Without that, the restore would know one.
+    gScenario = useFtps ? "the clients' configurations started anew, FTPS" : "the clients' configurations started anew";
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    putBackupOnServer(older);
+    server.dirs.insert(kBase + "/clients");
+    server.files[kBase + "/clients_manifest.txt"] = "dev:111\tNorth\ndev:222\tSouth\n";
+    server.files[kBase + "/clients/dev_111.json"] = "{\"site\":\"North\"}";
+    server.files[kBase + "/clients/dev_222.json"] = "{\"site\":\"South\"}";
+    putLocalFiles("new");
+    addSnapshot("dev:222", "South", "{\"site\":\"South, as reported since\"}");
+    gStoresStartedAnew = (uint16_t)(1u << STORE_CLIENT_CONFIGS);
+    server.log.clear();
+    armFtpAutoBackup();
+    backupPass();
+    CHECK(server.files[kBase + "/clients_manifest.txt"] == "dev:111\tNorth\ndev:222\tSouth\n");
+    CHECK(server.files[kBase + "/clients/dev_111.json"] == "{\"site\":\"North\"}");
+    CHECK(server.files[kBase + "/clients/dev_222.json"] == "{\"site\":\"South\"}");
+    CHECK(server.files[kBase + "/client_config_cache.txt"] == fileText("older", "client_config_cache.txt"));
+    CHECK(server.files[kBase + "/contacts_config.json"] == fileText("new", "contacts_config.json"));
+    CHECK(logged("STOR ") == kBackupFileCount - 1 && partFilesOnServer() == 0);
+    snprintf(line, sizeof(line),
+             "Backup after a save: %u files uploaded, 2 not: client_config_cache.txt, clients_manifest.txt\n",
+             (unsigned)(kBackupFileCount - 1));
+    CHECK(timesPrinted(line) == 1);
+    CHECK(gStoresStartedAnew == (uint16_t)(1u << STORE_CLIENT_CONFIGS));
+    checkNoJobLeft();
+    // With no client in memory there is no list to send, and none is counted
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    putBackupOnServer(older);
+    putLocalFiles("new");
+    gStoresStartedAnew = (uint16_t)(1u << STORE_CLIENT_CONFIGS);
+    armFtpAutoBackup();
+    backupPass();
+    snprintf(line, sizeof(line), "Backup after a save: %u files uploaded, 1 not: client_config_cache.txt\n",
+             (unsigned)(kBackupFileCount - 1));
+    CHECK(timesPrinted(line) == 1);
+    // Another store's mark does not hold the clients' list and files back
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    putBackupOnServer(older);
+    putLocalFiles("new");
+    addSnapshot("dev:111", "North", "{\"site\":\"North\"}");
+    addSnapshot("dev:222", "South", "{\"site\":\"South\"}");
+    gStoresStartedAnew = (uint16_t)(0xFFFF & ~(1u << STORE_CLIENT_CONFIGS));
+    armFtpAutoBackup();
+    backupPass();
+    CHECK(server.files[kBase + "/clients_manifest.txt"] == "dev:111\tNorth\ndev:222\tSouth\n");
+    CHECK(server.files[kBase + "/clients/dev_111.json"] == "{\"site\":\"North\"}");
+    CHECK(server.files[kBase + "/client_config_cache.txt"] == fileText("new", "client_config_cache.txt"));
+    // Backup Now sends the list and the clients' files with the cache
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    putBackupOnServer(older);
+    server.files[kBase + "/clients_manifest.txt"] = "dev:111\tNorth\ndev:222\tSouth\n";
+    putLocalFiles("new");
+    addSnapshot("dev:222", "South", "{\"site\":\"South, as reported since\"}");
+    gStoresStartedAnew = (uint16_t)(1u << STORE_CLIENT_CONFIGS);
+    FtpResult now = performFtpBackupDetailed();
+    CHECK(now.success && now.filesFailed == 0 && now.filesProcessed == kBackupFileCount + 2);
+    CHECK(server.files[kBase + "/clients_manifest.txt"] == "dev:222\tSouth\n" && gStoresStartedAnew == 0);
+    CHECK(server.files[kBase + "/clients/dev_222.json"] == "{\"site\":\"South, as reported since\"}");
+    checkNoJobLeft();
+
+    // A restore that takes the file has brought the FTP server's copy back: its mark goes, and the
+    // mark of a file that the restore did not take stays.
+    gScenario = useFtps ? "a restore after a file was started anew, FTPS" : "a restore after a file was started anew";
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    std::map<std::string, std::string> backup = older;
+    backup["calibration_data.txt"] = std::string("cal", 3) + std::string(1, '\0') + "ibration\n";  // no restore takes it
+    putBackupOnServer(backup);
+    putLocalFiles("new");
+    const uint16_t contactsBit = (uint16_t)(1u << STORE_CONTACTS), calibrationBit = (uint16_t)(1u << STORE_CALIBRATION);
+    const uint16_t settingsBit = (uint16_t)(1u << STORE_HISTORY_SETTINGS), cacheBit = (uint16_t)(1u << STORE_CLIENT_CONFIGS);
+    gStoresStartedAnew = contactsBit | calibrationBit | settingsBit | cacheBit;
+    FtpResult restored = performFtpRestoreDetailed();
+    CHECK(restored.success && restored.filesFailed == 1 && failedHas(restored, "calibration_data.txt"));
+    CHECK(gStoresStartedAnew == calibrationBit);
+    CHECK(localFiles[CONTACTS_CONFIG_PATH] == fileText("older", "contacts_config.json"));
+    // The next backup that nobody started sends what the restore took, and not the one file
+    putLocalFiles("after");
+    armFtpAutoBackup();
+    backupPass();
+    CHECK(server.files[kBase + "/contacts_config.json"] == fileText("after", "contacts_config.json"));
+    CHECK(server.files[kBase + "/calibration_data.txt"] == backup["calibration_data.txt"]);
+    checkNoJobLeft();
+
+    // The server's own contacts are damaged when the restore comes: the taking moves them aside
+    // and marks the file, and the restore, which has put the FTP server's copy there, ends that.
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    putBackupOnServer(older);
+    putLocalFiles("new");
+    gStored[STORE_CONTACTS] = TANKALARM_STORED_DAMAGED;
+    restored = performFtpRestoreDetailed();
+    CHECK(restored.success && restored.filesFailed == 0 && gStoresStartedAnew == 0);
+    CHECK(localFiles[CONTACTS_CONFIG_PATH] == fileText("older", "contacts_config.json"));
+    // ... and where the FTP server's copy is none that a restore takes, the mark is left up
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    backup = older;
+    backup["contacts_config.json"] = "{\"contacts\":[";
+    putBackupOnServer(backup);
+    putLocalFiles("new");
+    gStoresStartedAnew = contactsBit;
+    restored = performFtpRestoreDetailed();
+    CHECK(restored.filesFailed == 1 && failedHas(restored, "contacts_config.json") && gStoresStartedAnew == contactsBit);
+    checkNoJobLeft();
+  }
+  gScenario.clear();
+}
+
+// ============================================================================
+// A file that the server's own load found damaged is sent by no backup
+// ============================================================================
+struct StoreFile {
+  uint8_t store;
+  const char *remoteName;
+};
+// The files of the backup that have a store, with what a person set first
+static const StoreFile kStoreFiles[] = {
+    {STORE_CONTACTS, "contacts_config.json"},        {STORE_CLIENT_CONFIGS, "client_config_cache.txt"},
+    {STORE_CALIBRATION, "calibration_data.txt"},     {STORE_HISTORY_SETTINGS, "history_settings.json"},
+    {STORE_REGISTRY, "sensor_registry.json"},        {STORE_METADATA, "client_metadata.json"},
+    {STORE_PANEL_ESTIMATES, "panel_estimates.ndjson"}};
+static const size_t kStoreFileCount = sizeof(kStoreFiles) / sizeof(kStoreFiles[0]);
+static const size_t kPersonSetCount = 4;
+
+static void testDamagedStoreNotSent() {
+  const double two = utc(2026, 1, 15, 2, 0, 0);
+  std::map<std::string, std::string> older;
+  for (size_t i = 0; i < kBackupFileCount; ++i) {
+    older[kBackupFiles[i].remoteName] = fileText("older", kBackupFiles[i].remoteName);
+  }
+  char line[224];
+  static const char *const kHow[] = {"Backup Now", "backup after a save", "daily backup"};
+
+  for (int ftps = 0; ftps < 2; ++ftps) {
+    const bool useFtps = ftps != 0;
+    for (size_t m = 0; m < kStoreFileCount; ++m) {
+      const uint8_t store = kStoreFiles[m].store;
+      const std::string name = kStoreFiles[m].remoteName;
+      for (int how = 0; how < 3; ++how) {
+        // The file reads, and a restore would take its text: only the server's own load, which
+        // knows what the file is for, found it of no use. It stands in its place until a save.
+        gScenario = std::string(kHow[how]) + " of a server whose load found " + name + " damaged" + (useFtps ? ", FTPS" : "");
+        resetWorld();
+        gConfig.ftpsEnabled = useFtps;
+        gConfig.ftpBackupDaily = how == 2;
+        putBackupOnServer(older);
+        putLocalFiles("new");
+        gStored[store] = TANKALARM_STORED_DAMAGED;
+        setClock(two - 600);
+        FtpResult result;
+        if (how == 0) {
+          result = performFtpBackupDetailed();
+          CHECK(result.success && result.filesProcessed == kBackupFileCount - 1 && result.filesFailed == 1);
+          CHECK(failedHas(result, name.c_str()));
+        } else if (how == 1) {
+          armFtpAutoBackup();
+          backupPass();
+        } else {
+          passUntil(two + 10);
+        }
+        CHECK(server.ctrlConnects == 1);
+        for (size_t i = 0; i < kBackupFileCount; ++i) {
+          const std::string file = kBackupFiles[i].remoteName;
+          CHECK(server.files[kBase + "/" + file] == fileText(file == name ? "older" : "new", file.c_str()));
+        }
+        CHECK(server.files.size() == kBackupFileCount && partFilesOnServer() == 0);
+        CHECK(logged("STOR ") == kBackupFileCount - 1 && !anyStorOntoAName() && !anyDeleOfAName());
+        snprintf(line, sizeof(line),
+                 "Backup: %s is damaged (this server could not use it) and was not sent over the FTP server's copy\n",
+                 name.c_str());
+        CHECK(timesPrinted(line) == 1 && strlen(line) - 1 < 160);
+        CHECK(levelOf("Backup: " + name + " is damaged") == "error");
+        CHECK(timesPrinted("was started anew") == 0);
+        if (how != 0) {
+          snprintf(line, sizeof(line), "%s: %u files uploaded, 1 not: %s\n", how == 2 ? "Daily backup" : "Backup after a save",
+                   (unsigned)(kBackupFileCount - 1), name.c_str());
+          CHECK(timesPrinted(line) == 1 && levelOf(how == 2 ? "Daily backup: " : "Backup after a save: ") == "warn");
+        }
+        // Nothing of the server's is changed by it: the file, what the load found, the marks
+        CHECK(localFiles[localPathOf(name.c_str())] == fileText("new", name.c_str()));
+        CHECK(gStored[store] == TANKALARM_STORED_DAMAGED && gStoresStartedAnew == 0 && putAway.empty());
+        checkNoJobLeft();
+        CHECK(!hostDog.bitten);
+
+        // Once the file is one that the server uses (a restore has put the FTP server's copy
+        // there and the server has read it), every backup sends it again.
+        gStored[store] = TANKALARM_STORED_READ;
+        putLocalFiles("read");
+        if (how == 0) {
+          result = performFtpBackupDetailed();
+          CHECK(result.success && result.filesFailed == 0);
+        } else {
+          armFtpAutoBackup();
+          backupPass();
+        }
+        checkBackupOnServer("read", false);
+        CHECK(timesPrinted("is damaged") == 1);
+        checkNoJobLeft();
+      }
+
+      // Damaged, and marked as started anew at an earlier time (the mark of a start, from the
+      // .bad of then): the file is damaged first of all, and Backup Now, which sends nothing of
+      // it, leaves the mark up.
+      gScenario = "a file that is damaged and marked: " + name + (useFtps ? ", FTPS" : "");
+      resetWorld();
+      gConfig.ftpsEnabled = useFtps;
+      putBackupOnServer(older);
+      putLocalFiles("new");
+      gStored[store] = TANKALARM_STORED_DAMAGED;
+      const uint16_t bit = (uint16_t)(1u << store);
+      gStoresStartedAnew = bit;
+      FtpResult both = performFtpBackupDetailed();
+      CHECK(both.success && both.filesFailed == 1 && failedHas(both, name.c_str()) && gStoresStartedAnew == bit);
+      armFtpAutoBackup();
+      backupPass();
+      CHECK(server.files[kBase + "/" + name] == fileText("older", name.c_str()) && gStoresStartedAnew == bit);
+      CHECK(timesPrinted("is damaged (this server could not use it)") == 2 && timesPrinted("was started anew") == 0);
+      CHECK(putAway.empty());
+      checkNoJobLeft();
+    }
+
+    // What a load found otherwise holds no file back: nothing saved yet (a file that a restore has
+    // put there since), a file that was not read (it reads now, or the backup says that it does
+    // not), a file that was read.
+    static const TankAlarmStored kOther[] = {TANKALARM_STORED_NONE, TANKALARM_STORED_UNREAD, TANKALARM_STORED_READ};
+    for (size_t state = 0; state < 3; ++state) {
+      for (int now = 0; now < 2; ++now) {
+        gScenario = std::string("no file is held back for a load that was not 'damaged', state ") + (char)('0' + kOther[state]) +
+                    (useFtps ? ", FTPS" : "");
+        resetWorld();
+        gConfig.ftpsEnabled = useFtps;
+        putBackupOnServer(older);
+        putLocalFiles("new");
+        for (int store = 0; store < STORE_COUNT; ++store) {
+          gStored[store] = kOther[state];
+        }
+        if (now) {
+          const FtpResult result = performFtpBackupDetailed();
+          CHECK(result.success && result.filesFailed == 0 && result.filesProcessed == kBackupFileCount);
+        } else {
+          armFtpAutoBackup();
+          backupPass();
+        }
+        checkBackupOnServer("new", false);
+        CHECK(timesPrinted("is damaged") == 0 && timesPrinted("was started anew") == 0);
+        checkNoJobLeft();
+      }
+    }
+
+    // Every store's file is damaged: the three files that have no store are sent, by Backup Now
+    // too. The clients' list stays with the cache, whatever was held back after the cache.
+    gScenario = useFtps ? "every stored file damaged, FTPS" : "every stored file damaged";
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    putBackupOnServer(older);
+    putLocalFiles("new");
+    addSnapshot("dev:222", "South", "{\"site\":\"South\"}");
+    for (int store = 0; store < STORE_COUNT; ++store) {
+      gStored[store] = TANKALARM_STORED_DAMAGED;
+    }
+    FtpResult all = performFtpBackupDetailed();
+    CHECK(all.success && all.filesProcessed == 3 && all.filesFailed == kStoreFileCount + 1);
+    CHECK(failedHas(all, "clients_manifest.txt") && server.files.count(kBase + "/clients_manifest.txt") == 0);
+    for (size_t i = 0; i < kBackupFileCount; ++i) {
+      const std::string file = kBackupFiles[i].remoteName;
+      const bool sent = storeOfBackupFile(kBackupFiles[i].localPath) < 0;
+      CHECK(server.files[kBase + "/" + file] == fileText(sent ? "new" : "older", file.c_str()));
+      CHECK(failedHas(all, file.c_str()) == !sent);
+    }
+    CHECK(logged("STOR ") == 3 && timesPrinted("is damaged (this server could not use it)") == kStoreFileCount);
+    checkNoJobLeft();
+
+    // The cache of the clients' configurations is damaged, and memory has a client all the same
+    // (one that was set since, where the save could not move the damaged file aside). The list of
+    // the clients and their files go by memory: they stay on the FTP server as they are, in every
+    // backup, as the cache does.
+    for (int how = 0; how < 2; ++how) {
+      gScenario = std::string(kHow[how]) + ": the clients' configurations are damaged" + (useFtps ? ", FTPS" : "");
+      resetWorld();
+      gConfig.ftpsEnabled = useFtps;
+      putBackupOnServer(older);
+      server.dirs.insert(kBase + "/clients");
+      server.files[kBase + "/clients_manifest.txt"] = "dev:111\tNorth\ndev:222\tSouth\n";
+      server.files[kBase + "/clients/dev_111.json"] = "{\"site\":\"North\"}";
+      server.files[kBase + "/clients/dev_222.json"] = "{\"site\":\"South\"}";
+      putLocalFiles("new");
+      addSnapshot("dev:222", "South", "{\"site\":\"South, as set since\"}");
+      gStored[STORE_CLIENT_CONFIGS] = TANKALARM_STORED_DAMAGED;
+      if (how == 0) {
+        const FtpResult result = performFtpBackupDetailed();
+        CHECK(result.success && result.filesProcessed == kBackupFileCount - 1 && result.filesFailed == 2);
+        CHECK(failedHas(result, "client_config_cache.txt") && failedHas(result, "clients_manifest.txt"));
+      } else {
+        armFtpAutoBackup();
+        backupPass();
+        snprintf(line, sizeof(line),
+                 "Backup after a save: %u files uploaded, 2 not: client_config_cache.txt, clients_manifest.txt\n",
+                 (unsigned)(kBackupFileCount - 1));
+        CHECK(timesPrinted(line) == 1);
+      }
+      CHECK(server.files[kBase + "/clients_manifest.txt"] == "dev:111\tNorth\ndev:222\tSouth\n");
+      CHECK(server.files[kBase + "/clients/dev_111.json"] == "{\"site\":\"North\"}");
+      CHECK(server.files[kBase + "/clients/dev_222.json"] == "{\"site\":\"South\"}");
+      CHECK(server.files[kBase + "/client_config_cache.txt"] == fileText("older", "client_config_cache.txt"));
+      CHECK(server.files[kBase + "/contacts_config.json"] == fileText("new", "contacts_config.json"));
+      CHECK(logged("STOR ") == kBackupFileCount - 1 && partFilesOnServer() == 0);
+      checkNoJobLeft();
+
+      // With no client in memory, as a damaged cache leaves it, there is no list to send: none is counted
+      resetWorld();
+      gConfig.ftpsEnabled = useFtps;
+      putBackupOnServer(older);
+      putLocalFiles("new");
+      gStored[STORE_CLIENT_CONFIGS] = TANKALARM_STORED_DAMAGED;
+      if (how == 0) {
+        const FtpResult result = performFtpBackupDetailed();
+        CHECK(result.success && result.filesFailed == 1 && !failedHas(result, "clients_manifest.txt"));
+      } else {
+        armFtpAutoBackup();
+        backupPass();
+        snprintf(line, sizeof(line), "Backup after a save: %u files uploaded, 1 not: client_config_cache.txt\n",
+                 (unsigned)(kBackupFileCount - 1));
+        CHECK(timesPrinted(line) == 1);
+      }
+
+      // Another file that is damaged does not hold the clients' list and files back
+      resetWorld();
+      gConfig.ftpsEnabled = useFtps;
+      putBackupOnServer(older);
+      putLocalFiles("new");
+      addSnapshot("dev:111", "North", "{\"site\":\"North\"}");
+      addSnapshot("dev:222", "South", "{\"site\":\"South\"}");
+      for (int store = 0; store < STORE_COUNT; ++store) {
+        gStored[store] = store == STORE_CLIENT_CONFIGS ? TANKALARM_STORED_READ : TANKALARM_STORED_DAMAGED;
+      }
+      if (how == 0) {
+        (void)performFtpBackupDetailed();
+      } else {
+        armFtpAutoBackup();
+        backupPass();
+      }
+      CHECK(server.files[kBase + "/clients_manifest.txt"] == "dev:111\tNorth\ndev:222\tSouth\n");
+      CHECK(server.files[kBase + "/clients/dev_111.json"] == "{\"site\":\"North\"}");
+      CHECK(server.files[kBase + "/clients/dev_222.json"] == "{\"site\":\"South\"}");
+      CHECK(server.files[kBase + "/client_config_cache.txt"] == fileText("new", "client_config_cache.txt"));
+      checkNoJobLeft();
+    }
+
+    // Backup Now with the cache marked as started anew, and the FTP server refuses the cache's
+    // file: nothing was held back on purpose, so the list and the clients' files are sent, as in
+    // any backup that lost one file. The mark stays with the file that was not sent.
+    gScenario = useFtps ? "Backup Now, the cache's upload is refused, FTPS" : "Backup Now, the cache's upload is refused";
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    putBackupOnServer(older);
+    server.files[kBase + "/clients_manifest.txt"] = "dev:111\tNorth\ndev:222\tSouth\n";
+    putLocalFiles("new");
+    addSnapshot("dev:222", "South", "{\"site\":\"South, as set since\"}");
+    const uint16_t cacheBit = (uint16_t)(1u << STORE_CLIENT_CONFIGS);
+    gStoresStartedAnew = cacheBit;
+    server.refusesStor.insert(kBase + "/client_config_cache.txt" + FTP_UPLOAD_PART_SUFFIX);
+    const FtpResult refused = performFtpBackupDetailed();
+    CHECK(refused.success && refused.filesFailed == 1 && failedHas(refused, "client_config_cache.txt"));
+    CHECK(!failedHas(refused, "clients_manifest.txt") && gStoresStartedAnew == cacheBit && putAway.empty());
+    CHECK(server.files[kBase + "/clients_manifest.txt"] == "dev:222\tSouth\n");
+    CHECK(server.files[kBase + "/clients/dev_222.json"] == "{\"site\":\"South, as set since\"}");
+    CHECK(server.files[kBase + "/client_config_cache.txt"] == fileText("older", "client_config_cache.txt"));
+    checkNoJobLeft();
+  }
+  gScenario.clear();
+}
+
+// ============================================================================
+// What a person set and the server started anew: the mark lasts over a restart
+// ============================================================================
+// A start of the server, as far as the marks go: memory is new, and setup() takes up what the
+// folder has (loop_pins.py holds setup() to that call).
+static void startAgain() {
+  gStoresStartedAnew = 0;
+  gFtpBackupUnattended = false;
+  takeUpStoresStartedAnew();
+}
+
+// A store's file as the backup reads it: the name in the test's files.
+static std::string ownFile(uint8_t store) {
+  return kServerStores[store].path + 3;
+}
+
+// How often the stored files' code said this: it prints each of its lines for the USB port and
+// hands it to the dashboard's log, which this test prints as well.
+static unsigned timesSaid(const std::string &what) {
+  const unsigned printed = timesPrinted(what);
+  CHECK(printed % 2 == 0);
+  return printed / 2;
+}
+
+// The line of a start that took a mark up.
+static std::string takenUpLine(uint8_t store) {
+  return std::string("Stored ") + kServerStores[store].name +
+         " file was started anew before this start: no automatic backup sends it until Backup Now or Restore Now\n";
+}
+
+// The line of a .bad that could not be put away.
+static std::string notPutAwayLine(uint8_t store) {
+  return std::string("Stored ") + kServerStores[store].name +
+         " file: its .bad could not be put away, so after a restart no automatic backup sends the file until Backup Now\n";
+}
+
+static void testStartedAnewOverRestart() {
+  const double two = utc(2026, 1, 15, 2, 0, 0);
+  std::map<std::string, std::string> older;
+  for (size_t i = 0; i < kBackupFileCount; ++i) {
+    older[kBackupFiles[i].remoteName] = fileText("older", kBackupFiles[i].remoteName);
+  }
+  uint16_t personSet = 0;
+  for (size_t m = 0; m < kPersonSetCount; ++m) {
+    personSet |= (uint16_t)(1u << kStoreFiles[m].store);
+  }
+
+  // Which stores hold what a person set: the four, as the sketch's table has them
+  gScenario = "the stores that a person set";
+  for (size_t m = 0; m < kStoreFileCount; ++m) {
+    CHECK(kServerStores[kStoreFiles[m].store].refilled == (m >= kPersonSetCount));
+  }
+
+  // What a start takes up: a .bad beside a file that a person set, and nothing else. Not the
+  // .unread or the .bad of a file that the clients fill again, not a .bad that was put away, not
+  // a save that was cut (.tmp).
+  static const char *const kBeside[] = {".bad", ".unread", ".bad.old", ".bad.tmp", ".tmp", ".bad2", ".ba"};
+  for (size_t m = 0; m < kStoreFileCount; ++m) {
+    const uint8_t store = kStoreFiles[m].store;
+    const uint16_t bit = (uint16_t)(1u << store);
+    for (size_t b = 0; b < sizeof(kBeside) / sizeof(kBeside[0]); ++b) {
+      for (int withFile = 0; withFile < 2; ++withFile) {
+        gScenario = std::string("a start with ") + kStoreFiles[m].remoteName + kBeside[b] + (withFile ? "" : ", and no file of that name");
+        resetWorld();
+        if (withFile) {
+          putLocalFiles("new");
+        }
+        localFiles[ownFile(store) + kBeside[b]] = "what was moved aside";
+        const std::map<std::string, std::string> before = localFiles;
+        gStoresStartedAnew = 0xFFFF;  // (memory is new at a start: the test's own startAgain() makes it so)
+        startAgain();
+        const bool taken = m < kPersonSetCount && b == 0;
+        CHECK(gStoresStartedAnew == (taken ? bit : 0));
+        CHECK(timesSaid(takenUpLine(store)) == (taken ? 1u : 0u) && timesSaid("was started anew before this start") == (taken ? 1u : 0u));
+        CHECK(takenUpLine(store).size() - 1 < 160);
+        CHECK(!taken || levelOf("Stored ", "storage") == "warn");
+        CHECK(dashboardLog.size() == (taken ? 1u : 0u));
+        // One look whose answer is not used, and one for each of the four files: nothing is changed
+        CHECK(pathLooks == 1 + kPersonSetCount && localFiles == before && putAway.empty());
+      }
+    }
+  }
+  gScenario = "a start with nothing moved aside";
+  resetWorld();
+  putLocalFiles("new");
+  startAgain();
+  CHECK(gStoresStartedAnew == 0 && dashboardLog.empty() && pathLooks == 1 + kPersonSetCount);
+  gScenario = "a start with every file moved aside";
+  resetWorld();
+  putLocalFiles("new");
+  for (size_t m = 0; m < kStoreFileCount; ++m) {
+    localFiles[ownFile(kStoreFiles[m].store) + ".bad"] = "damaged";
+    localFiles[ownFile(kStoreFiles[m].store) + ".unread"] = "not read";
+  }
+  startAgain();
+  CHECK(gStoresStartedAnew == personSet && dashboardLog.size() == kPersonSetCount);
+  for (size_t m = 0; m < kStoreFileCount; ++m) {
+    CHECK(timesSaid(takenUpLine(kStoreFiles[m].store)) == (m < kPersonSetCount ? 1u : 0u));
+  }
+
+  // A server that makes no backups (FTP is off) takes the marks up and says nothing: there is
+  // nothing that anyone could do about the line, which would come at every start. Once FTP is
+  // turned on, a backup that nobody started passes the file over and says so itself, and Backup
+  // Now ends the mark as ever.
+  for (size_t m = 0; m < kPersonSetCount; ++m) {
+    const uint8_t store = kStoreFiles[m].store;
+    const std::string name = kStoreFiles[m].remoteName;
+    const uint16_t bit = (uint16_t)(1u << store);
+    gScenario = "a start without FTP, and " + name + " was started anew before it";
+    resetWorld();
+    putBackupOnServer(older);
+    putLocalFiles("new");
+    localFiles[ownFile(store) + ".bad"] = "what was moved aside";
+    gConfig.ftpEnabled = false;
+    for (int start = 0; start < 3; ++start) {
+      startAgain();
+      CHECK(gStoresStartedAnew == bit && dashboardLog.empty() && Serial.printed.empty());
+    }
+    CHECK(putAway.empty() && localFiles.count(ownFile(store) + ".bad") == 1);
+    gConfig.ftpEnabled = true;  // set on the settings page, in this run of the server
+    armFtpAutoBackup();
+    backupPass();
+    CHECK(gStoresStartedAnew == bit && timesPrinted("Backup: " + name + " was started anew here") == 1);
+    CHECK(server.files[kBase + "/" + name] == fileText("older", name.c_str()));
+    CHECK(!printed("was started anew before this start"));
+    // The next start has FTP on, and says it
+    startAgain();
+    CHECK(gStoresStartedAnew == bit && timesSaid(takenUpLine(store)) == 1);
+    const FtpResult sent = performFtpBackupDetailed();
+    CHECK(sent.success && sent.filesFailed == 0 && gStoresStartedAnew == 0 && putAway.size() == 1);
+    CHECK(server.files[kBase + "/" + name] == fileText("new", name.c_str()));
+    startAgain();
+    CHECK(gStoresStartedAnew == 0 && timesSaid(takenUpLine(store)) == 1);
+    checkNoJobLeft();
+  }
+
+  for (int ftps = 0; ftps < 2; ++ftps) {
+    const bool useFtps = ftps != 0;
+    for (size_t m = 0; m < kStoreFileCount; ++m) {
+      const uint8_t store = kStoreFiles[m].store;
+      const std::string name = kStoreFiles[m].remoteName;
+      const std::string own = ownFile(store);
+      const uint16_t bit = (uint16_t)(1u << store);
+      const bool aPersonSetIt = m < kPersonSetCount;
+      for (int daily = 0; daily < 2; ++daily) {
+        for (int restore = 0; restore < 2; ++restore) {
+          gScenario = std::string(daily ? "daily backup" : "backup after a save") + ", restarts and " +
+                      (restore ? "a restore" : "Backup Now") + " after " + name + " was started anew" + (useFtps ? ", FTPS" : "");
+          resetWorld();
+          gConfig.ftpsEnabled = useFtps;
+          gConfig.ftpBackupDaily = daily != 0;
+          putBackupOnServer(older);
+          putLocalFiles("damaged");
+          const std::string damaged = localFiles[own];
+          // The load finds the file of no use, and the first save moves it aside and starts a
+          // new one (the test's storeMaySave(), which does what the sketch's does).
+          gStored[store] = TANKALARM_STORED_DAMAGED;
+          CHECK(storeMaySave(store));
+          CHECK(gStoresStartedAnew == bit && gStored[store] == TANKALARM_STORED_NONE);
+          CHECK(localFiles.count(own) == 0 && localFiles[own + ".bad"] == damaged);
+          putLocalFiles("new");
+          gStored[store] = TANKALARM_STORED_READ;
+          setClock(two - 600);
+          if (daily) {
+            passUntil(two + 10);
+          } else {
+            armFtpAutoBackup();
+            backupPass();
+          }
+          CHECK(server.files[kBase + "/" + name] == fileText("older", name.c_str()));
+          CHECK(server.files[kBase + "/server_config.json"] == fileText("new", "server_config.json"));
+          CHECK(timesPrinted("was started anew here") == 1);
+
+          // The server restarts. What a person set is still not sent by a backup that nobody
+          // started: the .bad says so. What the clients fill again is sent.
+          startAgain();
+          CHECK(gStoresStartedAnew == (aPersonSetIt ? bit : 0));
+          CHECK(timesSaid(takenUpLine(store)) == (aPersonSetIt ? 1u : 0u));
+          putLocalFiles("later");
+          armFtpAutoBackup();
+          backupPass();
+          CHECK(server.files[kBase + "/" + name] == fileText(aPersonSetIt ? "older" : "later", name.c_str()));
+          CHECK(server.files[kBase + "/server_config.json"] == fileText("later", "server_config.json"));
+          CHECK(timesPrinted("was started anew here") == (aPersonSetIt ? 2u : 1u));
+          // ... and after one more restart, and a day
+          startAgain();
+          gConfig.ftpBackupDaily = true;
+          setClock(two + 86400.0 - 600);
+          passUntil(two + 86400.0 + 10);
+          CHECK(server.files[kBase + "/" + name] == fileText(aPersonSetIt ? "older" : "later", name.c_str()));
+          // No backup that nobody started has touched what was moved aside
+          CHECK(putAway.empty() && localFiles[own + ".bad"] == damaged && localFiles.count(own + ".bad.old") == 0);
+          CHECK(gStoresStartedAnew == (aPersonSetIt ? bit : 0));
+
+          // A person's word: Backup Now sends the new file, or a restore takes the FTP server's
+          // copy. The mark goes, and with it the .bad of what a person set, which is kept as
+          // .bad.old: the next start takes no mark up.
+          dashboardLog.clear();
+          if (restore) {
+            const FtpResult result = performFtpRestoreDetailed();
+            CHECK(result.success && !failedHas(result, name.c_str()));
+          } else {
+            putLocalFiles("kept");
+            const FtpResult result = performFtpBackupDetailed();
+            CHECK(result.success && result.filesFailed == 0);
+            CHECK(server.files[kBase + "/" + name] == fileText("kept", name.c_str()));
+          }
+          CHECK(gStoresStartedAnew == 0);
+          if (aPersonSetIt) {
+            CHECK(putAway.size() == 1 && putAway[0] == own + ".bad .old");
+            CHECK(localFiles.count(own + ".bad") == 0 && localFiles[own + ".bad.old"] == damaged);
+          } else {
+            CHECK(putAway.empty() && localFiles[own + ".bad"] == damaged);
+          }
+          CHECK(timesSaid("could not be put away") == 0);
+          startAgain();
+          CHECK(gStoresStartedAnew == 0 && timesSaid("was started anew before this start") == (aPersonSetIt ? 2u : 0u));
+          putLocalFiles("after");
+          armFtpAutoBackup();
+          backupPass();
+          checkBackupOnServer("after", false);
+          checkNoJobLeft();
+          CHECK(!hostDog.bitten);
+        }
+      }
+    }
+
+    // The .bad cannot be put away. The person's word holds for this run of the server: the mark
+    // is down, and the log says what the next start will do. That start takes the mark up again,
+    // and the next Backup Now ends it for good.
+    for (size_t m = 0; m < kPersonSetCount; ++m) {
+      const uint8_t store = kStoreFiles[m].store;
+      const std::string name = kStoreFiles[m].remoteName;
+      const std::string own = ownFile(store);
+      const uint16_t bit = (uint16_t)(1u << store);
+      for (int restore = 0; restore < 2; ++restore) {
+        gScenario = std::string(restore ? "a restore" : "Backup Now") + ", the .bad of " + name + " cannot be put away" +
+                    (useFtps ? ", FTPS" : "");
+        resetWorld();
+        gConfig.ftpsEnabled = useFtps;
+        putBackupOnServer(older);
+        putLocalFiles("new");
+        localFiles[own + ".bad"] = "damaged";
+        startAgain();
+        CHECK(gStoresStartedAnew == bit);
+        localAsideFailsAt = own + ".bad";
+        const FtpResult result = restore ? performFtpRestoreDetailed() : performFtpBackupDetailed();
+        CHECK(result.success && !failedHas(result, name.c_str()));
+        CHECK(gStoresStartedAnew == 0 && putAway.size() == 1 && localFiles[own + ".bad"] == "damaged");
+        CHECK(localFiles.count(own + ".bad.old") == 0);
+        CHECK(timesSaid(notPutAwayLine(store)) == 1 && timesSaid("could not be put away") == 1);
+        CHECK(notPutAwayLine(store).size() - 1 < 160 && levelOf("Stored " + std::string(kServerStores[store].name) + " file: its .bad", "storage") == "warn");
+        // In this run the automatic backups send the file
+        putLocalFiles("sent");
+        armFtpAutoBackup();
+        backupPass();
+        CHECK(server.files[kBase + "/" + name] == fileText("sent", name.c_str()));
+        CHECK(putAway.size() == 1);  // (a backup that nobody started does not try it again)
+        // After a restart they do not, until Backup Now, which can put the .bad away this time
+        startAgain();
+        CHECK(gStoresStartedAnew == bit);
+        putLocalFiles("held");
+        armFtpAutoBackup();
+        backupPass();
+        CHECK(server.files[kBase + "/" + name] == fileText("sent", name.c_str()));
+        localAsideFailsAt.clear();
+        const FtpResult again = performFtpBackupDetailed();
+        CHECK(again.success && again.filesFailed == 0 && gStoresStartedAnew == 0);
+        CHECK(localFiles.count(own + ".bad") == 0 && localFiles[own + ".bad.old"] == "damaged");
+        CHECK(timesSaid("could not be put away") == 1);
+        startAgain();
+        CHECK(gStoresStartedAnew == 0);
+        checkNoJobLeft();
+      }
+
+      // Backup Now that could not send the file settles nothing: the .bad stays, for this run
+      // and for the next start. So where the FTP server is not reached at all.
+      gScenario = "Backup Now cannot send " + name + ", which was started anew before this start" + (useFtps ? ", FTPS" : "");
+      resetWorld();
+      gConfig.ftpsEnabled = useFtps;
+      putBackupOnServer(older);
+      putLocalFiles("new");
+      localFiles[own + ".bad"] = "damaged";
+      startAgain();
+      server.refusesStor.insert(kBase + "/" + name + FTP_UPLOAD_PART_SUFFIX);
+      FtpResult result = performFtpBackupDetailed();
+      CHECK(result.success && result.filesFailed == 1 && failedHas(result, name.c_str()));
+      CHECK(gStoresStartedAnew == bit && putAway.empty() && localFiles[own + ".bad"] == "damaged");
+      server.refusesStor.clear();
+      server.reachable = false;
+      result = performFtpBackupDetailed();
+      CHECK(!result.success && gStoresStartedAnew == bit && putAway.empty());
+      result = performFtpRestoreDetailed();
+      CHECK(!result.success && gStoresStartedAnew == bit && putAway.empty());
+      server.reachable = true;
+      startAgain();
+      CHECK(gStoresStartedAnew == bit);
+      checkNoJobLeft();
+
+      // A restore that does not take the file (the FTP server's copy is none that it takes)
+      // settles nothing either
+      gScenario = "a restore does not take " + name + ", which was started anew before this start" + (useFtps ? ", FTPS" : "");
+      resetWorld();
+      gConfig.ftpsEnabled = useFtps;
+      std::map<std::string, std::string> backup = older;
+      backup[name] = std::string("cut", 3) + std::string(1, '\0');
+      putBackupOnServer(backup);
+      putLocalFiles("new");
+      localFiles[own + ".bad"] = "damaged";
+      startAgain();
+      result = performFtpRestoreDetailed();
+      CHECK(result.success && failedHas(result, name.c_str()));
+      CHECK(gStoresStartedAnew == bit && putAway.empty() && localFiles[own + ".bad"] == "damaged");
+      checkNoJobLeft();
+
+      // The mark is up in memory and there is no .bad (the damaged file was gone when the save
+      // came to move it): Backup Now ends it, and has nothing to put away and nothing to say
+      gScenario = "a mark without a .bad: " + name + (useFtps ? ", FTPS" : "");
+      resetWorld();
+      gConfig.ftpsEnabled = useFtps;
+      putBackupOnServer(older);
+      putLocalFiles("new");
+      gStoresStartedAnew = bit;
+      const std::map<std::string, std::string> files = localFiles;
+      result = performFtpBackupDetailed();
+      CHECK(result.success && result.filesFailed == 0 && gStoresStartedAnew == 0 && localFiles == files);
+      CHECK(timesSaid("could not be put away") == 0 && dashboardLog.empty());
+      startAgain();
+      CHECK(gStoresStartedAnew == 0);
+
+      // An older .bad.old gives way to the newer .bad: one is kept
+      gScenario = "a second time: " + name + (useFtps ? ", FTPS" : "");
+      resetWorld();
+      gConfig.ftpsEnabled = useFtps;
+      putBackupOnServer(older);
+      putLocalFiles("new");
+      localFiles[own + ".bad"] = "damaged the second time";
+      localFiles[own + ".bad.old"] = "damaged the first time";
+      startAgain();
+      CHECK(gStoresStartedAnew == bit);
+      result = performFtpBackupDetailed();
+      CHECK(result.success && gStoresStartedAnew == 0);
+      CHECK(localFiles.count(own + ".bad") == 0 && localFiles[own + ".bad.old"] == "damaged the second time");
+      checkNoJobLeft();
+    }
+
+    // Every file that a person set was started anew before this start, and the FTP server
+    // refuses one of them: Backup Now settles the three that it sent, and not that one, nor a
+    // file that the clients fill again (which has nothing to put away).
+    for (size_t refusedOne = 0; refusedOne < kPersonSetCount; ++refusedOne) {
+      gScenario = std::string("Backup Now sends all but ") + kStoreFiles[refusedOne].remoteName + (useFtps ? ", FTPS" : "");
+      resetWorld();
+      gConfig.ftpsEnabled = useFtps;
+      putBackupOnServer(older);
+      putLocalFiles("new");
+      for (size_t m = 0; m < kStoreFileCount; ++m) {
+        localFiles[ownFile(kStoreFiles[m].store) + ".bad"] = std::string("damaged ") + kStoreFiles[m].remoteName;
+      }
+      startAgain();
+      CHECK(gStoresStartedAnew == personSet);
+      gStoresStartedAnew = 0xFFFF;  // ... and the others in this run
+      server.refusesStor.insert(kBase + "/" + kStoreFiles[refusedOne].remoteName + FTP_UPLOAD_PART_SUFFIX);
+      const FtpResult result = performFtpBackupDetailed();
+      CHECK(result.success && result.filesFailed == 1);
+      uint16_t stores = 0;
+      for (size_t m = 0; m < kStoreFileCount; ++m) {
+        stores |= (uint16_t)(1u << kStoreFiles[m].store);
+      }
+      const uint16_t refusedBit = (uint16_t)(1u << kStoreFiles[refusedOne].store);
+      CHECK(gStoresStartedAnew == (uint16_t)((0xFFFF & ~stores) | refusedBit));
+      CHECK(putAway.size() == kPersonSetCount - 1);
+      for (size_t m = 0; m < kStoreFileCount; ++m) {
+        const std::string own = ownFile(kStoreFiles[m].store);
+        const bool settled = m < kPersonSetCount && m != refusedOne;
+        CHECK(localFiles.count(own + ".bad") == (settled ? 0u : 1u));
+        CHECK(localFiles.count(own + ".bad.old") == (settled ? 1u : 0u));
+        CHECK(!settled || localFiles[own + ".bad.old"] == std::string("damaged ") + kStoreFiles[m].remoteName);
+      }
+      startAgain();
+      CHECK(gStoresStartedAnew == refusedBit);
+      checkNoJobLeft();
+    }
+  }
+  gScenario.clear();
+}
+
+// ============================================================================
+// A file that was started anew and that no backup can send, and the clients' list
+// ============================================================================
+// A backup sends no file of more than FTP_MAX_FILE_BYTES bytes. The cache of the client
+// configurations of a server with many clients is such a file: the clients' list and files, which
+// are sent from memory, carry what it holds. Backup Now ends the mark of a file that it sent. If
+// that were all, the mark of a file that is too large could not be ended, and the backups that
+// nobody started would pass the clients' list and files over for good. So Backup Now ends the
+// mark of a file that is too large as well, and a restore that rebuilt the cache from the FTP
+// server's list ends the cache's. A file that is not there, is empty, or could not be read keeps
+// its mark. And a cache that a restore would refuse holds the clients' list and files back as a
+// cache that the load found damaged does.
+static void testMarkOfWhatIsNotSent() {
+  std::map<std::string, std::string> older;
+  for (size_t i = 0; i < kBackupFileCount; ++i) {
+    older[kBackupFiles[i].remoteName] = fileText("older", kBackupFiles[i].remoteName);
+  }
+  char line[224];
+  static const char *const kHow[] = {"Backup Now", "backup after a save", "daily backup"};
+  const double two = utc(2026, 1, 15, 2, 0, 0);
+  const std::string tooLarge(FTP_MAX_FILE_BYTES + 1, 'x');
+  const std::string kList = "dev:111\tNorth\ndev:222\tSouth\n";
+  const uint16_t cacheBit = (uint16_t)(1u << STORE_CLIENT_CONFIGS);
+  const std::string cacheOwn = ownFile(STORE_CLIENT_CONFIGS);
+
+  for (int ftps = 0; ftps < 2; ++ftps) {
+    const bool useFtps = ftps != 0;
+
+    // ---- A cache that a restore would refuse: the clients' list and files stay, in every backup
+    for (int how = 0; how < 3; ++how) {
+      gScenario = std::string(kHow[how]) + ": the cache of the client configurations has a 0 byte" + (useFtps ? ", FTPS" : "");
+      resetWorld();
+      gConfig.ftpsEnabled = useFtps;
+      gConfig.ftpBackupDaily = how == 2;
+      putBackupOnServer(older);
+      server.dirs.insert(kBase + "/clients");
+      server.files[kBase + "/clients_manifest.txt"] = kList;
+      server.files[kBase + "/clients/dev_111.json"] = "{\"site\":\"North\"}";
+      server.files[kBase + "/clients/dev_222.json"] = "{\"site\":\"South\"}";
+      putLocalFiles("new");
+      // The line of one client has a 0 byte in it, and memory holds that line as the load read
+      // it: up to the byte.
+      localFiles[cacheOwn] = std::string("dev:222\t{\"site\":\"So") + std::string(1, '\0') + "uth\"}\n";
+      addSnapshot("dev:222", "", "{\"site\":\"So");
+      const std::map<std::string, std::string> before = localFiles;
+      setClock(two - 600);
+      if (how == 0) {
+        const FtpResult result = performFtpBackupDetailed();
+        CHECK(result.success && result.filesProcessed == kBackupFileCount - 1 && result.filesFailed == 2);
+        CHECK(strcmp(result.failedFiles, "client_config_cache.txt, clients_manifest.txt") == 0);
+      } else {
+        if (how == 1) {
+          armFtpAutoBackup();
+          backupPass();
+        } else {
+          passUntil(two + 10);
+        }
+        snprintf(line, sizeof(line), "%s: %u files uploaded, 2 not: client_config_cache.txt, clients_manifest.txt\n",
+                 how == 2 ? "Daily backup" : "Backup after a save", (unsigned)(kBackupFileCount - 1));
+        CHECK(timesPrinted(line) == 1);
+      }
+      CHECK(server.ctrlConnects == 1);
+      CHECK(server.files[kBase + "/clients_manifest.txt"] == kList);
+      CHECK(server.files[kBase + "/clients/dev_111.json"] == "{\"site\":\"North\"}");
+      CHECK(server.files[kBase + "/clients/dev_222.json"] == "{\"site\":\"South\"}");
+      CHECK(server.files[kBase + "/client_config_cache.txt"] == fileText("older", "client_config_cache.txt"));
+      CHECK(server.files[kBase + "/contacts_config.json"] == fileText("new", "contacts_config.json"));
+      CHECK(logged("STOR ") == kBackupFileCount - 1 && partFilesOnServer() == 0);
+      CHECK(timesPrinted("Backup: client_config_cache.txt is damaged (a 0 byte in the file) and was not sent over the "
+                         "FTP server's copy\n") == 1);
+      CHECK(localFiles == before && gStoresStartedAnew == 0 && putAway.empty());
+      checkNoJobLeft();
+
+      // With no client in memory there is no list to send, and none is counted
+      resetWorld();
+      gConfig.ftpsEnabled = useFtps;
+      gConfig.ftpBackupDaily = how == 2;
+      putBackupOnServer(older);
+      putLocalFiles("new");
+      localFiles[cacheOwn] = std::string("dev:222\t{\"site\":\"So") + std::string(1, '\0') + "uth\"}\n";
+      setClock(two - 600);
+      if (how == 0) {
+        const FtpResult result = performFtpBackupDetailed();
+        CHECK(result.success && result.filesFailed == 1 && strcmp(result.failedFiles, "client_config_cache.txt") == 0);
+      } else {
+        if (how == 1) {
+          armFtpAutoBackup();
+          backupPass();
+        } else {
+          passUntil(two + 10);
+        }
+        snprintf(line, sizeof(line), "%s: %u files uploaded, 1 not: client_config_cache.txt\n",
+                 how == 2 ? "Daily backup" : "Backup after a save", (unsigned)(kBackupFileCount - 1));
+        CHECK(timesPrinted(line) == 1);
+      }
+
+      // Another file that a restore would refuse holds the clients' list and files back no more
+      // than it did: each of the files that the check reads, one at a time.
+      for (size_t i = 0; i < kBackupFileCount; ++i) {
+        if (strcmp(kBackupFiles[i].remoteName, "client_config_cache.txt") == 0) {
+          continue;
+        }
+        resetWorld();
+        gConfig.ftpsEnabled = useFtps;
+        gConfig.ftpBackupDaily = how == 2;
+        putBackupOnServer(older);
+        putLocalFiles("new");
+        localFiles[kBackupFiles[i].localPath] = std::string("{\"cut\":", 7) + std::string(1, '\0');
+        addSnapshot("dev:111", "North", "{\"site\":\"North\"}");
+        addSnapshot("dev:222", "South", "{\"site\":\"South\"}");
+        setClock(two - 600);
+        if (how == 0) {
+          const FtpResult result = performFtpBackupDetailed();
+          CHECK(result.filesFailed == 1 && strcmp(result.failedFiles, kBackupFiles[i].remoteName) == 0);
+        } else if (how == 1) {
+          armFtpAutoBackup();
+          backupPass();
+        } else {
+          passUntil(two + 10);
+        }
+        CHECK(server.files[kBase + "/clients_manifest.txt"] == kList);
+        CHECK(server.files[kBase + "/clients/dev_111.json"] == "{\"site\":\"North\"}");
+        CHECK(server.files[kBase + "/clients/dev_222.json"] == "{\"site\":\"South\"}");
+        CHECK(server.files[kBase + "/client_config_cache.txt"] == fileText("new", "client_config_cache.txt"));
+        checkNoJobLeft();
+      }
+    }
+    // The cache is held back, and a file that the backup comes to after it is one that a restore
+    // would refuse: the list and the clients' files stay all the same. So with a cache that has a
+    // 0 byte, with one that the load found damaged, and with one that was started anew.
+    for (int why = 0; why < 3; ++why) {
+      static const char *const kWhy[] = {"has a 0 byte", "was found damaged by the load", "was started anew"};
+      gScenario = std::string("the cache ") + kWhy[why] + ", and a later file has a 0 byte" + (useFtps ? ", FTPS" : "");
+      resetWorld();
+      gConfig.ftpsEnabled = useFtps;
+      putBackupOnServer(older);
+      server.dirs.insert(kBase + "/clients");
+      server.files[kBase + "/clients_manifest.txt"] = kList;
+      server.files[kBase + "/clients/dev_111.json"] = "{\"site\":\"North\"}";
+      server.files[kBase + "/clients/dev_222.json"] = "{\"site\":\"South\"}";
+      putLocalFiles("new");
+      addSnapshot("dev:222", "South", "{\"site\":\"South, as set since\"}");
+      if (why == 0) {
+        localFiles[cacheOwn] = std::string("dev:222\t{\"site\":\"So") + std::string(1, '\0') + "uth\"}\n";
+      } else if (why == 1) {
+        gStored[STORE_CLIENT_CONFIGS] = TANKALARM_STORED_DAMAGED;
+      } else {
+        gStoresStartedAnew = cacheBit;
+      }
+      localFiles["/calibration_data.txt"] = std::string("cal", 3) + std::string(1, '\0') + "ibration\n";
+      localFiles["/history_settings.json"] = "{\"hotDays\":";
+      armFtpAutoBackup();
+      backupPass();
+      snprintf(line, sizeof(line),
+               "Backup after a save: %u files uploaded, 4 not: client_config_cache.txt, calibration_data.txt, "
+               "history_settings.json, clients_manifest.txt\n",
+               (unsigned)(kBackupFileCount - 3));
+      CHECK(timesPrinted(line) == 1);
+      CHECK(server.files[kBase + "/clients_manifest.txt"] == kList);
+      CHECK(server.files[kBase + "/clients/dev_222.json"] == "{\"site\":\"South\"}");
+      CHECK(server.files[kBase + "/client_config_cache.txt"] == fileText("older", "client_config_cache.txt"));
+      CHECK(logged("STOR ") == kBackupFileCount - 3);
+      checkNoJobLeft();
+    }
+    // Backup Now of a cache that was started anew and has a 0 byte: nothing of the clients' is
+    // sent, and the mark stays.
+    gScenario = useFtps ? "Backup Now: the cache started anew has a 0 byte, FTPS" : "Backup Now: the cache started anew has a 0 byte";
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    putBackupOnServer(older);
+    server.files[kBase + "/clients_manifest.txt"] = kList;
+    putLocalFiles("new");
+    localFiles[cacheOwn] = std::string("dev:222\t{\"site\":\"So") + std::string(1, '\0') + "uth\"}\n";
+    localFiles[cacheOwn + ".bad"] = "what was moved aside";
+    addSnapshot("dev:222", "", "{\"site\":\"So");
+    gStoresStartedAnew = cacheBit;
+    {
+      const FtpResult result = performFtpBackupDetailed();
+      CHECK(result.success && result.filesFailed == 2 && failedHas(result, "clients_manifest.txt"));
+      CHECK(gStoresStartedAnew == cacheBit && putAway.empty());
+      CHECK(server.files[kBase + "/clients_manifest.txt"] == kList && localFiles.count(cacheOwn + ".bad") == 1);
+    }
+    checkNoJobLeft();
+
+    // ---- A file that was started anew and is too large for a backup to send
+    for (size_t m = 0; m < kStoreFileCount; ++m) {
+      const uint8_t store = kStoreFiles[m].store;
+      const std::string name = kStoreFiles[m].remoteName;
+      const std::string own = ownFile(store);
+      const uint16_t bit = (uint16_t)(1u << store);
+      const bool aPersonSetIt = m < kPersonSetCount;
+      const bool required = name == "history_settings.json";  // a backup without it counts it as failed
+      gScenario = name + " was started anew and is too large for a backup" + (useFtps ? ", FTPS" : "");
+      resetWorld();
+      gConfig.ftpsEnabled = useFtps;
+      gConfig.ftpBackupDaily = true;
+      putBackupOnServer(older);
+      putLocalFiles("new");
+      localFiles[own] = tooLarge;
+      localFiles[own + ".bad"] = "what was moved aside";
+      gStoresStartedAnew = (uint16_t)(bit | 0x8000);
+      // The backups that nobody started pass it over as one that was started anew, and say so
+      setClock(two - 600);
+      passUntil(two + 10);
+      armFtpAutoBackup();
+      backupPass();
+      CHECK(server.ctrlConnects == 2 && gStoresStartedAnew == (uint16_t)(bit | 0x8000) && putAway.empty());
+      CHECK(server.files[kBase + "/" + name] == fileText("older", name.c_str()));
+      snprintf(line, sizeof(line), "Backup: %s was started anew here, so it was not sent", name.c_str());
+      CHECK(timesPrinted(line) == 2);
+      snprintf(line, sizeof(line), "Daily backup: %u files uploaded, 1 not: %s\n", (unsigned)(kBackupFileCount - 1), name.c_str());
+      CHECK(timesPrinted(line) == 1);
+      // Backup Now cannot send it either. Its word ends the mark all the same, and the .bad of
+      // what a person set is put away: no other bit goes.
+      Serial.printed.clear();
+      FtpResult result = performFtpBackupDetailed();
+      CHECK(result.success && result.filesProcessed == kBackupFileCount - 1);
+      CHECK(result.filesFailed == (required ? 1 : 0) && failedHas(result, name.c_str()) == required);
+      CHECK(server.files[kBase + "/" + name] == fileText("older", name.c_str()));
+      CHECK(gStoresStartedAnew == 0x8000);
+      if (aPersonSetIt) {
+        CHECK(putAway.size() == 1 && putAway[0] == own + ".bad .old");
+        CHECK(localFiles.count(own + ".bad") == 0 && localFiles[own + ".bad.old"] == "what was moved aside");
+      } else {
+        CHECK(putAway.empty() && localFiles[own + ".bad"] == "what was moved aside");
+      }
+      CHECK(timesPrinted("was started anew") == 0 && timesPrinted("could not be put away") == 0);
+      CHECK(localFiles[own] == tooLarge);
+      // From then on the file is one that is too large, as before: passed over without a word in
+      // the log, by the backups that nobody started too. A start takes no mark up.
+      Serial.printed.clear();
+      armFtpAutoBackup();
+      backupPass();
+      CHECK(timesPrinted("was started anew") == 0 && gStoresStartedAnew == 0x8000);
+      snprintf(line, sizeof(line), "Backup after a save: %u files uploaded", (unsigned)(kBackupFileCount - 1));
+      CHECK(timesPrinted(line) == 1);
+      CHECK(timesPrinted(std::string(line) + ", 1 not: " + name + "\n") == (required ? 1u : 0u));
+      dashboardLog.clear();
+      startAgain();
+      CHECK(gStoresStartedAnew == 0 && dashboardLog.empty());
+      checkNoJobLeft();
+
+      // One byte less and it is sent (where a restore takes such a text: not a .json file of x)
+      if (name == "client_config_cache.txt" || name == "calibration_data.txt") {
+        const std::string fits(FTP_MAX_FILE_BYTES, 'x');
+        resetWorld();
+        gConfig.ftpsEnabled = useFtps;
+        putBackupOnServer(older);
+        putLocalFiles("new");
+        localFiles[own] = fits;
+        localFiles[own + ".bad"] = "what was moved aside";
+        gStoresStartedAnew = bit;
+        result = performFtpBackupDetailed();
+        CHECK(result.success && result.filesFailed == 0 && result.filesProcessed == kBackupFileCount);
+        CHECK(server.files[kBase + "/" + name] == fits && gStoresStartedAnew == 0 && putAway.size() == 1);
+        checkNoJobLeft();
+      }
+
+      // A file that is not there, one that is empty and one that could not be read keep their
+      // marks through Backup Now: this server holds nothing of them to keep, or cannot tell.
+      for (int what = 0; what < 3; ++what) {
+        static const char *const kWhat[] = {"is not there", "is empty", "cannot be read"};
+        gScenario = "Backup Now: " + name + " was started anew and " + kWhat[what] + (useFtps ? ", FTPS" : "");
+        resetWorld();
+        gConfig.ftpsEnabled = useFtps;
+        putBackupOnServer(older);
+        putLocalFiles("new");
+        localFiles[own + ".bad"] = "what was moved aside";
+        if (what == 0) {
+          localFiles.erase(own);
+        } else if (what == 1) {
+          localFiles[own] = "";
+        } else {
+          localUnreadable.insert(own);
+        }
+        gStoresStartedAnew = bit;
+        result = performFtpBackupDetailed();
+        CHECK(result.success && result.filesProcessed == kBackupFileCount - 1);
+        CHECK(result.filesFailed == ((what == 0 && !required) ? 0 : 1));
+        CHECK(gStoresStartedAnew == bit && putAway.empty() && localFiles.count(own + ".bad") == 1);
+        CHECK(server.files[kBase + "/" + name] == fileText("older", name.c_str()));
+        checkNoJobLeft();
+      }
+
+      // A file that is too large and was not started anew: nothing is put away for it, and no
+      // mark of another file goes.
+      gScenario = "Backup Now: " + name + " is too large, and was not started anew" + (useFtps ? ", FTPS" : "");
+      resetWorld();
+      gConfig.ftpsEnabled = useFtps;
+      putBackupOnServer(older);
+      putLocalFiles("new");
+      localFiles[own] = tooLarge;
+      localFiles[own + ".bad"] = "of another time";
+      gStoresStartedAnew = 0x8000;
+      result = performFtpBackupDetailed();
+      CHECK(result.success && gStoresStartedAnew == 0x8000 && putAway.empty());
+      CHECK(localFiles[own + ".bad"] == "of another time");
+      checkNoJobLeft();
+    }
+
+    // ---- The server with many clients: the cache is too large, the list and the files carry it
+    gScenario = useFtps ? "a cache too large for a backup, started anew, FTPS" : "a cache too large for a backup, started anew";
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    putBackupOnServer(older);
+    server.files.erase(kBase + "/client_config_cache.txt");  // no backup ever held it
+    server.dirs.insert(kBase + "/clients");
+    server.files[kBase + "/clients_manifest.txt"] = kList;
+    server.files[kBase + "/clients/dev_111.json"] = "{\"site\":\"North\"}";
+    server.files[kBase + "/clients/dev_222.json"] = "{\"site\":\"South\"}";
+    putLocalFiles("new");
+    localFiles[cacheOwn] = tooLarge;
+    localFiles[cacheOwn + ".bad"] = "what was moved aside";
+    addSnapshot("dev:222", "South", "{\"site\":\"South, as set since\"}");
+    gStoresStartedAnew = cacheBit;
+    // A backup that nobody started: the list and the clients' files stay, with what they held
+    armFtpAutoBackup();
+    backupPass();
+    CHECK(server.files[kBase + "/clients_manifest.txt"] == kList);
+    CHECK(server.files[kBase + "/clients/dev_111.json"] == "{\"site\":\"North\"}");
+    CHECK(server.files[kBase + "/clients/dev_222.json"] == "{\"site\":\"South\"}");
+    CHECK(server.files.count(kBase + "/client_config_cache.txt") == 0 && gStoresStartedAnew == cacheBit && putAway.empty());
+    snprintf(line, sizeof(line),
+             "Backup after a save: %u files uploaded, 2 not: client_config_cache.txt, clients_manifest.txt\n",
+             (unsigned)(kBackupFileCount - 1));
+    CHECK(timesPrinted(line) == 1);
+    // Backup Now: the list and the files are this server's from now on, and the mark is ended
+    {
+      Serial.printed.clear();
+      const FtpResult result = performFtpBackupDetailed();
+      CHECK(result.success && result.filesFailed == 0 && result.filesProcessed == kBackupFileCount - 1 + 2);
+      CHECK(server.files[kBase + "/clients_manifest.txt"] == "dev:222\tSouth\n");
+      CHECK(server.files[kBase + "/clients/dev_222.json"] == "{\"site\":\"South, as set since\"}");
+      CHECK(server.files.count(kBase + "/client_config_cache.txt") == 0);
+      CHECK(gStoresStartedAnew == 0 && putAway.size() == 1 && putAway[0] == cacheOwn + ".bad .old");
+      CHECK(localFiles.count(cacheOwn + ".bad") == 0 && localFiles.count(cacheOwn + ".bad.old") == 1);
+      CHECK(timesPrinted("was started anew") == 0);
+    }
+    // ... so the next backup that nobody started sends what was set after it, and a start takes
+    // no mark up
+    strlcpy(gClientConfigs[0].payload, "{\"site\":\"South, set once more\"}", sizeof(gClientConfigs[0].payload));
+    addSnapshot("dev:333", "East", "{\"site\":\"East\"}");
+    Serial.printed.clear();
+    armFtpAutoBackup();
+    backupPass();
+    CHECK(server.files[kBase + "/clients_manifest.txt"] == "dev:222\tSouth\ndev:333\tEast\n");
+    CHECK(server.files[kBase + "/clients/dev_222.json"] == "{\"site\":\"South, set once more\"}");
+    CHECK(server.files[kBase + "/clients/dev_333.json"] == "{\"site\":\"East\"}");
+    snprintf(line, sizeof(line), "Backup after a save: %u files uploaded\n", (unsigned)(kBackupFileCount - 1 + 3));
+    CHECK(timesPrinted(line) == 1 && timesPrinted("was started anew") == 0);
+    dashboardLog.clear();
+    startAgain();
+    CHECK(gStoresStartedAnew == 0 && dashboardLog.empty());
+    checkNoJobLeft();
+    // Every file was started anew, and the cache is too large: Backup Now ends the mark of each,
+    // of those that it sent before the cache and after it too, and no bit that is no store's.
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    putBackupOnServer(older);
+    putLocalFiles("new");
+    localFiles[cacheOwn] = tooLarge;
+    gStoresStartedAnew = 0xFFFF;
+    {
+      uint16_t stores = 0;
+      for (size_t m = 0; m < kStoreFileCount; ++m) {
+        stores |= (uint16_t)(1u << kStoreFiles[m].store);
+      }
+      const FtpResult result = performFtpBackupDetailed();
+      CHECK(result.success && result.filesFailed == 0 && result.filesProcessed == kBackupFileCount - 1);
+      CHECK(gStoresStartedAnew == (uint16_t)(0xFFFF & ~stores) && putAway.size() == kPersonSetCount);
+    }
+    checkNoJobLeft();
+
+    // ---- A restore that rebuilds the cache from the FTP server's list of the clients
+    for (int withCacheFile = 0; withCacheFile < 2; ++withCacheFile) {
+      gScenario = std::string("a restore of the clients' list after the cache was started anew") +
+                  (withCacheFile ? ", the cache's file is refused" : ", no file of the cache in the backup") +
+                  (useFtps ? ", FTPS" : "");
+      resetWorld();
+      gConfig.ftpsEnabled = useFtps;
+      std::map<std::string, std::string> backup = older;
+      backup["calibration_data.txt"] = std::string("cal", 3) + std::string(1, '\0') + "ibration\n";  // no restore takes it
+      putBackupOnServer(backup);
+      if (withCacheFile) {
+        server.files[kBase + "/client_config_cache.txt"] = std::string("dev:1", 5) + std::string(1, '\0') + "11\t{}\n";
+      } else {
+        server.files.erase(kBase + "/client_config_cache.txt");
+      }
+      server.dirs.insert(kBase + "/clients");
+      server.files[kBase + "/clients_manifest.txt"] = kList;
+      server.files[kBase + "/clients/dev_111.json"] = "{\"site\":\"North\"}";
+      server.files[kBase + "/clients/dev_222.json"] = "{\"site\":\"South\"}";
+      putLocalFiles("new");
+      localFiles[cacheOwn + ".bad"] = "what was moved aside";
+      addSnapshot("dev:222", "South", "{\"site\":\"South, as set since\"}");
+      localFiles[ownFile(STORE_CONTACTS) + ".bad"] = "what was moved aside";
+      const uint16_t calibrationBit = (uint16_t)(1u << STORE_CALIBRATION);
+      const uint16_t contactsBit = (uint16_t)(1u << STORE_CONTACTS);
+      gStoresStartedAnew = (uint16_t)(cacheBit | calibrationBit | contactsBit | 0x8000);
+      FtpResult restored = performFtpRestoreDetailed();
+      CHECK(restored.success && restored.filesFailed == 2);
+      CHECK(failedHas(restored, "client_config_cache.txt") && failedHas(restored, "calibration_data.txt"));
+      CHECK(restored.filesProcessed == kBackupFileCount - 2 + 2);
+      // The cache is the FTP server's again, by its list: that mark goes, with the mark of the
+      // contacts, whose file the restore took, and no other.
+      CHECK(cachedConfigOf(localFiles[kCachePath], "dev:111") == "{\"site\":\"North\"}");
+      CHECK(cachedConfigOf(localFiles[kCachePath], "dev:222") == "{\"site\":\"South\"}");
+      CHECK(gStoresStartedAnew == (uint16_t)(calibrationBit | 0x8000));
+      std::set<std::string> wantAway;
+      wantAway.insert(cacheOwn + ".bad .old");
+      wantAway.insert(ownFile(STORE_CONTACTS) + ".bad .old");
+      CHECK(putAway.size() == 2 && std::set<std::string>(putAway.begin(), putAway.end()) == wantAway);
+      CHECK(localFiles.count(cacheOwn + ".bad") == 0 && localFiles.count(cacheOwn + ".bad.old") == 1);
+      checkNoJobLeft();
+
+      // The list names clients, and none of their files comes: the cache is not rebuilt, and the
+      // mark stays.
+      resetWorld();
+      gConfig.ftpsEnabled = useFtps;
+      putBackupOnServer(older);
+      if (withCacheFile) {
+        server.files[kBase + "/client_config_cache.txt"] = std::string("dev:1", 5) + std::string(1, '\0') + "11\t{}\n";
+      } else {
+        server.files.erase(kBase + "/client_config_cache.txt");
+      }
+      server.dirs.insert(kBase + "/clients");
+      server.files[kBase + "/clients_manifest.txt"] = kList;
+      putLocalFiles("new");
+      localFiles[cacheOwn + ".bad"] = "what was moved aside";
+      gStoresStartedAnew = cacheBit;
+      restored = performFtpRestoreDetailed();
+      CHECK(restored.success && failedHas(restored, "client configs") && failedHas(restored, "client_config_cache.txt"));
+      CHECK(gStoresStartedAnew == cacheBit && putAway.empty() && localFiles.count(kCachePath) == 0);
+      checkNoJobLeft();
+
+      // No list in the backup: nothing of the clients' is restored, and the mark stays
+      resetWorld();
+      gConfig.ftpsEnabled = useFtps;
+      putBackupOnServer(older);
+      if (withCacheFile) {
+        server.files[kBase + "/client_config_cache.txt"] = std::string("dev:1", 5) + std::string(1, '\0') + "11\t{}\n";
+      } else {
+        server.files.erase(kBase + "/client_config_cache.txt");
+      }
+      putLocalFiles("new");
+      localFiles[cacheOwn + ".bad"] = "what was moved aside";
+      gStoresStartedAnew = cacheBit;
+      restored = performFtpRestoreDetailed();
+      CHECK(restored.success && restored.filesFailed == 1 && failedHas(restored, "client_config_cache.txt"));
+      CHECK(gStoresStartedAnew == cacheBit && putAway.empty());
+      checkNoJobLeft();
+    }
+    // The list names a client whose file does not come, and this server holds no copy of it:
+    // the cache is rebuilt without that client, so it holds less than the FTP server's list
+    // names. The mark of a cache that was started anew stays, with the cache's own file in the
+    // backup (which the restore took just before, and the rebuilt cache replaced) and without.
+    // The backups that nobody started go on leaving the list and the files as they are, and
+    // the next restore, to which the file comes, ends the mark.
+    for (int withCacheFile = 0; withCacheFile < 2; ++withCacheFile) {
+      gScenario = std::string("a restore after the cache was started anew, and one client's file does not come") +
+                  (withCacheFile ? ", the backup has the cache's file" : ", no file of the cache in the backup") +
+                  (useFtps ? ", FTPS" : "");
+      resetWorld();
+      gConfig.ftpsEnabled = useFtps;
+      putBackupOnServer(older);
+      if (!withCacheFile) {
+        server.files.erase(kBase + "/client_config_cache.txt");
+      }
+      server.dirs.insert(kBase + "/clients");
+      server.files[kBase + "/clients_manifest.txt"] = kList;
+      server.files[kBase + "/clients/dev_111.json"] = "{\"site\":\"North\"}";
+      server.files[kBase + "/clients/dev_222.json"] = "{\"site\":\"South\"}";
+      server.refusesRetr.insert(kBase + "/clients/dev_111.json");
+      putLocalFiles("new");
+      localFiles[cacheOwn + ".bad"] = "what was moved aside";
+      localFiles[ownFile(STORE_CONTACTS) + ".bad"] = "what was moved aside";
+      addSnapshot("dev:222", "South", "{\"site\":\"South, as set since\"}");
+      const uint16_t contactsBit = (uint16_t)(1u << STORE_CONTACTS);
+      gStoresStartedAnew = (uint16_t)(cacheBit | contactsBit | 0x8000);
+      FtpResult restored = performFtpRestoreDetailed();
+      CHECK(restored.success && restored.filesFailed == (withCacheFile ? 0 : 1));
+      CHECK(restored.filesProcessed == kBackupFileCount - (withCacheFile ? 0 : 1) + 1);
+      CHECK(cachedConfigOf(localFiles[kCachePath], "dev:111") == "(no line)");
+      CHECK(cachedConfigOf(localFiles[kCachePath], "dev:222") == "{\"site\":\"South\"}");
+      // The contacts' mark goes, whose file the restore took: the cache's stays, and its .bad
+      CHECK(gStoresStartedAnew == (uint16_t)(cacheBit | 0x8000));
+      CHECK(putAway.size() == 1 && putAway[0] == ownFile(STORE_CONTACTS) + ".bad .old");
+      CHECK(localFiles.count(cacheOwn + ".bad") == 1 && localFiles.count(cacheOwn + ".bad.old") == 0);
+      checkNoJobLeft();
+      // After a restart the mark is up again, and a backup after a save leaves the FTP server's
+      // list and files as they are
+      startAgain();
+      CHECK((gStoresStartedAnew & cacheBit) != 0);
+      gClientConfigCount = 0;  // (the restore's caller reads the cache again)
+      addSnapshot("dev:222", "South", "{\"site\":\"South\"}");
+      Serial.printed.clear();
+      armFtpAutoBackup();
+      backupPass();
+      CHECK(timesPrinted("Backup: client_config_cache.txt was started anew here") == 1);
+      CHECK(printed("not: client_config_cache.txt, clients_manifest.txt\n"));
+      CHECK(server.files[kBase + "/clients_manifest.txt"] == kList);
+      CHECK(server.files[kBase + "/clients/dev_111.json"] == "{\"site\":\"North\"}");
+      // The next restore gets the file: the cache has both clients, and the mark ends
+      server.refusesRetr.clear();
+      putAway.clear();
+      restored = performFtpRestoreDetailed();
+      CHECK(restored.success && restored.filesProcessed == kBackupFileCount - (withCacheFile ? 0 : 1) + 2);
+      CHECK(cachedConfigOf(localFiles[kCachePath], "dev:111") == "{\"site\":\"North\"}");
+      CHECK(cachedConfigOf(localFiles[kCachePath], "dev:222") == "{\"site\":\"South\"}");
+      CHECK((gStoresStartedAnew & cacheBit) == 0 && putAway.size() == 1 && putAway[0] == cacheOwn + ".bad .old");
+      checkNoJobLeft();
+
+      // A client whose file does not come and whose copy this server holds keeps its line: the
+      // cache has a line for every client of the list, and the mark ends.
+      gScenario = std::string("a restore after the cache was started anew, and one client is kept from the copy held here") +
+                  (withCacheFile ? ", the backup has the cache's file" : "") + (useFtps ? ", FTPS" : "");
+      resetWorld();
+      gConfig.ftpsEnabled = useFtps;
+      putBackupOnServer(older);
+      if (!withCacheFile) {
+        server.files.erase(kBase + "/client_config_cache.txt");
+      }
+      server.dirs.insert(kBase + "/clients");
+      server.files[kBase + "/clients_manifest.txt"] = kList;
+      server.files[kBase + "/clients/dev_111.json"] = "{\"site\":\"North\"}";
+      server.files[kBase + "/clients/dev_222.json"] = "{\"site\":\"South\"}";
+      server.refusesRetr.insert(kBase + "/clients/dev_111.json");
+      putLocalFiles("new");
+      localFiles[cacheOwn + ".bad"] = "what was moved aside";
+      addSnapshot("dev:111", "North", "{\"site\":\"North, as set since\"}");
+      gStoresStartedAnew = cacheBit;
+      restored = performFtpRestoreDetailed();
+      CHECK(restored.success && cachedConfigOf(localFiles[kCachePath], "dev:111") == "{\"site\":\"North, as set since\"}");
+      CHECK(cachedConfigOf(localFiles[kCachePath], "dev:222") == "{\"site\":\"South\"}");
+      CHECK(gStoresStartedAnew == 0 && putAway.size() == 1 && putAway[0] == cacheOwn + ".bad .old");
+      checkNoJobLeft();
+
+      // The same restore where nothing was started anew: no mark is set by it, and nothing is put
+      // away (what a later backup does with such a cache is as it was before this rule).
+      gScenario = std::string("a restore to which one client's file does not come, nothing started anew") + (useFtps ? ", FTPS" : "");
+      resetWorld();
+      gConfig.ftpsEnabled = useFtps;
+      putBackupOnServer(older);
+      if (!withCacheFile) {
+        server.files.erase(kBase + "/client_config_cache.txt");
+      }
+      server.dirs.insert(kBase + "/clients");
+      server.files[kBase + "/clients_manifest.txt"] = kList;
+      server.files[kBase + "/clients/dev_222.json"] = "{\"site\":\"South\"}";
+      putLocalFiles("new");
+      localFiles[cacheOwn + ".bad"] = "of another time";
+      gStoresStartedAnew = 0x8000;
+      restored = performFtpRestoreDetailed();
+      CHECK(restored.success && cachedConfigOf(localFiles[kCachePath], "dev:111") == "(no line)");
+      CHECK(gStoresStartedAnew == 0x8000 && putAway.empty() && localFiles[cacheOwn + ".bad"] == "of another time");
+      checkNoJobLeft();
+    }
+
+    // A cache that was started anew and is not there (its save had no memory, say), with
+    // clients in memory: a backup that nobody started holds the cache by its mark, before it
+    // looks for the file, and the clients' list and files with it.
+    for (int daily = 0; daily < 2; ++daily) {
+      gScenario = std::string(daily ? "daily backup" : "backup after a save") +
+                  ": the cache was started anew and is not there" + (useFtps ? ", FTPS" : "");
+      resetWorld();
+      gConfig.ftpsEnabled = useFtps;
+      gConfig.ftpBackupDaily = daily != 0;
+      putBackupOnServer(older);
+      server.dirs.insert(kBase + "/clients");
+      server.files[kBase + "/clients_manifest.txt"] = kList;
+      server.files[kBase + "/clients/dev_111.json"] = "{\"site\":\"North\"}";
+      server.files[kBase + "/clients/dev_222.json"] = "{\"site\":\"South\"}";
+      putLocalFiles("new");
+      localFiles.erase(cacheOwn);
+      localFiles[cacheOwn + ".bad"] = "what was moved aside";
+      addSnapshot("dev:222", "South", "{\"site\":\"South, as set since\"}");
+      gStoresStartedAnew = cacheBit;
+      if (daily) {
+        const double two = utc(2026, 1, 15, 2, 0, 0);
+        setClock(two - 120);
+        passUntil(two + 90);
+      } else {
+        armFtpAutoBackup();
+        backupPass();
+      }
+      snprintf(line, sizeof(line), "%s: %u files uploaded, 2 not: client_config_cache.txt, clients_manifest.txt\n",
+               daily ? "Daily backup" : "Backup after a save", (unsigned)(kBackupFileCount - 1));
+      CHECK(timesPrinted(line) == 1);
+      CHECK(timesPrinted("Backup: client_config_cache.txt was started anew here") == 1);
+      CHECK(server.files[kBase + "/clients_manifest.txt"] == kList);
+      CHECK(server.files[kBase + "/clients/dev_222.json"] == "{\"site\":\"South\"}");
+      CHECK(server.files[kBase + "/client_config_cache.txt"] == fileText("older", "client_config_cache.txt"));
+      CHECK(gStoresStartedAnew == cacheBit && putAway.empty());
+      checkNoJobLeft();
+    }
+
+    // Which mark the rebuilt cache ends: its own, whatever the others are. With the cache's alone
+    // up it goes; with another file's alone up (one that the restore does not take) nothing goes.
+    for (int cacheMarked = 0; cacheMarked < 2; ++cacheMarked) {
+      gScenario = std::string("a restore of the clients' list, ") + (cacheMarked ? "only the cache" : "only the calibration data") +
+                  " started anew" + (useFtps ? ", FTPS" : "");
+      resetWorld();
+      gConfig.ftpsEnabled = useFtps;
+      std::map<std::string, std::string> backup = older;
+      backup["calibration_data.txt"] = std::string("cal", 3) + std::string(1, '\0') + "ibration\n";  // no restore takes it
+      putBackupOnServer(backup);
+      server.files.erase(kBase + "/client_config_cache.txt");
+      server.dirs.insert(kBase + "/clients");
+      server.files[kBase + "/clients_manifest.txt"] = kList;
+      server.files[kBase + "/clients/dev_111.json"] = "{\"site\":\"North\"}";
+      server.files[kBase + "/clients/dev_222.json"] = "{\"site\":\"South\"}";
+      putLocalFiles("new");
+      const uint16_t calibrationBit = (uint16_t)(1u << STORE_CALIBRATION);
+      gStoresStartedAnew = cacheMarked ? cacheBit : calibrationBit;
+      const FtpResult restored = performFtpRestoreDetailed();
+      CHECK(restored.success && restored.filesFailed == 2);
+      CHECK(gStoresStartedAnew == (cacheMarked ? 0 : calibrationBit));
+      CHECK(putAway.size() == (cacheMarked ? 1u : 0u));
+      checkNoJobLeft();
+    }
+    // The list is restored, and the cache was not started anew: nothing is put away
+    gScenario = useFtps ? "a restore of the clients' list, nothing started anew, FTPS" : "a restore of the clients' list, nothing started anew";
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    putBackupOnServer(older);
+    server.dirs.insert(kBase + "/clients");
+    server.files[kBase + "/clients_manifest.txt"] = kList;
+    server.files[kBase + "/clients/dev_111.json"] = "{\"site\":\"North\"}";
+    server.files[kBase + "/clients/dev_222.json"] = "{\"site\":\"South\"}";
+    putLocalFiles("new");
+    localFiles[cacheOwn + ".bad"] = "of another time";
+    gStoresStartedAnew = 0x8000;
+    {
+      const FtpResult restored = performFtpRestoreDetailed();
+      CHECK(restored.success && restored.filesFailed == 0);
+      CHECK(gStoresStartedAnew == 0x8000 && putAway.empty() && localFiles[cacheOwn + ".bad"] == "of another time");
+    }
+    checkNoJobLeft();
+  }
   gScenario.clear();
 }
 
@@ -5534,6 +8111,12 @@ int main() {
   testClientArchive();
   testBackup();
   testAutoBackupAfterSave();
+  testDailyBackup();
+  testBackupLeavesGoodCopy();
+  testStartedAnew();
+  testDamagedStoreNotSent();
+  testStartedAnewOverRestart();
+  testMarkOfWhatIsNotSent();
   testGuard();
 
   if (failures) {

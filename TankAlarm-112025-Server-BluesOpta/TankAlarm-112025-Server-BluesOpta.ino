@@ -424,6 +424,20 @@ static_assert(FTP_REMOTE_PATH_MAX <= 186, "the FTPS library sends no longer path
 #ifndef FTP_AUTO_BACKUP_DELAY_MS
 #define FTP_AUTO_BACKUP_DELAY_MS 10000UL
 #endif
+// The time of day of the daily backup ("Daily backup", serviceDailyFtpBackup()) until the owner
+// sets another on the settings page: on the server's own clock, which has the time zone of the
+// Contacts page (UTC while none is set there). At night few people are at the pages, which a
+// backup holds: seconds over plain FTP, about ten minutes over FTPS.
+#ifndef FTP_DAILY_BACKUP_HOUR_DEFAULT
+#define FTP_DAILY_BACKUP_HOUR_DEFAULT 2
+#endif
+#ifndef FTP_DAILY_BACKUP_MINUTE_DEFAULT
+#define FTP_DAILY_BACKUP_MINUTE_DEFAULT 0
+#endif
+// How often loop() looks whether that time has come.
+#ifndef FTP_DAILY_BACKUP_LOOK_MS
+#define FTP_DAILY_BACKUP_LOOK_MS 60000UL
+#endif
 // Deterministic retry-path verification hook.
 // When enabled, the first successful transfer of the target file is
 // intentionally treated as a retriable -3005 failure so the next attempt
@@ -614,6 +628,9 @@ struct ServerConfig {
   bool ftpEnabled;
   bool ftpPassive;
   bool ftpBackupOnChange;
+  bool ftpBackupDaily;              // "Daily backup": one backup a day (serviceDailyFtpBackup()) ...
+  uint8_t ftpBackupDailyHour;       // ... at this time of day on the server's own clock (0-23)
+  uint8_t ftpBackupDailyMinute;     // (0-59)
   bool ftpRestoreOnBoot;
   uint16_t ftpPort;
   char ftpHost[64];
@@ -1261,9 +1278,10 @@ static bool ftpPutUploadInPlace(FtpSession &session, bool useFtps, const char *r
 static bool ftpUploadFile(FtpSession &session, bool useFtps, const char *remotePath, const uint8_t *data, size_t len, char *error, size_t errorSize);
 static int ftpDownloadFile(FtpSession &session, bool useFtps, const char *remotePath, char *out, size_t outMax, size_t &outLen, char *error, size_t errorSize);
 static bool ftpBackupClientConfigs(FtpSession &session, bool useFtps, char *error, size_t errorSize, FtpResult &result);
-static bool ftpRestoreClientConfigs(FtpSession &session, bool useFtps, char *error, size_t errorSize, uint8_t &restoredFiles);
+static bool ftpRestoreClientConfigs(FtpSession &session, bool useFtps, char *error, size_t errorSize, uint8_t &restoredFiles, uint16_t &missingClients);
 static FtpResult performFtpBackupDetailed();
 static FtpResult performFtpRestoreDetailed();
+static void noteFtpAutoBackupResult(const FtpResult &result, bool daily);
 
 static ServerConfig gConfig;
 static bool gConfigDirty = false;
@@ -1278,6 +1296,18 @@ static bool gConfigUnread = false;
 // it runs FTP_AUTO_BACKUP_DELAY_MS after that (armFtpAutoBackup(), runFtpAutoBackupIfDue()).
 static bool gPendingFtpBackup = false;
 static unsigned long gPendingFtpBackupSinceMs = 0;
+// The daily backup ("Daily backup", serviceDailyFtpBackup()): the server's clock at the last look
+// at which one could have come due (0 while there was none: no look yet, the clock not set, the
+// switch or FTP off, or the server paused), when loop() last looked, and whether the automatic
+// backup that waits was asked for by the daily time. Kept in memory only: a server that is off
+// or restarts at that time of day makes the next day's backup.
+static double gDailyFtpBackupSeenEpoch = 0.0;
+static unsigned long gDailyFtpBackupLookMs = 0;
+static bool gPendingFtpBackupIsDaily = false;
+// A backup has sent files since the last of those looks (performFtpBackupDetailed()), whoever
+// asked for it: a time of day that came between the two looks is that backup's, and no second
+// one is made for it.
+static bool gFtpBackupSinceDailyLook = false;
 static bool gPaused = false;  // When true, pause Notecard processing for maintenance
 
 // Rate limiting for authentication attempts
@@ -1528,7 +1558,7 @@ static EthernetServer gWebServer(ETHERNET_PORT);
 static FtpsClient gFtpsClient;
 static char gServerUid[48] = {0};
 
-// Set true while performFtpBackup is running so handleWebRequests refuses
+// Set true while performFtpBackupDetailed is running so handleWebRequests refuses
 // new connections. Each accepted browser request consumes a precious LWIP
 // socket slot and the FTPS data channels need every slot they can get.
 // Connection that initiated the backup is unaffected (it's already past
@@ -2332,6 +2362,18 @@ static TankAlarmStored gStored[STORE_COUNT];
 static bool gStoreNoMemory[STORE_COUNT];
 // A move aside of the file failed: nothing is saved to it until a restart (storeMaySave()).
 static bool gStoreMoveFailed[STORE_COUNT];
+// Files that were moved aside as .bad or .unread, with a new one started in their place
+// (storeMaySave()): one bit for each store. Of what stood in such a file, the FTP server's copy
+// is then the last one that a restore can take, so a backup that nobody started does not send
+// the new file over it (performFtpBackupDetailed()). The bit goes when Backup Now has sent the
+// file, or found it too large for any backup to send, or when a restore has taken the FTP
+// server's copy (settleStoresStartedAnew()): a person's word on which of the two is to be kept.
+// A file that the clients fill again has its bit in memory only: after a restart the new file,
+// which has filled by itself, is backed up like any other. A file that holds what a person set
+// gets its bit again at every start, for as long as the .bad is beside it
+// (takeUpStoresStartedAnew()), and the person's word puts that .bad away as .bad.old.
+static uint16_t gStoresStartedAnew = 0;
+static_assert(STORE_COUNT <= 16, "gStoresStartedAnew has one bit for each store");
 // When a load of an unread file was last tried again (storeUsable()).
 static unsigned long gStoreRetryMillis[STORE_COUNT];
 static bool gStoreRetried[STORE_COUNT];
@@ -2507,11 +2549,11 @@ static void respondStatus(EthernetClient &client, int status, const __FlashStrin
 static void respondStatus(EthernetClient &client, int status, const String &message);
 
 // Forward declarations for FTP backup/restore functions (defined in FTP section)
-static bool performFtpBackup(char *errorOut = nullptr, size_t errorSize = 0);
 static bool performFtpRestore(char *errorOut = nullptr, size_t errorSize = 0);
 static void armFtpAutoBackup();
 static bool ftpAutoBackupDue();
 static void runFtpAutoBackupIfDue();
+static void serviceDailyFtpBackup();
 
 // Forward declaration for purgePendingConfigNotes (defined in Notecard Config Dispatch section)
 static uint8_t purgePendingConfigNotes(const char *clientUid);
@@ -2841,8 +2883,8 @@ tbody tr:nth-child(even){background:#fafafa}
 }
 )HTML";
 
-static const char SERVER_SETTINGS_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Server Settings - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Server Configuration</h2><form id="settingsForm"><h3>Blues Notehub</h3><div class="form-grid"><label class="field"><span>Product UID <span style="color:var(--danger);">*</span></span><input id="productUidInput" type="text" placeholder="com.company.product:project" required></label><label class="field"><span>GitHub Route Alias</span><input id="githubRouteAliasInput" type="text" placeholder="github-api"></label></div><p style="color:var(--muted);font-size:0.85rem;margin:-8px 0 16px;">Required. The Product UID from your Blues Notehub project (e.g. com.company.product:project). Changing this requires a device restart to fully apply.</p><h3>Server Event SMS Recipients</h3><p style="color:var(--muted);font-size:0.85rem;margin-bottom:12px;">Contacts who receive SMS for server events only (power loss/restore, OTA problems, stale clients, tests). Field alarm recipients are managed on the <a href="/contacts">Contacts</a> page. If this list is empty, server events fall back to the general SMS alert list.</p><div id="smsRecipientsList" class="recipient-list"><div class="empty-state">No SMS recipients configured.</div></div><div class="actions" style="margin-bottom:16px;"><button type="button" class="secondary" id="addSmsRecipientBtn">+ Add SMS Recipient</button> <button type="button" class="secondary" id="testSmsBtn">Send Test SMS</button> <button type="button" class="secondary" id="testEmailBtn">Send Test Email</button> <a class="pill secondary" href="/email-setup" style="text-decoration:none;">Email Setup Guide</a> <a class="pill secondary" href="/sms-setup" style="text-decoration:none;">SMS Setup Guide</a></div><div class="toggle-group" style="margin-top:-12px;"><label class="toggle"><span>Server down (power loss &gt; 24h)<span class="tooltip-icon" tabindex="0" data-tooltip="Sends an SMS if the server was offline for at least 24 hours before reboot.">?</span></span><input type="checkbox" id="serverDownSmsToggle" checked></label></div><h3>Admin Email Recipients</h3><p style="color:var(--muted);font-size:0.85rem;margin-bottom:12px;">Contacts who get an email when a client loses its power, and when it has it back. It needs the Notehub route PowerToServerRelay (Route #6 in NOTEHUB_ROUTES_SETUP.md). With nobody ticked no such email is sent.</p><div id="adminEmailList" class="toggle-group"></div><p style="color:var(--muted);font-size:0.85rem;margin:8px 0 16px;">Daily report recipients, send time, and time zone are managed on the <a href="/contacts">Contacts</a> page (master daily report section). <a href="/email-format">Daily Report Editor</a>.</p><h3>Security</h3><div class="actions" style="margin-bottom: 24px;"><button type="button" class="secondary" id="changePinBtn">Change Admin PIN</button><span id="pinBadge" class="pin-chip hidden">PIN SET</span><span id="pinStatus" style="margin-left:12px;font-size:0.9rem;color:var(--muted)"></span></div><h3>FTP Backup & Restore</h3><div class="form-grid"><label class="field"><span>FTP Host</span><input id="ftpHost" type="text" placeholder="192.168.1.50"></label><label class="field"><span>FTP Port</span><input id="ftpPort" type="number" min="1" max="65535" value="21"></label><label class="field"><span>FTP User</span><input id="ftpUser" type="text" placeholder="user"></label><label class="field"><span>FTP Password <small style="color:var(--muted);font-weight:400;">(leave blank to keep)</small></span><input id="ftpPass" type="password" autocomplete="off"></label><label class="field"><span>FTP Path</span><input id="ftpPath" type="text" placeholder="/tankalarm/server"></label><label class="field"><span>TLS Server Name (SNI)</span><input id="ftpsTlsServerName" type="text" placeholder="ftp.example.com"></label><label class="field"><span>SHA-256 Fingerprint</span><div style="display:flex;gap:6px;align-items:stretch;"><input id="ftpsFingerprint" type="text" placeholder="64 hex chars" style="flex:1;min-width:0;"><button type="button" class="secondary" id="ftpsDiscoverFingerprintBtn" style="white-space:nowrap;">Discover</button></div></label><label class="field"><span>FTPS Trust Mode</span><select id="ftpsTrustMode"><option value="0">Fingerprint</option><option value="1" disabled>Imported Certificate (not available)</option></select></label></div><div class="toggle-group"><label class="toggle"><span>Enable FTP</span><input type="checkbox" id="ftpEnabled"></label><label class="toggle"><span>Passive Mode</span><input type="checkbox" id="ftpPassive" checked></label><label class="toggle"><span>Enable FTPS (Explicit TLS)</span><input type="checkbox" id="ftpsEnabled"></label><label class="toggle"><span>Auto-backup on save</span><input type="checkbox" id="ftpBackupOnChange"></label><label class="toggle"><span>Restore on boot</span><input type="checkbox" id="ftpRestoreOnBoot"></label><label class="toggle"><span>Archive history to FTP<span class="tooltip-icon" tabindex="0" data-tooltip="Uploads monthly history archives to the FTP server so the Historical Data page can chart beyond on-device storage.">?</span></span><input type="checkbox" id="ftpArchiveEnabled" checked></label></div><p style="color:var(--muted);font-size:0.85rem;margin-top:8px;">FTPS trusts exactly the certificate whose SHA-256 fingerprint is entered here. When the FTP server gets a new certificate, enter the new fingerprint.</p><div class="actions"><button type="button" id="ftpSaveBtn">Save FTP Settings</button><button type="button" class="secondary" id="ftpTestNow">Test Connection</button><button type="button" id="ftpBackupNow">Backup Now</button><button type="button" class="secondary" id="ftpRestoreNow">Restore Now</button><span id="ftpSaveStatus" style="align-self:center;font-size:0.85rem;color:var(--muted);"></span></div><div id="ftpTestStatus" style="display:none;margin-top:12px;padding:10px 14px;border-radius:6px;font-size:0.85rem;font-family:ui-monospace,Consolas,monospace;white-space:pre-wrap;line-height:1.5;"></div><h3>Viewer Device</h3><p style="color:var(--muted);font-size:0.85rem;margin-bottom:12px;">Enable periodic viewer summary publishing via Notecard. Only enable this if you have a Viewer Opta device set up and connected.</p><div class="toggle-group"><label class="toggle"><span>Enable Viewer Summary<span class="tooltip-icon" tabindex="0" data-tooltip="When enabled, the server publishes sensor summary data to a Viewer Opta device every 6 hours via Notecard.">?</span></span><input type="checkbox" id="viewerEnabled"></label></div><h4 style="margin-bottom:4px;">Viewer Network (pushed over Notehub)</h4><p style="color:var(--muted);font-size:0.85rem;margin-bottom:12px;">Sets the remote viewer's LAN addressing. The profile rides the next viewer summary over cellular and the viewer applies it immediately and after every reboot. On Starlink routers the DHCP pool is 192.168.1.20&ndash;254, so static addresses 192.168.1.2&ndash;19 are safe (the viewer's built-in fallback is 192.168.1.15). Leave fields blank to keep the viewer's own defaults.</p><div class="form-grid"><label class="field"><span>Address Mode</span><select id="viewerNetMode"><option value="0">DHCP (static fallback if no lease)</option><option value="1">Static IP</option></select></label><label class="field"><span>Viewer IP</span><input id="viewerNetIp" type="text" placeholder="192.168.1.15"></label><label class="field"><span>Gateway</span><input id="viewerNetGw" type="text" placeholder="192.168.1.1"></label><label class="field"><span>Subnet Mask</span><input id="viewerNetSn" type="text" placeholder="255.255.255.0"></label><label class="field"><span>DNS Server</span><input id="viewerNetDns" type="text" placeholder="1.1.1.1"></label></div><h3>Update Policy</h3><p style="color:var(--muted);font-size:0.85rem;margin-bottom:12px;">The server is updated over USB: see the <a href="https://github.com/SenaxInc/SenaxTankAlarm/blob/master/Tutorials/Tutorials-112025/FIRMWARE_UPDATE_GUIDE.md" target="_blank" rel="noopener noreferrer">Firmware Update Guide</a>. With the alert on, a banner on the dashboard tells you when a newer version waits for it in Notehub.</p><div class="form-grid"><label class="field" style="min-width:260px;"><span>Update Policy</span><select id="updatePolicy"><option value="0">Disabled</option><option value="1">Alert for DFU update available</option><option value="2" disabled>Alert for GitHub update available (off in this version)</option><option value="3" disabled>Update from GitHub automatically (off in this version)</option><option value="4" disabled>Update from DFU automatically (off in this version)</option></select></label></div><div class="toggle-group" style="margin-top:12px;"><label class="toggle"><span>Alert when connected clients report outdated firmware<span class="tooltip-icon" tabindex="0" data-tooltip="When enabled, a banner appears on the dashboard while a client runs an older firmware version than this server.">?</span></span><input type="checkbox" id="checkClientVersionAlerts" checked></label></div><div class="actions"><button type="submit">Save Settings</button></div></form></div><div class="card"><h2>Tools & System Info</h2><h3>System Status</h3><div class="form-grid"><div class="field"><span>Firmware Version</span><div id="fwVersionDisplay" style="padding:10px 12px;background:var(--chip);border:1px solid var(--card-border)">Loading...</div></div><div class="field"><span>Build Date</span><div id="fwBuildDisplay" style="padding:10px 12px;background:var(--chip);border:1px solid var(--card-border)">Loading...</div></div><div class="field"><span>Notecard Supply (V+ rail)</span><div id="serverVoltageDisplay" style="padding:10px 12px;background:var(--chip);border:1px solid var(--card-border)">Loading...</div></div><div class="field"><span>Server Time</span><div id="serverTimeDisplay" style="padding:10px 12px;background:var(--chip);border:1px solid var(--card-border)">Loading...</div></div></div><h3>Notecard Status</h3><div id="notecardStatusPanel" style="padding:16px;background:var(--chip);border:1px solid var(--card-border);border-radius:var(--radius);margin-bottom:16px;"><div style="display:flex;align-items:center;gap:10px;margin-bottom:8px;"><span id="notecardStatusDot" style="display:inline-block;width:12px;height:12px;border-radius:50%;background:#888;"></span><strong id="notecardStatusLabel">Checking...</strong></div><div class="form-grid" style="margin:0;"><div class="field"><span>Connection</span><div id="ncConnStatus" style="padding:6px 10px;background:var(--bg);border:1px solid var(--card-border);font-size:0.9rem;">--</div></div><div class="field"><span>Product UID</span><div id="ncProductUid" style="padding:6px 10px;background:var(--bg);border:1px solid var(--card-border);font-size:0.9rem;">--</div></div><div class="field"><span>Server UID</span><div id="ncServerUid" style="padding:6px 10px;background:var(--bg);border:1px solid var(--card-border);font-size:0.9rem;">--</div></div><div class="field"><span>Sync Mode</span><div id="ncSyncMode" style="padding:6px 10px;background:var(--bg);border:1px solid var(--card-border);font-size:0.9rem;">--</div></div></div><div class="actions" style="margin-top:12px;"><button type="button" class="secondary" id="ncRefreshBtn">Refresh Notecard Status</button></div></div><h3>Firmware Update</h3><div id="dfuStatus" style="padding:12px;background:var(--chip);border:1px solid var(--card-border);margin-bottom:12px"><span id="dfuStatusText">Checking for updates...</span></div><div class="actions"><button type="button" id="dfuCheckBtn" class="secondary">Check for Update</button><button type="button" id="dfuEnableBtn" style="display:none" disabled>Install Update</button></div><p id="dfuNote" style="color:var(--muted);font-size:0.85rem;margin-top:8px">Looks for a newer version of the server's own firmware. It is installed over USB: see the <a href="https://github.com/SenaxInc/SenaxTankAlarm/blob/master/Tutorials/Tutorials-112025/FIRMWARE_UPDATE_GUIDE.md" target="_blank" rel="noopener noreferrer">Firmware Update Guide</a>. Clients are updated through Notehub.</p><h3>Quick Access</h3><div class="actions"><button type="button" class="secondary" id="pauseBodyBtn">Pause Server</button><a class="pill" href="/serial-monitor">Open Serial Monitor</a><a class="pill" href="/transmission-log">Transmission Log</a><a class="pill secondary" href="https://github.com/SenaxInc/SenaxTankAlarm/blob/master/Tutorials/Tutorials-112025/SERVER_INSTALLATION_GUIDE.md" target="_blank" title="View Server Installation Guide">Help</a></div></div></main><div id="toast"></div><div id="contactSelectModal" class="modal hidden"><div class="modal-content"><div class="modal-header"><h2 id="contactSelectTitle">Add Recipient</h2><button class="modal-close" onclick="closeContactSelectModal()">&times;</button></div><form id="contactSelectForm"><div class="form-grid"><div class="form-field"><label>Select Contact</label><select id="contactSelectDropdown" required><option value="">Choose a contact...</option></select></div></div><div style="display: flex; gap: 12px; justify-content: flex-end; margin-top: 24px;"><button type="button" class="btn btn-secondary" onclick="closeContactSelectModal()">Cancel</button><button type="submit" class="btn btn-primary">Add</button></div></form></div></div><div id="pinModal" class="modal hidden"><div class="modal-card"><div class="modal-badge" id="pinSessionBadge">Session</div><h2 id="pinModalTitle">Set Admin PIN</h2><p id="pinModalDescription">Enter a 4-digit PIN to unlock configuration changes.</p><form id="pinForm"><label class="field hidden" id="pinCurrentGroup"><span>Current PIN</span><input type="password" id="pinCurrentInput" inputmode="numeric" pattern="\d*" maxlength="4" autocomplete="off"></label><label class="field" id="pinPrimaryGroup"><span id="pinPrimaryLabel">PIN</span><input type="password" id="pinInput" inputmode="numeric" pattern="\d*" maxlength="4" autocomplete="off" required placeholder="4 digits" aria-describedby="pinHint" title="Enter exactly four digits (0-9)"><small class="pin-hint" id="pinHint">Use exactly 4 digits (0-9).</small></label><label class="field hidden" id="pinConfirmGroup"><span>Confirm PIN</span><input type="password" id="pinConfirmInput" inputmode="numeric" pattern="\d*" maxlength="4" autocomplete="off"></label><div class="actions"><button type="submit" id="pinSubmit">Save PIN</button><button type="button" class="secondary" id="pinCancel">Cancel</button></div></form></div></div><script>document.addEventListener('DOMContentLoaded', async () => {try{const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);const state={pin:null,pinConfigured:false,pendingAction:null,contacts:[],serverSmsRecipients:[]};
-const getEl=(id)=>document.getElementById(id);const els={pauseBtn:getEl('pauseBtn'),pauseBodyBtn:getEl('pauseBodyBtn'),toast:getEl('toast'),form:getEl('settingsForm'),productUid:getEl('productUidInput'),githubRouteAlias:getEl('githubRouteAliasInput'),serverDownSmsToggle:getEl('serverDownSmsToggle'),ftpEnabled:getEl('ftpEnabled'),ftpPassive:getEl('ftpPassive'),ftpsEnabled:getEl('ftpsEnabled'),ftpsTrustMode:getEl('ftpsTrustMode'),ftpsFingerprint:getEl('ftpsFingerprint'),ftpsTlsServerName:getEl('ftpsTlsServerName'),ftpBackupOnChange:getEl('ftpBackupOnChange'),ftpRestoreOnBoot:getEl('ftpRestoreOnBoot'),ftpArchiveEnabled:getEl('ftpArchiveEnabled'),ftpSaveBtn:getEl('ftpSaveBtn'),ftpSaveStatus:getEl('ftpSaveStatus'),viewerNetMode:getEl('viewerNetMode'),viewerNetIp:getEl('viewerNetIp'),viewerNetGw:getEl('viewerNetGw'),viewerNetSn:getEl('viewerNetSn'),viewerNetDns:getEl('viewerNetDns'),ftpHost:getEl('ftpHost'),ftpPort:getEl('ftpPort'),ftpUser:getEl('ftpUser'),ftpPass:getEl('ftpPass'),ftpPath:getEl('ftpPath'),ftpBackupNow:getEl('ftpBackupNow'),ftpRestoreNow:getEl('ftpRestoreNow'),ftpTestNow:getEl('ftpTestNow'),ftpTestStatus:getEl('ftpTestStatus'),ftpsDiscoverFingerprintBtn:getEl('ftpsDiscoverFingerprintBtn'),changePinBtn:getEl('changePinBtn'),pinStatus:getEl('pinStatus'),pinBadge:getEl('pinBadge'),smsRecipientsList:getEl('smsRecipientsList'),addSmsRecipientBtn:getEl('addSmsRecipientBtn'),contactSelectModal:getEl('contactSelectModal'),contactSelectTitle:getEl('contactSelectTitle'),contactSelectDropdown:getEl('contactSelectDropdown'),contactSelectForm:getEl('contactSelectForm'),viewerEnabled:getEl('viewerEnabled'),updatePolicy:getEl('updatePolicy'),checkClientVersionAlerts:getEl('checkClientVersionAlerts')};if(els.pauseBtn)els.pauseBtn.addEventListener('click',togglePause);if(els.pauseBodyBtn)els.pauseBodyBtn.addEventListener('click',togglePause);const pinEls={modal:getEl('pinModal'),title:getEl('pinModalTitle'),desc:getEl('pinModalDescription'),form:getEl('pinForm'),currentGroup:getEl('pinCurrentGroup'),currentInput:getEl('pinCurrentInput'),primaryGroup:getEl('pinPrimaryGroup'),primaryLabel:getEl('pinPrimaryLabel'),input:getEl('pinInput'),confirmGroup:getEl('pinConfirmGroup'),confirmInput:getEl('pinConfirmInput'),submit:getEl('pinSubmit'),cancel:getEl('pinCancel'),badge:getEl('pinSessionBadge')};)HTML"
+static const char SERVER_SETTINGS_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Server Settings - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Server Configuration</h2><form id="settingsForm"><h3>Blues Notehub</h3><div class="form-grid"><label class="field"><span>Product UID <span style="color:var(--danger);">*</span></span><input id="productUidInput" type="text" placeholder="com.company.product:project" required></label><label class="field"><span>GitHub Route Alias</span><input id="githubRouteAliasInput" type="text" placeholder="github-api"></label></div><p style="color:var(--muted);font-size:0.85rem;margin:-8px 0 16px;">Required. The Product UID from your Blues Notehub project (e.g. com.company.product:project). Changing this requires a device restart to fully apply.</p><h3>Server Event SMS Recipients</h3><p style="color:var(--muted);font-size:0.85rem;margin-bottom:12px;">Contacts who receive SMS for server events only (power loss/restore, OTA problems, stale clients, tests). Field alarm recipients are managed on the <a href="/contacts">Contacts</a> page. If this list is empty, server events fall back to the general SMS alert list.</p><div id="smsRecipientsList" class="recipient-list"><div class="empty-state">No SMS recipients configured.</div></div><div class="actions" style="margin-bottom:16px;"><button type="button" class="secondary" id="addSmsRecipientBtn">+ Add SMS Recipient</button> <button type="button" class="secondary" id="testSmsBtn">Send Test SMS</button> <button type="button" class="secondary" id="testEmailBtn">Send Test Email</button> <a class="pill secondary" href="/email-setup" style="text-decoration:none;">Email Setup Guide</a> <a class="pill secondary" href="/sms-setup" style="text-decoration:none;">SMS Setup Guide</a></div><div class="toggle-group" style="margin-top:-12px;"><label class="toggle"><span>Server down (power loss &gt; 24h)<span class="tooltip-icon" tabindex="0" data-tooltip="Sends an SMS if the server was offline for at least 24 hours before reboot.">?</span></span><input type="checkbox" id="serverDownSmsToggle" checked></label></div><h3>Admin Email Recipients</h3><p style="color:var(--muted);font-size:0.85rem;margin-bottom:12px;">Contacts who get an email when a client loses its power, and when it has it back. It needs the Notehub route PowerToServerRelay (Route #6 in NOTEHUB_ROUTES_SETUP.md). With nobody ticked no such email is sent.</p><div id="adminEmailList" class="toggle-group"></div><p style="color:var(--muted);font-size:0.85rem;margin:8px 0 16px;">Daily report recipients, send time, and time zone are managed on the <a href="/contacts">Contacts</a> page (master daily report section). <a href="/email-format">Daily Report Editor</a>.</p><h3>Security</h3><div class="actions" style="margin-bottom: 24px;"><button type="button" class="secondary" id="changePinBtn">Change Admin PIN</button><span id="pinBadge" class="pin-chip hidden">PIN SET</span><span id="pinStatus" style="margin-left:12px;font-size:0.9rem;color:var(--muted)"></span></div><h3>FTP Backup & Restore</h3><div class="form-grid"><label class="field"><span>FTP Host</span><input id="ftpHost" type="text" placeholder="192.168.1.50"></label><label class="field"><span>FTP Port</span><input id="ftpPort" type="number" min="1" max="65535" value="21"></label><label class="field"><span>FTP User</span><input id="ftpUser" type="text" placeholder="user"></label><label class="field"><span>FTP Password <small style="color:var(--muted);font-weight:400;">(leave blank to keep)</small></span><input id="ftpPass" type="password" autocomplete="off"></label><label class="field"><span>FTP Path</span><input id="ftpPath" type="text" placeholder="/tankalarm/server"></label><label class="field"><span>Daily Backup Time <small style="color:var(--muted);font-weight:400;">(time zone of the Contacts page)</small></span><input id="ftpBackupDailyTime" type="time" value="02:00"></label><label class="field"><span>TLS Server Name (SNI)</span><input id="ftpsTlsServerName" type="text" placeholder="ftp.example.com"></label><label class="field"><span>SHA-256 Fingerprint</span><div style="display:flex;gap:6px;align-items:stretch;"><input id="ftpsFingerprint" type="text" placeholder="64 hex chars" style="flex:1;min-width:0;"><button type="button" class="secondary" id="ftpsDiscoverFingerprintBtn" style="white-space:nowrap;">Discover</button></div></label><label class="field"><span>FTPS Trust Mode</span><select id="ftpsTrustMode"><option value="0">Fingerprint</option><option value="1" disabled>Imported Certificate (not available)</option></select></label></div><div class="toggle-group"><label class="toggle"><span>Enable FTP</span><input type="checkbox" id="ftpEnabled"></label><label class="toggle"><span>Passive Mode</span><input type="checkbox" id="ftpPassive" checked></label><label class="toggle"><span>Enable FTPS (Explicit TLS)</span><input type="checkbox" id="ftpsEnabled"></label><label class="toggle"><span>Auto-backup on save</span><input type="checkbox" id="ftpBackupOnChange"></label><label class="toggle"><span>Daily backup<span class="tooltip-icon" tabindex="0" data-tooltip="Backs up to the FTP server once a day, at the Daily Backup Time, so that changed Client configurations, contacts and calibrations are in the backup too. While a backup runs the pages do not answer and alarms wait: seconds over plain FTP, about ten minutes over FTPS.">?</span></span><input type="checkbox" id="ftpBackupDaily"></label><label class="toggle"><span>Restore on boot</span><input type="checkbox" id="ftpRestoreOnBoot"></label><label class="toggle"><span>Archive history to FTP<span class="tooltip-icon" tabindex="0" data-tooltip="Uploads monthly history archives to the FTP server so the Historical Data page can chart beyond on-device storage.">?</span></span><input type="checkbox" id="ftpArchiveEnabled" checked></label></div><p style="color:var(--muted);font-size:0.85rem;margin-top:8px;">FTPS trusts exactly the certificate whose SHA-256 fingerprint is entered here. When the FTP server gets a new certificate, enter the new fingerprint.</p><div class="actions"><button type="button" id="ftpSaveBtn">Save FTP Settings</button><button type="button" class="secondary" id="ftpTestNow">Test Connection</button><button type="button" id="ftpBackupNow">Backup Now</button><button type="button" class="secondary" id="ftpRestoreNow">Restore Now</button><span id="ftpSaveStatus" style="align-self:center;font-size:0.85rem;color:var(--muted);"></span></div><div id="ftpTestStatus" style="display:none;margin-top:12px;padding:10px 14px;border-radius:6px;font-size:0.85rem;font-family:ui-monospace,Consolas,monospace;white-space:pre-wrap;line-height:1.5;"></div><h3>Viewer Device</h3><p style="color:var(--muted);font-size:0.85rem;margin-bottom:12px;">Enable periodic viewer summary publishing via Notecard. Only enable this if you have a Viewer Opta device set up and connected.</p><div class="toggle-group"><label class="toggle"><span>Enable Viewer Summary<span class="tooltip-icon" tabindex="0" data-tooltip="When enabled, the server publishes sensor summary data to a Viewer Opta device every 6 hours via Notecard.">?</span></span><input type="checkbox" id="viewerEnabled"></label></div><h4 style="margin-bottom:4px;">Viewer Network (pushed over Notehub)</h4><p style="color:var(--muted);font-size:0.85rem;margin-bottom:12px;">Sets the remote viewer's LAN addressing. The profile rides the next viewer summary over cellular and the viewer applies it immediately and after every reboot. On Starlink routers the DHCP pool is 192.168.1.20&ndash;254, so static addresses 192.168.1.2&ndash;19 are safe (the viewer's built-in fallback is 192.168.1.15). Leave fields blank to keep the viewer's own defaults.</p><div class="form-grid"><label class="field"><span>Address Mode</span><select id="viewerNetMode"><option value="0">DHCP (static fallback if no lease)</option><option value="1">Static IP</option></select></label><label class="field"><span>Viewer IP</span><input id="viewerNetIp" type="text" placeholder="192.168.1.15"></label><label class="field"><span>Gateway</span><input id="viewerNetGw" type="text" placeholder="192.168.1.1"></label><label class="field"><span>Subnet Mask</span><input id="viewerNetSn" type="text" placeholder="255.255.255.0"></label><label class="field"><span>DNS Server</span><input id="viewerNetDns" type="text" placeholder="1.1.1.1"></label></div><h3>Update Policy</h3><p style="color:var(--muted);font-size:0.85rem;margin-bottom:12px;">The server is updated over USB: see the <a href="https://github.com/SenaxInc/SenaxTankAlarm/blob/master/Tutorials/Tutorials-112025/FIRMWARE_UPDATE_GUIDE.md" target="_blank" rel="noopener noreferrer">Firmware Update Guide</a>. With the alert on, a banner on the dashboard tells you when a newer version waits for it in Notehub.</p><div class="form-grid"><label class="field" style="min-width:260px;"><span>Update Policy</span><select id="updatePolicy"><option value="0">Disabled</option><option value="1">Alert for DFU update available</option><option value="2" disabled>Alert for GitHub update available (off in this version)</option><option value="3" disabled>Update from GitHub automatically (off in this version)</option><option value="4" disabled>Update from DFU automatically (off in this version)</option></select></label></div><div class="toggle-group" style="margin-top:12px;"><label class="toggle"><span>Alert when connected clients report outdated firmware<span class="tooltip-icon" tabindex="0" data-tooltip="When enabled, a banner appears on the dashboard while a client runs an older firmware version than this server.">?</span></span><input type="checkbox" id="checkClientVersionAlerts" checked></label></div><div class="actions"><button type="submit">Save Settings</button></div></form></div><div class="card"><h2>Tools & System Info</h2><h3>System Status</h3><div class="form-grid"><div class="field"><span>Firmware Version</span><div id="fwVersionDisplay" style="padding:10px 12px;background:var(--chip);border:1px solid var(--card-border)">Loading...</div></div><div class="field"><span>Build Date</span><div id="fwBuildDisplay" style="padding:10px 12px;background:var(--chip);border:1px solid var(--card-border)">Loading...</div></div><div class="field"><span>Notecard Supply (V+ rail)</span><div id="serverVoltageDisplay" style="padding:10px 12px;background:var(--chip);border:1px solid var(--card-border)">Loading...</div></div><div class="field"><span>Server Time</span><div id="serverTimeDisplay" style="padding:10px 12px;background:var(--chip);border:1px solid var(--card-border)">Loading...</div></div></div><h3>Notecard Status</h3><div id="notecardStatusPanel" style="padding:16px;background:var(--chip);border:1px solid var(--card-border);border-radius:var(--radius);margin-bottom:16px;"><div style="display:flex;align-items:center;gap:10px;margin-bottom:8px;"><span id="notecardStatusDot" style="display:inline-block;width:12px;height:12px;border-radius:50%;background:#888;"></span><strong id="notecardStatusLabel">Checking...</strong></div><div class="form-grid" style="margin:0;"><div class="field"><span>Connection</span><div id="ncConnStatus" style="padding:6px 10px;background:var(--bg);border:1px solid var(--card-border);font-size:0.9rem;">--</div></div><div class="field"><span>Product UID</span><div id="ncProductUid" style="padding:6px 10px;background:var(--bg);border:1px solid var(--card-border);font-size:0.9rem;">--</div></div><div class="field"><span>Server UID</span><div id="ncServerUid" style="padding:6px 10px;background:var(--bg);border:1px solid var(--card-border);font-size:0.9rem;">--</div></div><div class="field"><span>Sync Mode</span><div id="ncSyncMode" style="padding:6px 10px;background:var(--bg);border:1px solid var(--card-border);font-size:0.9rem;">--</div></div></div><div class="actions" style="margin-top:12px;"><button type="button" class="secondary" id="ncRefreshBtn">Refresh Notecard Status</button></div></div><h3>Firmware Update</h3><div id="dfuStatus" style="padding:12px;background:var(--chip);border:1px solid var(--card-border);margin-bottom:12px"><span id="dfuStatusText">Checking for updates...</span></div><div class="actions"><button type="button" id="dfuCheckBtn" class="secondary">Check for Update</button><button type="button" id="dfuEnableBtn" style="display:none" disabled>Install Update</button></div><p id="dfuNote" style="color:var(--muted);font-size:0.85rem;margin-top:8px">Looks for a newer version of the server's own firmware. It is installed over USB: see the <a href="https://github.com/SenaxInc/SenaxTankAlarm/blob/master/Tutorials/Tutorials-112025/FIRMWARE_UPDATE_GUIDE.md" target="_blank" rel="noopener noreferrer">Firmware Update Guide</a>. Clients are updated through Notehub.</p><h3>Quick Access</h3><div class="actions"><button type="button" class="secondary" id="pauseBodyBtn">Pause Server</button><a class="pill" href="/serial-monitor">Open Serial Monitor</a><a class="pill" href="/transmission-log">Transmission Log</a><a class="pill secondary" href="https://github.com/SenaxInc/SenaxTankAlarm/blob/master/Tutorials/Tutorials-112025/SERVER_INSTALLATION_GUIDE.md" target="_blank" title="View Server Installation Guide">Help</a></div></div></main><div id="toast"></div><div id="contactSelectModal" class="modal hidden"><div class="modal-content"><div class="modal-header"><h2 id="contactSelectTitle">Add Recipient</h2><button class="modal-close" onclick="closeContactSelectModal()">&times;</button></div><form id="contactSelectForm"><div class="form-grid"><div class="form-field"><label>Select Contact</label><select id="contactSelectDropdown" required><option value="">Choose a contact...</option></select></div></div><div style="display: flex; gap: 12px; justify-content: flex-end; margin-top: 24px;"><button type="button" class="btn btn-secondary" onclick="closeContactSelectModal()">Cancel</button><button type="submit" class="btn btn-primary">Add</button></div></form></div></div><div id="pinModal" class="modal hidden"><div class="modal-card"><div class="modal-badge" id="pinSessionBadge">Session</div><h2 id="pinModalTitle">Set Admin PIN</h2><p id="pinModalDescription">Enter a 4-digit PIN to unlock configuration changes.</p><form id="pinForm"><label class="field hidden" id="pinCurrentGroup"><span>Current PIN</span><input type="password" id="pinCurrentInput" inputmode="numeric" pattern="\d*" maxlength="4" autocomplete="off"></label><label class="field" id="pinPrimaryGroup"><span id="pinPrimaryLabel">PIN</span><input type="password" id="pinInput" inputmode="numeric" pattern="\d*" maxlength="4" autocomplete="off" required placeholder="4 digits" aria-describedby="pinHint" title="Enter exactly four digits (0-9)"><small class="pin-hint" id="pinHint">Use exactly 4 digits (0-9).</small></label><label class="field hidden" id="pinConfirmGroup"><span>Confirm PIN</span><input type="password" id="pinConfirmInput" inputmode="numeric" pattern="\d*" maxlength="4" autocomplete="off"></label><div class="actions"><button type="submit" id="pinSubmit">Save PIN</button><button type="button" class="secondary" id="pinCancel">Cancel</button></div></form></div></div><script>document.addEventListener('DOMContentLoaded', async () => {try{const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);const state={pin:null,pinConfigured:false,pendingAction:null,contacts:[],serverSmsRecipients:[]};
+const getEl=(id)=>document.getElementById(id);const els={pauseBtn:getEl('pauseBtn'),pauseBodyBtn:getEl('pauseBodyBtn'),toast:getEl('toast'),form:getEl('settingsForm'),productUid:getEl('productUidInput'),githubRouteAlias:getEl('githubRouteAliasInput'),serverDownSmsToggle:getEl('serverDownSmsToggle'),ftpEnabled:getEl('ftpEnabled'),ftpPassive:getEl('ftpPassive'),ftpsEnabled:getEl('ftpsEnabled'),ftpsTrustMode:getEl('ftpsTrustMode'),ftpsFingerprint:getEl('ftpsFingerprint'),ftpsTlsServerName:getEl('ftpsTlsServerName'),ftpBackupOnChange:getEl('ftpBackupOnChange'),ftpBackupDaily:getEl('ftpBackupDaily'),ftpBackupDailyTime:getEl('ftpBackupDailyTime'),ftpRestoreOnBoot:getEl('ftpRestoreOnBoot'),ftpArchiveEnabled:getEl('ftpArchiveEnabled'),ftpSaveBtn:getEl('ftpSaveBtn'),ftpSaveStatus:getEl('ftpSaveStatus'),viewerNetMode:getEl('viewerNetMode'),viewerNetIp:getEl('viewerNetIp'),viewerNetGw:getEl('viewerNetGw'),viewerNetSn:getEl('viewerNetSn'),viewerNetDns:getEl('viewerNetDns'),ftpHost:getEl('ftpHost'),ftpPort:getEl('ftpPort'),ftpUser:getEl('ftpUser'),ftpPass:getEl('ftpPass'),ftpPath:getEl('ftpPath'),ftpBackupNow:getEl('ftpBackupNow'),ftpRestoreNow:getEl('ftpRestoreNow'),ftpTestNow:getEl('ftpTestNow'),ftpTestStatus:getEl('ftpTestStatus'),ftpsDiscoverFingerprintBtn:getEl('ftpsDiscoverFingerprintBtn'),changePinBtn:getEl('changePinBtn'),pinStatus:getEl('pinStatus'),pinBadge:getEl('pinBadge'),smsRecipientsList:getEl('smsRecipientsList'),addSmsRecipientBtn:getEl('addSmsRecipientBtn'),contactSelectModal:getEl('contactSelectModal'),contactSelectTitle:getEl('contactSelectTitle'),contactSelectDropdown:getEl('contactSelectDropdown'),contactSelectForm:getEl('contactSelectForm'),viewerEnabled:getEl('viewerEnabled'),updatePolicy:getEl('updatePolicy'),checkClientVersionAlerts:getEl('checkClientVersionAlerts')};if(els.pauseBtn)els.pauseBtn.addEventListener('click',togglePause);if(els.pauseBodyBtn)els.pauseBodyBtn.addEventListener('click',togglePause);const pinEls={modal:getEl('pinModal'),title:getEl('pinModalTitle'),desc:getEl('pinModalDescription'),form:getEl('pinForm'),currentGroup:getEl('pinCurrentGroup'),currentInput:getEl('pinCurrentInput'),primaryGroup:getEl('pinPrimaryGroup'),primaryLabel:getEl('pinPrimaryLabel'),input:getEl('pinInput'),confirmGroup:getEl('pinConfirmGroup'),confirmInput:getEl('pinConfirmInput'),submit:getEl('pinSubmit'),cancel:getEl('pinCancel'),badge:getEl('pinSessionBadge')};)HTML"
 R"HTML(let pinMode='unlock';state.paused=false;funct)HTML" R"HTML(ion showToast(message, isError){const toast=els.toast;if(!toast)return;toast.textContent=message;toast.style.background=isError?'#dc2626':'#0284c7';toast.classList.add('show');clearTimeout(toast._t);toast._t=setTimeout(()=>toast.classList.remove('show'),Math.max(2500,String(message).split(/\s+/).length*300));})HTML"
 R"HTML(funct)HTML" R"HTML(ion escapeHtml(text){return String(text===null||text===undefined?'':text).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');})HTML"
 R"HTML(funct)HTML" R"HTML(ion renderPauseButtons(){if(els.pauseBtn){els.pauseBtn.style.display=state.paused?'':'none';els.pauseBtn.textContent='Unpause';els.pauseBtn.title='Resume data flow';}if(els.pauseBodyBtn){els.pauseBodyBtn.style.display=state.paused?'none':'';els.pauseBodyBtn.textContent='Pause Server';els.pauseBodyBtn.title='Pause data flow';}})HTML"
@@ -2860,8 +2902,8 @@ R"HTML(funct)HTML" R"HTML(ion renderAdminEmails(){const box=getEl('adminEmailLis
 async funct)HTML" R"HTML(ion saveAdminEmails(e){const before=state.adminEmailRecipients;const ticks=Array.from(document.querySelectorAll('#adminEmailList input'));state.adminEmailRecipients=ticks.filter(t=>t.checked).map(t=>t.value);ticks.forEach(t=>{t.disabled=true;});try{const res=await fetch('/api/contacts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({adminEmailRecipients:state.adminEmailRecipients})});let d=null;try{d=await res.json();}catch(_){}if(!res.ok)throw new Error((d&&d.error)||'Server returned '+res.status);if(d&&d.saved===false){showToast('Recipients updated in memory only: writing to flash failed, so they will be lost at the next reboot',true);}else{showToast('Recipients updated');}}catch(err){state.adminEmailRecipients=before;showToast('Failed to save: '+err.message,true);}ticks.forEach(t=>{t.checked=state.adminEmailRecipients.includes(t.value);t.disabled=false;});if(document.activeElement===document.body)e.target.focus();})HTML"
 R"HTML(async funct)HTML" R"HTML(ion loadContactsData(){try{const res=await fetch('/api/contacts');if(!res.ok){let m='Failed to load contacts';try{const e=await res.json();if(e&&e.error)m=e.error;}catch(_){}throw new Error(m);}const data=await res.json();state.contactsLoaded=true;state.contacts=data.contacts||[];state.serverSmsRecipients=data.serverSmsRecipients||[];state.adminEmailRecipients=data.adminEmailRecipients||[];renderSmsRecipients();renderAdminEmails();}catch(err){console.error('Failed to load contacts:',err);showToast('Contacts not loaded: '+err.message,true);}}
 async funct)HTML" R"HTML(ion saveContactsData(){if(!state.contactsLoaded){showToast('The contacts were not loaded, so nothing was saved. Reload the page and try again.',true);return;}try{const res=await fetch('/api/contacts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({serverSmsRecipients:state.serverSmsRecipients})});if(!res.ok){let m='Failed to save contacts';try{const e=await res.json();if(e&&e.error)m=e.error;}catch(_){}throw new Error(m);}let d=null;try{d=await res.json();}catch(_){}if(d&&d.saved===false){showToast('Recipients updated in memory only: writing to flash failed, so they will be lost at the next reboot',true);}else{showToast('Recipients updated');}}catch(err){showToast('Failed to save: '+err.message,true);}}
-async funct)HTML" R"HTML(ion loadSettings(){if(els.pinStatus){els.pinStatus.textContent='Loading...';els.pinStatus.style.color='var(--muted)';}try{const res=await fetch('/api/clients?summary=1');if(!res.ok)throw new Error('Server returned '+res.status);const data=await res.json();const s=(data&&data.srv)||{};state.pinConfigured=!!s.pc;state.paused=!!s.ps;updatePinButton();renderPauseButtons();if(els.productUid)els.productUid.value=s.pu||'';if(els.githubRouteAlias)els.githubRouteAlias.value=s.gra||'';if(els.serverDownSmsToggle)els.serverDownSmsToggle.checked=s.sds!==false;const ftp=s.ftp||{};if(els.ftpEnabled)els.ftpEnabled.checked=!!ftp.enabled;if(els.ftpPassive)els.ftpPassive.checked=ftp.passive!==false;if(els.ftpsEnabled)els.ftpsEnabled.checked=!!ftp.ftpsEnabled;if(els.ftpsTrustMode)els.ftpsTrustMode.value=String(typeof ftp.ftpsTrustMode==='number'?ftp.ftpsTrustMode:0);if(els.ftpsFingerprint)els.ftpsFingerprint.value=ftp.ftpsFingerprint||'';if(els.ftpsTlsServerName)els.ftpsTlsServerName.value=ftp.ftpsTlsServerName||'';if(els.ftpBackupOnChange)els.ftpBackupOnChange.checked=!!ftp.backupOnChange;if(els.ftpRestoreOnBoot)els.ftpRestoreOnBoot.checked=!!ftp.restoreOnBoot;if(els.ftpArchiveEnabled)els.ftpArchiveEnabled.checked=ftp.archiveHistory!==false;if(els.ftpHost)els.ftpHost.value=ftp.host||'';if(els.ftpPort)els.ftpPort.value=ftp.port||21;if(els.ftpUser)els.ftpUser.value=ftp.user||'';if(els.ftpPath)els.ftpPath.value=ftp.path||'/tankalarm/server';if(els.ftpPass)els.ftpPass.value='';if(els.viewerEnabled)els.viewerEnabled.checked=!!s.ve;const vn=s.vn||{};if(els.viewerNetMode)els.viewerNetMode.value=String(vn.m||0);if(els.viewerNetIp)els.viewerNetIp.value=vn.ip||'';if(els.viewerNetGw)els.viewerNetGw.value=vn.gw||'';if(els.viewerNetSn)els.viewerNetSn.value=vn.sn||'';if(els.viewerNetDns)els.viewerNetDns.value=vn.dns||'';if(els.updatePolicy)els.updatePolicy.value=String(typeof s.up==='number'?s.up:0);if(els.checkClientVersionAlerts)els.checkClientVersionAlerts.checked=s.ccva!==false;await loadContactsData();}catch(err){showToast(err.message||'Failed to load settings',true);if(els.pinStatus){els.pinStatus.textContent='Failed to load';els.pinStatus.style.color='#ef4444';}}})HTML"
-R"HTML(async funct)HTML" R"HTML(ion saveSettingsImpl(){if(!els.productUid.value.trim()){showToast('Product UID is required',true);els.productUid.focus();return false;}if(needsFingerprintWarning()&&!confirmMissingFingerprint('save these settings'))return false;const ftpSettings={enabled:!!els.ftpEnabled.checked,passive:!!els.ftpPassive.checked,ftpsEnabled:!!(els.ftpsEnabled&&els.ftpsEnabled.checked),ftpsTrustMode:parseInt((els.ftpsTrustMode&&els.ftpsTrustMode.value)||'0',10)||0,ftpsFingerprint:(els.ftpsFingerprint&&els.ftpsFingerprint.value?els.ftpsFingerprint.value.trim().toUpperCase():''),ftpsTlsServerName:els.ftpsTlsServerName&&els.ftpsTlsServerName.value?els.ftpsTlsServerName.value.trim():'',backupOnChange:!!els.ftpBackupOnChange.checked,restoreOnBoot:!!els.ftpRestoreOnBoot.checked,archiveHistory:!!(els.ftpArchiveEnabled&&els.ftpArchiveEnabled.checked),host:els.ftpHost.value.trim(),port:parseInt(els.ftpPort.value,10)||21,user:els.ftpUser.value.trim(),path:els.ftpPath.value.trim()||'/tankalarm/server'};const ftpPass=els.ftpPass.value.trim();if(ftpPass){ftpSettings.pass=ftpPass;}const payload={server:{productUid:els.productUid.value.trim(),githubRouteAlias:(els.githubRouteAlias&&els.githubRouteAlias.value?els.githubRouteAlias.value.trim():''),serverDownSmsEnabled:!!(els.serverDownSmsToggle&&els.serverDownSmsToggle.checked),viewerEnabled:!!(els.viewerEnabled&&els.viewerEnabled.checked),viewerNet:{m:parseInt((els.viewerNetMode&&els.viewerNetMode.value)||'0',10)||0,ip:els.viewerNetIp?els.viewerNetIp.value.trim():'',gw:els.viewerNetGw?els.viewerNetGw.value.trim():'',sn:els.viewerNetSn?els.viewerNetSn.value.trim():'',dns:els.viewerNetDns?els.viewerNetDns.value.trim():''},updatePolicy:parseInt((els.updatePolicy&&els.updatePolicy.value)||'0',10),checkClientVersionAlerts:!!(els.checkClientVersionAlerts&&els.checkClientVersionAlerts.checked),ftp:ftpSettings}};try{const res=await fetch('/api/server-settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});if(!res.ok){const text=await res.text();throw new Error(text||'Server rejected settings');}showToast('Settings saved successfully');await loadSettings();return true;}catch(err){showToast(err.message||'Failed to save settings',true);return false;}}if(els.form)els.form.addEventListener('submit',(e)=>{e.preventDefault();saveSettingsImpl();});async funct)HTML" R"HTML(ion performFtpAction(kind){const payload={};)HTML"
+async funct)HTML" R"HTML(ion loadSettings(){if(els.pinStatus){els.pinStatus.textContent='Loading...';els.pinStatus.style.color='var(--muted)';}try{const res=await fetch('/api/clients?summary=1');if(!res.ok)throw new Error('Server returned '+res.status);const data=await res.json();const s=(data&&data.srv)||{};state.pinConfigured=!!s.pc;state.paused=!!s.ps;updatePinButton();renderPauseButtons();if(els.productUid)els.productUid.value=s.pu||'';if(els.githubRouteAlias)els.githubRouteAlias.value=s.gra||'';if(els.serverDownSmsToggle)els.serverDownSmsToggle.checked=s.sds!==false;const ftp=s.ftp||{};if(els.ftpEnabled)els.ftpEnabled.checked=!!ftp.enabled;if(els.ftpPassive)els.ftpPassive.checked=ftp.passive!==false;if(els.ftpsEnabled)els.ftpsEnabled.checked=!!ftp.ftpsEnabled;if(els.ftpsTrustMode)els.ftpsTrustMode.value=String(typeof ftp.ftpsTrustMode==='number'?ftp.ftpsTrustMode:0);if(els.ftpsFingerprint)els.ftpsFingerprint.value=ftp.ftpsFingerprint||'';if(els.ftpsTlsServerName)els.ftpsTlsServerName.value=ftp.ftpsTlsServerName||'';if(els.ftpBackupOnChange)els.ftpBackupOnChange.checked=!!ftp.backupOnChange;if(els.ftpBackupDaily)els.ftpBackupDaily.checked=!!ftp.backupDaily;if(els.ftpBackupDailyTime&&typeof ftp.backupDailyHour==='number'&&typeof ftp.backupDailyMinute==='number')els.ftpBackupDailyTime.value=String(ftp.backupDailyHour).padStart(2,'0')+':'+String(ftp.backupDailyMinute).padStart(2,'0');if(els.ftpRestoreOnBoot)els.ftpRestoreOnBoot.checked=!!ftp.restoreOnBoot;if(els.ftpArchiveEnabled)els.ftpArchiveEnabled.checked=ftp.archiveHistory!==false;if(els.ftpHost)els.ftpHost.value=ftp.host||'';if(els.ftpPort)els.ftpPort.value=ftp.port||21;if(els.ftpUser)els.ftpUser.value=ftp.user||'';if(els.ftpPath)els.ftpPath.value=ftp.path||'/tankalarm/server';if(els.ftpPass)els.ftpPass.value='';if(els.viewerEnabled)els.viewerEnabled.checked=!!s.ve;const vn=s.vn||{};if(els.viewerNetMode)els.viewerNetMode.value=String(vn.m||0);if(els.viewerNetIp)els.viewerNetIp.value=vn.ip||'';if(els.viewerNetGw)els.viewerNetGw.value=vn.gw||'';if(els.viewerNetSn)els.viewerNetSn.value=vn.sn||'';if(els.viewerNetDns)els.viewerNetDns.value=vn.dns||'';if(els.updatePolicy)els.updatePolicy.value=String(typeof s.up==='number'?s.up:0);if(els.checkClientVersionAlerts)els.checkClientVersionAlerts.checked=s.ccva!==false;await loadContactsData();}catch(err){showToast(err.message||'Failed to load settings',true);if(els.pinStatus){els.pinStatus.textContent='Failed to load';els.pinStatus.style.color='#ef4444';}}})HTML"
+R"HTML(async funct)HTML" R"HTML(ion saveSettingsImpl(){if(!els.productUid.value.trim()){showToast('Product UID is required',true);els.productUid.focus();return false;}if(needsFingerprintWarning()&&!confirmMissingFingerprint('save these settings'))return false;const ftpSettings={enabled:!!els.ftpEnabled.checked,passive:!!els.ftpPassive.checked,ftpsEnabled:!!(els.ftpsEnabled&&els.ftpsEnabled.checked),ftpsTrustMode:parseInt((els.ftpsTrustMode&&els.ftpsTrustMode.value)||'0',10)||0,ftpsFingerprint:(els.ftpsFingerprint&&els.ftpsFingerprint.value?els.ftpsFingerprint.value.trim().toUpperCase():''),ftpsTlsServerName:els.ftpsTlsServerName&&els.ftpsTlsServerName.value?els.ftpsTlsServerName.value.trim():'',backupOnChange:!!els.ftpBackupOnChange.checked,backupDaily:!!els.ftpBackupDaily.checked,restoreOnBoot:!!els.ftpRestoreOnBoot.checked,archiveHistory:!!(els.ftpArchiveEnabled&&els.ftpArchiveEnabled.checked),host:els.ftpHost.value.trim(),port:parseInt(els.ftpPort.value,10)||21,user:els.ftpUser.value.trim(),path:els.ftpPath.value.trim()||'/tankalarm/server'};const dailyAt=/^(\d\d):(\d\d)/.exec(els.ftpBackupDailyTime.value||'');if(dailyAt){ftpSettings.backupDailyHour=parseInt(dailyAt[1],10);ftpSettings.backupDailyMinute=parseInt(dailyAt[2],10);}const ftpPass=els.ftpPass.value.trim();if(ftpPass){ftpSettings.pass=ftpPass;}const payload={server:{productUid:els.productUid.value.trim(),githubRouteAlias:(els.githubRouteAlias&&els.githubRouteAlias.value?els.githubRouteAlias.value.trim():''),serverDownSmsEnabled:!!(els.serverDownSmsToggle&&els.serverDownSmsToggle.checked),viewerEnabled:!!(els.viewerEnabled&&els.viewerEnabled.checked),viewerNet:{m:parseInt((els.viewerNetMode&&els.viewerNetMode.value)||'0',10)||0,ip:els.viewerNetIp?els.viewerNetIp.value.trim():'',gw:els.viewerNetGw?els.viewerNetGw.value.trim():'',sn:els.viewerNetSn?els.viewerNetSn.value.trim():'',dns:els.viewerNetDns?els.viewerNetDns.value.trim():''},updatePolicy:parseInt((els.updatePolicy&&els.updatePolicy.value)||'0',10),checkClientVersionAlerts:!!(els.checkClientVersionAlerts&&els.checkClientVersionAlerts.checked),ftp:ftpSettings}};try{const res=await fetch('/api/server-settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});if(!res.ok){const text=await res.text();throw new Error(text||'Server rejected settings');}showToast('Settings saved successfully');await loadSettings();return true;}catch(err){showToast(err.message||'Failed to save settings',true);return false;}}if(els.form)els.form.addEventListener('submit',(e)=>{e.preventDefault();saveSettingsImpl();});async funct)HTML" R"HTML(ion performFtpAction(kind){const payload={};)HTML"
 R"HTML(const endpoint=kind==='restore'?'/api/ftp-restore':'/api/ftp-backup';try{const res=await fetch(endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});if(!res.ok){const text=await res.text();throw new Error(text||`${kind} failed`);}const data=await res.json();if(data&&data.message){showToast(data.message,false);}else{showToast(kind==='restore'?'FTP restore completed':'FTP backup completed');}}catch(err){showToast(err.message||`FTP ${kind} failed`,true);}}if(els.ftpBackupNow)els.ftpBackupNow.addEventListener('click',()=>performFtpAction('backup'));if(els.ftpRestoreNow)els.ftpRestoreNow.addEventListener('click',()=>performFtpAction('restore'));if(els.ftpSaveBtn)els.ftpSaveBtn.addEventListener('click',async()=>{els.ftpSaveBtn.disabled=true;if(els.ftpSaveStatus){els.ftpSaveStatus.textContent='Saving...';els.ftpSaveStatus.style.color='var(--muted)';}const ok=await saveSettingsImpl();if(els.ftpSaveStatus){els.ftpSaveStatus.textContent=ok?'\u2713 Saved':'Save failed';els.ftpSaveStatus.style.color=ok?'#059669':'#dc2626';setTimeout(()=>{if(els.ftpSaveStatus)els.ftpSaveStatus.textContent='';},4000);}els.ftpSaveBtn.disabled=false;});async function performFtpTest(){if(!els.ftpTestNow)return;if(needsFingerprintWarning()&&!confirmMissingFingerprint('connect'))return;const saved=await saveSettingsImpl();if(!saved)return;els.ftpTestNow.disabled=true;const orig=els.ftpTestNow.textContent;els.ftpTestNow.textContent='Testing...';const s=els.ftpTestStatus;if(s){s.style.display='';s.style.background='#fef3c7';s.style.color='#92400e';s.textContent='Connecting, uploading, downloading, verifying...';}try{const res=await fetch('/api/ftp-test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({})});const data=await res.json().catch(()=>({}));const ok=data&&data.ok;if(s){s.style.background=ok?'#d1fae5':'#fee2e2';s.style.color=ok?'#065f46':'#991b1b';const lines=[];lines.push((ok?'\u2713 ':'\u2717 ')+(data.message||data.error||(ok?'OK':'Failed')));if(data.host)lines.push('host: '+data.host+(data.port?(':'+data.port):'')+(data.ftps?' (FTPS)':' (plain FTP)'));if(data.testFile)lines.push('test file: '+data.testFile);if(typeof data.elapsedMs==='number')lines.push('total: '+data.elapsedMs+' ms');if(Array.isArray(data.steps)){data.steps.forEach(st=>{let line='  '+(st.ok?'\u2713 ':'\u2717 ')+st.step;if(typeof st.elapsedMs==='number')line+=' ('+st.elapsedMs+' ms)';if(typeof st.bytes==='number')line+=' \u2014 '+st.bytes+' bytes';if(st.error)line+=' \u2014 '+st.error;lines.push(line);});}s.textContent=lines.join('\n');}showToast(ok?(data.message||'FTP connection OK'):(data.error||'FTP test failed'),!ok);}catch(err){if(s){s.style.background='#fee2e2';s.style.color='#991b1b';s.textContent='\u2717 '+err.message;}showToast(err.message||'FTP test failed',true);}finally{els.ftpTestNow.disabled=false;els.ftpTestNow.textContent=orig;}}if(els.ftpTestNow)els.ftpTestNow.addEventListener('click',performFtpTest);function needsFingerprintWarning(){return els.ftpsEnabled&&els.ftpsEnabled.checked&&els.ftpsTrustMode&&els.ftpsTrustMode.value==='0'&&els.ftpsFingerprint&&!els.ftpsFingerprint.value.trim();}function confirmMissingFingerprint(action){return confirm('FTPS is enabled but no SHA-256 fingerprint is pinned.\n\nProceeding will '+action+' WITHOUT certificate validation, which means a network attacker could read or modify your backup data.\n\nClick \"Discover\" to capture the server fingerprint first.\n\nProceed anyway?');}async function performFtpDiscoverFingerprint(){if(!els.ftpsDiscoverFingerprintBtn)return;const host=els.ftpHost?els.ftpHost.value.trim():'';if(!host){alert('Enter FTP Host first, then click Discover.');return;}if(!confirm('Discover the SHA-256 fingerprint of the certificate served by '+host+'?\n\nThe device will connect, perform a TLS handshake WITHOUT validating the certificate, capture its fingerprint, and disconnect. Verify the value with the server administrator before saving.'))return;els.ftpsDiscoverFingerprintBtn.disabled=true;const orig=els.ftpsDiscoverFingerprintBtn.textContent;els.ftpsDiscoverFingerprintBtn.textContent='Discovering...';try{const res=await fetch('/api/ftp-discover-fingerprint',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({host:host,port:parseInt(els.ftpPort.value,10)||21,sni:els.ftpsTlsServerName?els.ftpsTlsServerName.value.trim():''})});const data=await res.json().catch(()=>({}));if(!data.ok||!data.fingerprint){throw new Error(data.error||'Discovery failed');}const fp=String(data.fingerprint).toLowerCase();const grouped=fp.match(/.{2}/g).join(':').toUpperCase();if(confirm('Server '+(data.host||host)+(data.port?(':'+data.port):'')+' presented this SHA-256 fingerprint:\n\n'+grouped+'\n\nVerify with the server administrator before trusting it.\n\nPaste it into the SHA-256 Fingerprint field?')){if(els.ftpsFingerprint){els.ftpsFingerprint.value=fp;showToast('Fingerprint pasted into field. Click Save Settings to persist.',false);}}}catch(err){showToast(err.message||'Discovery failed',true);}finally{els.ftpsDiscoverFingerprintBtn.disabled=false;els.ftpsDiscoverFingerprintBtn.textContent=orig;}}if(els.ftpsDiscoverFingerprintBtn)els.ftpsDiscoverFingerprintBtn.addEventListener('click',performFtpDiscoverFingerprint);const ncEls={dot:getEl('notecardStatusDot'),label:getEl('notecardStatusLabel'),conn:getEl('ncConnStatus'),product:getEl('ncProductUid'),uid:getEl('ncServerUid'),mode:getEl('ncSyncMode'),refreshBtn:getEl('ncRefreshBtn')};async function loadNotecardStatus(){if(ncEls.label)ncEls.label.textContent='Checking...';if(ncEls.dot)ncEls.dot.style.background='#888';try{const res=await fetch('/api/notecard/status');if(!res.ok)throw new Error('Failed');const d=await res.json();const ok=d.connected;if(ncEls.dot)ncEls.dot.style.background=ok?'#10b981':'#ef4444';if(ncEls.label)ncEls.label.textContent=ok?'Connected':'Disconnected';if(ncEls.conn)ncEls.conn.textContent=ok?'I2C OK — Notecard responding':'I2C FAILED — no response from Notecard';if(ncEls.conn)ncEls.conn.style.color=ok?'#10b981':'#ef4444';if(ncEls.product)ncEls.product.textContent=d.productUid||'Not configured';if(ncEls.uid)ncEls.uid.textContent=d.serverUid||'Unknown';if(ncEls.mode)ncEls.mode.textContent=d.syncMode||'Unknown';if(!ok&&ncEls.product){ncEls.product.style.color='var(--muted)';}}catch(err){if(ncEls.dot)ncEls.dot.style.background='#f59e0b';if(ncEls.label)ncEls.label.textContent='Error: '+err.message;if(ncEls.conn)ncEls.conn.textContent='Could not reach server';}}if(ncEls.refreshBtn)ncEls.refreshBtn.addEventListener('click',loadNotecardStatus);const infoEls={fwVersion:getEl('fwVersionDisplay'),fwBuild:getEl('fwBuildDisplay'),voltage:getEl('serverVoltageDisplay'),serverTime:getEl('serverTimeDisplay')};/* The update card has a script of its own. */function showServerInfo(data){if(infoEls.fwVersion)infoEls.fwVersion.textContent='v'+data.currentVersion;if(infoEls.fwBuild)infoEls.fwBuild.textContent=data.buildDate?data.buildDate+(data.buildTime?' '+data.buildTime.slice(0,5):''):'Unknown';if(infoEls.voltage){var vParts=[];if(data.inputVoltage>0.5){vParts.push('Vin: '+data.inputVoltage.toFixed(2)+'V');}if(data.notecardVoltage>0){vParts.push('NC: '+data.notecardVoltage.toFixed(2)+'V');}infoEls.voltage.textContent=vParts.length>0?vParts.join(' | '):'Not available';}if(infoEls.serverTime){if(data.serverTime>0){const d=new Date(data.serverTime*1000);infoEls.serverTime.textContent=d.toLocaleString(undefined,{year:'numeric',month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit'});}else{infoEls.serverTime.textContent='Not synced';}}}async function loadServerInfo(){try{const res=await fetch('/api/dfu/status');if(!res.ok)throw new Error('HTTP '+res.status);showServerInfo(await res.json());}catch(err){if(infoEls.fwVersion)infoEls.fwVersion.textContent='Unknown';if(infoEls.fwBuild)infoEls.fwBuild.textContent='Unknown';if(infoEls.voltage)infoEls.voltage.textContent='Not available';if(infoEls.serverTime)infoEls.serverTime.textContent='Not synced';}}await loadServerInfo();await loadNotecardStatus();await loadSettings();}catch(e){console.error(e);const t=document.getElementById('toast');if(t){t.innerText='Script Error! '+e.message;t.style.background='red';t.classList.add('show');}}});</script>
 <script>
 // The card "Firmware Update". Only a server built with the MCUboot part can install an update by
@@ -3983,6 +4025,8 @@ static bool archiveClientToFtp(const char *clientUid);
 // Stored files: what a load found, and what a save may do (see kServerStores)
 static void storeNoteLoad(uint8_t store, TankAlarmStored found);
 static bool storeMaySave(uint8_t store);
+static void takeUpStoresStartedAnew();
+static void settleStoresStartedAnew(uint16_t stores);
 static bool storeFits(uint8_t store, size_t bytes);
 static bool storeUsable(uint8_t store);
 static bool loadStoreJson(uint8_t store, JsonDocument &doc, uint8_t attempts, bool wantArray);
@@ -5936,6 +5980,7 @@ void setup() {
   loadOutdoorTemperature();   // Restore outdoor temperature samples (after the metadata it is checked against)
   printHardwareRequirements();
   loadPanelDays();  // Each client's solar panel days
+  takeUpStoresStartedAnew();  // which files the automatic backups pass over (gStoresStartedAnew)
 
   Wire.begin();
   Wire.setTimeout(I2C_WIRE_TIMEOUT_MS);  // Guard against indefinite blocking on bus hang
@@ -6374,7 +6419,10 @@ void loop() {
   }
 #endif
 
-  // The automatic backup that a save asked for, once its wait is over
+  // The daily backup: asks for the automatic backup when its time of day has come
+  serviceDailyFtpBackup();
+
+  // The automatic backup that a save or the daily time asked for, once its wait is over
   runFtpAutoBackupIfDue();
 }
 
@@ -6540,6 +6588,9 @@ static void createDefaultConfig(ServerConfig &cfg) {
   cfg.ftpEnabled = false;
   cfg.ftpPassive = true;
   cfg.ftpBackupOnChange = false;
+  cfg.ftpBackupDaily = false;
+  cfg.ftpBackupDailyHour = FTP_DAILY_BACKUP_HOUR_DEFAULT;
+  cfg.ftpBackupDailyMinute = FTP_DAILY_BACKUP_MINUTE_DEFAULT;
   cfg.ftpRestoreOnBoot = false;
   cfg.ftpPort = FTP_PORT_DEFAULT;
   strlcpy(cfg.ftpHost, "", sizeof(cfg.ftpHost));
@@ -6828,6 +6879,21 @@ static bool loadConfig(ServerConfig &cfg, bool *unread) {
 
   // FTPS fields (default: disabled, fingerprint mode, empty fingerprint/server name)
   cfg.ftpsEnabled = ftpObj ? (ftpObj["ftpsEnabled"].is<bool>() ? ftpObj["ftpsEnabled"].as<bool>() : false) : false;
+  // "Daily backup" is newer than "Auto-backup on save". A configuration that names no such switch
+  // (saved by firmware up to v2.6.0, or restored from its backup) takes the other switch's value
+  // where a backup takes seconds, over plain FTP: the server makes the daily backup where it was
+  // to back up by itself, and none where the owner chose to have no backup made unasked. Over
+  // FTPS a backup holds the server for about ten minutes, in which it answers no page and passes
+  // on no alarm: that is not begun night after night without the owner's word, so the switch is
+  // off there until it is ticked. The first save names the switch.
+  cfg.ftpBackupDaily = (ftpObj && ftpObj["backupDaily"].is<bool>()) ? ftpObj["backupDaily"].as<bool>()
+                                                                   : (cfg.ftpBackupOnChange && !cfg.ftpsEnabled);
+  // Its time of day: the usual one where the file names none, or one that is no time of day
+  const int dailyBackupHour = ftpObj ? (ftpObj["backupDailyHour"] | -1) : -1;
+  const int dailyBackupMinute = ftpObj ? (ftpObj["backupDailyMinute"] | -1) : -1;
+  const bool dailyBackupTime = dailyBackupHour >= 0 && dailyBackupHour <= 23 && dailyBackupMinute >= 0 && dailyBackupMinute <= 59;
+  cfg.ftpBackupDailyHour = dailyBackupTime ? (uint8_t)dailyBackupHour : FTP_DAILY_BACKUP_HOUR_DEFAULT;
+  cfg.ftpBackupDailyMinute = dailyBackupTime ? (uint8_t)dailyBackupMinute : FTP_DAILY_BACKUP_MINUTE_DEFAULT;
   cfg.ftpsTrustMode = ftpObj ? (ftpObj["ftpsTrustMode"].is<uint8_t>() ? ftpObj["ftpsTrustMode"].as<uint8_t>() : 0) : 0;
   const char *ftpsFingerprintObf = ftpObj ? ftpObj["ftpsFingerprintObf"].as<const char *>() : nullptr;
   if (ftpsFingerprintObf && ftpsFingerprintObf[0] != '\0') {
@@ -6937,6 +7003,9 @@ static bool writeConfigFile(const ServerConfig &cfg) {
   ftp["enabled"] = cfg.ftpEnabled;
   ftp["passive"] = cfg.ftpPassive;
   ftp["backupOnChange"] = cfg.ftpBackupOnChange;
+  ftp["backupDaily"] = cfg.ftpBackupDaily;
+  ftp["backupDailyHour"] = cfg.ftpBackupDailyHour;
+  ftp["backupDailyMinute"] = cfg.ftpBackupDailyMinute;
   ftp["restoreOnBoot"] = cfg.ftpRestoreOnBoot;
   ftp["port"] = cfg.ftpPort;
   ftp["host"] = cfg.ftpHost;
@@ -7230,9 +7299,12 @@ static bool prepareLocalBackupFilesForFtp(FtpResult &result) {
 // false when the file was not read whole. readFailed then tells a file that is there and could not
 // be read (true: its open failed for another reason than "no such file", its size could not be
 // told, its read stopped short, or it holds more than its size said) from one that is not there or
-// does not fit the buffer (false).
-static bool readFileToBuffer(const char *relativePath, char *out, size_t outMax, size_t &outLen, bool &readFailed) {
+// does not fit the buffer (false). Of those two, tooLarge tells the file that is there and does
+// not fit (true): no backup sends such a file.
+static bool readFileToBuffer(const char *relativePath, char *out, size_t outMax, size_t &outLen, bool &readFailed,
+                             bool &tooLarge) {
   readFailed = false;
+  tooLarge = false;
 #ifndef FILESYSTEM_AVAILABLE
   return false;
 #else
@@ -7260,6 +7332,7 @@ static bool readFileToBuffer(const char *relativePath, char *out, size_t outMax,
 
   if (fileSize < 0 || fileSize >= (long)outMax) {
     readFailed = (fileSize < 0);
+    tooLarge = !readFailed;
     fclose(file);
     return false;
   }
@@ -7290,6 +7363,7 @@ static bool readFileToBuffer(const char *relativePath, char *out, size_t outMax,
 
   size_t fileSize = file.size();
   if (fileSize >= outMax) {
+    tooLarge = true;
     file.close();
     return false;
   }
@@ -7920,6 +7994,30 @@ static size_t gFtpsTraceLen = 0;
 static char gFtpBackupStage[32] = "idle";
 static unsigned long gFtpBackupStageMs = 0;
 static bool gFtpBackupCriticalPathActive = false;
+// true while the daily backup runs (runFtpAutoBackupIfDue()): the marker file is left as it is.
+// Over FTPS a backup saves the marker twice for the connection and twice for each file
+// (ftpsConnectAndLogin(), ftpsStoreBuffer()), each a write to the flash blocks of the /fs folder.
+// For a backup that someone started, that is the price of finding the step it hung at. Night
+// after night it would be 25 writes and more, about as many as all the other saves of a day.
+static bool gFtpBackupMarkerOff = false;
+// true while a backup runs that nobody started at a page: the daily one, or one that a save of
+// the settings asked for (runFtpAutoBackupIfDue()). Such a backup passes over a file that this
+// server started anew (gStoresStartedAnew).
+static bool gFtpBackupUnattended = false;
+
+// The store that a file of the backup is the file of (kServerStores), or -1 for a file that has
+// none (the server's settings, the daily email's layout, the calibration log).
+static int8_t storeOfBackupFile(const char *localPath) {
+  char path[96];
+  path[0] = '\0';
+  buildLocalPath(localPath, path, sizeof(path));
+  for (uint8_t store = 0; store < STORE_COUNT; ++store) {
+    if (strcmp(kServerStores[store].path, path) == 0) {
+      return (int8_t)store;
+    }
+  }
+  return -1;
+}
 
 static void ftpsTraceReset() {
   gFtpsTraceBuf[0] = '\0';
@@ -7965,6 +8063,9 @@ static bool readFtpBackupMarker(char *out, size_t outSize) {
 }
 
 static void writeFtpBackupMarker(const char *stage) {
+  if (gFtpBackupMarkerOff) {
+    return;  // the daily backup keeps no marker
+  }
   const char *s = (stage && stage[0] != '\0') ? stage : "unknown";
   char marker[96];
   snprintf(marker, sizeof(marker), "%lu:%s", (unsigned long)millis(), s);
@@ -9483,9 +9584,12 @@ static bool ftpBackupClientConfigs(FtpSession &session, bool useFtps, char *erro
   return true;
 }
 
-// Download per-client configs if present and rebuild the cache file locally.
-static bool ftpRestoreClientConfigs(FtpSession &session, bool useFtps, char *error, size_t errorSize, uint8_t &restoredFiles) {
+// Download per-client configs if present and rebuild the cache file locally. missingClients:
+// how many clients of the list are in the rebuilt cache with no line, because their file did
+// not come and this server holds no copy of them (0 where the cache was not rebuilt).
+static bool ftpRestoreClientConfigs(FtpSession &session, bool useFtps, char *error, size_t errorSize, uint8_t &restoredFiles, uint16_t &missingClients) {
   restoredFiles = 0;
+  missingClients = 0;
 
   char manifestPath[192];
   buildRemotePath(manifestPath, sizeof(manifestPath), "clients_manifest.txt");
@@ -9693,6 +9797,7 @@ static bool ftpRestoreClientConfigs(FtpSession &session, bool useFtps, char *err
     return false;
   }
 #endif
+  missingClients = missing;
   return true;
 }
 
@@ -9712,10 +9817,14 @@ static bool ftpRestoreClientConfigs(FtpSession &session, bool useFtps, char *err
 static FtpResult performFtpBackupDetailed() {
   FtpResult result;
   bool abortRemainingTransfers = false;
+  bool clientConfigsHeld = false;  // the cache of the clients' configurations was not sent on purpose
+  uint16_t settled = 0;            // stores whose mark this backup ends (settleStoresStartedAnew())
   // This backup does what an automatic one that waits (armFtpAutoBackup()) would do, so that one
   // is not run after it: Backup Now pressed in the wait sends the files once. (Also where this
-  // backup ends before it sends anything: one that waited would end alike.)
+  // backup ends before it sends anything: one that waited would end alike.) The daily time's
+  // mark goes with it: the next automatic backup is the daily one only if that time asks again.
   gPendingFtpBackup = false;
+  gPendingFtpBackupIsDaily = false;
   
   if (!gConfig.ftpEnabled) {
     strlcpy(result.errorMessage, "FTP disabled", sizeof(result.errorMessage));
@@ -9819,10 +9928,42 @@ static FtpResult performFtpBackupDetailed() {
     serviceTransferWatchdog();
 
     const BackupFileEntry &entry = kBackupFiles[i];
+    const int8_t store = storeOfBackupFile(entry.localPath);
+    // Two kinds of file are not sent over the FTP server's copy, which is then the last one that
+    // a restore can use. Each is counted and named as one that failed, and the log says why.
+    //  - A file that this server's own load found damaged (storeNoteLoad(): read whole, and of no
+    //    use). It stands in its place until a save moves it aside. No backup sends it, Backup Now
+    //    neither: no server can use it.
+    //  - A file that this server started anew, with the old one moved aside as damaged or unread
+    //    (gStoresStartedAnew): it holds only what came after that. A backup that nobody started
+    //    does not send it. Backup Now does: that is someone's word that this server's files are
+    //    the ones to keep, and it ends the mark (below, where the file is sent and where it is
+    //    too large to be).
+    const bool marked = store >= 0 && (gStoresStartedAnew & (1u << store)) != 0;
+    const bool damaged = store >= 0 && gStored[store] == TANKALARM_STORED_DAMAGED;
+    const bool anew = gFtpBackupUnattended && marked;
+    if (damaged || anew) {
+      Serial.print(damaged ? F("FTP backup skip (damaged, of no use to this server): ")
+                           : F("FTP backup skip (started anew, the FTP server's copy is kept): "));
+      Serial.println(entry.localPath);
+      char note[160];
+      snprintf(note, sizeof(note),
+               damaged ? "Backup: %s is damaged (this server could not use it) and was not sent over "
+                         "the FTP server's copy"
+                       : "Backup: %s was started anew here, so it was not sent: the FTP server keeps "
+                         "its copy (Restore Now takes it, Backup Now replaces it)",
+               entry.remoteName);
+      addServerSerialLog(note, "error", "ftp");
+      result.filesFailed++;
+      result.addFailedFile(entry.remoteName);
+      clientConfigsHeld = clientConfigsHeld || store == STORE_CLIENT_CONFIGS;
+      continue;
+    }
     char *const contents = gFtpFileBuffer;  // the shared transfer buffer
     size_t len = 0;
     bool readFailed = false;
-    if (!readFileToBuffer(entry.localPath, contents, FTP_MAX_FILE_BYTES + 1, len, readFailed)) {
+    bool tooLarge = false;
+    if (!readFileToBuffer(entry.localPath, contents, FTP_MAX_FILE_BYTES + 1, len, readFailed, tooLarge)) {
       // Log every skip so we can see why a backup produced no STORs.
       // Common causes: file absent on /fs, larger than buffer, or FS error.
       Serial.print(readFailed ? F("FTP backup skip (read failed): ") : F("FTP backup skip (not there, or too big): "));
@@ -9837,6 +9978,41 @@ static FtpResult performFtpBackupDetailed() {
         result.filesFailed++;
         result.addFailedFile(entry.remoteName);
       }
+      // A file that this server started anew and that is too large for any backup to send, in
+      // a backup that someone started (one that nobody started does not come here with the mark
+      // up): their word ends the mark as it does where the file is sent. The cache of the client
+      // configurations of a server with many clients is such a file, and the clients' list and
+      // files, below, carry what it holds. Left up, no Backup Now could end the mark, and the
+      // backups that nobody started would pass the list and the clients' files over for good.
+      // A file that is not there keeps its mark: this server holds nothing of it to keep, and
+      // the FTP server's copy is the only one.
+      if (marked && tooLarge) {
+        settled |= (uint16_t)(1u << store);
+      }
+      continue;
+    }
+
+    // A file that a restore would refuse (ftpRestoredFileUsable(): a 0 byte in it, or a .json file
+    // that is not one whole JSON text) is not sent: the copy that the FTP server holds is then the
+    // last one that can be restored, and this upload would write the damaged file over it. With
+    // a backup every day that would be done within a day of the damage, before anyone has seen
+    // it. The file is counted and named as one that failed. (An empty file is refused by the
+    // upload below, as before.)
+    char damage[48];
+    if (len > 0 && !ftpRestoredFileUsable(entry.remoteName, contents, len, damage, sizeof(damage))) {
+      Serial.print(F("FTP backup skip (damaged, "));
+      Serial.print(damage);
+      Serial.print(F("): "));
+      Serial.println(entry.localPath);
+      char note[160];
+      snprintf(note, sizeof(note), "Backup: %s is damaged (%s) and was not sent over the FTP server's copy",
+               entry.remoteName, damage);
+      addServerSerialLog(note, "error", "ftp");
+      result.filesFailed++;
+      result.addFailedFile(entry.remoteName);
+      // (Memory's copy of the client configurations was read from this file, or is what this
+      // file was written from: the clients' list and files, which go by memory, stay as well.)
+      clientConfigsHeld = clientConfigsHeld || store == STORE_CLIENT_CONFIGS;
       continue;
     }
 
@@ -9946,6 +10122,11 @@ static FtpResult performFtpBackupDetailed() {
     }
     if (stored) {
       result.filesProcessed++;
+      if (marked) {
+        // (Only a backup that someone started comes here with the mark up: theirs is the word
+        // that the new file is the one to keep.)
+        settled |= (uint16_t)(1u << store);
+      }
       if (attempts > 1) {
         result.filesRecoveredByRetry++;
         Serial.print(F("ftp-retry: recovered file="));
@@ -10021,6 +10202,14 @@ static FtpResult performFtpBackupDetailed() {
     // Keep this diagnostic mode scoped to baseline file uploads only. Client
     // snapshots can involve many transfers and would reintroduce mixed behavior.
     Serial.println(F("FTP backup: client snapshot uploads skipped (diag reconnect mode)"));
+  } else if (!abortRemainingTransfers && clientConfigsHeld && gClientConfigCount > 0) {
+    // The cache of the clients' configurations was passed over above, as damaged or as started
+    // anew, and the log has it. The list of the clients and their files go by the cache in
+    // memory, so they stay as well: the list on the FTP server names every client that the copy
+    // there knows, and one made now would name only those that were set since (or, of a cache
+    // that is damaged on the flash, a client whose line was read short).
+    result.filesFailed++;
+    result.addFailedFile("clients_manifest.txt");
   } else if (!abortRemainingTransfers) {
     err[0] = '\0';
     if (!ftpBackupClientConfigs(session, useFtps, err, sizeof(err), result) && err[0] != '\0' &&
@@ -10035,8 +10224,15 @@ static FtpResult performFtpBackupDetailed() {
     ftpQuit(session);
   }
   serviceTransferWatchdog();
+  settleStoresStartedAnew(settled);
 
   result.success = (result.filesProcessed > 0);
+  if (result.success) {
+    // A time of day of the daily backup that came while this one ran is not made up for after
+    // it: the look that finds the time finds this, too (serviceDailyFtpBackup()). A backup that
+    // sent nothing does not count: the daily one is then made, and the log has its result.
+    gFtpBackupSinceDailyLook = true;
+  }
   if (result.success && result.filesFailed > 0 && result.errorMessage[0] == '\0') {
     snprintf(result.errorMessage, sizeof(result.errorMessage),
              "%u files uploaded, %u failed",
@@ -10050,15 +10246,6 @@ static FtpResult performFtpBackupDetailed() {
             sizeof(result.errorMessage));
   }
   return result;
-}
-
-// Simplified wrapper for performFtpBackupDetailed()
-static bool performFtpBackup(char *errorOut, size_t errorSize) {
-  FtpResult result = performFtpBackupDetailed();
-  if (errorOut && errorSize > 0) {
-    strlcpy(errorOut, result.errorMessage, errorSize);
-  }
-  return result.success;
 }
 
 // "Auto-backup on save": a save of the settings asks for a backup here, and loop() runs it once
@@ -10084,27 +10271,123 @@ static bool ftpAutoBackupDue() {
   return gPendingFtpBackup && (millis() - gPendingFtpBackupSinceMs) >= FTP_AUTO_BACKUP_DELAY_MS;
 }
 
+// "Daily backup": from loop(). Once a day, at the time of day that the settings page has for it
+// (ftpBackupDailyHour and ftpBackupDailyMinute, on the server's own clock), this asks for the
+// automatic backup (armFtpAutoBackup()), which then runs as one that a save asked for does.
+// Before, only a save of the server's settings or of its PIN asked for one: a changed Client
+// configuration, contact, daily email layout or calibration did not, and the backup held none
+// of them until someone pressed Backup Now.
+//
+// A backup is due when the time of day has come between the last look and this one (a look once
+// in FTP_DAILY_BACKUP_LOOK_MS). Nothing but the clock at the last look is kept, in memory, and
+// the time is worked out at each look from the settings as they are then: a time of day or a
+// time zone that someone has changed counts from that look on, without a call from where it is
+// saved, and the time that it took the place of is not waited for any more.
+//
+// While the clock is not set, the switch or FTP is off, or the server is paused, no time is
+// due, and nothing is owed for it afterwards: a backup is made when the time of day comes round
+// while the server runs with the switch on, and not at a start or at the moment the switch is
+// turned on. A server that is off at that time makes the next day's. A paused server is one
+// that is being set up or restored (a new board starts paused): what it holds then is not yet
+// what is to be kept, and a backup with nobody there would put it over what the FTP server
+// holds. A backup that fails is not tried again before the next day (the log has it:
+// noteFtpAutoBackupResult()). A backup that runs when the time of day comes (Backup Now, or the
+// one after a save) and sends files is the day's: the look after it asks for no second one, and
+// the log says so.
+static void serviceDailyFtpBackup() {
+  const unsigned long nowMs = millis();
+  if ((nowMs - gDailyFtpBackupLookMs) < FTP_DAILY_BACKUP_LOOK_MS) {
+    return;
+  }
+  gDailyFtpBackupLookMs = nowMs;
+  const bool backupSince = gFtpBackupSinceDailyLook;  // one has sent files since the last look
+  gFtpBackupSinceDailyLook = false;
+  const double now = currentEpoch();
+  const double since = gDailyFtpBackupSeenEpoch;
+  if (now <= 0.0 || !gConfig.ftpEnabled || !gConfig.ftpBackupDaily || gPaused) {
+    gDailyFtpBackupSeenEpoch = 0.0;
+    return;
+  }
+  gDailyFtpBackupSeenEpoch = now;
+  if (since <= 0.0) {
+    return;  // the first look of its kind: no time before it counts
+  }
+  // (A clock that was put back gives a time that is still to come, and one that was put forward
+  // past the time of day brings one backup, however many days it passed.)
+  const double due = localclock::nextAt(since, gConfig.ftpBackupDailyHour, gConfig.ftpBackupDailyMinute,
+                                        gConfig.dailyTzOffsetMinutes, gConfig.dailyDstMode);
+  if (now < due) {
+    return;
+  }
+  if (backupSince) {
+    // The time of day came while a backup ran, or within the minute after one (the looks are
+    // that far apart), and that backup sent files: it has the day's. Over FTPS a second one
+    // right after it would hold the pages and the alarms for ten more minutes, to send the same
+    // files. (What that backup did not send waits for the next day's, as it does after a daily
+    // backup that sent a part.)
+    addServerSerialLog("Daily backup not made: another backup ran at its time of day and stands for it", "info",
+                       "ftp");
+    return;
+  }
+  armFtpAutoBackup();
+  gPendingFtpBackupIsDaily = true;
+}
+
+// What an automatic backup did, for the dashboard's log: nobody is at a page to be told, and a
+// daily backup that fails night after night was otherwise seen on the USB serial line alone.
+// (The text is put together in parts: the list of failed files can be longer than a line of the
+// log, which then holds its start.)
+static void noteFtpAutoBackupResult(const FtpResult &result, bool daily) {
+  char line[160];
+  strlcpy(line, daily ? "Daily backup" : "Backup after a save", sizeof(line));
+  if (!result.success) {
+    strlcat(line, " failed: ", sizeof(line));
+    strlcat(line, result.errorMessage[0] != '\0' ? result.errorMessage : "no file was uploaded", sizeof(line));
+    addServerSerialLog(line, "error", "ftp");
+    return;
+  }
+  char count[48];
+  if (result.filesFailed > 0) {
+    snprintf(count, sizeof(count), ": %u files uploaded, %u not: ", (unsigned)result.filesProcessed,
+             (unsigned)result.filesFailed);
+    strlcat(line, count, sizeof(line));
+    strlcat(line, result.failedFiles, sizeof(line));
+    addServerSerialLog(line, "warn", "ftp");
+    return;
+  }
+  snprintf(count, sizeof(count), ": %u files uploaded", (unsigned)result.filesProcessed);
+  strlcat(line, count, sizeof(line));
+  addServerSerialLog(line, "info", "ftp");
+}
+
 // From loop(): the automatic backup, once it is due.
 static void runFtpAutoBackupIfDue() {
   if (!ftpAutoBackupDue()) {
     return;
   }
-  char error[128];
+  // Read before the backup, which takes the mark down (performFtpBackupDetailed())
+  const bool daily = gPendingFtpBackupIsDaily;
   gBackupInProgress = true;
   gWebServer.end();  // Free LISTEN PCB so FTPS data sockets have headroom (Opta LWIP pool=4)
-  // SPEED-OPT (background backup): performFtpBackup is synchronous and
+  // SPEED-OPT (background backup): performFtpBackupDetailed is synchronous and
   // currently blocks the main loop for ~N*65 seconds. Moving it to a
   // ticker that runs one file per loop pass would let the device keep
   // serving telemetry/web requests during a long backup. See
   // CODE REVIEW/MULTI_FILE_BACKUP_FOLLOWUPS_04172026.md item 3.
-  bool ok = performFtpBackup(error, sizeof(error));
+  gFtpBackupMarkerOff = daily;
+  gFtpBackupUnattended = true;
+  const FtpResult result = performFtpBackupDetailed();
+  gFtpBackupUnattended = false;
+  gFtpBackupMarkerOff = false;
   gWebServer.begin();
   gBackupInProgress = false;
   gPendingFtpBackup = false;
-  if (!ok) {
+  gPendingFtpBackupIsDaily = false;
+  if (!result.success) {
     Serial.print(F("FTP auto-backup failed: "));
-    Serial.println(error);
+    Serial.println(result.errorMessage);
   }
+  noteFtpAutoBackupResult(result, daily);
 }
 
 // The files of a backup that memory has a copy of. The next save writes memory's copy back, so a
@@ -10477,6 +10760,7 @@ static bool takeRestoredFile(const char *localPath, char *text, size_t len, char
 // FTPS mode is supported through gConfig.ftpsEnabled.
 static FtpResult performFtpRestoreDetailed() {
   FtpResult result;
+  uint16_t settled = 0;  // stores whose mark this restore ends (settleStoresStartedAnew())
   
   if (!gConfig.ftpEnabled) {
     strlcpy(result.errorMessage, "FTP disabled", sizeof(result.errorMessage));
@@ -10528,12 +10812,34 @@ static FtpResult performFtpRestoreDetailed() {
     result.filesProcessed++;
     Serial.print(F("FTP restore: "));
     Serial.println(entry.localPath);
+    // The server has the FTP server's copy again: a file that it had started anew (storeMaySave(),
+    // also in the taking just now, where the local file was damaged) is backed up as any other.
+    const int8_t store = storeOfBackupFile(entry.localPath);
+    if (store >= 0 && (gStoresStartedAnew & (1u << store)) != 0) {
+      settled |= (uint16_t)(1u << store);
+    }
   }
 
   // Attempt to restore per-client cached configs (optional)
   uint8_t clientRestored = 0;
-  if (ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), clientRestored)) {
+  uint16_t clientsMissing = 0;
+  if (ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), clientRestored, clientsMissing)) {
     result.filesProcessed += clientRestored;
+    const uint16_t cacheBit = (uint16_t)(1u << STORE_CLIENT_CONFIGS);
+    if (clientRestored > 0 && clientsMissing > 0) {
+      // The cache was rebuilt from the FTP server's list, and without the clients whose files
+      // did not come: it holds less than that list names, also where the cache's own file was
+      // taken just above (the rebuilt one stands in its place). So the mark of a cache that was
+      // started anew stays, and the backups that nobody started go on leaving the FTP server's
+      // list and files as they are, for the next restore.
+      settled &= (uint16_t)~cacheBit;
+    } else if (clientRestored > 0 && (gStoresStartedAnew & cacheBit) != 0) {
+      // The cache was rebuilt from the FTP server's list of the clients and their files, and
+      // has a line for each of them: this server has that copy again, also where the backup
+      // has no file of the cache to take (one that is too large for a backup to send is in
+      // none).
+      settled |= cacheBit;
+    }
   } else {
     // Said, where it used to pass without a word: the cache was not rebuilt.
     Serial.print(F("FTP restore: client configs not restored: "));
@@ -10548,6 +10854,7 @@ static FtpResult performFtpRestoreDetailed() {
     ftpQuit(session);
   }
   serviceTransferWatchdog();
+  settleStoresStartedAnew(settled);
 
   result.success = (result.filesProcessed > 0);
   if (!result.success) {
@@ -12889,7 +13196,7 @@ static void handleWebRequests() {
   // While an FTP backup is running, drop new web requests immediately so
   // browser polling does not pin LWIP socket slots that the FTPS data
   // channels need. The originating /api/ftp-backup request is not on this
-  // path — it is already inside its handler waiting for performFtpBackup
+  // path — it is already inside its handler waiting for performFtpBackupDetailed
   // to return — so this only affects subsequent connections.
   if (gBackupInProgress) {
     client.stop();
@@ -13935,6 +14242,9 @@ static void sendClientDataJson(EthernetClient &client, const String &query) {
   ftpObj["enabled"] = gConfig.ftpEnabled;
   ftpObj["passive"] = gConfig.ftpPassive;
   ftpObj["backupOnChange"] = gConfig.ftpBackupOnChange;
+  ftpObj["backupDaily"] = gConfig.ftpBackupDaily;
+  ftpObj["backupDailyHour"] = gConfig.ftpBackupDailyHour;
+  ftpObj["backupDailyMinute"] = gConfig.ftpBackupDailyMinute;
   ftpObj["restoreOnBoot"] = gConfig.ftpRestoreOnBoot;
   ftpObj["port"] = gConfig.ftpPort;
   ftpObj["host"] = gConfig.ftpHost;
@@ -25935,6 +26245,7 @@ static bool storeMaySave(uint8_t store) {
                damaged ? "was damaged" : "could not be read", damaged ? ".bad" : ".unread");
       Serial.println(msg);
       addServerSerialLog(msg, "error", "storage");
+      gStoresStartedAnew |= (uint16_t)(1u << store);  // not backed up unasked over the FTP server's copy
     }
   } else if (!refusalSaid[store] || (gStoreMoveFailed[store] && !moveFailedBefore)) {
     refusalSaid[store] = true;
@@ -25952,6 +26263,78 @@ static bool storeMaySave(uint8_t store) {
 #else
   (void)store;
   return true;
+#endif
+}
+
+// At a start: the marks of the files that hold what a person set and that were started anew
+// before this start (gStoresStartedAnew), each from the .bad that is still beside its file. Only
+// Backup Now or a restore ends such a mark: what a person set does not come back by itself, so
+// no restart may leave the new file to a backup that nobody started. Called once, by setup().
+// A .bad that an earlier version left counts as well, until Backup Now is pressed once: this
+// server cannot tell whether anyone has seen to it since. (Such a .bad is no older than v2.3.0,
+// of December 2026, the first version that moved a damaged file aside.)
+static void takeUpStoresStartedAnew() {
+#ifdef POSIX_FILE_IO_AVAILABLE
+  // A look whose own answer is not used comes first: right after a call that failed, as a load
+  // can have left one, the answer can be the folder's of one change earlier
+  // (tankalarm_posix_path_state()).
+  (void)tankalarm_posix_path_state(kServerStores[0].path);
+  for (uint8_t store = 0; store < STORE_COUNT; ++store) {
+    const ServerStoreDef &def = kServerStores[store];
+    if (def.refilled) {
+      continue;  // the clients fill the new file again
+    }
+    char aside[96];
+    snprintf(aside, sizeof(aside), "%s.bad", def.path);
+    if (tankalarm_posix_path_state(aside) != 1) {
+      continue;
+    }
+    gStoresStartedAnew |= (uint16_t)(1u << store);
+    if (!gConfig.ftpEnabled) {
+      // No backup is made, so there is nothing to tell, and nothing that anyone could do about
+      // it: a server without FTP would say this at every start. Once FTP is turned on, the
+      // backup that passes the file over says so itself (performFtpBackupDetailed()).
+      continue;
+    }
+    char msg[144];
+    snprintf(msg, sizeof(msg),
+             "Stored %s file was started anew before this start: no automatic backup sends it "
+             "until Backup Now or Restore Now",
+             def.name);
+    Serial.println(msg);
+    addServerSerialLog(msg, "warn", "storage");
+  }
+#endif
+}
+
+// A person's word on files that were started anew (gStoresStartedAnew, one bit for each store in
+// `stores`): Backup Now has sent the new file, or a restore has taken the FTP server's copy. The
+// marks go. Of a file that holds what a person set, the .bad that stands for the mark at a start
+// is put away as .bad.old (one is kept, the newest), with the looks and the care of every move
+// aside (tankalarm_posix_set_aside()). Where that fails, the next start takes the mark up once
+// more, and the next Backup Now or restore ends it again.
+static void settleStoresStartedAnew(uint16_t stores) {
+  gStoresStartedAnew &= (uint16_t)~stores;
+#ifdef POSIX_FILE_IO_AVAILABLE
+  for (uint8_t store = 0; store < STORE_COUNT; ++store) {
+    const ServerStoreDef &def = kServerStores[store];
+    if ((stores & (1u << store)) == 0 || def.refilled) {
+      continue;
+    }
+    char aside[96];
+    snprintf(aside, sizeof(aside), "%s.bad", def.path);
+    if (!tankalarm_posix_set_aside(aside, ".old")) {
+      char msg[144];
+      snprintf(msg, sizeof(msg),
+               "Stored %s file: its .bad could not be put away, so after a restart no automatic "
+               "backup sends the file until Backup Now",
+               def.name);
+      Serial.println(msg);
+      addServerSerialLog(msg, "warn", "storage");
+    }
+  }
+#else
+  (void)stores;
 #endif
 }
 
@@ -26960,6 +27343,9 @@ static bool takeFtpSettings(ServerConfig &cfg, JsonObjectConst ftp, char *why, s
   cfg.ftpEnabled = settingSwitch(ftp["enabled"], cfg.ftpEnabled);
   cfg.ftpPassive = settingSwitch(ftp["passive"], cfg.ftpPassive);
   cfg.ftpBackupOnChange = settingSwitch(ftp["backupOnChange"], cfg.ftpBackupOnChange);
+  cfg.ftpBackupDaily = settingSwitch(ftp["backupDaily"], cfg.ftpBackupDaily);
+  cfg.ftpBackupDailyHour = (uint8_t)settingNumber(ftp["backupDailyHour"], cfg.ftpBackupDailyHour, 0, 23);
+  cfg.ftpBackupDailyMinute = (uint8_t)settingNumber(ftp["backupDailyMinute"], cfg.ftpBackupDailyMinute, 0, 59);
   cfg.ftpRestoreOnBoot = settingSwitch(ftp["restoreOnBoot"], cfg.ftpRestoreOnBoot);
   cfg.ftpsEnabled = settingSwitch(ftp["ftpsEnabled"], cfg.ftpsEnabled);
   if (ftp["ftpsTrustMode"].is<int>()) {

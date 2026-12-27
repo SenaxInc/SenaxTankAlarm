@@ -2564,6 +2564,7 @@ static void testStartsWithAnUnreadConfig(const std::string &path, const std::str
 struct BackupRead {
   bool ok = false;
   bool readFailed = false;
+  bool tooLarge = false;
   size_t len = 0;
   std::string text;        // the outLen bytes that were handed on
   bool ended = false;      // a 0 stands after them
@@ -2572,7 +2573,8 @@ struct BackupRead {
 };
 static const size_t LEN_BEFORE = 12345;  // what the caller had in outLen before the call
 
-static BackupRead readForBackup(const char *relativePath, size_t outMax) {
+// (tooLargeBefore: what the caller's flag for a file that does not fit held before the call.)
+static BackupRead readForBackup(const char *relativePath, size_t outMax, bool tooLargeBefore = true) {
   static const size_t GUARD = 16;
   std::string room(GUARD + outMax + GUARD, 'G');
   char *out = &room[GUARD];
@@ -2580,9 +2582,11 @@ static BackupRead readForBackup(const char *relativePath, size_t outMax) {
   BackupRead r;
   size_t len = LEN_BEFORE;
   bool readFailed = true;  // the function is to set it either way
+  bool tooLarge = tooLargeBefore;  // and this one
   Serial.printed.clear();
-  r.ok = readFileToBuffer(relativePath, out, outMax, len, readFailed);
+  r.ok = readFileToBuffer(relativePath, out, outMax, len, readFailed, tooLarge);
   r.readFailed = readFailed;
+  r.tooLarge = tooLarge;
   r.len = len;
   r.guards = room.compare(0, GUARD, std::string(GUARD, 'G')) == 0 &&
              room.compare(GUARD + outMax, GUARD, std::string(GUARD, 'G')) == 0;
@@ -2594,7 +2598,7 @@ static BackupRead readForBackup(const char *relativePath, size_t outMax) {
   return r;
 }
 static bool isWholeFile(const BackupRead &r, const std::string &text) {
-  return r.ok && !r.readFailed && r.len == text.size() && r.text == text && r.ended && r.guards;
+  return r.ok && !r.readFailed && !r.tooLarge && r.len == text.size() && r.text == text && r.ended && r.guards;
 }
 // Not read, and nothing of it handed on: the caller's length is 0, with an empty text in the
 // buffer, or it is as it was, with the buffer as it was.
@@ -2602,13 +2606,15 @@ static bool nothingHandedOn(const BackupRead &r) {
   return !r.ok && r.guards &&
          ((r.len == 0 && r.ended && r.text.empty()) || (r.len == LEN_BEFORE && r.untouched));
 }
-static bool isNotThere(const BackupRead &r) { return nothingHandedOn(r) && !r.readFailed; }
-static bool isReadFailed(const BackupRead &r) { return nothingHandedOn(r) && r.readFailed; }
+static bool isNotThere(const BackupRead &r) { return nothingHandedOn(r) && !r.readFailed && !r.tooLarge; }
+static bool isTooLarge(const BackupRead &r) { return nothingHandedOn(r) && !r.readFailed && r.tooLarge; }
+static bool isReadFailed(const BackupRead &r) { return nothingHandedOn(r) && r.readFailed && !r.tooLarge; }
 
 // The reader of the files that the FTP backup uploads. What it hands on takes the place of the
 // last good backup on the FTP server, so it is the whole file or nothing, and it tells a file that
 // is there and could not be read (the backup then says so) from one that is not there or does not
-// fit (which the backup passes over).
+// fit (which the backup passes over), and of those two the one that does not fit (which ends the
+// mark of a file that was started anew, where someone started the backup).
 static void testBackupReader(const std::string &folder) {
   // The function's own path has 96 bytes, so the test works from inside its folder.
   char wasIn[4096];
@@ -2660,18 +2666,31 @@ static void testBackupReader(const std::string &folder) {
   CHECK(quiet());
 
   // As long as fits (outMax - 1 bytes, and the 0); one byte longer does not fit: not read, the
-  // buffer is not written, and that is no failed read.
+  // buffer is not written, and that is no failed read. It is told as a file that is there and
+  // too large, whatever the caller's flag held, which a file that fits or is not there is not.
   put(path, std::string(MAX - 1, 'x'));
   CHECK(isWholeFile(readForBackup(rel, MAX), std::string(MAX - 1, 'x')));
+  CHECK(isWholeFile(readForBackup(rel, MAX, false), std::string(MAX - 1, 'x')));
   put(path, std::string(MAX - 2, 'x'));
   CHECK(isWholeFile(readForBackup(rel, MAX), std::string(MAX - 2, 'x')));
   put(path, std::string(MAX, 'x'));
-  BackupRead r = readForBackup(rel, MAX);
-  CHECK(isNotThere(r) && r.untouched);
+  BackupRead r = readForBackup(rel, MAX, false);
+  CHECK(isTooLarge(r) && r.untouched);
+  r = readForBackup(rel, MAX, true);
+  CHECK(isTooLarge(r) && r.untouched);
   put(path, std::string(MAX + 40, 'x'));
-  r = readForBackup(rel, MAX);
-  CHECK(isNotThere(r) && r.untouched);
+  r = readForBackup(rel, MAX, false);
+  CHECK(isTooLarge(r) && r.untouched);
   CHECK(quiet());
+  // ... and so is one that is only in its .tmp
+  clear(path);
+  put(tmp, std::string(MAX, 'x'));
+  r = readForBackup(rel, MAX, false);
+  CHECK(isTooLarge(r) && r.untouched);
+  CHECK(quiet());
+  clear(path);
+  CHECK(isNotThere(readForBackup(rel, MAX, false)) && isNotThere(readForBackup(rel, MAX, true)));
+  fault::reset();
 
   // The file only in its .tmp is the file; an empty lone .tmp is nothing.
   clear(path);

@@ -2,6 +2,9 @@
 # settings file and the heartbeat, a request with a body, the answers that a page saves back (the
 # contacts, the daily report's format), the texts, a client's configuration, and a sensor's
 # calibration with what its client is told of it. Each request for memory is refused in turn.
+# Also what the settings file gives back: each setting as it was saved, and for one that an older
+# firmware did not write (the daylight time's kind, the daily backup's switch and time of day) the
+# value that stands for it, as do a server's first settings (createDefaultConfig()).
 #
 #   make -C tests/host/short_memory test ARDUINOJSON_DIR=/path/to/ArduinoJson/src   # v7.4.3
 #        ARDUINO_HOST_DIR=/path/to/arduino-host
@@ -52,13 +55,15 @@ SERVER_DEFINES   := MAX_HTTP_BODY_BYTES MAX_EMAIL_FORMAT_SIZE MAX_SMS_RECIPIENTS
                     MAX_CALIBRATION_SENSORS MAX_CALIBRATION_ENTRIES TEMPERATURE_UNAVAILABLE \
                     STORED_NUMBER_ROOM MAX_CLIENT_CONFIG_SNAPSHOTS CLIENT_CONFIG_SNAPSHOT_PAYLOAD_MAX \
                     DAILY_EMAIL_HOUR_DEFAULT DAILY_EMAIL_MINUTE_DEFAULT FTP_PORT_DEFAULT \
+                    FTP_DAILY_BACKUP_HOUR_DEFAULT FTP_DAILY_BACKUP_MINUTE_DEFAULT \
+                    DEFAULT_SERVER_PRODUCT_UID FTP_PATH_DEFAULT \
                     DFU_SOURCE_GITHUB_DIRECT UPDATE_POLICY_DISABLED UPDATE_POLICY_ALERT_GITHUB \
                     UPDATE_POLICY_AUTO_GITHUB UPDATE_POLICY_AUTO_DFU
 SERVER_STRUCTS   := ServerConfig SensorCalibration CalibrationPoint ClientConfigSnapshot
 SERVER_VARIABLES := TEMP_REFERENCE_F MIN_TEMP_ENTRIES_FOR_COMPENSATION gSensorCalibrations \
                     gSensorCalibrationCount gClientConfigs gClientConfigCount gLastConfigPurgeCount
 SERVER_FUNCTIONS := isValidPin buildFtpCredentialKey ftpCredentialHexDigit ftpCredentialHexValue \
-                    encodeFtpCredential decodeFtpCredential loadConfig \
+                    encodeFtpCredential decodeFtpCredential createDefaultConfig loadConfig \
                     writeConfigFile saveServerHeartbeatEpoch extractCookieValue readHttpRequest \
                     handleContactsGet loadEmailFormat saveEmailFormat handleEmailFormatGet \
                     handleEmailFormatPost isRealPhoneNumber phoneDigits samePhoneNumber \

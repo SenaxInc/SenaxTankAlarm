@@ -6059,11 +6059,14 @@ static void testDayEndsWithAStartsReading() {
   }
 
   // A repeat that is owed from before a restart, in CRITICAL_HIBERNATE, where repeats are left
-  // out. A start's reading meets that state only where a firmware update fails at the daily check,
-  // which runs in it: setup()'s reading goes to the watch in loop()'s first pass, before
-  // updatePowerState() can move the state, and a config update is not looked for there. Here the
-  // restart's own read fails, and the state goes down at the third pass, as updatePowerState()
-  // takes it there. The daily check's first run waits for the 2 minutes after the start
+  // out. A start's reading meets that state where a firmware update fails at the daily check,
+  // which runs in it, or where a configuration starts the reader there (one is looked for in that
+  // state too, which up to v2.6.0 it was not): setup()'s reading goes to the watch in loop()'s
+  // first pass, before updatePowerState() can move the state. Here the restart's own read fails,
+  // and the client is put into that state after three passes: so soon updatePowerState() took it
+  // there up to v2.6.0. It now takes three readings of the battery, some minutes more, which
+  // moves the times below and changes nothing else. The daily check's first run waits for the 2
+  // minutes after the start
   // (DAILY_DFU_BOOT_GRACE_MS), and the passes then come 5 minutes apart (POWER_CRITICAL_SLEEP_MS):
   // it runs in the next pass, and the update fails 10 s into it. The failed update's dark reading
   // says the repeat at the pass after, with no note and with the write that follows a telling,

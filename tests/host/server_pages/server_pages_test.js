@@ -1245,6 +1245,75 @@ test('settings: what is too long is refused by the server, not cut by the page',
   page.close();
 });
 
+test('settings: the daily backup, its switch and its time of day', async () => {
+  const srv = (ftp) => () => {
+    const clients = sample.answersAt(NOW).server.reads['/api/clients']({ summary: '1' });
+    clients.srv.ftp = Object.assign({}, clients.srv.ftp, ftp);
+    return clients;
+  };
+  const shows = (page) => [page.$('#ftpBackupDaily').checked, page.$('#ftpBackupDailyTime').value];
+  const sent = (page) => {
+    const ftp = page.sent('POST', '/api/server-settings').pop().body.server.ftp;
+    return [ftp.backupDaily, ftp.backupDailyHour, ftp.backupDailyMinute];
+  };
+  const sentOnSave = (page) => page.sent('POST', '/api/server-settings').pop().body.server.ftp.backupOnChange;
+  // What the server has stands on the page, each switch for itself.
+  let page = await openPage('SERVER_SETTINGS_HTML', '/server-settings', {
+    'GET /api/clients': srv({ backupOnChange: false, backupDaily: true, backupDailyHour: 4, backupDailyMinute: 5 }),
+  });
+  checkEq('the switch and the time', shows(page), [true, '04:05']);
+  checkEq('beside the other switch', page.$('#ftpBackupOnChange').checked, false);
+  page.$('#settingsForm').dispatch('submit');
+  await page.run(100);
+  checkEq('saved as they stand', sent(page), [true, 4, 5]);
+  checkEq('and the other switch as it stands', sentOnSave(page), false);
+  // Another time of day, and the switch off.
+  await page.type('#ftpBackupDailyTime', '23:59');
+  await page.tick('#ftpBackupDaily', false);
+  page.$('#settingsForm').dispatch('submit');
+  await page.run(100);
+  checkEq('what was set', sent(page), [false, 23, 59]);
+  // A time field that someone has emptied sends no time: the server keeps the one it has.
+  await page.type('#ftpBackupDailyTime', '');
+  await page.tick('#ftpBackupDaily', true);
+  page.$('#settingsForm').dispatch('submit');
+  await page.run(100);
+  const last = page.sent('POST', '/api/server-settings').pop().body.server.ftp;
+  checkEq('no time of day', [last.backupDaily, 'backupDailyHour' in last, 'backupDailyMinute' in last], [true, false, false]);
+  checkEq('no script errors', page.errors, []);
+  page.close();
+
+  page = await openPage('SERVER_SETTINGS_HTML', '/server-settings', {
+    'GET /api/clients': srv({ backupOnChange: true, backupDaily: false, backupDailyHour: 0, backupDailyMinute: 0 }),
+  });
+  checkEq('off, at midnight', shows(page), [false, '00:00']);
+  checkEq('beside the other switch, on', page.$('#ftpBackupOnChange').checked, true);
+  page.$('#settingsForm').dispatch('submit');
+  await page.run(100);
+  checkEq('saved as they stand', sent(page), [false, 0, 0]);
+  checkEq('and the other switch as it stands', sentOnSave(page), true);
+  checkEq('no script errors', page.errors, []);
+  page.close();
+
+  // Until the server has answered, the field shows the usual time of day, 02:00, which is what a
+  // save would send then.
+  page = await openPage('SERVER_SETTINGS_HTML', '/server-settings', {
+    'GET /api/clients': srv({ backupDaily: true, backupDailyHour: undefined, backupDailyMinute: undefined }),
+  });
+  checkEq('the usual time of day', shows(page), [true, '02:00']);
+  checkEq('no script errors', page.errors, []);
+  page.close();
+
+  // The server's own code gives the page the three under these names. Without them the page would
+  // show the switch off at 02:00, and its next save would set the server so.
+  const sketch = fs.readFileSync(SKETCH, 'utf8');
+  for (const line of ['ftpObj["backupDaily"] = gConfig.ftpBackupDaily;',
+    'ftpObj["backupDailyHour"] = gConfig.ftpBackupDailyHour;',
+    'ftpObj["backupDailyMinute"] = gConfig.ftpBackupDailyMinute;']) {
+    check('/api/clients has ' + line, sketch.split(line).length === 2);
+  }
+});
+
 test('settings: the update card of a server that is updated over USB', async () => {
   const status = { currentVersion: '2.3.1', buildDate: 'Dec 20 2026', dfuInProgress: false, canInstall: false, selectedTarget: 'server',
                    selectedTargetStatusText: 'TankAlarm Server v2.4.0 waits in Notehub. Install it over USB', selectedTargetInstallEnabled: false };
