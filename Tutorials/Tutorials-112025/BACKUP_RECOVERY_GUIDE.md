@@ -52,10 +52,20 @@ Under **Server Settings → FTP Backup & Restore**:
 |---------|---|
 | **Backup Now** | At once |
 | **Auto-backup on save** | Shortly after each save of **Server Settings** and each change of the PIN |
+| **Daily backup** (firmware later than v2.6.0) | Once a day, at the **Daily Backup Time** |
 
-There is no daily backup, and a changed contact, Client configuration or calibration does **not** start one. **Press Backup Now after you have changed any of these.**
+A changed contact, Client configuration or calibration does **not** start a backup by itself. With **Daily backup** ticked it is in the backup after the next **Daily Backup Time**. Press **Backup Now** when a change has to be safe at once. Firmware up to v2.6.0 has no daily backup: there, press **Backup Now** after every such change.
 
-While a backup runs the web pages do not answer: some seconds with FTP, about 10 minutes with FTPS. Alarms that arrive in that time are handled right afterwards.
+About the daily backup:
+
+- **Its time** is 02:00 until you set another, and goes by the time zone of the **Contacts** page (UTC until one is chosen there). Choose a time at which the FTP server is on.
+- **It is made when its time comes round while the Server runs.** A day that was missed is not made up for: not after a start, not when the box is ticked, and not after a backup that failed. The next day's is the next one. A new time or time zone counts as soon as it is saved: the backup comes at the new time, on the same day if that is still to come, and the old time is not waited for.
+- **Not while the Server is paused.** A Server that shows the pause sign is being set up or restored, and a new board starts that way: what it holds is not yet what is to be kept. The daily backup begins again with the first **Daily Backup Time** after **Unpause**.
+- **A Server that comes from v2.6.0 or older** takes the setting of **Auto-backup on save** for it, where it backs up over plain FTP: where that box was ticked, the daily backup is on without a click. With **Enable FTPS** ticked it stays off until you tick it, because a backup over FTPS holds the Server for about 10 minutes. Look at both boxes after the update.
+- **A backup that runs when its time comes is the day's.** Where **Backup Now** or the backup after a save is sending files at that time, or has done so within the minute before it, no second one follows: the **Serial Monitor** page says "Daily backup not made: another backup ran at its time of day and stands for it". A backup that sent nothing does not count, and the daily one is made after it.
+- **Every automatic backup leaves a line** on the **Serial Monitor** page, such as "Daily backup: 12 files uploaded", "Daily backup: 11 files uploaded, 1 not: contacts_config.json" or "Daily backup failed: FTP connect failed". Nobody is told by text or email, so look there from time to time.
+
+While a backup runs the web pages do not answer: some seconds with FTP, about 10 minutes with FTPS. Alarms that arrive in that time are handled right afterwards. The daily backup takes that time once a day, which is why its usual time is at night.
 
 With firmware up to v2.3.1, untick **Auto-backup on save** while you use **Test Connection**: the backup that the test's own save starts makes the test fail with "Failed to fetch". From v2.4.0 on that backup starts 10 seconds after the last save, and the test gets its answer.
 
@@ -81,7 +91,13 @@ The files go to a folder of their own per Server, named after its device UID wit
 └── history_settings.json      How long history is kept
 ```
 
-Each backup replaces the one before. For older states, let the FTP server (or the NAS) keep versions or snapshots of the folder.
+Each backup replaces the one before. For older states, let the FTP server (or the NAS) keep versions or snapshots of the folder. With a backup every day that matters more: a wrong change is in the backup by the next morning, and so is a file that the Server has lost.
+
+A file that the Server holds damaged is not sent (firmware later than v2.6.0): one with a 0 byte in it, a `.json` file that is cut off, or one that the Server itself could not use when it started (the **Serial Monitor** page said "Stored ... file is damaged" then). A restore would refuse such a file, or bring a file that no Server can use, so the FTP server keeps the copy it has. The backup's message names the file among the failed ones, and the **Serial Monitor** page says "... is damaged ... and was not sent over the FTP server's copy". **Backup Now** does not send such a file either. Where the file is the one of the Client configurations (`client_config_cache.txt`), the list of the Clients and their files on the FTP server stay as they are too, and the message names `clients_manifest.txt` with it.
+
+The same holds for a file that the Server had to start anew. When it has found one of its files damaged, the next save keeps that file beside the new one (as `.bad`, or as `.unread` where it could not be read) and starts an empty one, and the **Serial Monitor** page says "... kept as .bad, a new file is started". The new file holds only what came after that, so the FTP server's copy is the last one of what stood in it. The daily backup and the backup after a save leave that copy alone and say "... was started anew here, so it was not sent". **Restore Now** brings the copy back. **Backup Now** sends the new file instead: press it only when the Server's own state is the one to keep.
+
+For what you set yourself (the contacts, the Client configurations, the calibration data and the history settings) the Server keeps to this until you have pressed one of the two, also after a restart: at each start it then says "... was started anew before this start" (a Server with **Enable FTP** unticked makes no backup and says nothing). The files that the Clients fill again by themselves (the sensors, the list of Clients, the panel estimates) are backed up again after a restart.
 
 **Not in the backup:** the readings behind the charts, the daily summaries of the last four months, the day records of the solar panels, and the list of archived Clients. Finished months are stored apart, as one summary per sensor, under `<Path>/history/`, and the records of a removed Client under `archived_clients/` in the folder above (firmware up to v2.3.1: in a second folder, which has the UID with its `:`). See [History](../../TankAlarm-112025-Server-BluesOpta/HISTORICAL_DATA_ARCHITECTURE.md).
 
@@ -111,10 +127,12 @@ For each Client you can also save its configuration as a file: open its configur
 Use this after a wrong change or a damaged flash.
 
 1. Log in. If the settings are gone, the Server asks for a new PIN: enter the old one again.
-2. If necessary enter the FTP settings again (section 2) and press **Save FTP Settings**. **Untick Auto-backup on save first**, so that the empty state does not overwrite the backup.
+2. If necessary enter the FTP settings again (section 2) and press **Save FTP Settings**. **Untick Auto-backup on save and Daily backup first**, so that the empty state does not overwrite the backup.
 3. Press **Restore Now** and read the message. It names files that did not come.
 4. With firmware up to v2.3.1, **restart the Server right away** (take the power off for a moment). It reads the contacts, the state of the sensors, the list of Clients and the history settings again only at a start, and without a restart it writes its old ones over the restored files. From v2.4.0 on the Server takes them up at once. It keeps what is newer than the backup: the readings since, and the people who have opted out since. Only [a fixed address for the Server](ADVANCED_CONFIGURATION_GUIDE.md#a-fixed-address-for-the-server) waits for the next start.
 5. Check **Server Settings**, **Contacts** and one Client's configuration. If the dashboard shows the pause sign, press **Unpause**.
+
+If the message names files that did not come, press **Restore Now** again before the next **Daily Backup Time**, or leave **Daily backup** unticked until they have come: an automatic backup sends what the Server holds at that moment. The restore brings the settings of the backup with it, the two boxes for the automatic backups too, so look at both once everything is as it should be.
 
 **Restore on boot** does this at every start. Leave it off in normal use: with it on, every power cut takes the settings back to the last backup.
 
@@ -190,7 +208,7 @@ A backup that was never restored is a hope. Twice a year:
 
 1. Load the Server firmware on the spare, connect it to your network, open its dashboard, and set a PIN.
 2. Copy the content of the real Server's backup folder (`dev_<UID>`) into a folder named `server` beside it. That is where a Server without a Notecard looks.
-3. Enter the FTP settings with **Auto-backup on save** unticked. Press **Restore Now**, and restart.
+3. Enter the FTP settings with **Auto-backup on save** and **Daily backup** unticked. Press **Restore Now**, and restart.
 4. Compare **Server Settings**, **Contacts** and some Clients' configurations with the real Server.
 5. Delete the folder `server`. Leave the Notecard off until the spare has to replace the real Server (section 6).
 
@@ -205,6 +223,11 @@ A backup that was never restored is a hope. Twice a year:
 | "FTP disabled" | Tick **Enable FTP** and save |
 | Test Connection: "Failed to fetch" | Firmware up to v2.3.1: **Auto-backup on save** is on (section 2). From v2.4.0 on: a backup was running at that moment, so try again when it has ended |
 | Backup takes about 10 minutes | Normal with FTPS: the Server waits 65 seconds between two files |
+| The pages do not answer for some minutes at night | The daily backup over FTPS (section 2). Set another **Daily Backup Time** if that hour does not suit |
+| No daily backup was made | The **Serial Monitor** page has a line for each one. "Daily backup failed: ..." gives the reason, most often an FTP server that is off at that hour. "Daily backup not made: another backup ran ..." means that **Backup Now** or the backup after a save was sending the files at that very time. No line at all: **Daily backup** or **Enable FTP** is not ticked, the Server was paused, off or started after that time, or it has not got the time from the Notecard yet |
+| "... was started anew here, so it was not sent" | The Server found that file damaged at a start, kept it aside and began an empty one (section 3). The FTP server still has the copy from before. **Restore Now** brings it back. Press **Backup Now** only if the Server's own state is the one to keep. Until one of the two is pressed, the line comes with every automatic backup. If it still comes after **Backup Now**, the Server had no such file to send (it is empty or not there yet), or the upload failed: save what the file holds on its page and press **Backup Now** again, or use **Restore Now**. If it still comes for `client_config_cache.txt` after **Restore Now**, the configuration of one of the Clients did not come from the FTP server: press **Restore Now** again |
+| "... was started anew before this start" | The same, said at a start: the automatic backups still pass that file over (section 3). It also comes after an update for a file that an older firmware once kept aside as `.bad`: press **Backup Now** once if the Server's state is the one to keep |
+| "... is damaged ... and was not sent" | The Server's own file cannot be used (section 3), and the FTP server still has the last good copy. Look at the page that shows the file's content, for `contacts_config.json` the **Contacts** page. If it is empty or wrong, **Restore Now** brings the copy back, with every other file of that backup |
 | Files named `.part` or `.prev` | Left by an interrupted upload. The next backup deals with them |
 | Settings are back to old values after a power cut | **Restore on boot** is on |
 | PIN forgotten | It stands in `server_config.json` of the backup, as `configPin` |

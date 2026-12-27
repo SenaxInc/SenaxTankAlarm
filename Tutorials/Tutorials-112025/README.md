@@ -112,7 +112,7 @@ One Server serves up to 20 Clients. The devices never talk to each other directl
 |---|---|
 | Every week | Look over the dashboard: is a sensor marked as stale or faulty? |
 | Every month | Look at the data use in Notehub, and at the [releases](https://github.com/SenaxInc/SenaxTankAlarm/releases) |
-| Every 3 months | Press **Backup Now** and look at the files. Compare one level per tank with a dipstick |
+| Every 3 months | Press **Backup Now** and look at the files, and at the daily backup's lines on the **Serial Monitor** page. Compare one level per tank with a dipstick |
 | Every year | Check cables, seals, antennas and batteries at each site. [Test the backup](BACKUP_RECOVERY_GUIDE.md#8-test-the-backup) |
 
 ---
