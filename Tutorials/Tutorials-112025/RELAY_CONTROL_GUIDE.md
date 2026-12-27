@@ -100,7 +100,7 @@ When the safety time switches a relay off, the Client reports it (`relay_timeout
 | The sensor's Client has no contact with its Notecard when the alarm starts | The relay command is not sent and not repeated |
 | Several alarms use the same relay | The last command counts. One alarm's OFF opens a relay that another alarm still needs |
 | The battery of the Client with the relays falls below 11.8V (LOW POWER) | Relays stay as they are |
-| It falls below 11.5V (HIBERNATE) | All relays open, and the Client takes no commands until the battery is back at 12.2V |
+| It falls below 11.5V (HIBERNATE) | All relays open, and the Client takes no commands until the battery is back at 12.2V. They then stay open until the next command, except those that an alarm of the Client's own sensors still holds: for these it switches the relay on and sends the ON command again (not in the momentary mode). A Client that leaves HIBERNATE because it can no longer read its battery leaves them open until an alarm is raised again: one that has ended and come back, or one that a new configuration took back (every configuration takes the Client's alarms back, one that it took in HIBERNATE does so when the Client wakes) |
 
 ---
 
