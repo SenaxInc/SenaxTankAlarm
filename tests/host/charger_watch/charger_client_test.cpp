@@ -144,6 +144,7 @@ struct {
   char siteName[32], deviceUid[32];
   SolarConfig solarCharger;
   BatteryConfig batteryMonitor;
+  VinMonitorConfig vinMonitor;  // no divider: the charger alone reads the battery
   // For updatePowerState(): no thresholds of its own, and no monitor whose relays it would move.
   float powerEcoEnterV, powerLowEnterV, powerCriticalEnterV, powerEcoExitV, powerLowExitV, powerCriticalExitV;
   uint8_t monitorCount;
@@ -411,6 +412,9 @@ static void setRelayState(uint8_t, bool on) { CHECK(!on); }
 static bool isMonitorRelayActive(uint8_t) { return false; }
 static void triggerRemoteRelays(const char *, uint8_t, bool) {}
 static void activateRelayForMonitor(uint8_t, uint8_t, int, unsigned long) {}
+// (No configuration arrives here, so no set-up of the sensors is ever owed after a sleep.)
+static void reinitializeHardware() { CHECK(false); }
+static void resetTelemetryBaselines() { CHECK(false); }
 static void takeStoredSolarCounters() {}
 static void saveSolarStateToFlash() {}
 static uint32_t noteEpochMinute(double epoch) { return (uint32_t)epoch / 60 * 60; }
@@ -2891,6 +2895,7 @@ static void startInState(uint8_t state) {
   gConfig.solarOnlyConfig.batteryFailureThreshold = 10;
   gPowerState = (PowerState)state;
   gPowerStateDebounce = gSolarOnlyBatFailCount = 0;
+  gPowerStateLastRead[0] = gPowerStateLastRead[1] = 0;
   gSolarOnlyBatteryFailed = false;
   gStates.clear();
   beginCharger();
@@ -2943,8 +2948,10 @@ static void testSleepWhileAPollGoesOn() {
   CHECK_NUM(loopSleepMs(), 300000);
 }
 
-// updatePowerState() counts passes, which stand for time. The short ones, while a poll goes on, are
-// not counted: by them a battery would be taken for failed in a part of the time.
+// updatePowerState() counts the passes in CRITICAL_HIBERNATE, which stand for time. The short ones,
+// while a poll goes on, are not counted: by them a battery would be taken for failed in a part of
+// the time. (The readings that ask for another state are counted one by one:
+// testReadingsAreCountedNotPasses().)
 static void testShortPassesAreNotCounted() {
   // The battery stays critical, and every poll loses its first try: ten passes of 5 minutes.
   for (bool lossy : {false, true}) {
@@ -2971,8 +2978,8 @@ static void testShortPassesAreNotCounted() {
     CHECK(gNotes[0].json.find("\"failCount\":10,") != std::string::npos);
   }
 
-  // It recovers: seen seconds after a poll's first try got no answer, and believed after three passes
-  // of the state's own length, as ever.
+  // It recovers: seen seconds after a poll's first try got no answer, and believed after three
+  // readings, which are three passes of the state's own length there, as ever.
   for (int lost = 0; lost < 3; ++lost) {
     startInState(POWER_STATE_CRITICAL_HIBERNATE);
     hostMillis += POLL_MS;
@@ -3040,6 +3047,107 @@ static void testShortPassesAreNotCounted() {
   CHECK(shorts > 5000 && fulls > 20000);
   if (shorts <= 5000 || fulls <= 20000) {
     printf("sleeps: %lu short, %lu full\n", shorts, fulls);
+  }
+}
+
+// Whole passes of loop() until the charger was read `count` times more. Before each pass the state
+// is the one that the client started in, and the server was told nothing. Returns the passes.
+static int passesUntilRead(int count, uint8_t state) {
+  uint32_t lastRead = gSolarManager.getData().lastReadMillis;
+  int passes = 0;
+  for (int readings = 0; readings < count && passes < 200000; ++passes) {
+    CHECK_NUM(gPowerState, state);
+    CHECK(gStates.empty());
+    wholePass();
+    if (gSolarManager.getData().lastReadMillis != lastRead) {
+      lastRead = gSolarManager.getData().lastReadMillis;
+      ++readings;
+    }
+  }
+  return passes;
+}
+
+// The power state goes by the charger's readings, one a poll, and not by the passes of loop() that
+// look at one. Up to v2.6.0 the passes were counted: in NORMAL a single reading below a limit had
+// the client in CRITICAL_HIBERNATE a third of a second later (H-10).
+static void testReadingsAreCountedNotPasses() {
+  for (uint8_t state : {POWER_STATE_NORMAL, POWER_STATE_ECO, POWER_STATE_LOW_POWER}) {
+    const int passesAPoll = (int)(POLL_MS / STATE_SLEEP_MS[state]);  // 600, 12 and 2
+
+    // The battery reads below the last limit from now on: the third reading changes the state.
+    startInState(state);
+    gWire.registers[0x08] = rawVolts(11.30f);
+    const uint32_t startMs = hostMillis;
+    int passes = passesUntilRead(2, state);
+    CHECK_NUM(gPowerState, state);
+    CHECK_NUM(gPowerStateDebounce, 2);
+    CHECK(gStates.empty());
+    passes += passesUntilRead(1, state);
+    CHECK_NUM(gPowerState, POWER_STATE_CRITICAL_HIBERNATE);
+    CHECK_TEXT(gStates, "3");
+    // Two poll intervals at the least, with all their passes (the first polls after a start take
+    // long: the charger's log is read with them).
+    CHECK(passes > 2 * passesAPoll && passes <= 3 * passesAPoll + 3);
+    CHECK(hostMillis - startMs > 2 * POLL_MS);
+
+    // One reading below it among good ones, however often loop() looks at it, changes nothing.
+    startInState(state);
+    for (int round = 0; round < 3; ++round) {
+      gWire.registers[0x08] = rawVolts(11.30f);
+      passes = passesUntilRead(1, state);
+      CHECK_NUM(gPowerStateDebounce, 1);
+      gWire.registers[0x08] = rawVolts(STATE_VOLTS[state]);
+      // The passes up to the next poll all see the low reading.
+      const uint32_t lowRead = gSolarManager.getData().lastReadMillis;
+      int looks = 0;
+      while (hostMillis + STATE_SLEEP_MS[state] - lowRead < POLL_MS - 1000) {
+        wholePass();
+        ++looks;
+        CHECK_NUM(gSolarManager.getData().lastReadMillis, lowRead);
+        CHECK_NUM(gPowerStateDebounce, 1);
+        CHECK_NUM(gPowerState, state);
+      }
+      CHECK(looks >= passesAPoll * 9 / 10 - 2);  // 585 in NORMAL, 10 in ECO
+      passesUntilRead(1, state);
+      CHECK_NUM(gPowerStateDebounce, 0);
+      passesUntilRead(2, state);
+    }
+    CHECK_NUM(gPowerState, state);
+    CHECK(gStates.empty());
+  }
+
+  // The charger answers no more after one low reading. That reading stays the battery's voltage
+  // until five polls in a row have failed, and is one reading for all that time. Then there is no
+  // voltage to go by: the client is in NORMAL, and says so where it was in another state.
+  for (uint8_t state : {POWER_STATE_NORMAL, POWER_STATE_ECO, POWER_STATE_LOW_POWER, POWER_STATE_CRITICAL_HIBERNATE}) {
+    startInState(state);
+    const bool asleep = state == POWER_STATE_CRITICAL_HIBERNATE;
+    gWire.registers[0x08] = rawVolts(asleep ? 12.80f : 11.30f);
+    passesUntilRead(1, state);
+    CHECK_NUM(gPowerStateDebounce, 1);
+    gWire.replyMs = SunSaverWire::NEVER;
+    const uint32_t startMs = hostMillis;
+    int passes = 0;
+    for (; gSolarManager.isCommunicationOk() && passes < 200000; ++passes) {
+      CHECK_NUM(gPowerState, state);
+      CHECK_NUM(gPowerStateDebounce, 1);
+      CHECK(gStates.empty());
+      wholePass();
+    }
+    CHECK(hostMillis - startMs > 4 * POLL_MS);
+    CHECK(passes >= 5);
+    // The pass that ends the fifth failed poll may be a short one in LOW_POWER and
+    // CRITICAL_HIBERNATE; the first whole pass after it has the client in NORMAL.
+    for (int i = 0; i < 3 && gPowerState != POWER_STATE_NORMAL; ++i) {
+      wholePass();
+    }
+    CHECK_NUM(gPowerState, POWER_STATE_NORMAL);
+    CHECK_NUM(gPowerStateDebounce, 0);
+    CHECK_TEXT(gStates, state == POWER_STATE_NORMAL ? "" : "0");
+    for (int i = 0; i < 50; ++i) {
+      wholePass();
+    }
+    CHECK_TEXT(gStates, state == POWER_STATE_NORMAL ? "" : "0");
   }
 }
 
@@ -3860,6 +3968,24 @@ static void testLoop() {
   const size_t requests = sketch.find("\n      pollForTelemetryRequests();\n", loop);
   const size_t inbound = sketch.rfind("\n  if (gPowerState != POWER_STATE_CRITICAL_HIBERNATE) {\n", requests);
   CHECK(requests < poll && inbound > loop && inbound < requests && sketch.find("\n  }\n", inbound) > requests);
+  // The configuration alone is looked for in every power state: at loop()'s first level, in one
+  // place, right before that block (tests/host/panel_client runs these lines).
+  const std::string config = "\n  if (now - gLastConfigCheckMillis >= inboundInterval) {\n    gLastConfigCheckMillis = now;\n"
+                             "    pollForConfigUpdates();\n  }\n";
+  const size_t configAt = sketch.find(config, loop);
+  CHECK(configAt != std::string::npos && configAt < inbound);
+  if (configAt != std::string::npos && configAt < inbound) {
+    // Nothing but comments between the two.
+    std::stringstream between(sketch.substr(configAt + config.size(), inbound + 1 - configAt - config.size()));
+    for (std::string line; std::getline(between, line);) {
+      CHECK(line.empty() || line.compare(0, 4, "  //") == 0);
+    }
+  }
+  size_t configCalls = 0;
+  for (size_t from = 0; (from = sketch.find("pollForConfigUpdates();", from)) != std::string::npos; ++from) {
+    ++configCalls;
+  }
+  CHECK_NUM(configCalls, 2);  // its declaration and this call
 
   // And after the poll, whatever it brought, the power state; and it ends with the sleep.
   const size_t state = sketch.find("\n  updatePowerState();\n", loop);
@@ -3926,6 +4052,7 @@ int main() {
   testNoteWithoutMemory();
   testSleepWhileAPollGoesOn();
   testShortPassesAreNotCounted();
+  testReadingsAreCountedNotPasses();
   testLogIsReadLast();
   testLogAfterAStartAndWithTheReport();
   testLogThatWasCleared();
