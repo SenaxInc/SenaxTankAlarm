@@ -598,6 +598,107 @@ static void testSettingsComeBack() {
     ServerConfig back;
     CHECK(loadConfig(back, nullptr) && back.dailyDstMode == (zone == -360 ? US_DATES : STANDARD_ALL_YEAR));
   }
+
+  // The daily backup: its switch and its time of day come back as they were saved, whatever the
+  // switch for a backup after a save says, over plain FTP and over FTPS.
+  for (int daily = 0; daily < 2; ++daily) {
+    for (int onSave = 0; onSave < 2; ++onSave) {
+      for (int ftps = 0; ftps < 2; ++ftps) {
+        start();
+        gConfig.ftpBackupDaily = daily != 0;
+        gConfig.ftpBackupOnChange = onSave != 0;
+        gConfig.ftpsEnabled = ftps != 0;
+        gConfig.ftpBackupDailyHour = 23;
+        gConfig.ftpBackupDailyMinute = 59;
+        CHECK(writeConfigFile(gConfig));
+        const std::string file = files[PATH];
+        CHECK(json(file)["ftp"]["backupDaily"] == (daily != 0) && json(file)["ftp"]["backupDailyHour"] == 23 &&
+              json(file)["ftp"]["backupDailyMinute"] == 59);
+        ServerConfig back;
+        CHECK(loadConfig(back, nullptr) && back.ftpBackupDaily == (daily != 0) && back.ftpBackupOnChange == (onSave != 0));
+        CHECK(back.ftpsEnabled == (ftps != 0) && back.ftpBackupDailyHour == 23 && back.ftpBackupDailyMinute == 59);
+        CHECK(writeConfigFile(back));
+        CHECK_TEXT(files[PATH], file);
+
+        // A file that names no such switch, as firmware up to v2.6.0 saved it (and as a restore
+        // brings it from that firmware's backup): the daily backup is made where the server was to
+        // back up by itself after a save, over plain FTP, where a backup takes seconds. Over FTPS
+        // it holds the server for about ten minutes, and is not begun night after night until
+        // someone ticks its box. Its time of day is the usual one.
+        JsonDocument doc = json(file);
+        doc["ftp"].remove("backupDaily");
+        doc["ftp"].remove("backupDailyHour");
+        doc["ftp"].remove("backupDailyMinute");
+        files[PATH] = text(doc);
+        const bool taken = onSave != 0 && ftps == 0;
+        ServerConfig old;
+        old.ftpsEnabled = ftps == 0;  // (what the struct held before: the file's own FTPS setting counts)
+        CHECK(loadConfig(old, nullptr) && old.ftpBackupDaily == taken && old.ftpBackupOnChange == (onSave != 0));
+        CHECK(old.ftpsEnabled == (ftps != 0));
+        CHECK(old.ftpBackupDailyHour == FTP_DAILY_BACKUP_HOUR_DEFAULT && old.ftpBackupDailyMinute == FTP_DAILY_BACKUP_MINUTE_DEFAULT);
+        // ... and the first save names it, so that the switches are set apart from then on: FTPS
+        // that is turned on or off later changes nothing of it.
+        CHECK(writeConfigFile(old));
+        CHECK(json(files[PATH])["ftp"]["backupDaily"] == taken &&
+              json(files[PATH])["ftp"]["backupDailyHour"] == FTP_DAILY_BACKUP_HOUR_DEFAULT);
+        doc = json(files[PATH]);
+        doc["ftp"]["ftpsEnabled"] = ftps == 0;
+        files[PATH] = text(doc);
+        ServerConfig turned;
+        CHECK(loadConfig(turned, nullptr) && turned.ftpBackupDaily == taken && turned.ftpsEnabled == (ftps == 0));
+      }
+    }
+  }
+  // Every time of day comes back, midnight and a full hour too.
+  static const uint8_t kTimes[][2] = {{0, 0}, {0, 30}, {5, 0}, {12, 7}, {23, 0}, {2, 0}};
+  for (const uint8_t *time : kTimes) {
+    start();
+    gConfig.ftpBackupDaily = true;
+    gConfig.ftpBackupDailyHour = time[0];
+    gConfig.ftpBackupDailyMinute = time[1];
+    CHECK(writeConfigFile(gConfig));
+    CHECK(json(files[PATH])["ftp"]["backupDailyHour"] == time[0] && json(files[PATH])["ftp"]["backupDailyMinute"] == time[1]);
+    ServerConfig back;
+    CHECK(loadConfig(back, nullptr) && back.ftpBackupDaily);
+    CHECK(back.ftpBackupDailyHour == time[0] && back.ftpBackupDailyMinute == time[1]);
+  }
+  // The usual time of day is 2:00, which the settings page's field and the Backup and Recovery
+  // Guide name. A server's first settings have it, and no backup of either kind made unasked.
+  CHECK(FTP_DAILY_BACKUP_HOUR_DEFAULT == 2 && FTP_DAILY_BACKUP_MINUTE_DEFAULT == 0);
+  start();
+  ServerConfig first;
+  createDefaultConfig(first);
+  CHECK(!first.ftpEnabled && !first.ftpBackupOnChange && !first.ftpBackupDaily);
+  CHECK(first.ftpBackupDailyHour == 2 && first.ftpBackupDailyMinute == 0);
+  CHECK(writeConfigFile(first));
+  CHECK(json(files[PATH])["ftp"]["backupDaily"] == false && json(files[PATH])["ftp"]["backupDailyHour"] == 2 &&
+        json(files[PATH])["ftp"]["backupDailyMinute"] == 0);
+  ServerConfig firstBack;
+  CHECK(loadConfig(firstBack, nullptr) && !firstBack.ftpBackupDaily && !firstBack.ftpBackupOnChange);
+  CHECK(firstBack.ftpBackupDailyHour == 2 && firstBack.ftpBackupDailyMinute == 0);
+
+  // A time of day that is none (a file changed by hand) gives the usual one, hour and minute.
+  static const char *const kNoTime[] = {"\"backupDailyHour\":24,\"backupDailyMinute\":0",  "\"backupDailyHour\":4,\"backupDailyMinute\":60",
+                                        "\"backupDailyHour\":-1,\"backupDailyMinute\":30", "\"backupDailyHour\":4,\"backupDailyMinute\":-1",
+                                        "\"backupDailyHour\":\"4\",\"backupDailyMinute\":30", "\"backupDailyHour\":4",
+                                        "\"backupDailyMinute\":30",                           "\"backupDailyHour\":null,\"backupDailyMinute\":30"};
+  for (const char *time : kNoTime) {
+    start();
+    gConfig.ftpBackupDaily = true;
+    gConfig.ftpBackupDailyHour = 4;
+    gConfig.ftpBackupDailyMinute = 30;
+    CHECK(writeConfigFile(gConfig));
+    std::string file = files[PATH];
+    const std::string saved = "\"backupDailyHour\":4,\"backupDailyMinute\":30";
+    const size_t at = file.find(saved);
+    CHECK(at != std::string::npos);
+    if (at == std::string::npos) continue;
+    file.replace(at, saved.size(), time);
+    files[PATH] = file;
+    ServerConfig back;
+    CHECK(loadConfig(back, nullptr) && back.ftpBackupDaily);
+    CHECK(back.ftpBackupDailyHour == FTP_DAILY_BACKUP_HOUR_DEFAULT && back.ftpBackupDailyMinute == FTP_DAILY_BACKUP_MINUTE_DEFAULT);
+  }
 }
 
 static void testHeartbeat() {

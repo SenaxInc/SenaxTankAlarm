@@ -24,6 +24,13 @@ stores a month's history and a removed client's records there. Until this suite'
   answered the save, with the listener closed for all of it, so the request that a page sends
   right after a save was turned away. The settings page's Test Connection saves the form, then
   asks for the test, and showed "Failed to fetch" whenever the switch was on.
+- No backup was made by the clock. Only a save of the server's settings or of the PIN asked for
+  one, so a changed client configuration, contact or calibration was in no backup until someone
+  pressed Backup Now. An automatic backup that failed was told on the USB serial line alone.
+- A backup uploaded each file as it stood, over the last copy that could be used: also one that
+  a restore refuses (a 0 byte in it, a `.json` file that is cut), one that the server's own load
+  had found damaged, and one that the server had just started anew after it had moved a damaged
+  one aside.
 
 This suite tests the code that now does it:
 
@@ -103,6 +110,98 @@ This suite tests the code that now does it:
   backup that runs in the wait (Backup Now, `performFtpBackupDetailed()`) takes its place, also
   one that ends before it sends anything; one that fails says so on the serial line and is not
   tried again. The test calls these as the settings handler and `loop()` do.
+- **`serviceDailyFtpBackup()`**: with "Daily backup" on, one backup a day at the time of day of the
+  settings, begun ten seconds after the look that found the time (a look a minute), by the
+  server's clock with its time zone and daylight time. None at a start, none for a time of day
+  that passed while the switch or FTP was off, the server was paused or the clock was not set,
+  none made up for after one that failed. A time of day, a zone or a kind of daylight time that
+  is changed counts from the next look on: one that is still to come that day is used, also in
+  the minute that comes next, and the time that was changed is not waited for any more, also in
+  its last minute. A clock that is put forward past the time brings one backup, however many days
+  it passed, and one that is put back waits for the time again. It is one backup with a save's
+  that waits, whichever asked first, and Backup Now in the wait takes its place. Neither the
+  switch of the backup after a save nor the daily email's time has a say, and a backup after a
+  save is made while the server is paused.
+- **A backup that runs at the daily backup's time** (`gFtpBackupSinceDailyLook`): over FTPS,
+  Backup Now or the backup after a save that runs over the time of day is the day's, and the
+  look after it asks for no second one and says so in the log; over plain FTP the same for a
+  backup made since the last look, and not for one that a look has come after. A backup that
+  sent a part counts. One that sent nothing does not (the FTP server not reached, every upload
+  refused, FTP off), nor does a restore: the daily backup is then made. The mark of a backup is
+  taken down by the next look whatever that look finds (the daily backup off, the clock not set,
+  the first look of its kind), so it stands for no time of day of days later.
+- **`writeFtpBackupMarker()`, `runFtpAutoBackupIfDue()`**: the daily backup saves no marker of its
+  steps (the test counts the marker's saves: over FTPS two for the connection and two for each
+  file in a backup that a save asked for, as before, and none in the daily one), and the marker is
+  written again by the next backup that someone started.
+- **`noteFtpAutoBackupResult()`**: each automatic backup's line in the dashboard's log, with its
+  level: how many files went up, which did not, or why it failed, for the daily backup and for a
+  save's by their own names.
+- **The backup's look at each file** (`performFtpBackupDetailed()`, `ftpRestoredFileUsable()`): a
+  file with a 0 byte in it, or a `.json` file that is not one whole JSON text, is not sent. It is
+  counted and named as failed and the log says why, the FTP server's copy stays as it was, and a
+  restore afterwards takes that copy. An empty file is refused by the upload, as before. Where
+  the file is the cache of the client configurations, the clients' list and files, which a backup
+  sends from memory, stay on the FTP server too (memory was read from that file, up to the 0
+  byte of a line); another such file holds them back no more than it did.
+- **A file that the server's own load found damaged** (`gStored[]`): no backup sends it, Backup
+  Now neither, whatever its text looks like, and the log says so in its own words. Nothing of the
+  server's is changed by that. A file that was not read, or of which nothing was saved, is sent
+  as it reads. Where the cache of the client configurations is the damaged file, the clients'
+  list and files stay on the FTP server too, in every backup; where the FTP server only refused
+  the cache's upload, they are sent. (The sketch's backup saves the history settings and the
+  panel estimates before it sends anything, which starts a damaged one of those two anew: it
+  then goes by the next rule. That step, `prepareLocalBackupFilesForFtp()`, is a stand-in here
+  that saves nothing, so each of the seven files is tested as one that stands damaged.)
+- **A file that the server started anew** (`storeOfBackupFile()`, `gStoresStartedAnew`,
+  `gFtpBackupUnattended`): for each file of the backup that has a store, with that store marked,
+  the daily backup and the backup after a save leave the FTP server's copy as it is, count and
+  name the file as failed, and say so in the log. Every other file is sent, also with every mark
+  up. Where the store is the cache of the client configurations, the clients' list and files on
+  the FTP server stay as well. Backup Now sends the file and takes its mark down, and no other;
+  one that could not send it (the FTP server not reached, or that one upload refused) leaves the
+  mark up. A restore takes down the mark of each file that it took, also of one whose own file
+  was damaged when the restore came, and leaves the mark of a file that it did not take. The
+  suite's stand-in for `storeMaySave()` sets the mark as the sketch's own does; that the sketch's
+  own sets it, and when, is tested in `../panel_server`, which builds that function.
+- **A file that was started anew and that no backup can send.** A backup sends no file of more
+  than `FTP_MAX_FILE_BYTES` bytes, which the cache of the client configurations of a server with
+  many clients is: the clients' list and files carry what it holds. With that cache marked, a
+  backup that nobody started leaves the list and the files as they are. Backup Now sends them,
+  passes the cache over as before, and ends the mark: if it did not, no Backup Now could, and the
+  list would stay behind for good. That holds for each file with a store (one byte less, and the
+  file is sent). A file that is not there, is empty or could not be read keeps its mark through
+  Backup Now, and a file that is too large and was not started anew has nothing put away for it.
+  A restore that rebuilt the cache from the FTP server's list of the clients ends the cache's
+  mark, also where the backup has no file of the cache or one that it refuses; one that found no
+  list, or none of the clients' files, leaves it. So does one to which the file of one client
+  did not come while the server holds no copy of that client: the rebuilt cache has no line for
+  it, the mark stays (also where the restore had taken the cache's own file), a backup after a
+  save still leaves the list and the files, and the next restore, to which the file comes, ends
+  the mark. A client that is kept from the copy held here has its line, and the mark ends. A
+  cache that was started anew and is not there is held by its mark, with the list, in a backup
+  that nobody started. (That a file is there and too large is what
+  the sketch's `readFileToBuffer()` tells; this suite has a stand-in for it, and
+  `../file_in_tmp` runs the sketch's own on files of the PC.)
+- **The mark over a restart** (`takeUpStoresStartedAnew()`, `settleStoresStartedAnew()`): a start
+  takes the mark up again for a file that holds what a person set (contacts, client
+  configurations, calibration data, history settings) while its `.bad` is beside it, and says so
+  in the log (a server with FTP off takes the mark up and says nothing, start after start; once
+  FTP is on, the backup that passes the file over says it); not for a file that the clients fill
+  again, and not from a `.unread`, a `.bad.old` or what a cut save left. So such a file stays out of the daily backup and the backup after a
+  save over any number of restarts and days, and no such backup touches the `.bad`. Backup Now
+  that sent the file, or a restore that took it, ends the mark and puts the `.bad` away as
+  `.bad.old` (one is kept), and the next start takes no mark up. Neither does so for a file that
+  it did not send or take. Where the `.bad` cannot be put away, the mark is down for this run,
+  the log says what the next start will do, and that start takes it up once more. The two
+  functions run here on stand-ins for the Common library's look at a path and its move aside;
+  `../panel_server` runs them on the library's own, with files of the PC.
+
+`loop_pins.py` reads the sketch's `loop()` and `setup()` for what the test cannot see, since it
+makes the calls itself: in `loop()`, `serviceDailyFtpBackup()` and then `runFtpAutoBackupIfDue()`,
+once each, as statements of `loop()`'s own block, in no branch of an `#if`, and behind no
+`return`; in `setup()`, `takeUpStoresStartedAnew()` the same way, and before the restore that a
+start can make. A sketch that no longer has them so stops the build.
 
 ## How it runs
 
@@ -190,5 +289,8 @@ for and how it takes each answer, not how a given server answers). The FTPS libr
 stand-in keeps the rule the library gives, which library 0.3.0 breaks in places (a reply that
 comes late is read by the next command) and 0.4.0 keeps. `loadArchivedMonth()`, the handlers of the
 web pages and `loop()` are not lifted, as they need much of the sketch around them; they call the
-functions tested here. The 65 s wait between the files of an FTPS backup only passes on the test's
+functions tested here (`loop_pins.py` holds `loop()` to its two calls for the automatic backups,
+and `setup()` to the one that takes the marks up).
+The daily backup's switch and time of day in the settings file are tested in `../short_memory`,
+and on the settings page and in what the server takes from it in `../server_pages`. The 65 s wait between the files of an FTPS backup only passes on the test's
 clock.
