@@ -52,7 +52,7 @@ Under **Server Settings → FTP Backup & Restore**:
 |---------|---|
 | **Backup Now** | At once |
 | **Auto-backup on save** | Shortly after each save of **Server Settings** and each change of the PIN |
-| **Daily backup** (firmware later than v2.6.0) | Once a day, at the **Daily Backup Time** |
+| **Daily backup** (from v2.7.0 on) | Once a day, at the **Daily Backup Time** |
 
 A changed contact, Client configuration or calibration does **not** start a backup by itself. With **Daily backup** ticked it is in the backup after the next **Daily Backup Time**. Press **Backup Now** when a change has to be safe at once. Firmware up to v2.6.0 has no daily backup: there, press **Backup Now** after every such change.
 
@@ -93,7 +93,7 @@ The files go to a folder of their own per Server, named after its device UID wit
 
 Each backup replaces the one before. For older states, let the FTP server (or the NAS) keep versions or snapshots of the folder. With a backup every day that matters more: a wrong change is in the backup by the next morning, and so is a file that the Server has lost.
 
-A file that the Server holds damaged is not sent (firmware later than v2.6.0): one with a 0 byte in it, a `.json` file that is cut off, or one that the Server itself could not use when it started (the **Serial Monitor** page said "Stored ... file is damaged" then). A restore would refuse such a file, or bring a file that no Server can use, so the FTP server keeps the copy it has. The backup's message names the file among the failed ones, and the **Serial Monitor** page says "... is damaged ... and was not sent over the FTP server's copy". **Backup Now** does not send such a file either. Where the file is the one of the Client configurations (`client_config_cache.txt`), the list of the Clients and their files on the FTP server stay as they are too, and the message names `clients_manifest.txt` with it.
+A file that the Server holds damaged is not sent (from v2.7.0 on): one with a 0 byte in it, a `.json` file that is cut off, or one that the Server itself could not use when it started (the **Serial Monitor** page said "Stored ... file is damaged" then). A restore would refuse such a file, or bring a file that no Server can use, so the FTP server keeps the copy it has. The backup's message names the file among the failed ones, and the **Serial Monitor** page says "... is damaged ... and was not sent over the FTP server's copy". **Backup Now** does not send such a file either. Where the file is the one of the Client configurations (`client_config_cache.txt`), the list of the Clients and their files on the FTP server stay as they are too, and the message names `clients_manifest.txt` with it.
 
 The same holds for a file that the Server had to start anew. When it has found one of its files damaged, the next save keeps that file beside the new one (as `.bad`, or as `.unread` where it could not be read) and starts an empty one, and the **Serial Monitor** page says "... kept as .bad, a new file is started". The new file holds only what came after that, so the FTP server's copy is the last one of what stood in it. The daily backup and the backup after a save leave that copy alone and say "... was started anew here, so it was not sent". **Restore Now** brings the copy back. **Backup Now** sends the new file instead: press it only when the Server's own state is the one to keep.
 
