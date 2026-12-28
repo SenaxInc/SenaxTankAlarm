@@ -16,11 +16,11 @@
 // Firmware Version
 // ============================================================================
 #ifndef FIRMWARE_VERSION
-#define FIRMWARE_VERSION "2.7.0"
+#define FIRMWARE_VERSION "2.7.1"
 #endif
 
 #ifndef FIRMWARE_BUILD_SEQ
-#define FIRMWARE_BUILD_SEQ 309   // monotonic; bump every release (v2.7.0 = 309)
+#define FIRMWARE_BUILD_SEQ 310   // monotonic; bump every release (v2.7.1 = 310)
 #endif
 
 // Notefile schema version — increment when payload field names or semantics change.

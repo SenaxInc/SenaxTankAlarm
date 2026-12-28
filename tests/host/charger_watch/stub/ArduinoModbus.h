@@ -20,12 +20,12 @@ class HostModbusClient {
   int requestFrom(int id, int type, int address, int count) {
     have = 0;
     const int function = type == HOLDING_REGISTERS ? 3 : type == INPUT_REGISTERS ? 4 : 0;
-    gWire.send({id, function, address, count, hostMillis, false, 0});
+    gWire.send({id, function, address, count, hostMillis, false, 0, 0});
     SunSaverWire::Reply reply;
     if (!gWire.take(hostMillis + timeoutMs, &reply)) {
       hostMillis += timeoutMs;
       gWire.requests.back().givenUp = true;
-      gWire.requests.back().givenUpMs = hostMillis;
+      gWire.requests.back().givenUpMs = gWire.requests.back().endedMs = hostMillis;
       error = "Connection timed out";
       return 0;
     }
@@ -33,6 +33,7 @@ class HostModbusClient {
     if (!reply.arrivedBy(hostMillis)) {
       hostMillis = reply.arrivesMs();
     }
+    gWire.requests.back().endedMs = hostMillis;
     if (reply.function != function) {
       gWire.requests.back().givenUp = true;
       gWire.requests.back().givenUpMs = hostMillis;

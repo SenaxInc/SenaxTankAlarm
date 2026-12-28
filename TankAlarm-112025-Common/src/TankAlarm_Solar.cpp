@@ -38,6 +38,20 @@ static bool     sSolarUnanswered = false;
 static uint32_t sSolarUnansweredMs = 0;
 // What readExtra()'s requests have taken since the last poll began: see SOLAR_EXTRA_BUDGET_MS.
 static uint32_t sSolarExtraMs = 0;
+// The line's rest before a request: see solarRequestBegins(). When the last request ended, whether it
+// was answered, how long the line rests now, whether the request under way follows an answer, how
+// many such requests in a row have gone unheard, and whether a poll has read the charger since the
+// client started.
+static bool     sSolarAsked = false;
+static uint32_t sSolarAskedEndMs = 0;
+static bool     sSolarAskedAnswered = false;
+static uint32_t sSolarGapMs = SOLAR_REQUEST_GAP_MS;
+static bool     sSolarFollowsAnswer = false;
+static uint8_t  sSolarUnheard = 0;
+static bool     sSolarPollRead = false;
+// How long the line has rested for readExtra()'s requests since the last poll began: see
+// SOLAR_EXTRA_REST_BUDGET_MS.
+static uint32_t sSolarExtraRestMs = 0;
 
 // R1 / R5 (v2.0.53): per-error-type buckets and the most recent classified tag. The tag is
 // set by classifyModbusErrorTag() inside captureSolarModbusError(); the buckets are
@@ -117,6 +131,86 @@ static bool solarLineQuiet() {
   return !sSolarUnanswered;
 }
 
+// Whether the library's text is that of a request which nothing came back for at all.
+static bool solarErrorIsSilence(const char *errText) {
+  return errText && (strstr(errText, "Timeout") || strstr(errText, "timeout") || strstr(errText, "timed"));
+}
+
+// Called right before every request to the charger: the line rests first. Returns how long it
+// waited for that here.
+//
+// Modbus RTU parts two frames by a silence of 3.5 characters (4 ms at 9600 baud), and here nothing
+// kept one: ArduinoModbus leaves it to the port's pre-delay, which begin() sets to 0, so a request
+// followed the reply before it at once. The SunSaver at the Silas site, behind its MRC-1 adapter,
+// does not hear such a one, by all that the client sent from there in December 2026: v2.7.0 had
+// register 8 answered and got nothing for register 9 a moment later, at every try, and so never
+// read its battery, where v2.4.0 had read it at every poll. Up to v2.4.0 the reader asked again by
+// the other function code, a time-out after a request that went without an answer. On a PC, with a
+// charger that is deaf for a moment after its own reply, that second request is heard: every poll
+// works, takes seconds longer than it has to and counts no error, which is why nobody saw it. The
+// reader of v2.7.0 asks no second time (the reply may still come, and would answer the next
+// request), and there it sends what Silas sent.
+//
+// So a request goes out only once the line has been still for sSolarGapMs since the request before
+// it ended, however that one ended. How long a charger and its adapter need is in no specification
+// and was not measured. The rest starts at SOLAR_REQUEST_GAP_MS, a dozen of those silences, and
+// grows when requests that follow an answer go unheard (solarRequestEnded()), up to
+// SOLAR_REQUEST_GAP_MAX_MS: the time-out after which the reader up to v2.4.0 asked again at Silas.
+// It stays as it is while the client runs, over a reader that is started again too: it is the
+// line's, not the reader's. The time is the loop's, like the wait for an answer.
+static uint32_t solarRequestBegins() {
+  sSolarFollowsAnswer = false;
+  if (!sSolarAsked) {
+    return 0;
+  }
+  uint32_t restedMs = (uint32_t)((uint32_t)millis() - sSolarAskedEndMs);
+  uint32_t waitedMs = 0;
+  if (restedMs < sSolarGapMs) {
+    waitedMs = sSolarGapMs - restedMs;
+    delay(waitedMs);
+    restedMs = (uint32_t)((uint32_t)millis() - sSolarAskedEndMs);
+  }
+  sSolarFollowsAnswer = sSolarAskedAnswered && restedMs < SOLAR_REQUEST_GAP_MAX_MS;
+  return waitedMs;
+}
+
+// Called right after it, with whether ModbusRTUClient.requestFrom() had a reply. A refusal is an
+// answer as well: the charger heard the request. A request that followed an answer and brought
+// nothing at all back may not have been heard.
+//  - Once a poll has read the charger, one such is a reply lost on the line as likely as not, and
+//    the try after it puts that right. SOLAR_REQUEST_GAP_MISSES of them in a row, with none between
+//    them that was answered, are the line's way, and it rests longer from then on.
+//  - Until a poll has read the charger since the client started, the first one is taken at its
+//    word, and so is each one after a longer rest: nothing shows yet that this rest is enough, and
+//    a start has three tries, six seconds apart. So they go out at 50, 200 and 800 ms as the reader
+//    is built, and the start reads a charger that needs any rest up to that, 7 or 15 seconds into
+//    it. A reply that is lost just then costs a longer rest than the line needs, until the client's
+//    next start.
+// A reply that could not be read says nothing of the rest, and a request that came after a long
+// silence none either: a charger that is off answers no request, however long the line rests.
+static void solarRequestEnded(bool replied) {
+  const char *errText = replied ? nullptr : ModbusRTUClient.lastError();
+  const bool answered = replied || solarErrorIsRefusal(errText);
+  if (sSolarFollowsAnswer) {
+    if (answered) {
+      sSolarUnheard = 0;
+    } else if (solarErrorIsSilence(errText) && sSolarGapMs < SOLAR_REQUEST_GAP_MAX_MS &&
+               ++sSolarUnheard >= (sSolarPollRead ? SOLAR_REQUEST_GAP_MISSES : 1)) {
+      sSolarUnheard = 0;
+      sSolarGapMs *= SOLAR_REQUEST_GAP_GROWTH;
+      if (sSolarGapMs > SOLAR_REQUEST_GAP_MAX_MS) {
+        sSolarGapMs = SOLAR_REQUEST_GAP_MAX_MS;
+      }
+      Serial.print(F("Solar: requests right after an answer go unheard; the line now rests "));
+      Serial.print(sSolarGapMs);
+      Serial.println(F(" ms before each request"));
+    }
+  }
+  sSolarAsked = true;
+  sSolarAskedEndMs = (uint32_t)millis();
+  sSolarAskedAnswered = answered;
+}
+
 // Capture the reason for a low-level Modbus read failure (does NOT increment the failure
 // count -- that happens once per logical read in readRegistersWithFallback).
 static void captureSolarModbusError(uint16_t address, uint16_t elapsedMs) {
@@ -141,9 +235,12 @@ static void captureSolarModbusError(uint16_t address, uint16_t elapsedMs) {
 }
 
 static bool readHoldingRegisters(uint8_t slaveId, uint16_t startAddress, uint8_t count, uint16_t *buffer) {
+  solarRequestBegins();
   drainRS485Rx();
   unsigned long _t0 = millis();
-  if (!ModbusRTUClient.requestFrom(slaveId, HOLDING_REGISTERS, startAddress, count)) {
+  const bool replied = ModbusRTUClient.requestFrom(slaveId, HOLDING_REGISTERS, startAddress, count) != 0;
+  solarRequestEnded(replied);
+  if (!replied) {
     captureSolarModbusError(startAddress, (uint16_t)(millis() - _t0));
     return false;
   }
@@ -167,9 +264,12 @@ static bool readHoldingRegisters(uint8_t slaveId, uint16_t startAddress, uint8_t
 }
 
 static bool readInputRegisters(uint8_t slaveId, uint16_t startAddress, uint8_t count, uint16_t *buffer) {
+  solarRequestBegins();
   drainRS485Rx();
   unsigned long _t0 = millis();
-  if (!ModbusRTUClient.requestFrom(slaveId, INPUT_REGISTERS, startAddress, count)) {
+  const bool replied = ModbusRTUClient.requestFrom(slaveId, INPUT_REGISTERS, startAddress, count) != 0;
+  solarRequestEnded(replied);
+  if (!replied) {
     captureSolarModbusError(startAddress, (uint16_t)(millis() - _t0));
     return false;
   }
@@ -383,6 +483,7 @@ bool SolarManager::readRegisters() {
   bool success = true;
   SolarData nextData = _data;
   sSolarExtraMs = 0;
+  sSolarExtraRestMs = 0;
 
   // A poll reads the four live values alone, and stands or falls with them. The controller's
   // other registers (faults, LOAD's state and cut-off, sweep, counters, temperatures) are read
@@ -424,6 +525,8 @@ bool SolarManager::readRegisters() {
   _pollTries = 0;
 
   if (realtimeOk) {
+    // The line's rest was enough for three requests in a row: see solarRequestEnded().
+    sSolarPollRead = true;
 #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
   TANKALARM_WATCHDOG_KICK(Watchdog::get_instance());
 #elif defined(ARDUINO_ARCH_STM32)
@@ -570,6 +673,7 @@ const char* SolarManager::getLastModbusError() const { return sSolarLastModbusEr
 uint16_t SolarManager::getLastModbusFailAddress() const { return sSolarLastFailAddress; }
 uint16_t SolarManager::getLastModbusResponseMs() const { return sSolarLastResponseMs; }
 bool SolarManager::wasLastReadImplausible() const { return sSolarLastReadImplausible; }
+uint32_t SolarManager::getRequestGapMs() const { return sSolarGapMs; }
 
 // R1/R5 (v2.0.53): per-error-type accessors.
 const char* SolarManager::getLastModbusErrorTag() const { return sSolarLastErrorTag; }
@@ -608,12 +712,17 @@ SolarManager::ExtraRead SolarManager::readExtra(uint16_t address, uint16_t *word
   if (sSolarExtraMs >= SOLAR_EXTRA_BUDGET_MS) {
     return EXTRA_READ_NOT_ASKED;  // the answers are slow, and the loop has waited for them long enough
   }
+  if (sSolarExtraRestMs >= SOLAR_EXTRA_REST_BUDGET_MS) {
+    return EXTRA_READ_NOT_ASKED;  // the line needs long rests, and the loop has waited through enough of them
+  }
   TANKALARM_WATCHDOG_KICK(Watchdog::get_instance());
+  sSolarExtraRestMs += solarRequestBegins();
   const uint32_t askedMs = (uint32_t)millis();
   drainRS485Rx();
   const bool byInputs = (_cachedHoldingFC == 4) != otherFunction;
   const bool answered = ModbusRTUClient.requestFrom(
       _config.modbusSlaveId, byInputs ? INPUT_REGISTERS : HOLDING_REGISTERS, address, 1) != 0;
+  solarRequestEnded(answered);
   sSolarExtraMs += (uint32_t)millis() - askedMs;
   if (!answered && solarErrorIsRefusal(ModbusRTUClient.lastError())) {
     return EXTRA_READ_REFUSED;
@@ -785,6 +894,7 @@ const char* SolarManager::getLastModbusError() const { return ""; }
 uint16_t SolarManager::getLastModbusFailAddress() const { return 0; }
 uint16_t SolarManager::getLastModbusResponseMs() const { return 0; }
 bool SolarManager::wasLastReadImplausible() const { return false; }
+uint32_t SolarManager::getRequestGapMs() const { return 0; }
 void SolarManager::resetModbusErrorStats() {}
 bool SolarManager::lastPollClean() const { return false; }
 SolarManager::ExtraRead SolarManager::readExtra(uint16_t address, uint16_t *word, bool otherFunction) {

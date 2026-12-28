@@ -7625,6 +7625,12 @@ static void sendTelemetry(uint8_t idx, const char *reason, bool syncNow) {
       doc["scOk"]     = sd.communicationOk ? 1 : 0;  // 5-poll smoothed (drives SMS escalation)
       doc["scLast"]   = sd.lastPollOk ? 1 : 0;       // R6: single-poll truth (no smoothing)
       doc["scOkEver"] = (sd.firstReadMillis > 0) ? 1 : 0;  // R2: link has succeeded since boot
+      // How long the line rests before each request to the charger, in ms, where requests that
+      // followed an answer went unheard and it is longer than the reader is built with
+      // (SOLAR_REQUEST_GAP_MS): fewer of the charger's other registers are read after a poll then.
+      if (gSolarManager.getRequestGapMs() > SOLAR_REQUEST_GAP_MS) {
+        doc["scGap"] = gSolarManager.getRequestGapMs();
+      }
       if (!sd.communicationOk) {
         // v2.0.45: when the link READS but the values are rejected by the plausibility clamp
         // (scOk:0 yet a CRC-valid Modbus read happened), flag scImpl:1 so the dashboard can
