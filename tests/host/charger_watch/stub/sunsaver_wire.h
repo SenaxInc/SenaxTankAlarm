@@ -2,7 +2,8 @@
 //
 // It answers reads of its registers, one at a time or several, with function 3, function 4 or
 // both, and refuses an address that it does not have, or says nothing. Each reply takes its time,
-// or never comes.
+// or never comes. It can be one that does not hear a request which follows its own reply too soon
+// (deafMs), as the one at the Silas site is by all that the client sent from there.
 // A Modbus RTU reply says which function it answers, not which register: one that arrives after
 // its request was given up is the answer to the next request of that function, as it is with the
 // library on the Opta.
@@ -25,6 +26,7 @@ struct SunSaverWire {
     uint32_t atMs;
     bool givenUp;         // it got no answer in time, or one that was no answer to it, ...
     uint32_t givenUpMs;   // ... and when that was
+    uint32_t endedMs;     // when the library was done with it, whatever came of it
   };
   struct Reply {
     uint32_t sentMs;      // when its request went out, by millis(), ...
@@ -50,6 +52,10 @@ struct SunSaverWire {
   const char *refusal = "Illegal data address";  // what the library says of an address it does not have
   std::set<uint16_t> silent;               // addresses that it never answers for
   uint32_t replyMs = 60;                   // how long a reply takes
+  uint32_t deafMs = 0;                     // a request sooner than this after its last reply left it is not heard
+  bool replied = false;                    // it has sent a reply, ...
+  uint32_t repliedMs = 0;                  // ... the last one then
+  unsigned unheard = 0;                    // the requests that it did not hear for that
   std::map<size_t, uint32_t> replyMsOf;    // ... the reply to a request, by its number in `requests`
   std::vector<Request> requests;
   std::vector<Reply> underWay;             // replies that have not been taken from the line
@@ -62,6 +68,12 @@ struct SunSaverWire {
     if (request.slave != slave || takes == NEVER || silent.count((uint16_t)request.address) || (!known && ignores)) {
       return;
     }
+    if (replied && (uint32_t)(request.atMs - repliedMs) < deafMs) {
+      ++unheard;
+      return;
+    }
+    replied = true;
+    repliedMs = request.atMs + takes;
     Reply reply = {request.atMs, takes, request.function, nullptr, 0};
     if (!known) {
       reply.refusal = "Illegal function";

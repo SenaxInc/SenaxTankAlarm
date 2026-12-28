@@ -331,6 +331,30 @@ struct SolarConfig {
 #define SOLAR_LATE_REPLY_MS             5000UL
 #endif
 
+// How long the line rests before each request to the charger, since the request before it ended.
+// Modbus RTU asks for a silence of 3.5 characters between two frames (4 ms at 9600 baud), and the
+// SunSaver at the Silas site, behind its MRC-1 adapter, did not hear a request that followed its
+// own reply at once (TankAlarm_Solar.cpp, solarRequestBegins()). How long a charger needs is in no
+// specification and was not measured: the rest starts at a dozen of those silences and is
+// multiplied by SOLAR_REQUEST_GAP_GROWTH each time SOLAR_REQUEST_GAP_MISSES requests in a row that
+// followed an answer went unheard, up to SOLAR_REQUEST_GAP_MAX_MS: a second, the time-out after
+// which the firmware up to v2.4.0 asked again at that site. It is the loop's time, like the wait
+// for an answer: a poll's four requests have three rests between them, 0.15 s as the reader is
+// built and 3 s at the most. The reads beside a poll have a limit of their own for theirs
+// (SOLAR_EXTRA_REST_BUDGET_MS).
+#ifndef SOLAR_REQUEST_GAP_MS
+#define SOLAR_REQUEST_GAP_MS            50UL
+#endif
+#ifndef SOLAR_REQUEST_GAP_GROWTH
+#define SOLAR_REQUEST_GAP_GROWTH        4UL
+#endif
+#ifndef SOLAR_REQUEST_GAP_MAX_MS
+#define SOLAR_REQUEST_GAP_MAX_MS        1000UL
+#endif
+#ifndef SOLAR_REQUEST_GAP_MISSES
+#define SOLAR_REQUEST_GAP_MISSES        3
+#endif
+
 // How long the reads beside a poll may take between two polls, all of them together
 // (SolarManager::readExtra()). The loop waits for each answer in place. A SunSaver gives one within
 // some tens of milliseconds: the eight that follow every poll at the most take under half a second,
@@ -338,9 +362,23 @@ struct SolarConfig {
 // start, and a few every three hours) under one more. A charger or a line that takes seconds for each
 // answer would hold the loop for all of them: once they have taken this long, no more is asked for
 // until the next poll. A request that is under way is not cut short, so they hold the loop for this
-// long and one request more at the most.
+// long and one request more at the most, besides the line's rests before them
+// (SOLAR_EXTRA_REST_BUDGET_MS).
 #ifndef SOLAR_EXTRA_BUDGET_MS
 #define SOLAR_EXTRA_BUDGET_MS           2000UL
+#endif
+
+// How long the line may rest for those reads between two polls, all of them together
+// (SOLAR_REQUEST_GAP_MS before each): no more is asked for once the rests have come to this, so
+// they hold the loop for this long and one rest more at the most. As the reader is built, the
+// twenty-four at the most rest for 1.2 seconds. Where the line has come to need longer rests,
+// fewer are asked for after each poll, LOAD's two first as ever. Thirteen at 200 ms: all that
+// follow a poll, and five to eight of the log, which takes more polls then. Four at 800 ms and
+// three at a second: LOAD's two and one or two of the group whose turn it is, so that what counts
+// only together (a sweep's values, a total's halves) is not taken there, and the log not read.
+// The telemetry's scGap tells of a rest that has grown. The poll itself is not held to this.
+#ifndef SOLAR_EXTRA_REST_BUDGET_MS
+#define SOLAR_EXTRA_REST_BUDGET_MS      2500UL
 #endif
 
 // ============================================================================
@@ -398,6 +436,10 @@ public:
   bool wasLastReadImplausible() const;
   void resetModbusErrorStats();
 
+  // How long the line rests before each request to the charger now: SOLAR_REQUEST_GAP_MS, or
+  // longer once requests that followed an answer went unheard. 0 where there is no reader.
+  uint32_t getRequestGapMs() const;
+
   // Whether the last poll succeeded, and no reply can still be under way. A Modbus reply does not
   // say which register it is of: one that comes after its request was given up answers the next
   // request of its kind, and every read after it is off by one. So nothing more is asked after a
@@ -415,7 +457,8 @@ public:
   // for a caller that did not ask lastPollClean().
   // After a request without an answer it asks for nothing until the next poll, or until
   // lastPollClean() has said yes again. Nor once its requests since the last poll have taken
-  // SOLAR_EXTRA_BUDGET_MS together, until the next poll.
+  // SOLAR_EXTRA_BUDGET_MS together, or the line's rests before them SOLAR_EXTRA_REST_BUDGET_MS,
+  // until the next poll.
   // Where it asks for nothing it says so, apart from a request that got no answer: the one says
   // nothing of the register, and the other counts against it (charger::Rounds).
   enum ExtraRead : uint8_t {
