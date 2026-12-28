@@ -143,7 +143,9 @@ A Client up to v2.3.1 with several of these sensors names the reason of the one 
 
 **"Sensor stuck":** ten readings in a row that differ by less than 0.05. A tank that nobody uses does that too. Switch **Stuck Sensor Detection** off for it. Up to v2.3.1, switch it off for every float switch: it holds the alarm back.
 
-**Float switches and pulse sensors** on the Opta's own inputs are not read up to v2.7.0: see [Known limitations](../../README.md#-known-limitations). **0-10V sensors** on them read about 8% low up to v2.3.1.
+**A solar Client shows no battery voltage, from its first minute on a new version:** on the dashboard its RS-485 state reads **NEVER OK err=to ... reg=0x9**. Firmware v2.5.0 to v2.7.0 sends each request to the SunSaver the moment the answer before it has come, and a SunSaver behind its MRC-1 may not hear that one: the Client then gets the first value of every poll and no other, and a poll counts only with all four. Tank readings and tank alarms go on; the battery's voltage, the power saving on a low battery and the battery, charger and panel alarms do not. Update the Client to v2.7.1, which lets the line rest before each request. If the state reads **NEVER OK** with `reg=0x8`, no request is answered at all: see the wiring, the MRC-1's supply switch and the slave ID in [Battery Voltage](WIRING_DIAGRAM.md#5-battery-voltage).
+
+**Float switches and pulse sensors** on the Opta's own inputs are not read up to v2.7.1: see [Known limitations](../../README.md#-known-limitations). **0-10V sensors** on them read about 8% low up to v2.3.1.
 
 ---
 
@@ -253,6 +255,7 @@ The Client's most common messages are in the [Client Installation Guide](CLIENT_
 | `Saved configuration could not be read: running on defaults, which are not saved` | The flash did not answer. The saved configuration is still there: press RESET. If the message comes back, send the configuration again from the Server |
 | `Failed to write config` | The flash did not take the new configuration. The Client works with it until the next restart. If it happens again, the flash is failing |
 | `Config ACK failed — keeping config.qi for retry` | The Notecard was busy. The Client confirms the configuration later |
+| `Solar: requests right after an answer go unheard; the line now rests ... ms before each request` | From v2.7.1 on. Three requests in a row that followed an answer of the SunSaver brought nothing back, and the Client now waits longer before each request (200, 800 or 1000 ms where it is built with 50). Nothing to do at 200. At 800 and 1000 it reads less of the charger beside the battery's values: look at the RS-485 wiring and the MRC-1. The rest is back at 50 after the Client's next start |
 
 | Server | Meaning and cure |
 |---|---|
