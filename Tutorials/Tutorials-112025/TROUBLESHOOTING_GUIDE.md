@@ -255,7 +255,7 @@ The Client's most common messages are in the [Client Installation Guide](CLIENT_
 | `Saved configuration could not be read: running on defaults, which are not saved` | The flash did not answer. The saved configuration is still there: press RESET. If the message comes back, send the configuration again from the Server |
 | `Failed to write config` | The flash did not take the new configuration. The Client works with it until the next restart. If it happens again, the flash is failing |
 | `Config ACK failed — keeping config.qi for retry` | The Notecard was busy. The Client confirms the configuration later |
-| `Solar: requests right after an answer go unheard; the line now rests ... ms before each request` | From v2.7.1 on. Three requests in a row that followed an answer of the SunSaver brought nothing back, and the Client now waits longer before each request (200, 800 or 1000 ms where it is built with 50). Nothing to do at 200. At 800 and 1000 it reads less of the charger beside the battery's values: look at the RS-485 wiring and the MRC-1. The rest is back at 50 after the Client's next start |
+| `Solar: requests right after an answer go unheard; the line now rests ... ms before each request` | From v2.7.1 on. Requests that followed an answer of the SunSaver brought nothing back (one, before the Client has read the charger after its start; three in a row after that), and the Client now waits longer before each request (200, 800 or 1000 ms where it is built with 50). Nothing to do at 200. At 800 and 1000 it reads less of the charger beside the battery's values: look at the RS-485 wiring and the MRC-1. The rest is back at 50 after the Client's next start |
 
 | Server | Meaning and cure |
 |---|---|

@@ -335,13 +335,18 @@ struct SolarConfig {
 // Modbus RTU asks for a silence of 3.5 characters between two frames (4 ms at 9600 baud), and the
 // SunSaver at the Silas site, behind its MRC-1 adapter, did not hear a request that followed its
 // own reply at once (TankAlarm_Solar.cpp, solarRequestBegins()). How long a charger needs is in no
-// specification and was not measured: the rest starts at a dozen of those silences and is
-// multiplied by SOLAR_REQUEST_GAP_GROWTH each time SOLAR_REQUEST_GAP_MISSES requests in a row that
-// followed an answer went unheard, up to SOLAR_REQUEST_GAP_MAX_MS: a second, the time-out after
-// which the firmware up to v2.4.0 asked again at that site. It is the loop's time, like the wait
-// for an answer: a poll's four requests have three rests between them, 0.15 s as the reader is
-// built and 3 s at the most. The reads beside a poll have a limit of their own for theirs
-// (SOLAR_EXTRA_REST_BUDGET_MS).
+// specification and was not measured. All that read one on real hardware left most of a second:
+// the bench sketch of April 2026 sent its requests 950 ms apart (firmware/sunsaver-rs485-raw), and
+// the firmware up to v2.4.0 asked again a second after a request that went unheard. So the rest
+// starts at a dozen of those silences and is multiplied by SOLAR_REQUEST_GAP_GROWTH when requests
+// that followed an answer go unheard, up to SOLAR_REQUEST_GAP_MAX_MS, that second:
+//  - until a poll has read the charger since the client started, at each such request. A start has
+//    three tries, which so go out at 50, 200 and 800 ms, and the first poll after it at a second;
+//  - from then on, each time SOLAR_REQUEST_GAP_MISSES of them came in a row: one reply that is lost
+//    on a line that works is no reason for it, and a rest that has grown stays.
+// It is the loop's time, like the wait for an answer: a poll's four requests have three rests
+// between them, 0.15 s as the reader is built and 3 s at the most. The reads beside a poll have a
+// limit of their own for theirs (SOLAR_EXTRA_REST_BUDGET_MS).
 #ifndef SOLAR_REQUEST_GAP_MS
 #define SOLAR_REQUEST_GAP_MS            50UL
 #endif

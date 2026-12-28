@@ -39,14 +39,16 @@ static uint32_t sSolarUnansweredMs = 0;
 // What readExtra()'s requests have taken since the last poll began: see SOLAR_EXTRA_BUDGET_MS.
 static uint32_t sSolarExtraMs = 0;
 // The line's rest before a request: see solarRequestBegins(). When the last request ended, whether it
-// was answered, how long the line rests now, whether the request under way follows an answer, and
-// how many such requests in a row have gone unheard.
+// was answered, how long the line rests now, whether the request under way follows an answer, how
+// many such requests in a row have gone unheard, and whether a poll has read the charger since the
+// client started.
 static bool     sSolarAsked = false;
 static uint32_t sSolarAskedEndMs = 0;
 static bool     sSolarAskedAnswered = false;
 static uint32_t sSolarGapMs = SOLAR_REQUEST_GAP_MS;
 static bool     sSolarFollowsAnswer = false;
 static uint8_t  sSolarUnheard = 0;
+static bool     sSolarPollRead = false;
 // How long the line has rested for readExtra()'s requests since the last poll began: see
 // SOLAR_EXTRA_REST_BUDGET_MS.
 static uint32_t sSolarExtraRestMs = 0;
@@ -152,7 +154,7 @@ static bool solarErrorIsSilence(const char *errText) {
 // So a request goes out only once the line has been still for sSolarGapMs since the request before
 // it ended, however that one ended. How long a charger and its adapter need is in no specification
 // and was not measured. The rest starts at SOLAR_REQUEST_GAP_MS, a dozen of those silences, and
-// grows when requests that follow an answer keep going unheard (solarRequestEnded()), up to
+// grows when requests that follow an answer go unheard (solarRequestEnded()), up to
 // SOLAR_REQUEST_GAP_MAX_MS: the time-out after which the reader up to v2.4.0 asked again at Silas.
 // It stays as it is while the client runs, over a reader that is started again too: it is the
 // line's, not the reader's. The time is the loop's, like the wait for an answer.
@@ -174,11 +176,18 @@ static uint32_t solarRequestBegins() {
 
 // Called right after it, with whether ModbusRTUClient.requestFrom() had a reply. A refusal is an
 // answer as well: the charger heard the request. A request that followed an answer and brought
-// nothing at all back may not have been heard. One such is a reply lost on the line as likely as
-// not, and the try after it puts that right. SOLAR_REQUEST_GAP_MISSES of them in a row, with none
-// between them that was answered, are the line's way, and it rests longer from then on. A reply
-// that could not be read says nothing of the rest, and a request that came after a long silence
-// none either: a charger that is off answers no request, however long the line rests.
+// nothing at all back may not have been heard.
+//  - Once a poll has read the charger, one such is a reply lost on the line as likely as not, and
+//    the try after it puts that right. SOLAR_REQUEST_GAP_MISSES of them in a row, with none between
+//    them that was answered, are the line's way, and it rests longer from then on.
+//  - Until a poll has read the charger since the client started, the first one is taken at its
+//    word, and so is each one after a longer rest: nothing shows yet that this rest is enough, and
+//    a start has three tries, six seconds apart. So they go out at 50, 200 and 800 ms as the reader
+//    is built, and the start reads a charger that needs any rest up to that, 7 or 15 seconds into
+//    it. A reply that is lost just then costs a longer rest than the line needs, until the client's
+//    next start.
+// A reply that could not be read says nothing of the rest, and a request that came after a long
+// silence none either: a charger that is off answers no request, however long the line rests.
 static void solarRequestEnded(bool replied) {
   const char *errText = replied ? nullptr : ModbusRTUClient.lastError();
   const bool answered = replied || solarErrorIsRefusal(errText);
@@ -186,7 +195,7 @@ static void solarRequestEnded(bool replied) {
     if (answered) {
       sSolarUnheard = 0;
     } else if (solarErrorIsSilence(errText) && sSolarGapMs < SOLAR_REQUEST_GAP_MAX_MS &&
-               ++sSolarUnheard >= SOLAR_REQUEST_GAP_MISSES) {
+               ++sSolarUnheard >= (sSolarPollRead ? SOLAR_REQUEST_GAP_MISSES : 1)) {
       sSolarUnheard = 0;
       sSolarGapMs *= SOLAR_REQUEST_GAP_GROWTH;
       if (sSolarGapMs > SOLAR_REQUEST_GAP_MAX_MS) {
@@ -516,6 +525,8 @@ bool SolarManager::readRegisters() {
   _pollTries = 0;
 
   if (realtimeOk) {
+    // The line's rest was enough for three requests in a row: see solarRequestEnded().
+    sSolarPollRead = true;
 #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
   TANKALARM_WATCHDOG_KICK(Watchdog::get_instance());
 #elif defined(ARDUINO_ARCH_STM32)

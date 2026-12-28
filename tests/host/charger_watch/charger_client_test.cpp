@@ -522,6 +522,7 @@ static void startClient(uint32_t timeoutMs = 1000) {
   sSolarAsked = false;
   sSolarGapMs = SOLAR_REQUEST_GAP_MS;
   sSolarUnheard = 0;
+  sSolarPollRead = false;
   gChargerRounds = charger::Rounds();
   gChargerWatch = LookingWatch();
   gChargerLog = SwitchedLog();
@@ -3969,7 +3970,8 @@ static void checkRests(uint32_t restMs) {
 // A SunSaver behind its MRC-1 adapter does not hear a request that follows its own reply at once
 // (stub/sunsaver_wire.h, deafMs), and the reader sent one request right after the other. So the
 // line rests before every request, since the one before it was over: SOLAR_REQUEST_GAP_MS as the
-// reader is built, and longer once three requests in a row that followed an answer went without one.
+// reader is built, and longer once requests that followed an answer went without one: each such
+// request until a poll has read the charger, and three of them in a row from then on.
 static void testTheLinesRest() {
   // What Silas's charger did to the reader of v2.5.0 to v2.7.0, which kept no rest: register 8 was
   // answered, register 9 right after it never, at the start's three tries and at every poll. The
@@ -4038,53 +4040,79 @@ static void testTheLinesRest() {
     }
   }
 
-  // One that is deaf for longer. The third request in a row that followed an answer and got none
-  // makes the rest four times as long, and so on until the charger hears, or the rest is a second.
-  // The start has three tries and fails with them, and a poll after one that failed has one try:
-  // where 200 ms are enough the first poll reads, at 800 ms the fourth, at a second the seventh.
+  // One that is deaf for longer. Until a poll has read the charger, every request that followed an
+  // answer and got none makes the rest four times as long, until the charger hears or the rest is a
+  // second. The start has three tries: where 200 ms are enough its second one reads, at 800 ms its
+  // third, and at a second the first poll after it.
   struct Deaf {
     uint32_t deafMs, restMs;
-    int failedPolls;   // after the start, which fails
+    int startTry;      // the try of the start that reads; 0: none of them, and the first poll does
     size_t others;     // of the other registers, after a poll that succeeded; 0: all of its round
-    unsigned unheard;  // requests, until the first poll that succeeds
   };
   const uint32_t growth = SOLAR_REQUEST_GAP_GROWTH, rest = SOLAR_REQUEST_GAP_MS;
   CHECK(rest == 50 && rest * growth == 200 && rest * growth * growth == 800 && SOLAR_REQUEST_GAP_MAX_MS == 1000);
   CHECK_NUM(SOLAR_REQUEST_GAP_MISSES, 3);
-  for (const Deaf &c : {Deaf{rest + 1, rest * growth, 0, 0, 3}, Deaf{rest * growth, rest * growth, 0, 0, 3},
-                        Deaf{rest * growth + 1, rest * growth * growth, 3, 4, 6}, Deaf{rest * growth * growth, rest * growth * growth, 3, 4, 6},
-                        Deaf{rest * growth * growth + 1, SOLAR_REQUEST_GAP_MAX_MS, 6, 3, 9},
-                        Deaf{SOLAR_REQUEST_GAP_MAX_MS, SOLAR_REQUEST_GAP_MAX_MS, 6, 3, 9}}) {
+  const std::string said = "Solar: requests right after an answer go unheard; the line now rests ";
+  // The lines of the serial log, since the client's start, that say that the rest has grown.
+  const auto linesSaid = [&]() {
+    size_t lines = 0;
+    for (size_t at = Serial.printed.find(said); at != std::string::npos; at = Serial.printed.find(said, at + 1)) {
+      ++lines;
+    }
+    return lines;
+  };
+  for (const Deaf &c : {Deaf{rest + 1, rest * growth, 2, 0}, Deaf{rest * growth, rest * growth, 2, 0},
+                        Deaf{rest * growth + 1, rest * growth * growth, 3, 4}, Deaf{rest * growth * growth, rest * growth * growth, 3, 4},
+                        Deaf{rest * growth * growth + 1, SOLAR_REQUEST_GAP_MAX_MS, 0, 3},
+                        Deaf{SOLAR_REQUEST_GAP_MAX_MS, SOLAR_REQUEST_GAP_MAX_MS, 0, 3}}) {
     for (bool both : {false, true}) {
       startClient();
       gWire.deafMs = c.deafMs;
       gWire.input = both;
+      const uint32_t startMs = hostMillis;
       CHECK(gSolarManager.begin(gConfig.solarCharger));
+      const uint32_t startTookMs = hostMillis - startMs;
       noteChargerStartRead();
-      CHECK(!gSolarManager.getData().lastPollOk);
-      CHECK_NUM(gSolarManager.getData().firstReadMillis, 0);
-      // The first try: register 8, and register 9 unheard. The second, by the other function first:
-      // that one is answered or refused, and the request after it unheard. The third: register 8
-      // again, and register 9 unheard as the third in a row.
-      CHECK_TEXT(asked(), both ? "08 09 04:08 04:09 04:08 04:09" : "08 09 04:08 08 08 09");
-      CHECK_NUM(gSolarManager.getRequestGapMs(), rest * growth);
-      for (int poll = 1; poll <= c.failedPolls; ++poll) {
-        nextPoll();
-        CHECK_TEXT(asked(), both ? "04:08 04:09" : "08 09");
-        CHECK(!gSolarManager.getData().lastPollOk);
-      }
+      const unsigned unheard = c.startTry == 0 ? 3 : (unsigned)c.startTry - 1;
+      CHECK_NUM(gWire.unheard, unheard);
       CHECK_NUM(gSolarManager.getRequestGapMs(), c.restMs);
-      CHECK_NUM(gWire.unheard, c.unheard);
-      // Each time the rest grew, the serial log has a line that says so, and none besides.
-      const std::string said = "Solar: requests right after an answer go unheard; the line now rests ";
-      size_t lines = 0;
-      for (size_t at = Serial.printed.find(said); at != std::string::npos; at = Serial.printed.find(said, at + 1)) {
-        ++lines;
+      CHECK(gSolarManager.getData().lastPollOk == (c.startTry != 0));
+      CHECK((gSolarManager.getData().firstReadMillis != 0) == (c.startTry != 0));
+      // The first try: register 8, and register 9 unheard 50 ms after its reply. The second, by the
+      // other function first: that one is answered or refused, and the request after it goes out
+      // 200 ms later. The third: register 8 again, and register 9 800 ms after its reply. A try
+      // that reads goes on at the rest that it began with, and so do the reads that follow it.
+      const size_t tries = c.startTry == 2 ? (both ? 6 : 7) : c.startTry == 3 ? 8 : 6;
+      const size_t extras = c.startTry == 0 ? 0 : c.others == 0 ? 6 : c.others;
+      CHECK_NUM(gWire.requests.size(), tries + extras);
+      for (size_t i = 1; i < gWire.requests.size(); ++i) {
+        const uint32_t rested = gWire.requests[i].atMs - gWire.requests[i - 1].endedMs;
+        if (i == 2 || (i == 4 && c.startTry != 2)) {
+          CHECK(rested >= SOLAR_LATE_REPLY_MS - 1000 && gWire.requests[i - 1].givenUp);  // the next try
+        } else {
+          CHECK_NUM(rested, i == 1 ? rest : i == 3 || c.startTry == 2 ? rest * growth : rest * growth * growth);
+        }
       }
-      CHECK_NUM(lines, c.restMs == rest * growth ? 1 : c.restMs == rest * growth * growth ? 2 : 3);
+      // A try that fails takes its time-out and the five seconds after it; one that reads, its three
+      // rests besides the four answers.
+      CHECK(startTookMs < (c.startTry == 2 ? 8000u : c.startTry == 3 ? 16000u : 15000u));
+      const std::string start = asked();
+      const std::string firstTwo = both ? "08 09 04:08 04:09" : "08 09 04:08 08";
+      if (c.startTry == 2) {
+        CHECK(both ? start.find("08 09 04:08 04:09 04:0B 04:0C 04:1A 04:1C 04:12") == 0
+                   : start == "08 09 04:08 08 09 0B 0C " + after(0));
+      } else if (c.startTry == 3) {
+        CHECK(both ? start.find(firstTwo + " 04:08 04:09 04:0B 04:0C 04:1A 04:1C") == 0
+                   : start == firstTwo + " " + POLL + " " + firstOf(after(0), c.others));
+      } else {
+        CHECK_TEXT(start, firstTwo + (both ? " 04:08 04:09" : " 08 09"));
+      }
+      // Each time the rest grew, the serial log has a line that says so, and none besides.
+      CHECK_NUM(linesSaid(), unheard);
       CHECK(Serial.printed.rfind(said + std::to_string(c.restMs) + " ms before each request\n") == Serial.printed.rfind(said));
       // From then on every poll reads, at its first try, and the others after it as far as the
       // rests leave time for them (SOLAR_EXTRA_REST_BUDGET_MS), LOAD's two first.
+      const int round = c.startTry != 0 ? 1 : 0;  // the start's reading had the first round
       for (int poll = 0; poll < 12; ++poll) {
         nextPoll();
         CHECK(gSolarManager.lastPollClean() && gSolarManager.isCommunicationOk());
@@ -4094,15 +4122,16 @@ static void testTheLinesRest() {
         CHECK(were.find(both ? "04:08 04:09 04:0B 04:0C 04:1A 04:1C" : "08 09 0B 0C 1A 1C") == 0);
         if (c.others == 0) {
           // Thirteen at the most, which is more than a round has.
-          CHECK(both || were == POLL + " " + after(poll));
+          CHECK(both || were == POLL + " " + after(round + poll));
         } else {
           CHECK_NUM(std::count(were.begin(), were.end(), ' ') + 1, 4 + c.others);
         }
       }
-      CHECK_NUM(gWire.unheard, c.unheard);
+      CHECK_NUM(gWire.unheard, unheard);
       CHECK_NUM(gSolarManager.getRequestGapMs(), c.restMs);
-      CHECK(Serial.printed.find(said, Serial.printed.rfind(said) + 1) == std::string::npos);
+      CHECK_NUM(linesSaid(), unheard);
       CHECK(gChargerWatch.stateKnown());
+      CHECK_NUM(gSolarManager.getModbusErrorCount(), unheard);
       // A reader that is started again, as by new settings, keeps the rest: it is the line's.
       gSolarManager.end();
       hostMillis += 30000;
@@ -4111,7 +4140,7 @@ static void testTheLinesRest() {
       CHECK(gSolarManager.getData().lastPollOk);
       CHECK_NUM(gWire.requests.size(), 4);
       checkRests(c.restMs);
-      CHECK_NUM(gWire.unheard, c.unheard);
+      CHECK_NUM(gWire.unheard, unheard);
       asked();
     }
   }
@@ -4122,7 +4151,8 @@ static void testTheLinesRest() {
   gWire.deafMs = rest * growth;
   CHECK(gSolarManager.begin(gConfig.solarCharger));
   noteChargerStartRead();
-  CHECK_NUM(gWire.requests.size(), 6);
+  CHECK_NUM(gWire.requests.size(), 2 + 1 + 4 + 13);  // the first try's two, the refusal, the second try and what follows it
+  CHECK_NUM(gSolarManager.getRequestGapMs(), rest * growth);
   asked();
   int pollsForTheLog = 0, pollsWithThirteen = 0;
   for (; !gChargerLog.whole() && pollsForTheLog < 500; ++pollsForTheLog) {
@@ -4152,19 +4182,22 @@ static void testTheLinesRest() {
     asked();
   }
 
-  // And one that no rest is long enough for: the rest stays at its longest, a poll has its one try
-  // a minute, and nothing is read. (Up to v2.4.0 that was so as well: the second asking came a
-  // second after the first.)
+  // And one that no rest is long enough for: the rest is at its longest when the start is over, and
+  // stays there, a poll has its one try a minute, and nothing is read. (Up to v2.4.0 that was so as
+  // well: the second asking came a second after the first.)
   startClient();
   gWire.deafMs = 5000;
   beginCharger();
+  CHECK_NUM(gSolarManager.getRequestGapMs(), SOLAR_REQUEST_GAP_MAX_MS);
   for (int poll = 1; poll <= 12; ++poll) {
     nextPoll();
+    CHECK_NUM(gWire.requests[1].atMs - gWire.requests[0].endedMs, SOLAR_REQUEST_GAP_MAX_MS);
     CHECK_TEXT(asked(), "08 09");
     CHECK(!gSolarManager.getData().lastPollOk);
-    CHECK_NUM(gSolarManager.getRequestGapMs(), poll < 3 ? rest * growth : poll < 6 ? rest * growth * growth : SOLAR_REQUEST_GAP_MAX_MS);
+    CHECK_NUM(gSolarManager.getRequestGapMs(), SOLAR_REQUEST_GAP_MAX_MS);
   }
   CHECK_NUM(gSolarManager.getData().firstReadMillis, 0);
+  CHECK_NUM(gWire.unheard, 3 + 12);
 
   // A charger that is off answers nothing, and the rest stays as it is: none of those requests
   // followed an answer.
@@ -4183,9 +4216,74 @@ static void testTheLinesRest() {
   CHECK(gSolarManager.lastPollClean());
   checkRests(rest);
   asked();
+  // One that is off at the start and deaf for a while after its replies once it is on: no poll has
+  // read it yet, so each poll that fails, which has one try, makes the rest longer, and the first
+  // one at a rest that is long enough reads.
+  for (const uint32_t deafMs : {rest + 1, rest * growth, rest * growth + 1, rest * growth * growth, rest * growth * growth + 1,
+                                (uint32_t)SOLAR_REQUEST_GAP_MAX_MS}) {
+    startClient();
+    gWire.replyMs = SunSaverWire::NEVER;
+    beginCharger();
+    nextPolls(3);
+    CHECK_NUM(gSolarManager.getRequestGapMs(), rest);
+    gWire.replyMs = 60;
+    gWire.deafMs = deafMs;
+    asked();
+    const int failed = deafMs <= rest * growth ? 1 : deafMs <= rest * growth * growth ? 2 : 3;
+    for (int poll = 1; poll <= failed; ++poll) {
+      nextPoll();
+      CHECK_TEXT(asked(), "08 09");
+      CHECK(!gSolarManager.getData().lastPollOk);
+      CHECK_NUM(gSolarManager.getRequestGapMs(), poll == 1 ? rest * growth : poll == 2 ? rest * growth * growth : SOLAR_REQUEST_GAP_MAX_MS);
+    }
+    for (int poll = 0; poll < 3; ++poll) {
+      nextPoll();
+      CHECK(gSolarManager.lastPollClean());
+      checkRests(failed == 1 ? rest * growth : failed == 2 ? rest * growth * growth : SOLAR_REQUEST_GAP_MAX_MS);
+      asked();
+    }
+    CHECK_NUM(gWire.unheard, failed);
+  }
 
-  // One reply that is lost is no reason for a longer rest, wherever in a poll it is: the try after
-  // it reads.
+  // A reply that is lost at the start, before any poll has read this charger, is taken for a request
+  // that was not heard where it followed an answer: the rest is 200 ms from then on, which costs
+  // nothing that is read, and the second try reads. The start's first request follows none.
+  for (size_t lost = 0; lost < 4; ++lost) {
+    startClient();
+    gWire.replyMsOf[lost] = SunSaverWire::NEVER;
+    CHECK(gSolarManager.begin(gConfig.solarCharger));
+    noteChargerStartRead();
+    CHECK(gSolarManager.getData().lastPollOk);
+    CHECK_NUM(gSolarManager.getRequestGapMs(), lost == 0 ? rest : rest * growth);
+    CHECK_TEXT(asked(), firstOf(POLL, lost + 1) + " 04:08 " + POLL + " " + after(0));
+    CHECK_NUM(linesSaid(), lost == 0 ? 0 : 1);
+    // Once a poll has read it, one reply that is lost makes the rest no longer, and the serial log
+    // says nothing of it.
+    for (size_t later = 0; later < 4; ++later) {
+      gWire.replyMsOf[later] = SunSaverWire::NEVER;
+      nextPoll();
+      CHECK(gSolarManager.lastPollClean());
+      CHECK_NUM(gSolarManager.getRequestGapMs(), lost == 0 ? rest : rest * growth);
+      asked();
+    }
+    CHECK_NUM(linesSaid(), lost == 0 ? 0 : 1);
+    CHECK_NUM(gWire.unheard, 0);
+  }
+  // A start whose first try reads has settled it as well: a reader that is started again later, as
+  // by new settings, in the same run of the client, takes one lost reply for no more than that.
+  startClient();
+  beginCharger();
+  gSolarManager.end();
+  hostMillis += 30000;
+  gWire.replyMsOf[1] = SunSaverWire::NEVER;
+  CHECK(gSolarManager.begin(gConfig.solarCharger));
+  CHECK(gSolarManager.getData().lastPollOk);
+  CHECK_NUM(gSolarManager.getRequestGapMs(), rest);
+  CHECK_TEXT(asked(), "08 09 04:08 " + POLL);
+  CHECK_NUM(linesSaid(), 0);
+
+  // After that, one reply that is lost is no reason for a longer rest, wherever in a poll it is: the
+  // try after it reads.
   for (size_t lost = 0; lost < 4 + 8; ++lost) {
     startClient();
     beginCharger();
@@ -4195,6 +4293,7 @@ static void testTheLinesRest() {
     nextPolls(3);
     CHECK(gSolarManager.lastPollClean());
     CHECK_NUM(gSolarManager.getRequestGapMs(), rest);
+    CHECK_NUM(linesSaid(), 0);
     asked();
   }
   // Nor are two, with a request between them that followed an answer and had one: the second try's
@@ -4214,6 +4313,7 @@ static void testTheLinesRest() {
   CHECK_NUM(gSolarManager.getRequestGapMs(), rest);
   CHECK_TEXT(asked(), "08 09 04:08 08 08 09 0B 0C " + after(4));
   CHECK(gSolarManager.lastPollClean());
+  CHECK_NUM(linesSaid(), 0);
   // Three in a row are: those two, and the third try's register 9. The poll has failed by then, and
   // the next one has the longer rest.
   gWire.replyMsOf[1] = gWire.replyMsOf[3] = gWire.replyMsOf[5] = SunSaverWire::NEVER;
@@ -4221,42 +4321,52 @@ static void testTheLinesRest() {
   CHECK_NUM(gSolarManager.getRequestGapMs(), rest * growth);
   CHECK_TEXT(asked(), "08 09 04:08 08 08 09");
   CHECK(!gSolarManager.getData().lastPollOk);
+  CHECK_NUM(linesSaid(), 1);
   nextPoll();
   CHECK(gSolarManager.lastPollClean());
   checkRests(rest * growth);
   CHECK_TEXT(asked(), POLL + " " + after(5));
   CHECK_NUM(gWire.unheard, 0);  // this charger heard them all: the replies were lost
 
-  // A reply that cannot be read is none that was not heard. Here the reply to a request that was
-  // given up comes in the place of the one to a request by the other function, four times in a row.
-  startClient();
-  gWire.input = true;
-  ModbusRTUClient.setTimeout(1000);
+  // A reply that cannot be read is none that was not heard, before a poll has read the charger and
+  // after. Here the reply to a request that was given up comes in the place of the one to a request
+  // by the other function, four times in a row.
   uint16_t word = 0;
-  for (int times = 0; times < 4; ++times) {
-    hostMillis += 60000;
-    gWire.replyMsOf[gWire.requests.size()] = 1250;
-    CHECK(!readHoldingRegisters(1, 0x08, 1, &word));  // given up after a second; its reply comes 250 ms later
-    hostMillis += 100;
-    CHECK(readInputRegisters(1, 0x08, 1, &word));     // answered
-    CHECK(!readInputRegisters(1, 0x09, 1, &word));    // follows it, and gets the late reply of function 3
-    CHECK_TEXT(ModbusRTUClient.lastError(), "Invalid data");
-    CHECK(!gWire.requests.back().givenUp || gWire.requests.back().givenUpMs - gWire.requests.back().atMs < 1000);
-    CHECK_NUM(gSolarManager.getRequestGapMs(), rest);
-  }
-  // Three that bring nothing back, in the same places, are.
-  for (int times = 1; times <= 3; ++times) {
-    hostMillis += 60000;
-    CHECK(readInputRegisters(1, 0x08, 1, &word));
-    gWire.replyMsOf[gWire.requests.size()] = SunSaverWire::NEVER;
-    CHECK(!readInputRegisters(1, 0x09, 1, &word));
-    CHECK_NUM(gSolarManager.getRequestGapMs(), times < 3 ? rest : rest * growth);
+  for (const bool pollRead : {false, true}) {
+    startClient();
+    sSolarPollRead = pollRead;
+    gWire.input = true;
+    ModbusRTUClient.setTimeout(1000);
+    for (int times = 0; times < 4; ++times) {
+      hostMillis += 60000;
+      gWire.replyMsOf[gWire.requests.size()] = 1250;
+      CHECK(!readHoldingRegisters(1, 0x08, 1, &word));  // given up after a second; its reply comes 250 ms later
+      hostMillis += 100;
+      CHECK(readInputRegisters(1, 0x08, 1, &word));     // answered
+      CHECK(!readInputRegisters(1, 0x09, 1, &word));    // follows it, and gets the late reply of function 3
+      CHECK_TEXT(ModbusRTUClient.lastError(), "Invalid data");
+      CHECK(!gWire.requests.back().givenUp || gWire.requests.back().givenUpMs - gWire.requests.back().atMs < 1000);
+      CHECK_NUM(gSolarManager.getRequestGapMs(), rest);
+    }
+    // Requests that bring nothing back, in the same places, are: the third of them once a poll has
+    // read the charger, and each of them before that, up to the longest rest.
+    for (int times = 1; times <= 4; ++times) {
+      hostMillis += 60000;
+      CHECK(readInputRegisters(1, 0x08, 1, &word));
+      gWire.replyMsOf[gWire.requests.size()] = SunSaverWire::NEVER;
+      CHECK(!readInputRegisters(1, 0x09, 1, &word));
+      CHECK_NUM(gSolarManager.getRequestGapMs(), pollRead ? (times < 3 ? rest : rest * growth)
+                                                 : times == 1 ? rest * growth : times == 2 ? rest * growth * growth
+                                                                                           : SOLAR_REQUEST_GAP_MAX_MS);
+    }
+    CHECK(sSolarPollRead == pollRead);  // these calls are no poll
   }
   // What counts is a request that follows an answer by less than the longest rest. One that comes a
   // second after it or later does not: no rest that the reader has would have been longer. (The
   // request after it is answered and counts for nothing either way: it follows none that was.)
-  const auto directCalls = [&]() {
+  const auto directCalls = [&](bool pollRead) {
     startClient();
+    sSolarPollRead = pollRead;
     gWire.input = true;
     ModbusRTUClient.setTimeout(1000);
     gWire.requests.clear();
@@ -4270,7 +4380,7 @@ static void testTheLinesRest() {
     CHECK_TEXT(ModbusRTUClient.lastError(), "Connection timed out");
   };
   for (const uint32_t later : {(uint32_t)SOLAR_REQUEST_GAP_MAX_MS - 1, (uint32_t)SOLAR_REQUEST_GAP_MAX_MS}) {
-    directCalls();
+    directCalls(true);
     CHECK(readInputRegisters(1, 0x08, 1, &word));
     hostMillis += later;
     lost(0x09);                                    // the one in question
@@ -4280,19 +4390,30 @@ static void testTheLinesRest() {
       lost(0x09);                                  // two that count
     }
     CHECK_NUM(gSolarManager.getRequestGapMs(), later < SOLAR_REQUEST_GAP_MAX_MS ? rest * growth : rest);
+    // Before a poll has read the charger, the one in question decides by itself.
+    directCalls(false);
+    CHECK(readInputRegisters(1, 0x08, 1, &word));
+    hostMillis += later;
+    lost(0x09);
+    CHECK_NUM(gSolarManager.getRequestGapMs(), later < SOLAR_REQUEST_GAP_MAX_MS ? rest * growth : rest);
   }
   // Nor does one that follows a request without an answer, however soon. (The reader leaves the
   // line alone for SOLAR_LATE_REPLY_MS after such a one; these calls do not.)
-  directCalls();
-  CHECK(readInputRegisters(1, 0x08, 1, &word));
-  for (int times = 0; times < 5; ++times) {
-    lost(0x09);
-    CHECK_NUM(gWire.requests.back().atMs - gWire.requests[gWire.requests.size() - 2].endedMs, rest);
+  for (const bool pollRead : {true, false}) {
+    directCalls(pollRead);
+    CHECK(readInputRegisters(1, 0x08, 1, &word));
+    for (int times = 0; times < 5; ++times) {
+      // The first of them followed an answer: before a poll has read the charger, the rest is longer
+      // for that one, and for none of the others.
+      const uint32_t restNow = pollRead || times == 0 ? rest : rest * growth;
+      lost(0x09);
+      CHECK_NUM(gWire.requests.back().atMs - gWire.requests[gWire.requests.size() - 2].endedMs, restNow);
+    }
+    CHECK_NUM(gSolarManager.getRequestGapMs(), pollRead ? rest : rest * growth);
   }
-  CHECK_NUM(gSolarManager.getRequestGapMs(), rest);
   // A refusal is an answer: the request after it counts, and a refusal of a request that followed an
   // answer starts the count over, as a reply does.
-  directCalls();
+  directCalls(true);
   gWire.input = false;                                   // this charger refuses function 4
   for (int times = 1; times <= 2; ++times) {
     hostMillis += 60000;
@@ -4312,17 +4433,31 @@ static void testTheLinesRest() {
     CHECK(!readInputRegisters(1, 0x08, 1, &word));       // refused, after a long silence
     CHECK_TEXT(ModbusRTUClient.lastError(), "Illegal function");
   }
+  // Before a poll has read the charger, the first request that goes unheard right after a refusal
+  // makes the rest longer, and a refusal itself none.
+  directCalls(false);
+  gWire.input = false;
+  for (int times = 1; times <= 3; ++times) {
+    hostMillis += 60000;
+    CHECK(readHoldingRegisters(1, 0x08, 1, &word));
+    CHECK(!readInputRegisters(1, 0x08, 1, &word));       // refused, right after an answer
+    CHECK_TEXT(ModbusRTUClient.lastError(), "Illegal function");
+    CHECK_NUM(gSolarManager.getRequestGapMs(), rest);
+  }
+  gWire.replyMsOf[gWire.requests.size()] = SunSaverWire::NEVER;
+  CHECK(!readHoldingRegisters(1, 0x09, 1, &word));       // right after the refusal
+  CHECK_NUM(gSolarManager.getRequestGapMs(), rest * growth);
   // The rest is counted from the end of the request before: time that has passed since is not
   // waited for again.
   for (const uint32_t passed : {0u, 1u, 20u, 49u, 50u, 51u, 300u, 1500u}) {
-    directCalls();
+    directCalls(passed % 2 == 0);
     CHECK(readInputRegisters(1, 0x08, 1, &word));
     hostMillis += passed;
     CHECK(readInputRegisters(1, 0x09, 1, &word));
     CHECK_NUM(gWire.requests[1].atMs - gWire.requests[0].endedMs, passed < rest ? rest : passed);
   }
   // The first request of all waits for nothing.
-  directCalls();
+  directCalls(false);
   const uint32_t firstAtMs = hostMillis;
   CHECK(readInputRegisters(1, 0x08, 1, &word));
   CHECK_NUM(gWire.requests[0].atMs, firstAtMs);
