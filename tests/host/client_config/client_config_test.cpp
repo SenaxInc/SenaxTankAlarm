@@ -893,6 +893,81 @@ static void theChargersFaultAlarmIsOnUnlessItWasSwitchedOff() {
   CHECK(loaded->solarCharger.alertOnFault);
 }
 
+// Up to 2.7.1 every client saved the limits of the charger's battery alarms as "batteryLowV",
+// "batteryCriticalV" and "batteryHighV": 11.8, 11.5 and 14.8 V, defaults for voltages that the
+// charger was read 3.3 % too low in (SS_SCALE_VOLTAGE_12V). Those figures are nobody's choice: the
+// limits have other names in the file now, and are the defaults of now where the file does not
+// have them.
+static void theChargersBatteryLimitsAreNotTheOldFilesOnes() {
+  std::unique_ptr<ClientConfig> cfg(new ClientConfig);
+  std::unique_ptr<ClientConfig> loaded(new ClientConfig);
+  siteConfig(*cfg, 1);
+  const SolarConfig &limits = loaded->solarCharger;
+  // (To the float's last digit or two: ArduinoJson reads a short decimal in single precision.)
+  const auto are = [&limits](float low, float critical, float high) {
+    return fabsf(limits.batteryLowVoltage - low) < 1e-5f && fabsf(limits.batteryCriticalVoltage - critical) < 1e-5f &&
+           fabsf(limits.batteryHighVoltage - high) < 1e-5f;
+  };
+  // The defaults: a lead-acid battery's low and critical limits (TankAlarm_Battery.h), and a high
+  // one above every voltage that the charger charges to.
+  *loaded = *cfg;
+  CHECK(are(12.0f, 11.8f, 15.2f));
+  CHECK(are(BATTERY_VOLTAGE_LOW, BATTERY_VOLTAGE_CRITICAL, BATTERY_VOLTAGE_HIGH));
+
+  freshClient();
+  CHECK(saveConfigToFlash(*cfg));
+  const std::string saved = fileBytes(kConfigFile);
+  const std::string now = "\"lowV\":12,\"criticalV\":11.8,\"highV\":15.2,";
+  CHECK(saved.find(now) != std::string::npos);
+  // Nothing is saved under the old names.
+  for (const char *name : {"\"batteryLowV\"", "\"batteryCriticalV\"", "\"batteryHighV\""}) {
+    CHECK(saved.find(name) == std::string::npos);
+  }
+
+  // 2.7.1's file: its three figures are not taken, and the next save has none of them.
+  const std::string before = "\"batteryLowV\":11.8,\"batteryCriticalV\":11.5,\"batteryHighV\":14.8,";
+  memset(&loaded->solarCharger, 0, sizeof(loaded->solarCharger));
+  putFile(kConfigFile, replaced(saved, now, before));
+  CHECK(loadConfig(*loaded));
+  CHECK(loaded->solarCharger.enabled && loaded->solarCharger.pollIntervalSec == 300);
+  CHECK(are(12.0f, 11.8f, 15.2f));
+  CHECK(saveConfigToFlash(*loaded));
+  CHECK(fileBytes(kConfigFile) == saved);
+  // Nor are they in any other order, or with figures of somebody's own under those names.
+  putFile(kConfigFile, replaced(saved, now, "\"batteryHighV\":13.9,\"batteryLowV\":12.6,\"batteryCriticalV\":12.2,"));
+  CHECK(loadConfig(*loaded));
+  CHECK(are(12.0f, 11.8f, 15.2f));
+
+  // Limits of one's own, as a config update sets them, are saved and loaded under the names of now,
+  cfg->solarCharger.batteryLowVoltage = 12.3f;
+  cfg->solarCharger.batteryCriticalVoltage = 12.1f;
+  cfg->solarCharger.batteryHighVoltage = 14.9f;
+  CHECK(saveConfigToFlash(*cfg));
+  const std::string own = "\"lowV\":12.3,\"criticalV\":12.1,\"highV\":14.9,";
+  CHECK(fileBytes(kConfigFile) == replaced(saved, now, own));
+  CHECK(loadConfig(*loaded));
+  CHECK(are(12.3f, 12.1f, 14.9f));
+  // also beside the old names, and each by itself.
+  putFile(kConfigFile, replaced(saved, now, before + own));
+  CHECK(loadConfig(*loaded));
+  CHECK(are(12.3f, 12.1f, 14.9f));
+  putFile(kConfigFile, replaced(saved, now, before + "\"criticalV\":11.6,"));
+  CHECK(loadConfig(*loaded));
+  CHECK(are(12.0f, 11.6f, 15.2f));
+  // Limits that are out of order are none (sanitizeSolarConfig()): the old file's low one, 11.8 V,
+  // would not be above the critical one of now.
+  putFile(kConfigFile, replaced(saved, now, "\"lowV\":11.8,"));
+  CHECK(loadConfig(*loaded));
+  CHECK(are(12.0f, 11.8f, 15.2f));
+
+  // A file without the charger's settings.
+  memset(&loaded->solarCharger, 0, sizeof(loaded->solarCharger));
+  putFile(kConfigFile, replaced(saved, "\"solarCharger\":", "\"another\":"));
+  CHECK(loadConfig(*loaded));
+  CHECK(!loaded->solarCharger.enabled);
+  CHECK(are(12.0f, 11.8f, 15.2f));
+}
+
 // ---------------------------------------------------------------------------------------------
 // A monitor's entry in a configuration from the server
 // ---------------------------------------------------------------------------------------------
@@ -1064,6 +1139,7 @@ int main(int argc, char **argv) {
   aWriteThatFailsLeavesTheFile();
   withoutAFileSystemNothingIsSavedOrLoaded();
   theChargersFaultAlarmIsOnUnlessItWasSwitchedOff();
+  theChargersBatteryLimitsAreNotTheOldFilesOnes();
   aSettingLeftOutIsSwitchedOff();
   aNewMonitorStartsFromTheDefaults();
   aLevelCarriesNoUnitOfItsRange();

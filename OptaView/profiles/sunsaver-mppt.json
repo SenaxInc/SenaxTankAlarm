@@ -7,7 +7,7 @@
   "verifiedBy": "TankAlarm bench unit (SS-MPPT-15L via MRC-1): addresses 0x0008-0x000C answered on 2026-04-22 and 2026-07-03. Nothing else is confirmed on hardware yet.",
   "notes": [
     "Registers marked ~ come from the Morningstar specification and have not been confirmed on our bench.",
-    "The voltage scales are unsettled: the specification gives n*100/32768 for every voltage except Vb_ref (n*96.667/32768), while the TankAlarm client scales 0x0008-0x000A by 96.667. Run 'scalecheck' before trusting or writing a voltage.",
+    "The specification gives n*100/32768 for every voltage except Vb_ref (n*96.667/32768). The live readings of one controller in the field fit it (December 2026), and the TankAlarm client, which scaled 0x0008-0x000A by 96.667 up to v2.7.1, reads them so since. Nobody has checked the stored settings. Run 'scalecheck' before trusting or writing a voltage.",
     "Voltages have three scales here so that each can be corrected alone: vlive for what the controller measures, vset for the settings it stores and for va_ref_fixed, its start-up copy of one, vref for Vb_ref. A controller could use one figure for measurements and another for settings.",
     "The limits on writable settings are OptaView sanity limits for 12 V setpoints, not Morningstar's own limits.",
     "Left out on purpose: the lighting coil (the specification prints address 0x0020 with logical number 27, which disagree) and the logged data block at 0x8000 (the specification's record layout overlaps itself)."

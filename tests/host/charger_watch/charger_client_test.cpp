@@ -447,16 +447,16 @@ static uint16_t rawVolts(float v) { return (uint16_t)lroundf(v * SS_SCALE_DIVISO
 static void fillCharger() {
   gWire = SunSaverWire();
   gWire.registers = {
-      {0x08, 4236},   // 12.50 V
-      {0x09, 5911},   // 17.44 V
+      {0x08, 4096},   // 12.50 V
+      {0x09, 5715},   // 17.44 V
       {0x0B, 911},    // 2.20 A
       {0x0C, 33},     // 0.08 A: a TankAlarm on LOAD
       {0x0D, 0x0021}, {0x0F, 0x0013}, {0x10, 0x0011},                 // 33, 19 and 17 degrees
       {0x12, 0x0000}, {0x1B, 0x0000}, {0x23, 0x0000}, {0x24, 0x0040},  // no fault; "current limit"
       {0x2F, 0x0000}, {0x30, 0x0040}, {0x31, 0x0000}, {0x32, 0x0080},  // two that raise no alarm
       {0x17, 0x0002}, {0x18, 0x1234}, {0x1F, 0x0001}, {0x20, 0x4321},
-      {0x1A, 0x0001}, {0x1C, 3768},                                    // LOAD on; cut-off 11.12 V
-      {0x28, 5700},   {0x29, 2980},   {0x2A, 7190},                    // the last sweep
+      {0x1A, 0x0001}, {0x1C, 3768},                                    // LOAD on; cut-off 11.50 V
+      {0x28, 5505},   {0x29, 2980},   {0x2A, 6947},                    // the last sweep: 16.8 V, 21.2 V
   };
 }
 
@@ -533,6 +533,9 @@ static void startClient(uint32_t timeoutMs = 1000) {
   gSamples = gReadingsSent = 0;
   gPowerState = POWER_STATE_NORMAL;
   gChargerReadMillis = 0;
+  gSolarAlarmSent = 0;
+  memset(gSolarAlarmMillis, 0, sizeof(gSolarAlarmMillis));
+  gSolarCriticalTold = false;
   gConfig.solarCharger = gSolarManager.getConfig();
   gConfig.solarCharger.enabled = true;
   gConfig.solarCharger.modbusTimeoutMs = (uint16_t)timeoutMs;
@@ -657,11 +660,11 @@ static void testWhatIsAsked() {
   CHECK(gNotes.empty());
   // All of it, as the daily report has it. The sweep is the one that the client found at its start.
   // The amp hours are of 66 minutes: from the fourth and the fifth poll to the last but two and but one.
-  CHECK_TEXT(block(), "{\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[0,64,192],\"ai\":6,\"aih\":1,\"ao\":2,\"aoh\":1,"
+  CHECK_TEXT(block(), "{\"chg\":{\"ls\":1,\"lvd\":11.5,\"flt\":[0,64,192],\"ai\":6,\"aih\":1,\"ao\":2,\"aoh\":1,"
                       "\"ta\":[19,19],\"th\":33,\"tb\":[17,17]}}");
   gWire.registers[0x29] = 3200;
   nextPolls(6);
-  CHECK_TEXT(block(), "{\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[0,64,192],\"ai\":7,\"aih\":1,\"ao\":2,\"aoh\":1,"
+  CHECK_TEXT(block(), "{\"chg\":{\"ls\":1,\"lvd\":11.5,\"flt\":[0,64,192],\"ai\":7,\"aih\":1,\"ao\":2,\"aoh\":1,"
                       "\"pm\":48.3,\"vmp\":16.8,\"voc\":21.2,\"ta\":[19,19],\"th\":33,\"tb\":[17,17]}}");
 
   // One that gives nothing beside the poll's four: the groups have their turn once LOAD's two
@@ -706,6 +709,556 @@ static void testNoCharge() {
       CHECK(gSolarManager.getData().noChargeAlertActive == (above < 0.0f));
     }
   }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The alarms of the battery's limits and of the link (noteSolarAlert(), sendSolarAlarm())
+// ---------------------------------------------------------------------------------------------
+
+// What loop() does in a pass with these alarms on: the charger's own first (noteChargerPoll()), then
+// what the poll asks an alarm for. testLoop() holds it against the sketch.
+static bool alarmPass(unsigned long now) {
+  Watchdog::get_instance().lastMs = hostMillis;
+  noteChargerStartRead();
+  if (gSolarManager.poll(now)) {
+    noteChargerPoll();
+    SolarAlertType alert = gSolarManager.checkAlerts();
+    noteSolarAlert(alert, now);
+    return true;
+  }
+  return false;
+}
+static void alarmPoll() {
+  hostMillis += POLL_MS - hostMillis % POLL_MS;
+  int pass = 0;
+  for (; pass < 400 && !alarmPass(millis()); ++pass) {
+    hostMillis += TICK_MS;
+  }
+  CHECK(pass < 400);
+}
+static void alarmPolls(int count) {
+  for (int i = 0; i < count; ++i) {
+    alarmPoll();
+  }
+}
+// The alarms among the notes since the last call, by their names, each with "!" where it asks for a
+// text and an email: "battery_low battery_critical! ". Each went out with a sync of its own.
+static std::string alarmsTold() {
+  std::string text;
+  for (const Note &note : gNotes) {
+    const size_t at = note.json.find("\"alert\":\"");
+    CHECK(at != std::string::npos && note.file == "alarm.qo" && note.sync);
+    if (at == std::string::npos) {
+      continue;
+    }
+    const size_t from = at + 9;
+    text += note.json.substr(from, note.json.find('"', from) - from);
+    text += note.json.find("\"se\":true") != std::string::npos ? "! " : " ";
+  }
+  gNotes.clear();
+  return text;
+}
+static void setBattery(float volts) { gWire.registers[0x08] = rawVolts(volts); }
+
+// The limits as a client has them that was given none, and what each brings: a note when the battery
+// passes it, and one an hour for as long as it stays there.
+static void testBatteryAlarms() {
+  startClient();
+  CHECK(gConfig.solarCharger.batteryLowVoltage == 12.0f);
+  CHECK(gConfig.solarCharger.batteryCriticalVoltage == 11.8f);
+  CHECK(gConfig.solarCharger.batteryHighVoltage == 15.2f);
+  CHECK(gConfig.solarCharger.alertOnLowBattery);
+  beginCharger();
+  setBattery(12.01f);
+  alarmPolls(5);
+  CHECK_TEXT(alarmsTold(), "");
+  // Under the low limit: at once, with the reading, and without a text.
+  setBattery(11.99f);
+  alarmPoll();
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK_TEXT(gNotes.empty() ? "" : gNotes[0].json,
+             "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":" +
+                 std::to_string((uint32_t)(T0 + hostMillis / 1000.0) / 60 * 60) +
+                 ",\"alert\":\"battery_low\",\"bv\":11.99,\"av\":17.44,\"ic\":2.2}");
+  CHECK_TEXT(alarmsTold(), "battery_low ");
+  CHECK_NUM(gLog.size(), 1);
+  CHECK_TEXT(gLog.empty() ? "" : gLog[0], "Solar: Battery voltage low (11.99V)");
+  // Then once an hour.
+  for (int hour = 0; hour < 3; ++hour) {
+    alarmPolls(59);
+    CHECK_TEXT(alarmsTold(), "");
+    alarmPoll();
+    CHECK_TEXT(alarmsTold(), "battery_low ");
+  }
+  // Under the critical limit: at once, though the low battery was told a minute ago, and with a text.
+  setBattery(11.79f);
+  alarmPoll();
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK(!gNotes.empty() && gNotes[0].json.find(",\"alert\":\"battery_critical\",\"bv\":11.79,\"av\":17.44,\"ic\":2.2,\"se\":true}") !=
+                               std::string::npos);
+  CHECK_TEXT(alarmsTold(), "battery_critical! ");
+  // The notes of the hours after it ask for none: the battery is as it was told to be. Up to v2.7.1
+  // each did, and nothing ended them but CRITICAL_HIBERNATE, which began at the same voltage.
+  for (int hour = 0; hour < 30; ++hour) {
+    alarmPolls(59);
+    CHECK_TEXT(alarmsTold(), "");
+    alarmPoll();
+    CHECK_TEXT(alarmsTold(), "battery_critical ");
+  }
+  // Nor does one after the battery was above the critical limit only: it was low all the while.
+  setBattery(11.99f);
+  alarmPolls(61);
+  CHECK_TEXT(alarmsTold(), "battery_low battery_low ");
+  setBattery(11.79f);
+  alarmPolls(61);
+  CHECK_TEXT(alarmsTold(), "battery_critical battery_critical ");
+  // One poll that reads the battery at the low limit or above ends that: the next time it is critical
+  // is told by a text again. (The register's next count above 12.0 V is 12.003 V.)
+  gWire.registers[0x08] = 3933;
+  CHECK(3933 * 100.0f / 32768.0f >= 12.0f && 3932 * 100.0f / 32768.0f < 12.0f);
+  alarmPoll();
+  CHECK_TEXT(alarmsTold(), "");
+  setBattery(11.79f);
+  alarmPolls(3);
+  CHECK_TEXT(alarmsTold(), "");  // within the hour of the last one
+  alarmPolls(58);
+  CHECK_TEXT(alarmsTold(), "battery_critical! ");
+  alarmPolls(60);
+  CHECK_TEXT(alarmsTold(), "battery_critical ");
+
+  // A reading at the low limit itself ends the low spell too: there the battery is not low
+  // (SolarManager::checkAlerts()). With limits of the owner's, as no count of the register is 12.0 V:
+  // 4096 is 12.5 V.
+  startClient();
+  gConfig.solarCharger.batteryLowVoltage = 12.5f;
+  gConfig.solarCharger.batteryCriticalVoltage = 12.0f;
+  beginCharger();
+  setBattery(11.90f);
+  alarmPoll();
+  CHECK_TEXT(alarmsTold(), "battery_critical! ");
+  gWire.registers[0x08] = 4096;
+  alarmPoll();
+  CHECK(gSolarManager.getData().batteryVoltage == 12.5f);
+  CHECK_TEXT(alarmsTold(), "");
+  setBattery(11.90f);
+  alarmPolls(60);
+  CHECK_TEXT(alarmsTold(), "battery_critical! ");
+  // And one just under it does not.
+  gWire.registers[0x08] = 4095;
+  alarmPoll();
+  CHECK_TEXT(alarmsTold(), "battery_low ");
+  setBattery(11.90f);
+  alarmPolls(60);
+  CHECK_TEXT(alarmsTold(), "battery_critical ");
+
+  // The high limit: above anything that the controller charges to.
+  startClient();
+  beginCharger();
+  setBattery(15.19f);
+  alarmPolls(3);
+  CHECK_TEXT(alarmsTold(), "");
+  setBattery(15.21f);
+  alarmPolls(61);
+  CHECK_TEXT(alarmsTold(), "battery_high battery_high ");
+
+  // A client that is told not to ask for a text asks for none, and has none to its name: once it is
+  // told to, the next note of a critical battery asks.
+  startClient();
+  gConfig.solarCharger.alertOnLowBattery = false;
+  beginCharger();
+  setBattery(11.75f);
+  alarmPolls(61);
+  CHECK_TEXT(alarmsTold(), "battery_critical battery_critical ");
+  gConfig.solarCharger.alertOnLowBattery = true;
+  alarmPolls(120);
+  CHECK_TEXT(alarmsTold(), "battery_critical! battery_critical ");
+}
+
+// A battery that stands at a limit is under it at one poll and over it at the next. Each kind of alarm
+// goes out once an hour at the most, and the text once.
+static void testBatteryAtALimit() {
+  // At the critical limit: to and fro between critical and low.
+  startClient();
+  beginCharger();
+  setBattery(12.50f);
+  alarmPolls(2);
+  std::string told;
+  for (int poll = 0; poll < 600; ++poll) {
+    setBattery(poll % 2 == 0 ? 11.79f : 11.81f);
+    alarmPoll();
+    told += alarmsTold();
+  }
+  // Ten hours: ten of each, the first critical one alone with a text.
+  std::string want = "battery_critical! battery_low ";
+  for (int hour = 1; hour < 10; ++hour) {
+    want += "battery_critical battery_low ";
+  }
+  CHECK_TEXT(told, want);
+
+  // At the low limit: to and fro between low and nothing.
+  startClient();
+  beginCharger();
+  told.clear();
+  for (int poll = 0; poll < 600; ++poll) {
+    setBattery(poll % 2 == 0 ? 11.99f : 12.01f);
+    alarmPoll();
+    told += alarmsTold();
+  }
+  want.clear();
+  for (int hour = 0; hour < 10; ++hour) {
+    want += "battery_low ";
+  }
+  CHECK_TEXT(told, want);
+
+  // A battery that is critical every other poll and above the low limit in between: each time it is
+  // critical is another time, and each is told by a text, but the note comes once an hour.
+  startClient();
+  beginCharger();
+  told.clear();
+  for (int poll = 0; poll < 180; ++poll) {
+    setBattery(poll % 2 == 0 ? 11.79f : 12.01f);
+    alarmPoll();
+    told += alarmsTold();
+  }
+  CHECK_TEXT(told, "battery_critical! battery_critical! battery_critical! ");
+
+  // A panel in the sun that gives nothing, and a battery at the critical limit: by day the alarm is of
+  // the one or of the other. Up to v2.7.1 every change of the alarm was a note of its own.
+  startClient();
+  gWire.registers[0x0B] = 0;
+  beginCharger();
+  told.clear();
+  for (int poll = 0; poll < 300; ++poll) {
+    setBattery(poll % 2 == 0 ? 11.79f : 11.81f);
+    alarmPoll();
+    told += alarmsTold();
+  }
+  // (The first poll's alarm is the battery's: the panel's takes three polls.)
+  CHECK_TEXT(told, "battery_critical! no_charge battery_critical no_charge battery_critical no_charge battery_critical no_charge "
+                   "battery_critical no_charge ");
+}
+
+// The alarms and the power state. None goes out in CRITICAL_HIBERNATE, and none counts as sent there:
+// the first poll after it tells what the battery is.
+static void testBatteryAlarmsAndTheStates() {
+  startClient();
+  beginCharger();
+  setBattery(11.75f);
+  alarmPoll();
+  CHECK_TEXT(alarmsTold(), "battery_critical! ");
+  gPowerState = POWER_STATE_CRITICAL_HIBERNATE;
+  alarmPolls(200);
+  CHECK_TEXT(alarmsTold(), "");
+  CHECK_NUM(gSolarAlarmSent, 0);
+  gPowerState = POWER_STATE_LOW_POWER;
+  alarmPoll();
+  CHECK_TEXT(alarmsTold(), "battery_critical ");  // told by a text before, and never above the low limit since
+  // A client that comes into CRITICAL_HIBERNATE with the first critical reading says nothing of it by
+  // these alarms; the state's own note does (changePowerState()). (A charger whose cut-off is set to
+  // 11.0 V: at the factory's 11.5 V its own warning would go out, which no state holds back.)
+  startClient();
+  gWire.registers[0x1C] = rawVolts(11.0f);
+  beginCharger();
+  gPowerState = POWER_STATE_CRITICAL_HIBERNATE;
+  setBattery(11.40f);
+  alarmPolls(90);
+  CHECK_TEXT(alarmsTold(), "");
+  CHECK(!gSolarCriticalTold);
+  // Out of it at a battery that is still low: the alarm of that, and no text.
+  setBattery(11.90f);
+  gPowerState = POWER_STATE_LOW_POWER;
+  alarmPoll();
+  CHECK_TEXT(alarmsTold(), "battery_low ");
+  // In the other states the alarms are as in NORMAL.
+  for (uint8_t state : {POWER_STATE_NORMAL, POWER_STATE_ECO, POWER_STATE_LOW_POWER}) {
+    startClient();
+    beginCharger();
+    gPowerState = (PowerState)state;
+    setBattery(11.75f);
+    alarmPolls(61);
+    CHECK_TEXT(alarmsTold(), "battery_critical! battery_critical ");
+  }
+}
+
+// A link that is lost keeps the last reading, which is no reading of now: it ends no low spell, and
+// the battery's alarms rest while the link is taken for down.
+static void testBatteryAlarmsWithoutTheLink() {
+  startClient();
+  beginCharger();
+  setBattery(11.75f);
+  alarmPoll();
+  CHECK_TEXT(alarmsTold(), "battery_critical! ");
+  // The charger falls silent with a battery above the low limit in its register: nobody reads it.
+  setBattery(12.50f);
+  for (uint16_t address = 0; address < 0x40; ++address) {
+    gWire.silent.insert(address);
+  }
+  alarmPolls(90);
+  CHECK(!gSolarManager.isCommunicationOk());
+  CHECK(gSolarCriticalTold);
+  // The link's own alarm is off by default, and the battery's last reading tells nothing by now. (Within
+  // the hour of its text there was no note either way: the reading stood for four polls at the most.)
+  CHECK_TEXT(alarmsTold(), "");
+  // It answers again, with the battery as low as before: the alarm, and no text.
+  gWire.silent.clear();
+  setBattery(11.75f);
+  alarmPoll();
+  CHECK(gSolarManager.isCommunicationOk());
+  CHECK_TEXT(alarmsTold(), "battery_critical ");
+  // With the link's alarm on, the lost link is told once an hour.
+  startClient();
+  gConfig.solarCharger.alertOnCommFailure = true;
+  beginCharger();
+  for (uint16_t address = 0; address < 0x40; ++address) {
+    gWire.silent.insert(address);
+  }
+  alarmPolls(4);
+  CHECK_TEXT(alarmsTold(), "");
+  alarmPolls(121);
+  CHECK_TEXT(alarmsTold(), "comm_fail comm_fail comm_fail ");
+}
+
+// How often `part` is in `text`.
+static size_t timesIn(const std::string &text, const std::string &part) {
+  size_t times = 0;
+  for (size_t at = text.find(part); at != std::string::npos; at = text.find(part, at + 1)) {
+    ++times;
+  }
+  return times;
+}
+
+// A note that is lost, as neither the Notecard nor the note buffer took it, has told nothing: the alarm
+// goes out after the next poll, with its text. The note with the text is told once, so it asks the
+// note buffer to keep it before the readings that come after it; the others do not.
+static void testBatteryAlarmThatIsLost() {
+  for (const float battery : {11.75f, 11.95f}) {
+    const bool critical = battery < 11.8f;
+    const std::string name = critical ? "battery_critical" : "battery_low";
+    startClient();
+    beginCharger();
+    gNotecardAvailable = gBufferTakesIt = false;
+    setBattery(battery);
+    alarmPolls(3);
+    CHECK(gNotes.empty() && notecard.tries == 0);
+    CHECK(!gSolarCriticalTold);
+    CHECK_NUM(gSolarAlarmSent, 0);
+    CHECK_NUM(timesIn(Serial.printed, "Solar alarm lost: to be sent again after the next poll\n"), 3);
+    CHECK_NUM(timesIn(Serial.printed, "Solar alarm sent to server"), 0);
+    CHECK(gLog.empty());  // the log has no line for each try
+    // The note buffer takes it: told, and where it has the text, kept.
+    gBufferTakesIt = true;
+    alarmPoll();
+    CHECK(gNotes.size() == 1 && gNotes[0].buffered && gNotes[0].kept == critical);
+    CHECK_NUM(gLog.size(), 1);
+    CHECK_TEXT(gLog.empty() ? "" : gLog[0], critical ? "Solar: Battery voltage CRITICAL (11.75V)" : "Solar: Battery voltage low (11.95V)");
+    CHECK_TEXT(alarmsTold(), name + (critical ? "! " : " "));
+    CHECK(gSolarCriticalTold == critical);
+    // The hour is counted from the note that was safe, and the next one has no text and is not kept.
+    alarmPolls(59);
+    CHECK_TEXT(alarmsTold(), "");
+    alarmPoll();
+    CHECK(gNotes.size() == 1 && gNotes[0].buffered && !gNotes[0].kept);
+    CHECK_TEXT(alarmsTold(), name + " ");
+    // Lost again an hour later, and safe with the Notecard at the poll after that.
+    gBufferTakesIt = false;
+    alarmPolls(60);
+    CHECK(gNotes.empty());
+    gNotecardAvailable = true;
+    alarmPoll();
+    CHECK(gNotes.size() == 1 && !gNotes[0].buffered && !gNotes[0].kept);
+    CHECK_TEXT(alarmsTold(), name + " ");
+    alarmPolls(59);
+    CHECK_TEXT(alarmsTold(), "");
+    alarmPoll();
+    CHECK_TEXT(alarmsTold(), name + " ");
+  }
+  // A Notecard that takes the note: nothing is asked of the note buffer.
+  startClient();
+  beginCharger();
+  gBufferTakesIt = false;
+  setBattery(11.75f);
+  alarmPoll();
+  CHECK(gNotes.size() == 1 && !gNotes[0].buffered && !gNotes[0].kept);
+  CHECK_TEXT(alarmsTold(), "battery_critical! ");
+  CHECK(gSolarCriticalTold);
+
+  // A client without its UID goes by its label, under which the server takes no note: the text is
+  // not told by such a note, and is asked for with each one until the client has its UID.
+  startClient();
+  strcpy(gDeviceUID, "Silas tank");
+  gConfig.deviceUid[0] = '\0';
+  beginCharger();
+  setBattery(11.75f);
+  alarmPolls(61);
+  CHECK(gNotes.size() == 2 && gNotes[0].json.find("{\"c\":\"Silas tank\",") == 0);
+  CHECK_TEXT(alarmsTold(), "battery_critical! battery_critical! ");
+  CHECK(!gSolarCriticalTold);
+  strcpy(gDeviceUID, UID);
+  strcpy(gConfig.deviceUid, UID);
+  alarmPolls(60);
+  CHECK(gNotes.size() == 1 && gNotes[0].json.find(std::string("{\"c\":\"") + UID + "\",") == 0);
+  CHECK_TEXT(alarmsTold(), "battery_critical! ");
+  CHECK(gSolarCriticalTold);
+  alarmPolls(60);
+  CHECK_TEXT(alarmsTold(), "battery_critical ");
+}
+
+// Without memory for the whole note none goes out: a note that lacks a part would say something else,
+// and one that lacks its "se" would pass for the note that asked for the text. Nothing is told by it,
+// and the alarm is made again after the next poll, a critical battery's with its text.
+static void testBatteryAlarmWithoutMemory() {
+  for (const float battery : {11.75f, 11.95f}) {
+    const bool critical = battery < 11.8f;
+    const std::string told = critical ? "battery_critical! " : "battery_low ";
+    const std::string end = std::string(",\"alert\":\"") + (critical ? "battery_critical" : "battery_low") + "\",\"bv\":" +
+                            (critical ? "11.75" : "11.95") + ",\"av\":17.44,\"ic\":2.2" + (critical ? ",\"se\":true}" : "}");
+    long needed = 0;
+    for (long left = 0; left < 40; ++left) {
+      startClient();
+      beginCharger();
+      setBattery(12.50f);
+      alarmPolls(3);
+      setBattery(battery);
+      heapLeft(left);
+      alarmPoll();
+      const bool failed = gAlloc.failed > 0;
+      heapLeft(-1);
+      if (!failed) {
+        needed = left;
+        CHECK_TEXT(alarmsTold(), told);
+        break;
+      }
+      CHECK(gNotes.empty() && gLog.empty());
+      CHECK(!gSolarCriticalTold);
+      CHECK_NUM(gSolarAlarmSent, 0);
+      CHECK_NUM(timesIn(Serial.printed, "Solar alarm lost for lack of memory: to be made again after the next poll\n"), 1);
+      CHECK_NUM(timesIn(Serial.printed, "Solar alarm sent to server"), 0);
+      alarmPoll();
+      CHECK_NUM(gNotes.size(), 1);
+      CHECK(!gNotes.empty() && gNotes[0].json.size() > end.size() &&
+            gNotes[0].json.compare(gNotes[0].json.size() - end.size(), end.size(), end) == 0);
+      CHECK_TEXT(alarmsTold(), told);
+      CHECK(gSolarCriticalTold == critical);
+      alarmPolls(60);
+      CHECK_TEXT(alarmsTold(), critical ? "battery_critical " : "battery_low ");
+    }
+    CHECK(needed > 0);
+  }
+}
+
+// The hour between two notes of a kind is counted across the wrap of millis(), and a note of long ago
+// holds none back after it.
+static void testBatteryAlarmsAcrossTheWrap() {
+  startClient();
+  beginCharger();
+  hostMillis = 0xFFFFFFFFu - 25u * 60000u;  // 25 minutes before the wrap
+  gStartedMs = hostMillis;
+  setBattery(11.99f);
+  alarmPoll();
+  CHECK_TEXT(alarmsTold(), "battery_low ");
+  const uint32_t firstMs = hostMillis;
+  alarmPolls(58);
+  CHECK_TEXT(alarmsTold(), "");
+  CHECK(hostMillis < firstMs);  // past the wrap
+  alarmPolls(2);
+  CHECK_TEXT(alarmsTold(), "battery_low ");
+  // A note, then nothing for all but half an hour of millis()'s 49.7 days: the next one is not taken
+  // for one of the last hour. (The polls in between, which clear the kind's bit, are the minute's.)
+  setBattery(12.50f);
+  alarmPolls(70);
+  CHECK_NUM(gSolarAlarmSent, 0);
+  CHECK_TEXT(alarmsTold(), "");
+  hostMillis += 0xFFFFFFFFu - 100u * 60000u;
+  setBattery(11.99f);
+  alarmPoll();
+  CHECK_TEXT(alarmsTold(), "battery_low ");
+}
+
+// A battery that runs down as the one at the Silas site did in December 2026, by its charger's log:
+// about 0.2 V a day at the end, to the cut-off of 11.5 V, with the client on LOAD. One text of a
+// critical battery, a day and more before the charger's own warning, and the notes between. The
+// client saves power on the way, and reads its tanks to the end: its lowest state begins at the
+// voltage at which the charger switches it off.
+static void testBatteryRunsDown() {
+  startClient();
+  gPowerState = POWER_STATE_NORMAL;
+  gPowerStateDebounce = 0;
+  gPowerStateLastRead[0] = gPowerStateLastRead[1] = 0;
+  gStates.clear();
+  beginCharger();
+  setBattery(12.10f);
+  for (int i = 0; i < 3; ++i) {
+    alarmPoll();
+    updatePowerState();
+  }
+  CHECK_TEXT(alarmsTold(), "");
+  CHECK_TEXT(gStates, "");
+  std::string told;
+  unsigned low = 0, critical = 0, texts = 0, near = 0;
+  int firstLow = -1, firstCritical = -1, firstNear = -1, poll = 0, eco = -1, lowPower = -1;
+  // A count of the register (3 mV) every 20 minutes: 0.22 V a day.
+  for (uint16_t raw = rawVolts(12.10f); raw > 3768; --raw) {
+    gWire.registers[0x08] = raw;
+    for (int i = 0; i < 20; ++i, ++poll) {
+      alarmPoll();
+      updatePowerState();
+      eco = eco < 0 && gPowerState == POWER_STATE_ECO ? poll : eco;
+      lowPower = lowPower < 0 && gPowerState == POWER_STATE_LOW_POWER ? poll : lowPower;
+      for (const Note &note : gNotes) {
+        const bool text = note.json.find("\"se\":true") != std::string::npos;
+        if (note.json.find("\"alert\":\"battery_low\"") != std::string::npos) {
+          ++low;
+          firstLow = firstLow < 0 ? poll : firstLow;
+          CHECK(!text);
+        } else if (note.json.find("\"alert\":\"battery_critical\"") != std::string::npos) {
+          ++critical;
+          firstCritical = firstCritical < 0 ? poll : firstCritical;
+          texts += text ? 1 : 0;
+          CHECK(text == (critical == 1));
+        } else {
+          CHECK(note.json.find("\"alert\":\"load_cut_near\"") != std::string::npos && text);
+          ++near;
+          firstNear = firstNear < 0 ? poll : firstNear;
+        }
+      }
+      gNotes.clear();
+    }
+  }
+  CHECK_NUM(texts, 1);
+  CHECK_NUM(near, 1);
+  // Under 12.0 V, under 11.8 V and within 0.2 V of the cut-off, at the first poll that reads it so.
+  CHECK_NUM(firstLow, 20 * (rawVolts(12.10f) - 3932));
+  CHECK_NUM(firstCritical, 20 * (rawVolts(12.10f) - 3866));
+  CHECK_NUM(firstNear, 20 * (rawVolts(12.10f) - 3833) + 1);  // two polls in a row
+  CHECK(3932 * 100.0f / 32768.0f < 12.0f && 3933 * 100.0f / 32768.0f >= 12.0f);
+  CHECK(3866 * 100.0f / 32768.0f < 11.8f && 3867 * 100.0f / 32768.0f >= 11.8f);
+  CHECK((3833 - 3768) * 100.0f / 32768.0f <= 0.2f && (3834 - 3768) * 100.0f / 32768.0f > 0.2f);
+  // An hourly note while it lasts: 22 hours low, 22 hours critical before the charger's warning and
+  // 21 after it.
+  const int polls = poll;
+  CHECK_NUM(low, (firstCritical - firstLow + 59) / 60);
+  CHECK_NUM(critical, (polls - firstCritical + 59) / 60);
+  CHECK(firstNear - firstCritical > 10 * 60);
+  CHECK(polls - firstCritical > 31 * 60);  // from the text to the cut-off: a day and seven hours
+  // The power states go by the same two voltages, each at the third reading under it, and the
+  // client is in LOW_POWER, in which it reads its tanks, at the last reading above the cut-off.
+  CHECK_NUM(eco, firstLow + 2);
+  CHECK_NUM(lowPower, firstCritical + 2);
+  CHECK_TEXT(gStates, "12");
+  CHECK_NUM(gPowerState, POWER_STATE_LOW_POWER);
+  CHECK(gSolarManager.getData().batteryVoltage >= 11.5f && gSolarManager.getData().batteryVoltage < 11.51f);
+  // At the cut-off a client on LOAD is off. One that is wired to the battery itself goes on, into
+  // CRITICAL_HIBERNATE at the third reading, and its battery alarms rest from then on.
+  gWire.registers[0x08] = 3768;
+  for (int i = 0; i < 3; ++i) {
+    CHECK_TEXT(gStates, "12");
+    alarmPoll();
+    updatePowerState();
+  }
+  CHECK_TEXT(gStates, "123");
+  gNotes.clear();
+  alarmPolls(120);
+  CHECK(alarmsTold().find("battery_") == std::string::npos);
 }
 
 // Each of the registers asked for by function 4: "04:08 04:09" of "08 09".
@@ -755,7 +1308,7 @@ static void testInputRegisters() {
     nextPoll();
     CHECK_TEXT(asked(), byFunction4(POLL + " " + after(poll)));
   }
-  CHECK_TEXT(block(), "{\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[0,64,192],\"ta\":[19,19],\"th\":33,\"tb\":[17,17]}}");
+  CHECK_TEXT(block(), "{\"chg\":{\"ls\":1,\"lvd\":11.5,\"flt\":[0,64,192],\"ta\":[19,19],\"th\":33,\"tb\":[17,17]}}");
   CHECK_NUM(gChargerWatch.totals, 4);  // twice each
 }
 
@@ -989,7 +1542,7 @@ static void testOnlyAfterACleanPoll() {
     CHECK_TEXT(asked(), "");
   }
   // The next one that succeeds goes on with the group whose turn it was.
-  gWire.registers[0x08] = 4236;
+  gWire.registers[0x08] = 4096;
   nextPoll();
   CHECK_TEXT(asked(), POLL + " " + after(1));
 
@@ -1287,7 +1840,7 @@ static void testTheWireAcrossTheWrap() {
 // by which the cut-off would stand. Returns whether it names one.
 static bool checkBlockIsTrue() {
   JsonDocument truth, doc;
-  deserializeJson(truth, "{\"ls\":1,\"lvd\":11.12,\"ai\":0,\"ao\":0,\"ta\":[19,19],\"th\":33,\"tb\":[17,17]}");
+  deserializeJson(truth, "{\"ls\":1,\"lvd\":11.5,\"ai\":0,\"ao\":0,\"ta\":[19,19],\"th\":33,\"tb\":[17,17]}");
   gChargerWatch.writeDay(doc.to<JsonObject>(), true);
   const bool cutoffNamed = !doc["chg"]["lvd"].isNull();
   CHECK(!cutoffNamed || gSolarManager.getData().lastPollOk);
@@ -1583,19 +2136,19 @@ static void testSlowAnswers() {
     size_t most;        // of the other registers, in one pass
     const char *block;  // what the daily report has after twelve times round the groups
   };
-  static const char *const HEAD = "{\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[0,64,192]";
+  static const char *const HEAD = "{\"chg\":{\"ls\":1,\"lvd\":11.5,\"flt\":[0,64,192]";
   static const char *const TOTALS = ",\"ai\":6,\"aih\":1,\"ao\":2,\"aoh\":1";
   static const char *const SWEEP = ",\"pm\":48.3,\"vmp\":16.8,\"voc\":21.2";
   static const char *const TEMPS = ",\"ta\":[19,19],\"th\":33,\"tb\":[17,17]}}";
   const std::string all = std::string(HEAD) + TOTALS + SWEEP + TEMPS, noSweep = std::string(HEAD) + TOTALS + TEMPS;
   const std::string noTotals = std::string(HEAD) + TEMPS;
   // The alarms' two halves count only together, and one register in a round never reads both.
-  const std::string oneInARound = std::string("{\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[0,64,0],\"fltp\":1") + TEMPS;
+  const std::string oneInARound = std::string("{\"chg\":{\"ls\":1,\"lvd\":11.5,\"flt\":[0,64,0],\"fltp\":1") + TEMPS;
   for (const Case &c : {Case{1000, 60, 8, all.c_str()}, Case{1000, 250, 8, all.c_str()}, Case{1000, 285, 8, all.c_str()},
                         Case{1000, 286, 7, noSweep.c_str()}, Case{1000, 400, 5, noSweep.c_str()},
                         Case{1000, 500, 4, noTotals.c_str()}, Case{1000, 990, 3, oneInARound.c_str()},
-                        Case{4000, 1000, 2, "{\"chg\":{\"ls\":1,\"lvd\":11.12}}"},
-                        Case{4000, 1999, 2, "{\"chg\":{\"ls\":1,\"lvd\":11.12}}"}, Case{4000, 2000, 1, "{\"chg\":{\"ls\":1}}"},
+                        Case{4000, 1000, 2, "{\"chg\":{\"ls\":1,\"lvd\":11.5}}"},
+                        Case{4000, 1999, 2, "{\"chg\":{\"ls\":1,\"lvd\":11.5}}"}, Case{4000, 2000, 1, "{\"chg\":{\"ls\":1}}"},
                         Case{4000, 3900, 1, "{\"chg\":{\"ls\":1}}"}}) {
     startClient(c.timeoutMs);
     gWire.replyMs = c.replyMs;
@@ -1882,7 +2435,7 @@ static void testAlarmsWithoutAClockAfterARestart() {
       gRunCount = 0;  // the register lost its value: the count begins anew
     }
     gWire.registers[0x1A] = LOAD_STATE_LVD_WARNING;
-    gWire.registers[0x08] = rawVolts(11.3f);
+    gWire.registers[0x08] = rawVolts(11.68f);
     beginCharger();
     CHECK_NUM(gNotes.size(), 1);
     if (gNotes.size() != 1) {
@@ -1897,7 +2450,7 @@ static void testAlarmsWithoutAClockAfterARestart() {
     const std::string mark = "\"run\":" + std::to_string(charger::runMark((uint32_t)(gNotes[0].atMs * 1000UL + within[run]), 0, gRunCount)) +
                              ",\"rn\":" + std::to_string(gRunCount) + ",";
     CHECK_TEXT(notes[run], "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":0,\"up\":5," + mark +
-                               "\"alert\":\"load_cut_near\",\"bv\":11.3,\"se\":true}");
+                               "\"alert\":\"load_cut_near\",\"bv\":11.68,\"se\":true}");
     without[run] = notes[run];
     if (without[run].find(mark) != std::string::npos) {
       without[run].erase(without[run].find(mark), mark.size());
@@ -1905,7 +2458,7 @@ static void testAlarmsWithoutAClockAfterARestart() {
   }
   CHECK(notes[0] != notes[1]);
   CHECK_TEXT(without[0], without[1]);
-  CHECK_TEXT(without[1], "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":0,\"up\":5,\"alert\":\"load_cut_near\",\"bv\":11.3,"
+  CHECK_TEXT(without[1], "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":0,\"up\":5,\"alert\":\"load_cut_near\",\"bv\":11.68,"
                          "\"se\":true}");
   // The same microsecond in a later run: another note, by the run's number alone,
   CHECK(notes[0] != notes[2]);
@@ -1988,7 +2541,7 @@ static void testRestartsAtTheSameMicrosecond() {
           gRunCount = 0;
         }
         gWire.registers[0x1A] = LOAD_STATE_LVD_WARNING;
-        gWire.registers[0x08] = rawVolts(11.3f);
+        gWire.registers[0x08] = rawVolts(11.68f);
         CHECK(gChargerRun == 0 && gChargerRunNumber == 0);
         beginCharger();
         CHECK_NUM(gNotes.size(), 1);
@@ -2019,7 +2572,7 @@ static void testRestartsAtTheSameMicrosecond() {
         CHECK(mark != (ranMicros | 1UL) && (mark & 1UL) == 1);
         CHECK_TEXT(gNotes[0].json, "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":" + std::to_string(time) +
                                        ",\"up\":5,\"run\":" + std::to_string(mark) + ",\"rn\":" + std::to_string(number) +
-                                       ",\"alert\":\"load_cut_near\",\"bv\":11.3,\"se\":true}");
+                                       ",\"alert\":\"load_cut_near\",\"bv\":11.68,\"se\":true}");
         CHECK_NUM(numberAfter(gNotes[0].json, "\"t\":"), time);
         if (clock) {
           times[run] = time;
@@ -2096,7 +2649,7 @@ static void testAWarningFromTheRunBefore() {
   hostMicrosIn = 250;
   gClockAtStart = 0.0;
   gWire.registers[0x1A] = LOAD_STATE_LVD_WARNING;
-  gWire.registers[0x08] = rawVolts(11.3f);
+  gWire.registers[0x08] = rawVolts(11.68f);
   beginCharger();
   CHECK_NUM(gNotes.size(), 1);
   if (gNotes.size() != 1) {
@@ -2109,7 +2662,7 @@ static void testAWarningFromTheRunBefore() {
   hostMicrosIn = 250;
   gClockAtStart = T0 + 40;
   gWire.registers[0x1A] = LOAD_STATE_LVD_WARNING;
-  gWire.registers[0x08] = rawVolts(11.3f);
+  gWire.registers[0x08] = rawVolts(11.68f);
   beginCharger();
   CHECK_NUM(gNotes.size(), 1);
   if (gNotes.size() != 1) {
@@ -2147,7 +2700,7 @@ static void testAWarningFromTheRunBefore() {
     hostMicrosIn = 250;
     gClockAtStart = T0 + 80;
     gWire.registers[0x1A] = LOAD_STATE_LVD_WARNING;
-    gWire.registers[0x08] = rawVolts(11.3f);
+    gWire.registers[0x08] = rawVolts(11.68f);
     beginCharger();
     CHECK_NUM(gNotes.size(), 1);
     if (gNotes.size() != 1) {
@@ -2170,13 +2723,13 @@ static void testAWarningFromTheRunBefore() {
   gClockAtStart = 0.0;
   gChargerRun = charger::runMark(5000250UL, 0, 0);
   gWire.registers[0x1A] = LOAD_STATE_LVD_WARNING;
-  gWire.registers[0x08] = rawVolts(11.3f);
+  gWire.registers[0x08] = rawVolts(11.68f);
   const int reads = gBackupReads, writes = gBackupWrites;
   beginCharger();
   CHECK_NUM(gNotes.size(), 1);
   CHECK_TEXT(gNotes.size() == 1 ? gNotes[0].json : "",
              "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":0,\"up\":5,\"run\":5000251,\"alert\":\"load_cut_near\","
-             "\"bv\":11.3,\"se\":true}");
+             "\"bv\":11.68,\"se\":true}");
   CHECK(gChargerRunNumber == 0 && gBackupReads == reads && gBackupWrites == writes);
 }
 
@@ -2384,7 +2937,7 @@ static void testLoadsAlarmGoesFirst() {
       CHECK_NUM(gNotes.size(), 1);
       CHECK_NUM(gNotes[0].requests, 5);
       CHECK_NUM(gNotes[0].atMs - gWire.requests[0].atMs, 5 * 60 + 4 * SOLAR_REQUEST_GAP_MS);
-      CHECK(gNotes[0].json.find(known ? ",\"alert\":\"load_cut_near\",\"lvd\":11.12,\"bv\":12.5," : ",\"alert\":\"load_cut_near\",\"bv\":12.5,") !=
+      CHECK(gNotes[0].json.find(known ? ",\"alert\":\"load_cut_near\",\"lvd\":11.5,\"bv\":12.5," : ",\"alert\":\"load_cut_near\",\"bv\":12.5,") !=
             std::string::npos);
       CHECK_TEXT(asked(), POLL + " 1A 1C");
       nextPoll();  // the group kept its turn
@@ -2430,12 +2983,12 @@ static void testLoadsAlarmGoesFirst() {
       asked();
       gNotecardAvailable = true;
       notecard.takesMs = takesMs;
-      gWire.registers[0x08] = failed ? 100 : 4236;  // no battery's voltage
+      gWire.registers[0x08] = failed ? 100 : 4096;  // no battery's voltage
       gWire.replyMsOf[4] = SunSaverWire::NEVER;
       nextPoll();
       CHECK_NUM(gNotes.size(), 1);
       CHECK_TEXT(asked(), POLL + (failed ? "" : " 1A"));
-      gWire.registers[0x08] = 4236;
+      gWire.registers[0x08] = 4096;
       nextPoll();
       CHECK_TEXT(asked(), POLL + " " + after(5));
       CHECK_NUM(gNotes.size(), 1);
@@ -2453,7 +3006,7 @@ static void testAlarmByTheBattery() {
     BatteryType type;
     float above;   // of the cut-off
     bool near;
-    float cutoff;  // 0: the 11.12 V that the charger has here
+    float cutoff;  // 0: the 11.50 V that the charger has here
   };
   for (const Case &c : {Case{BATTERY_TYPE_AGM, 0.15f, true, 0.0f},      Case{BATTERY_TYPE_NONE, 0.15f, true, 0.0f},
                         Case{BATTERY_TYPE_CUSTOM, 0.15f, true, 0.0f},   Case{BATTERY_TYPE_LIPO, 0.15f, true, 0.0f},
@@ -2500,7 +3053,7 @@ static void testAlarmByTheBattery() {
   gWire.registers[0x08] = (uint16_t)(3768 + rawVolts(0.1f));
   nextPolls(20);
   CHECK_NUM(gNotes.size(), 1);
-  CHECK(gNotes[0].json.find("\"load_cut_near\",\"lvd\":11.12,") != std::string::npos);
+  CHECK(gNotes[0].json.find("\"load_cut_near\",\"lvd\":11.5,") != std::string::npos);
 
   // The controller is put on a bank of 12 V after one of 24 V while the client goes on, and the
   // register of the cut-off is silent after that. The cut-off of the bank before, which every voltage
@@ -2623,7 +3176,7 @@ static void testWarningGoesByThePollsTimes() {
   CHECK(!loopPass(hostMillis));
   CHECK_NUM(gNotes.size(), 1);
   CHECK_TEXT(lessRun(gNotes[0].json),
-             head + std::to_string((uint32_t)(T0 + passMs / 1000.0)) + ",\"alert\":\"load_cut_near\",\"lvd\":11.12,\"bv\":12.5,\"se\":true}");
+             head + std::to_string((uint32_t)(T0 + passMs / 1000.0)) + ",\"alert\":\"load_cut_near\",\"lvd\":11.5,\"bv\":12.5,\"se\":true}");
 }
 
 // publishNote() says whether the note is safe: with the Notecard, or else in the note buffer, and which
@@ -2775,7 +3328,7 @@ static void testAlarmWaitsForTheUid() {
     CHECK_NUM(notecard.lookUps, 6);
     CHECK_NUM(gNotes.size(), 2);
     CHECK_TEXT(lessRun(gNotes[0].json), "{\"c\":\"dev:860000000000002\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":1798000702,\"alert\":\"load_cut_near\","
-                               "\"lvd\":11.12,\"bv\":12.5,\"se\":true}");
+                               "\"lvd\":11.5,\"bv\":12.5,\"se\":true}");
     CHECK(gNotes[1].json.find("{\"c\":\"dev:860000000000002\",") == 0 && gNotes[1].json.find("\"charger_fault\"") != std::string::npos);
     CHECK_TEXT(gDeviceUID, "dev:860000000000002");
     CHECK_TEXT(gConfig.deviceUid, "dev:860000000000002");
@@ -2890,7 +3443,7 @@ static void testNoteWithoutMemory() {
     nextPoll();
     CHECK_NUM(gNotes.size(), 1);
     CHECK_TEXT(lessRun(gNotes[0].json), "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":1798000342,\"alert\":\"load_cut_near\","
-                               "\"lvd\":11.12,\"bv\":12.5,\"se\":true}");
+                               "\"lvd\":11.5,\"bv\":12.5,\"se\":true}");
   }
   CHECK(needed > 0);
 }
@@ -4484,10 +5037,27 @@ static void testLoop() {
   CHECK(sketch.find("\n    }\n", poll) > at);
   const size_t panel = sketch.find("\n      notePanelPoll();\n", poll);
   CHECK(panel != std::string::npos && panel > at && panel < sketch.find("\n    }\n", poll));
-  for (const char *later : {"gSolarManager.checkAlerts()", "sendSolarAlarm(", "publishNote("}) {
+  for (const char *later : {"gSolarManager.checkAlerts()", "noteSolarAlert(", "sendSolarAlarm(", "publishNote("}) {
     const size_t first = sketch.find(later, poll);
     CHECK(first != std::string::npos && first > at);
   }
+  // The alarms of the battery's limits and of the link, right after it and in the same block: what the
+  // poll asks for goes to noteSolarAlert(), in every power state, and nowhere else (alarmPass()).
+  const std::string alarms = "\n      SolarAlertType alert = gSolarManager.checkAlerts();\n      noteSolarAlert(alert, now);\n";
+  const size_t alarmsAt = sketch.find(alarms, at);
+  CHECK(alarmsAt != std::string::npos && alarmsAt < panel);
+  CHECK(sketch.find(alarms, alarmsAt + 1) == std::string::npos);
+  // (Lines of code that name it: a comment's line begins with "//".)
+  const auto linesOfCodeWith = [&sketch](const char *name) {
+    size_t lines = 0;
+    for (size_t from = 0; (from = sketch.find(name, from)) != std::string::npos; ++from) {
+      const size_t begin = sketch.rfind('\n', from) + 1;
+      lines += sketch.compare(sketch.find_first_not_of(' ', begin), 2, "//") != 0 ? 1 : 0;
+    }
+    return lines;
+  };
+  CHECK_NUM(linesOfCodeWith("noteSolarAlert("), 3);  // its declaration, the call and itself
+  CHECK_NUM(linesOfCodeWith("sendSolarAlarm("), 3);  // its declaration, noteSolarAlert()'s call and itself
   size_t calls = 0;
   for (size_t from = 0; (from = sketch.find("noteChargerPoll()", from)) != std::string::npos; ++from) {
     ++calls;
@@ -4571,6 +5141,14 @@ int main() {
   testFirstStart();
   testWhatIsAsked();
   testNoCharge();
+  testBatteryAlarms();
+  testBatteryAtALimit();
+  testBatteryAlarmsAndTheStates();
+  testBatteryAlarmsWithoutTheLink();
+  testBatteryAlarmThatIsLost();
+  testBatteryAlarmWithoutMemory();
+  testBatteryAlarmsAcrossTheWrap();
+  testBatteryRunsDown();
   testInputRegisters();
   testTries();
   testTriesAtAChargerSilentToFunction4();

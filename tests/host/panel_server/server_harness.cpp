@@ -17667,7 +17667,7 @@ static std::string logRecord(int day) {
   chargerlog::Record r;
   memset(&r, 0, sizeof(r));
   const uint32_t hours = kLogHours0 + (uint32_t)day * 24 - 1;
-  const auto raw = [](double v) { return (uint16_t)lround(v * 32768.0 / 96.667); };
+  const auto raw = [](double v) { return (uint16_t)lround(v * 32768.0 / 100.0); };
   r.w[0] = (uint16_t)hours;
   r.w[1] = (uint16_t)((hours >> 16) & 0xFFu);
   r.w[3] = raw(12.0 - 0.1 * day);

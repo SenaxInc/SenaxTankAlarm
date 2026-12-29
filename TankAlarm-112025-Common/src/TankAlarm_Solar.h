@@ -102,8 +102,17 @@
 // Scaling Factors for 12V System
 // Formula: Actual = (Raw * Scale) / 32768
 // ============================================================================
-// Per Morningstar SunSaver MPPT PDU: V_PU (12V controller) = 96.667 V, I_PU = 79.16 A.
-#define SS_SCALE_VOLTAGE_12V        96.667f   // Voltage scaling: Raw * 96.667 / 32768
+// The specification (see above) has every voltage that is read here as n * 100 * 2^-15, the
+// currents as n * 79.16 * 2^-15 and the power as n * 989.5 * 2^-16, which is 100 V * 79.16 A / 8.
+// Its 96.667 is the scale of one register alone, Vb_ref at 0x0014, which nothing here reads. Up
+// to v2.7.1 every voltage was scaled by that figure, and so was shown 3.3 % too low. The
+// controller at the Silas site settled it in December 2026. Its cut-off in effect
+// (SS_REG_LOAD_CUTOFF), 11.12 V by the old figure, is 11.50 V by the specification's: the
+// factory's setting. The lowest voltage in its log of the days on which it switched LOAD off is
+// raw 3767, one count under the 3768 that is 11.50 V. And the first reading after it switched
+// LOAD on again is 12.58 V, where the factory's setting is 12.60 V. tests/host/charger_watch
+// holds the scale against the specification's own example and these figures.
+#define SS_SCALE_VOLTAGE_12V        100.0f    // Voltage scaling: Raw * 100    / 32768
 #define SS_SCALE_CURRENT_12V        79.16f    // Current scaling: Raw * 79.16  / 32768
 #define SS_SCALE_POWER_12V          494.75f   // Power scaling:   Raw * 494.75 / 32768 (989.5 / 65536)
 #define SS_SCALE_DIVISOR            32768.0f  // Common divisor
@@ -185,12 +194,33 @@ enum SolarLoadState : uint8_t {
 
 // ============================================================================
 // Battery Health Thresholds (12V AGM System)
+//
+// The defaults of SolarConfig's three limits, and the float voltage: volts as the controller
+// measures them (SS_SCALE_VOLTAGE_12V). They are set against what the controller itself does, by
+// its manual, at 12 V and as it leaves the factory: it switches LOAD off at 11.5 V and on again
+// at 12.6 V, warns of that from 11.7 V, holds 13.7 V in float, charges to 15.0 V at the most (its
+// absorption voltage, 14.0 to 14.4 V at 25 C by the battery's type, rises by 0.03 V for every
+// degree that the battery is colder), and switches LOAD off above 15.3 V.
+//   - LOW and CRITICAL are what a lead-acid battery has where the client measures it by itself
+//     (TankAlarm_Battery.h): about a quarter of its charge left, and a tenth.
+//   - CRITICAL is the only one that asks for a text. A client that runs from LOAD has to get it
+//     out before the controller switches it off, so it is 0.3 V above that cut-off, which was
+//     more than a day at the Silas site (35 Ah, about 3 Ah a day). At the cut-off, where it was
+//     up to v2.7.1 by its number, such a client could never tell of it.
+//   - HIGH is above every voltage that the controller charges to, however cold it is, and under
+//     the one at which it switches LOAD off, of which a client that runs from LOAD could not
+//     tell. (The 14.8 V of before stood for 15.3 V, as the voltages were read too low. As the
+//     battery's own volts it would be passed whenever a battery fills in the cold: a sealed one
+//     under 2 C, an AGM one under 8 C.)
+//   - FLOAT is under the controller's float voltage. A battery that is kept there counts as full
+//     (SolarManager::updateHealthStatus()); one that is 0.2 V under FLOAT and gets nothing from
+//     a panel in the sun raises the no-charge alarm (SolarManager::readRegisters()).
+// For a 24 V bank the three limits are set by hand (they are not doubled).
 // ============================================================================
-#define BATTERY_VOLTAGE_CRITICAL    11.5f   // Critical low voltage (immediate alarm)
-#define BATTERY_VOLTAGE_LOW         11.8f   // Low voltage warning
-#define BATTERY_VOLTAGE_NORMAL      12.0f   // Normal minimum voltage
+#define BATTERY_VOLTAGE_CRITICAL    11.8f   // Critical low voltage (the alarm that asks for a text)
+#define BATTERY_VOLTAGE_LOW         12.0f   // Low voltage warning
 #define BATTERY_VOLTAGE_FLOAT       13.4f   // Float charge voltage (fully charged)
-#define BATTERY_VOLTAGE_HIGH        14.8f   // High voltage warning (overcharge)
+#define BATTERY_VOLTAGE_HIGH        15.2f   // High voltage warning (overcharge)
 
 // ============================================================================
 // Solar Data Structure
@@ -293,9 +323,9 @@ struct SolarConfig {
   uint16_t pollIntervalSec;   // Polling interval (default: 60 seconds)
   
   // Battery thresholds (customizable for different battery types)
-  float batteryLowVoltage;    // Low voltage warning threshold (default: 11.8V)
-  float batteryCriticalVoltage; // Critical voltage alarm threshold (default: 11.5V)
-  float batteryHighVoltage;   // High voltage warning threshold (default: 14.8V)
+  float batteryLowVoltage;    // Low voltage warning threshold (default: 12.0V, BATTERY_VOLTAGE_LOW)
+  float batteryCriticalVoltage; // Critical voltage alarm threshold (default: 11.8V)
+  float batteryHighVoltage;   // High voltage warning threshold (default: 15.2V)
   
   // Alert configuration
   bool alertOnLowBattery;     // Send alert on low battery (default: true)

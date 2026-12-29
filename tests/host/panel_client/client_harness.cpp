@@ -229,6 +229,10 @@ struct {
   int polls;
   void reset() { polls = 0; }
 } static gChargerLog;
+// The battery's alarms by the charger's readings, as the sketch keeps them (noteSolarAlert()): the
+// kinds that went out in the last hour, and whether a critical battery was told by a text.
+static uint16_t gSolarAlarmSent = 0;
+static bool gSolarCriticalTold = false;
 struct ClientConfig {
   char siteName[32];
   bool solarPowered;
@@ -1466,7 +1470,7 @@ static void testKeptVoltageIsNoReading() {
                "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":1796400000,\"alert\":\"panel_dark\",\"h\":26,"
                "\"bv\":12.6,\"ic\":0,\"se\":true}");
     CHECK_TEXT(dayOf(gNotes[0].flashThen),
-               "{\"ver\":1,\"seen\":97200,\"sun\":3600,\"vMax\":18.4,\"wMax\":39.61,\"use\":0,\"useS\":97200,\"dark\":93600,"
+               "{\"ver\":1,\"seen\":97200,\"sun\":3600,\"vMax\":18.4,\"wMax\":39.6,\"use\":0,\"useS\":97200,\"dark\":93600,"
                "\"al\":1,\"rep\":0,\"dSun\":0,\"ev\":1,\"evD\":93600,\"evS\":0}");
   }
   CHECK_NUM(gSerialLogs.size(), 1);
@@ -4417,22 +4421,31 @@ static void testChargerWatchStartsOver() {
   for (const Case &c : CASES) {
     start();
     gChargerWatch.polls = gChargerRounds.polls = gChargerLog.polls = 7;
+    gSolarAlarmSent = 0x0006;
+    gSolarCriticalTold = true;
     configUpdate(c.update);
     CHECK_TEXT(gDfuOrder, c.reader);
     CHECK_NUM(gChargerWatch.polls, c.over ? 0 : 7);
     CHECK_NUM(gChargerRounds.polls, c.over ? 0 : 7);
     CHECK_NUM(gChargerLog.polls, c.over ? 0 : 7);
+    // The battery's alarms too: another charger's battery is told anew, with its text.
+    CHECK_NUM(gSolarAlarmSent, c.over ? 0 : 0x0006);
+    CHECK(gSolarCriticalTold == !c.over);
   }
   // Switched off and, some time later, on again with the same settings.
   start();
   gChargerWatch.polls = gChargerRounds.polls = gChargerLog.polls = 7;
+  gSolarAlarmSent = 0x0006;
+  gSolarCriticalTold = true;
   configUpdate("{\"solarCharger\":{\"enabled\":false}}");
   CHECK_NUM(gChargerLog.polls, 7);  // the server can still ask for what was read
+  CHECK(gSolarAlarmSent == 0x0006 && gSolarCriticalTold);
   configUpdate("{\"solarCharger\":{\"enabled\":true}}");
   CHECK_TEXT(gDfuOrder, "eeb");
   CHECK_NUM(gChargerWatch.polls, 0);
   CHECK_NUM(gChargerRounds.polls, 0);
   CHECK_NUM(gChargerLog.polls, 0);
+  CHECK(gSolarAlarmSent == 0 && !gSolarCriticalTold);
   // A firmware update that fails starts the reader again, at the same charger minutes later.
   start();
   wipeFlash();

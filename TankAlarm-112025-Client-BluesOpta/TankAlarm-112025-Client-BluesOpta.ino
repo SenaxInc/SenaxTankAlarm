@@ -485,6 +485,14 @@ enum PowerState : uint8_t {
 
 // --- Entry thresholds (voltage falling) ---
 // We enter a worse state when battery drops BELOW these values.
+// Volts at the battery, as the SunSaver measures them or the Vin divider does. (Up to v2.7.1 the
+// SunSaver's voltages were read 3.3 % too low, SS_SCALE_VOLTAGE_12V, so that with it the states
+// began 0.4 V above these numbers and ended as much above the ones below.)
+// A SunSaver switches its LOAD output off at 11.5 V as it leaves the factory, and on again at
+// 12.6 V. A client that runs from LOAD is switched off with it, at the voltage at which
+// CRITICAL_HIBERNATE would begin: it goes on reading its tanks until then, as LOW_POWER does, and
+// what tells of the battery before that are the charger's alarms (BATTERY_VOLTAGE_CRITICAL,
+// TankAlarm_ChargerWatch.h). CRITICAL_HIBERNATE is for a client that runs from the battery itself.
 #ifndef POWER_ECO_ENTER_VOLTAGE
 #define POWER_ECO_ENTER_VOLTAGE            12.0f   // Enter ECO below 12.0V (~25% SOC lead-acid)
 #endif
@@ -955,9 +963,14 @@ static uint8_t gGlobalAlarmCount = 0;
 
 // Solar/Battery charger monitoring (SunSaver MPPT via RS-485)
 static SolarManager gSolarManager;
-static unsigned long gLastSolarAlarmMillis = 0;
-static SolarAlertType gLastSolarAlert = SOLAR_ALERT_NONE;
 #define SOLAR_ALARM_MIN_INTERVAL_MS 3600000UL  // Min 1 hour between same solar alarm
+// The alarms of SolarManager::checkAlerts() as they went out (noteSolarAlert()): which kinds did
+// within the last hour, a bit for each by its number, and when. And whether a text was asked for a
+// critical battery since the battery was last at its low limit or above.
+#define SOLAR_ALERT_KINDS 16  // every kind's number (SolarAlertType) is below this
+static uint16_t gSolarAlarmSent = 0;
+static uint32_t gSolarAlarmMillis[SOLAR_ALERT_KINDS];
+static bool gSolarCriticalTold = false;
 
 // What the charger knows beside the four values of a poll (TankAlarm_ChargerWatch.h): which of its
 // registers are read next, and what they say of LOAD's cut-off, its faults, the amp hours, the
@@ -1881,7 +1894,8 @@ static void sendSerialLogs();
 static void sendSerialAck(const char *status);
 static void evaluateUnload(uint8_t idx);
 static void sendUnloadEvent(uint8_t idx, float peakInches, float currentValue, double peakEpoch);
-static void sendSolarAlarm(SolarAlertType alertType);
+static void noteSolarAlert(SolarAlertType alert, unsigned long now);
+static bool sendSolarAlarm(SolarAlertType alertType);
 static void timeSolarPoll();
 static void notePanelStartRead();
 static void dropPanelStartRead();
@@ -2719,18 +2733,7 @@ void loop() {
       // A poll was attempted - check alerts using the refreshed communication state
       // (suppress alarm sending in CRITICAL to save power).
       SolarAlertType alert = gSolarManager.checkAlerts();
-      if (alert != SOLAR_ALERT_NONE && gPowerState != POWER_STATE_CRITICAL_HIBERNATE) {
-        // SMS-1 fix: no gNotecardAvailable gate — sendSolarAlarm buffers via publishNote.
-        // Only send alert if different from last, or enough time has passed
-        if (alert != gLastSolarAlert || 
-            (now - gLastSolarAlarmMillis >= SOLAR_ALARM_MIN_INTERVAL_MS)) {
-          sendSolarAlarm(alert);
-          gLastSolarAlert = alert;
-          gLastSolarAlarmMillis = now;
-        }
-      } else if (alert == SOLAR_ALERT_NONE) {
-        gLastSolarAlert = SOLAR_ALERT_NONE;  // Clear last alert state
-      }
+      noteSolarAlert(alert, now);
 
       // The panel's watch times every try at a poll, takes every poll that succeeded, and
       // sends its own alarm.
@@ -3384,9 +3387,9 @@ static void createDefaultConfig(ClientConfig &cfg) {
   cfg.solarCharger.modbusBaudRate = SOLAR_DEFAULT_BAUD_RATE; // Default: 9600
   cfg.solarCharger.modbusTimeoutMs = SOLAR_DEFAULT_TIMEOUT_MS; // Default: 1000ms (begin() floors to 500ms min)
   cfg.solarCharger.pollIntervalSec = SOLAR_DEFAULT_POLL_INTERVAL_SEC; // Default: 60s
-  cfg.solarCharger.batteryLowVoltage = BATTERY_VOLTAGE_LOW;  // Default: 11.8V
-  cfg.solarCharger.batteryCriticalVoltage = BATTERY_VOLTAGE_CRITICAL; // Default: 11.5V
-  cfg.solarCharger.batteryHighVoltage = BATTERY_VOLTAGE_HIGH; // Default: 14.8V
+  cfg.solarCharger.batteryLowVoltage = BATTERY_VOLTAGE_LOW;  // Default: 12.0V
+  cfg.solarCharger.batteryCriticalVoltage = BATTERY_VOLTAGE_CRITICAL; // Default: 11.8V
+  cfg.solarCharger.batteryHighVoltage = BATTERY_VOLTAGE_HIGH; // Default: 15.2V
   cfg.solarCharger.alertOnLowBattery = true;                 // Send alerts for low battery
   cfg.solarCharger.alertOnFault = true;                      // Send alerts for the charger's own faults
   cfg.solarCharger.alertOnCommFailure = false;               // Don't alert on comm failures (too noisy)
@@ -3982,9 +3985,13 @@ static bool loadConfigFromFlash(ClientConfig &cfg, bool *unread) {
     cfg.solarCharger.modbusBaudRate = solarCfg["baudRate"].is<int>() ? (uint16_t)solarCfg["baudRate"].as<int>() : SOLAR_DEFAULT_BAUD_RATE;
     cfg.solarCharger.modbusTimeoutMs = solarCfg["timeoutMs"].is<int>() ? (uint16_t)solarCfg["timeoutMs"].as<int>() : SOLAR_DEFAULT_TIMEOUT_MS;
     cfg.solarCharger.pollIntervalSec = solarCfg["pollIntervalSec"].is<int>() ? (uint16_t)solarCfg["pollIntervalSec"].as<int>() : SOLAR_DEFAULT_POLL_INTERVAL_SEC;
-    cfg.solarCharger.batteryLowVoltage = solarCfg["batteryLowV"].is<float>() ? solarCfg["batteryLowV"].as<float>() : BATTERY_VOLTAGE_LOW;
-    cfg.solarCharger.batteryCriticalVoltage = solarCfg["batteryCriticalV"].is<float>() ? solarCfg["batteryCriticalV"].as<float>() : BATTERY_VOLTAGE_CRITICAL;
-    cfg.solarCharger.batteryHighVoltage = solarCfg["batteryHighV"].is<float>() ? solarCfg["batteryHighV"].as<float>() : BATTERY_VOLTAGE_HIGH;
+    // Not "batteryLowV", "batteryCriticalV" and "batteryHighV", as a config update calls them:
+    // under those names every client's file has the defaults of up to 2.7.1 (11.8, 11.5 and
+    // 14.8 V), which were set for voltages that the charger was read 3.3 % too low in
+    // (BATTERY_VOLTAGE_CRITICAL). They are not read, so a client takes the defaults of now.
+    cfg.solarCharger.batteryLowVoltage = solarCfg["lowV"].is<float>() ? solarCfg["lowV"].as<float>() : BATTERY_VOLTAGE_LOW;
+    cfg.solarCharger.batteryCriticalVoltage = solarCfg["criticalV"].is<float>() ? solarCfg["criticalV"].as<float>() : BATTERY_VOLTAGE_CRITICAL;
+    cfg.solarCharger.batteryHighVoltage = solarCfg["highV"].is<float>() ? solarCfg["highV"].as<float>() : BATTERY_VOLTAGE_HIGH;
     cfg.solarCharger.alertOnLowBattery = solarCfg["alertOnLow"].is<bool>() ? solarCfg["alertOnLow"].as<bool>() : true;
     // Not "alertOnFault", as a config update calls it: under that name every client's file has the
     // false that was the default up to 2.4.0, from when the faults' registers were not known.
@@ -4163,9 +4170,9 @@ static bool saveConfigToFlash(const ClientConfig &cfg) {
   solarCfg["baudRate"] = cfg.solarCharger.modbusBaudRate;
   solarCfg["timeoutMs"] = cfg.solarCharger.modbusTimeoutMs;
   solarCfg["pollIntervalSec"] = cfg.solarCharger.pollIntervalSec;
-  solarCfg["batteryLowV"] = cfg.solarCharger.batteryLowVoltage;
-  solarCfg["batteryCriticalV"] = cfg.solarCharger.batteryCriticalVoltage;
-  solarCfg["batteryHighV"] = cfg.solarCharger.batteryHighVoltage;
+  solarCfg["lowV"] = cfg.solarCharger.batteryLowVoltage;            // these three: see loadConfigFromFlash()
+  solarCfg["criticalV"] = cfg.solarCharger.batteryCriticalVoltage;
+  solarCfg["highV"] = cfg.solarCharger.batteryHighVoltage;
   solarCfg["alertOnLow"] = cfg.solarCharger.alertOnLowBattery;
   solarCfg["alertOnChargerFault"] = cfg.solarCharger.alertOnFault;  // see loadConfigFromFlash()
   solarCfg["alertOnCommFail"] = cfg.solarCharger.alertOnCommFailure;
@@ -5986,6 +5993,10 @@ static void applyConfigUpdate(const JsonDocument &doc) {
         gChargerWatch = charger::Watch();
         gChargerRounds = charger::Rounds();
         gChargerLog.reset();
+        // Nor are the battery's alarms that went out by its readings, and the text of a critical
+        // battery (noteSolarAlert()).
+        gSolarAlarmSent = 0;
+        gSolarCriticalTold = false;
       }
       // (Re)initialize transport with the new config.
       gSolarManager.end();
@@ -8324,9 +8335,49 @@ static void printChargerLog() {
 #endif
 }
 
-static void sendSolarAlarm(SolarAlertType alertType) {
-  if (!gSolarManager.isEnabled() || alertType == SOLAR_ALERT_NONE) {
+// What a poll of the charger asks an alarm for (SolarManager::checkAlerts()), sent or not; after
+// every poll that was tried.
+// Each kind of alarm goes out when it appears, and again an hour later while it lasts, and no kind
+// more often than once an hour: the limits have no margin, so a battery that stands at one of them
+// is under it at one poll and over it at the next, for as long as it stands there. None goes out in
+// CRITICAL_HIBERNATE (to save power), and none counts as sent there. Nor does one whose note is
+// lost (sendSolarAlarm()): it is tried again after the next poll.
+// SMS-1 fix: no gNotecardAvailable gate — sendSolarAlarm buffers via publishNote.
+static void noteSolarAlert(SolarAlertType alert, unsigned long now) {
+  static_assert(SOLAR_ALERT_BATTERY_LOW < SOLAR_ALERT_KINDS && SOLAR_ALERT_BATTERY_CRITICAL < SOLAR_ALERT_KINDS &&
+                SOLAR_ALERT_BATTERY_HIGH < SOLAR_ALERT_KINDS && SOLAR_ALERT_COMM_FAILURE < SOLAR_ALERT_KINDS &&
+                SOLAR_ALERT_NO_CHARGE < SOLAR_ALERT_KINDS && SOLAR_ALERT_KINDS <= 8 * sizeof(gSolarAlarmSent),
+                "every kind of alarm has a bit in gSolarAlarmSent and a time in gSolarAlarmMillis");
+  // A text for a critical battery is asked for anew (sendSolarAlarm()) once a poll has read the
+  // battery at its low limit or above: the limit and the reading that checkAlerts() goes by, which
+  // is the last one that a poll got (a poll that fails leaves it).
+  if (gSolarManager.getData().batteryVoltage >= gSolarManager.getConfig().batteryLowVoltage) {
+    gSolarCriticalTold = false;
+  }
+  // An hour after it went out, a kind can go out again. Looked at for every kind at every poll, so
+  // that no time of long ago is held against a later alarm once millis() has gone round.
+  for (uint8_t kind = 0; kind < SOLAR_ALERT_KINDS; ++kind) {
+    if ((gSolarAlarmSent & (1u << kind)) != 0 &&
+        (uint32_t)((uint32_t)now - gSolarAlarmMillis[kind]) >= SOLAR_ALARM_MIN_INTERVAL_MS) {
+      gSolarAlarmSent &= (uint16_t)~(1u << kind);
+    }
+  }
+  if (alert == SOLAR_ALERT_NONE || (uint8_t)alert >= SOLAR_ALERT_KINDS ||
+      gPowerState == POWER_STATE_CRITICAL_HIBERNATE || (gSolarAlarmSent & (1u << alert)) != 0) {
     return;
+  }
+  if (!sendSolarAlarm(alert)) {
+    return;
+  }
+  gSolarAlarmSent |= (uint16_t)(1u << alert);
+  gSolarAlarmMillis[alert] = (uint32_t)now;
+}
+
+// False when no note went out, or the note is lost: it could not be built whole, for lack of
+// memory, or neither the Notecard nor the note buffer took it (publishNote()).
+static bool sendSolarAlarm(SolarAlertType alertType) {
+  if (!gSolarManager.isEnabled() || alertType == SOLAR_ALERT_NONE) {
+    return false;
   }
   
   const SolarData &data = gSolarManager.getData();
@@ -8334,10 +8385,6 @@ static void sendSolarAlarm(SolarAlertType alertType) {
   
   Serial.print(F("Solar alert: "));
   Serial.println(alertDesc);
-  
-  char logMsg[128];
-  snprintf(logMsg, sizeof(logMsg), "Solar: %s (%.2fV)", alertDesc, data.batteryVoltage);
-  addSerialLog(logMsg);
 
   // SMS-1 fix: no gNotecardAvailable gate — publishNote buffers to flash when the card is down.
 
@@ -8362,17 +8409,44 @@ static void sendSolarAlarm(SolarAlertType alertType) {
   doc["av"] = roundTo(data.arrayVoltage, 2);         // Array (solar) voltage
   doc["ic"] = roundTo(data.chargeCurrent, 2);        // Charge current
   
-  // SMS escalation follows the corresponding alert policy.
+  // SMS escalation follows the corresponding alert policy: a critical battery asks for a text and
+  // an email. Once, with the first note that tells of it, and not again until the battery has been
+  // back at its low limit or above (noteSolarAlert()): the notes of the hours after it would each
+  // bring another, and the limit is above the voltage at which the client stops, at which the
+  // charger switches its LOAD output off or CRITICAL_HIBERNATE begins, by a day or more of running.
   bool escalateSms = false;
   if (alertType == SOLAR_ALERT_BATTERY_CRITICAL) {
-    escalateSms = gConfig.solarCharger.alertOnLowBattery;
+    escalateSms = gConfig.solarCharger.alertOnLowBattery && !gSolarCriticalTold;
   }
   if (escalateSms) {
     doc["se"] = true;
   }
-  
-  publishNote(ALARM_FILE, doc, true);
+  // A note that lacks a part would say something else, and one that lacks its "se" would pass for
+  // the note that asked for the text (sendChargerAlarm() does the same).
+  if (doc.overflowed()) {
+    Serial.println(F("Solar alarm lost for lack of memory: to be made again after the next poll"));
+    return false;
+  }
+
+  // The note with the text is told once, so the note buffer is asked to keep it where readings
+  // that come after it fill the buffer, as the charger's own alarms are (sendChargerAlarm()).
+  if (!publishNote(ALARM_FILE, doc, true, nullptr, escalateSms)) {
+    Serial.println(F("Solar alarm lost: to be sent again after the next poll"));
+    return false;
+  }
+  // The text is told once the note is safe, and went out under the client's UID: the server takes
+  // no note under the device label, which stands in for the UID until a Notecard has given it
+  // (haveDeviceUid()).
+  if (escalateSms && haveDeviceUid()) {
+    gSolarCriticalTold = true;
+  }
+  // The log has the alarm once its note is safe: one that is lost is made again after every poll,
+  // and would fill the log with the same line.
+  char logMsg[128];
+  snprintf(logMsg, sizeof(logMsg), "Solar: %s (%.2fV)", alertDesc, data.batteryVoltage);
+  addSerialLog(logMsg);
   Serial.println(F("Solar alarm sent to server"));
+  return true;
 }
 
 // This run's number among the runs of this client that made a mark (chargerRun()), as far as the

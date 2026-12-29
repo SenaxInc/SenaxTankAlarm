@@ -241,7 +241,7 @@ once(loop_code, 'sampleMonitors();', 'loop()')
 assert loop_code.index('unsigned long now = millis();') < loop_code.index('sampleMonitors();') < loop_code.index(solar_head.split('\n')[0]), 'loop() samples the sensors after the solar block'
 assert code.count('gSolarManager.poll(') == 1, code.count('gSolarManager.poll(')
 # The block is lifted as loop() has it, with what it does for the charger's other alarms left
-# out (noteChargerPoll(), checkAlerts() and sendSolarAlarm(), the serial snapshot): the poll,
+# out (noteChargerPoll(), checkAlerts() and noteSolarAlert(), the serial snapshot): the poll,
 # the call for the panel's watch, their order and their conditions are the sketch's. What is left
 # out may not leave the block, nor touch anything of the panel's. (The pieces are looked for in
 # loop()'s code without its comments, code_of(), so that those can be worded anew.)
@@ -584,6 +584,13 @@ assert block.count('gSolarManager.end();') == 2 and block.count('gSolarManager.b
 for fresh in ['        gChargerWatch = charger::Watch();\n', '        gChargerRounds = charger::Rounds();\n',
               '        gChargerLog.reset();\n']:
     assert block.count(fresh) == 1 and code.count(fresh.strip()) == 1, fresh
+# So do the battery's alarms by the charger's readings: which went out in the last hour, and the
+# text of a critical battery (noteSolarAlert(), which tests/host/charger_watch runs).
+for fresh in ['        gSolarAlarmSent = 0;\n', '        gSolarCriticalTold = false;\n']:
+    assert block.count(fresh) == 1, fresh
+assert block.index('        gChargerLog.reset();\n') < block.index('        gSolarAlarmSent = 0;\n') \
+    < block.index('        gSolarCriticalTold = false;\n') < block.index('      gSolarManager.end();\n'), \
+    'the config update: the battery alarms start over with the charger\'s watch'
 # ... and where a config update sets the polls to another interval, without a stop of the reader.
 block_code = '\n'.join(line for line in block.split('\n') if not line.lstrip().startswith('//'))
 once(block_code, '      if (prevPoll != gConfig.solarCharger.pollIntervalSec) {\n        gSolarManager.forcePollSoon();\n'

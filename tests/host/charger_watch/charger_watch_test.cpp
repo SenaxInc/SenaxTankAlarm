@@ -245,13 +245,21 @@ static void testRegistersAgainstTheProfile() {
   }
   CHECK_NUM(named, COUNT_OF(REGISTERS));
 
-  // The cut-off is on the same scale as the battery's voltage, whatever that scale is, and so are
-  // the sweep's voltages. The power has a scale of its own.
+  // The cut-off is on the same scale as the battery's voltage, and so are the sweep's voltages and
+  // the log's: the specification's n * 100 / 32768, which is the reader's and the watch's
+  // (testScale()). The power has a scale of its own.
   const char *battery = registerNamed(profile, "adc_vb_f")["scale"] | "";
   CHECK(battery[0] != '\0');
   CHECK_TEXT(registerNamed(profile, "V_lvd")["scale"] | "", battery);
   CHECK_TEXT(registerNamed(profile, "Sweep_Vmp")["scale"] | "", battery);
   CHECK_TEXT(registerNamed(profile, "Sweep_Voc")["scale"] | "", battery);
+  for (const char *name : {"adc_va_f", "Vb_min_daily", "Vb_max_daily"}) {
+    CHECK_TEXT(registerNamed(profile, name)["scale"] | "", battery);
+  }
+  JsonObjectConst voltage = profile["scales"][battery];
+  CHECK_NUM(voltage["num"] | 0, 100);
+  CHECK_NUM(voltage["den"] | 0, 32768);
+  CHECK(fabs((voltage["num"] | 0.0) / (voltage["den"] | 1.0) - (double)volts(1)) < 1e-9);
   JsonObjectConst power = profile["scales"][registerNamed(profile, "Sweep_Pmax")["scale"] | ""];
   CHECK(fabs((power["num"] | 0.0) / (power["den"] | 1.0) - (double)watts(1)) < 1e-9);
   for (const char *name : {"Ahc_t", "Ahl_t", "Ahc_daily", "Ahl_daily"}) {
@@ -288,6 +296,24 @@ static void testRegistersAgainstTheProfile() {
   CHECK_NUM(LOAD_STATE_LVD, 3);
   CHECK_NUM(LOAD_STATE_FAULT, 4);
   CHECK_NUM(LOAD_STATE_DISCONNECT, 5);
+}
+
+// The scale of every voltage that is read: the specification's, n * 100 * 2^-15, for the reader
+// (charger_client_test.cpp reads a controller by it) as for the watch and the log.
+static void testScale() {
+  CHECK(SS_SCALE_VOLTAGE_12V == 100.0f);
+  CHECK(SS_SCALE_DIVISOR == 32768.0f);
+  // The specification's own example of a voltage: 0x0F96 is 12.18 V.
+  CHECK(fabsf(volts(0x0F96) - 12.18f) < 0.005f);
+  // What the controller at the Silas site gave in December 2026, which settled it. The cut-off in
+  // effect is the factory's 11.50 V. By the scale of up to v2.7.1 it was shown as 11.12 V.
+  CHECK(fabsf(volts(3768) - 11.50f) < 0.002f);
+  CHECK(fabsf(3768.0f * 96.667f / 32768.0f - 11.12f) < 0.005f);
+  // The lowest voltage in its log of a day on which it switched LOAD off is one count under that.
+  CHECK(volts(3767) < 11.50f && volts(3767) > 11.49f);
+  // The power's scale holds the same 100 V: n * 989.5 * 2^-16, and 989.5 is 100 V x 79.16 A / 8.
+  CHECK(fabs(2.0 * (double)SS_SCALE_POWER_12V - 100.0 * (double)SS_SCALE_CURRENT_12V / 8.0) < 1e-3);
+  CHECK(fabs((double)watts(1) - 989.5 / 65536.0) < 1e-9);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1649,10 +1675,8 @@ static void testMarginsByBank() {
     float nearV, clearV;
   };
   static const Chemistry UNKNOWN = CHEMISTRY_UNKNOWN, LEAD = CHEMISTRY_LEAD_ACID, LITHIUM = CHEMISTRY_LITHIUM;
-  // The second one with a lithium battery's cut-off that the settings do not name is 12.8 V, on the
-  // other of the two scales that the specification leaves open.
   static const Case CASES[] = {
-      {11.5f, UNKNOWN, 0.2f, 0.5f},  {12.28f, UNKNOWN, 0.2f, 0.5f}, {12.32f, UNKNOWN, 0.1f, 0.25f}, {12.8f * SS_SCALE_VOLTAGE_12V / 100.0f, UNKNOWN, 0.1f, 0.25f},
+      {11.5f, UNKNOWN, 0.2f, 0.5f},  {12.28f, UNKNOWN, 0.2f, 0.5f}, {12.32f, UNKNOWN, 0.1f, 0.25f}, {12.8f, UNKNOWN, 0.1f, 0.25f},
       {13.1f, UNKNOWN, 0.1f, 0.25f}, {11.5f, LITHIUM, 0.1f, 0.25f}, {13.1f, LITHIUM, 0.1f, 0.25f},  {23.0f, UNKNOWN, 0.4f, 1.0f},
       {24.56f, UNKNOWN, 0.4f, 1.0f}, {24.64f, UNKNOWN, 0.2f, 0.5f}, {26.2f, UNKNOWN, 0.2f, 0.5f},   {23.0f, LITHIUM, 0.2f, 0.5f},
       {26.2f, LITHIUM, 0.2f, 0.5f},  {11.5f, LEAD, 0.2f, 0.5f},     {12.28f, LEAD, 0.2f, 0.5f},     {12.32f, LEAD, 0.2f, 0.5f},
@@ -3477,7 +3501,7 @@ static void testBlock() {
   FakeBus bus;
   fill(&bus);
   bus.words[0x1A] = 1;
-  bus.words[0x1C] = 3768;  // 11.50 V at the specification's scale, 11.12 V at the reader's
+  bus.words[0x1C] = 3768;  // 11.50 V, the factory's cut-off, as the controller at the Silas site gives it
   bus.words[0x12] = bus.words[0x1B] = bus.words[0x23] = 0;
   bus.words[0x24] = 1;
   bus.words[0x2F] = bus.words[0x30] = bus.words[0x31] = 0;
@@ -3497,13 +3521,13 @@ static void testBlock() {
     b.add(12.6f, readRound(&rounds, &bus));
   }
   CHECK_TEXT(b.take(), "");
-  CHECK_TEXT(report(&b), "{\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[0,0,1],\"ai\":75,\"aih\":24,\"ao\":16,\"aoh\":24,\"pm\":49,"
+  CHECK_TEXT(report(&b), "{\"chg\":{\"ls\":1,\"lvd\":11.5,\"flt\":[0,0,1],\"ai\":75,\"aih\":24,\"ao\":16,\"aoh\":24,\"pm\":49,"
                          "\"vmp\":17.1,\"voc\":21.3,\"ta\":[-10,-10],\"th\":23}}");
   // Another one before the next poll: the day has nothing yet.
-  CHECK_TEXT(blockOf(b), "{\"chg\":{\"ls\":1,\"lvd\":11.12}}");
+  CHECK_TEXT(blockOf(b), "{\"chg\":{\"ls\":1,\"lvd\":11.5}}");
   // Near the cut-off, and off at it.
-  b.polls(2, 11.2f, ON, 11.12f);
-  CHECK_TEXT(blockOf(b), "{\"chg\":{\"ls\":1,\"cut\":1,\"lvd\":11.12}}");
+  b.polls(2, 11.6f, ON, 11.5f);
+  CHECK_TEXT(blockOf(b), "{\"chg\":{\"ls\":1,\"cut\":1,\"lvd\":11.5}}");
   b.poll(11.2f, WARNING, 11.12f);
   CHECK_TEXT(blockOf(b), "{\"chg\":{\"ls\":2,\"cut\":1,\"lvd\":11.12}}");
   b.poll(11.0f, OFF, 11.12f);
@@ -7668,6 +7692,7 @@ static void testFromEndToEnd() {
 
 int main() {
   testRegistersAgainstTheProfile();
+  testScale();
   testConditions();
   testNamesInAnyRoom();
   testRounds();
