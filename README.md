@@ -1,7 +1,7 @@
-# TankAlarm v2.7.1 - Industrial Tank Monitoring System
+# TankAlarm v2.8.0 - Industrial Tank Monitoring System
 
-**Release Date:** December 28, 2026  
-**Version:** 2.7.1 ([release notes](release-notes/v2.7.1.md))  
+**Release Date:** December 29, 2026  
+**Version:** 2.8.0 ([release notes](release-notes/v2.8.0.md))  
 **Platform:** Arduino Opta + Blues Wireless Notecard
 
 A production-ready industrial monitoring system for remote tank level monitoring, alarm management, and fleet coordination using cellular IoT connectivity.
@@ -95,7 +95,7 @@ The system consists of three components:
 
 ## 🚧 Known Limitations
 
-As of firmware v2.7.1:
+As of firmware v2.8.0:
 
 - **Relays R1-R4 do not switch.** The client drives them by the wrong pin numbers: a relay command lights a status LED and leaves the relay open. Do not rely on relay control for a shutoff. The fix is in preparation ([pull request 322](https://github.com/SenaxInc/SenaxTankAlarm/pull/322)).
 - **Float switches, Hall RPM sensors and a clear button on the Opta's inputs I1-I8 are not read**, for the same reason. 4-20mA sensors on the A0602 and the SunSaver MPPT over RS-485 are read correctly.
@@ -106,6 +106,8 @@ As of firmware v2.7.1:
 Firmware up to v2.3.1 has three more, which v2.4.0 cures: 0-10V sensors on I1-I8 read about 8% too low; a battery over the Voltage Divider setting reads far too low, so leave that setting off there; and sensor ranges in meters, feet, inches or centimeters are taken wrongly ([the figures](Tutorials/Tutorials-112025/SENSOR_CALIBRATION_GUIDE.md#3-get-the-settings-right-first)).
 
 Firmware v2.5.0 to v2.7.0 has one more: a client can go without any answer from its SunSaver, and then has no battery voltage, no power saving on a low battery and no battery or charger alarms. v2.7.1 lets the RS-485 line rest before each request for that. It had not run against a SunSaver when it was released, and has read the one at the site where this showed since December 28, 2026 ([release notes](release-notes/v2.7.1.md)).
+
+Firmware up to v2.7.1 has two more with a SunSaver MPPT: every voltage of the charger is shown 3.3% too low, so the battery limits act 0.4V higher at the battery than their numbers say; and a server gives the days of a real charger's own log no dates and can name a fault that was none. v2.8.0 cures both. It had not run on an Opta when it was released ([release notes](release-notes/v2.8.0.md)).
 
 ---
 
@@ -388,7 +390,7 @@ CLIENT                      BLUES NOTEHUB              SERVER
 
 - [ ] **Hardware Validation**
   - [ ] All sensors reading correctly
-  - [ ] Relay control: not usable up to v2.7.1 (see Known Limitations)
+  - [ ] Relay control: not usable up to v2.8.0 (see Known Limitations)
   - [ ] Cellular connectivity stable
   - [ ] Ethernet connectivity stable
   
@@ -482,6 +484,7 @@ Since v2.0.0 each release has its own file in [release-notes/](release-notes). T
 
 | Version | Date | What it brought |
 |---------|------|-----------------|
+| [2.8.0](release-notes/v2.8.0.md) | December 29, 2026 | A SunSaver's voltages as they are at the battery (they read 3.3% too low), with the battery limits gone through and one text for a critical battery; the charger's own log with dates |
 | [2.7.1](release-notes/v2.7.1.md) | December 28, 2026 | A client reads its SunSaver again: v2.5.0 to v2.7.0 could go without any answer from the charger |
 | [2.7.0](release-notes/v2.7.0.md) | December 27, 2026 | A backup of the server once a day; a client's power state goes by battery readings, and a sleeping client takes its configuration; one "Client stale" text for each silence |
 | [2.6.0](release-notes/v2.6.0.md) | December 25, 2026 | The server's clock changes by itself in spring and fall; texts and emails name the sensor; a sensor keeps its number for good; float switches read ON and OFF; no more wrong "Not Found" |
