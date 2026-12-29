@@ -341,17 +341,27 @@ version 0.2 OptaView keeps these rules, and the host tests check each of them:
 ## The voltage scales
 
 Morningstar's specification gives every voltage as `raw x 100 / 32768`, except the regulation
-target `Vb_ref`, which is `raw x 96.667 / 32768`. The TankAlarm client scales the battery,
-array and load voltage by 96.667. The two differ by 3.3 %, which is 0.45 V at 13.5 V, and
-that matters when you are about to write a disconnect voltage.
+target `Vb_ref`, which is `raw x 96.667 / 32768`. Up to v2.7.1 the TankAlarm client scaled
+the battery, array and load voltage by 96.667. The two differ by 3.3 %, which is 0.45 V at
+13.5 V, and that matters when you are about to write a disconnect voltage.
 
-The bench has one comparison so far. On 2026-07-03 the TankAlarm client showed raw 0x1183 as
+The bench has one comparison. On 2026-07-03 the TankAlarm client showed raw 0x1183 as
 13.22 V (it is 13.68 V at x100), and that was judged to match what MSView had shown earlier
 the same day, before the Opta's link was working. The MSView figure was not written down and
-the two readings were not taken together, so this points to x96.667 for live readings without
-settling it. Nothing has been measured for stored settings, and the figure need not be the
-same one for what the controller measures and for what it stores. So the profile has three
-voltage scales, and each can be corrected on its own:
+the two readings were not taken together, so this pointed to x96.667 for live readings without
+settling it.
+
+A controller in the field settled the live readings for x100 in December 2026, on a battery
+that ran down. The disconnect voltage that it went by (`V_lvd`) read 11.50 V at x100, which is
+the factory's setting (11.12 V at x96.667). The battery's lowest voltage in the controller's
+own log, on the day on which it disconnected the load and on the day after, was one count
+under that. And the first reading after the reconnect was 12.58 V at x100, where the factory's
+reconnect is 12.60 V. The TankAlarm client reads at x100 since. That is one controller, and
+`scalecheck` with a multimeter still tells for the one in front of you.
+
+Nothing has been measured for stored settings, and the figure need not be the same one for
+what the controller measures and for what it stores. So the profile has three voltage scales,
+and each can be corrected on its own:
 
 | Scale | Used for | Starts as |
 |---|---|---|
@@ -414,8 +424,8 @@ the setpoints point. Either part can be run on its own: `scalecheck 13.68` or
 
 When a verdict differs from the scale in use, `scalecheck` prints the command that switches it
 for the session, such as `scale vlive 96.667`, and the fix belongs in
-`profiles/sunsaver-mppt.json`. If the specification turns out to be right about the live
-readings, the TankAlarm client reads its three voltages 3.3 % low.
+`profiles/sunsaver-mppt.json`. Where a controller's live readings turn out to be at x96.667
+after all, the TankAlarm client reads its voltages 3.4 % high there: please open an issue.
 
 ## What is confirmed on hardware
 
