@@ -293,7 +293,7 @@ test('site page: the days of the log', async () => {
   checkEq('a dark one', rows[11], ['Jun 3, 7 PM', '11.94 to 12.61 V', '3.1 Ah', '17.2 Ah', '16.2 V', '0 min', '0 min', 'none']);
   const words = page.$('#logDays pre').textContent.split('\n');
   checkEq('the words of each', words.length, 30);
-  checkEq('after their place', words[0], '#4  4F73 0000 0000 1094 130B 00B0 00AB 0000 0000 1B03 005C 0000 008C 0000 0000 0000');
+  checkEq('after their place', words[0], '#4  4F73 0000 0000 1007 1268 00B0 00AB 0000 0000 1A1D 005C 0000 008C 0000 0000 0000');
   check('which stand behind the figures', !page.$('#logDays details').open);
   checkEq('no script errors', page.errors, []);
   page.close();

@@ -166,7 +166,7 @@ enum OvCheckResult : uint8_t {
 // ---------------------------------------------------------------------------------------------
 // Voltage scale check
 //
-// The SunSaver specification gives n*100/32768 for voltages; the TankAlarm client has always
+// The SunSaver specification gives n*100/32768 for voltages; up to v2.7.1 the TankAlarm client
 // used n*96.667/32768. Which one a controller really uses is tested, not assumed. It is tested
 // twice, because a controller could use one figure for what it measures and the other for what
 // it is told, and the profile gives the two their own scales:

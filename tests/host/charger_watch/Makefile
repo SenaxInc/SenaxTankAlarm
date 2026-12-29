@@ -46,7 +46,8 @@ LIFT_DEFINES   := POWER_NORMAL_SLEEP_MS POWER_ECO_SLEEP_MS POWER_LOW_SLEEP_MS PO
                   POWER_ECO_EXIT_VOLTAGE POWER_LOW_EXIT_VOLTAGE POWER_CRITICAL_EXIT_VOLTAGE \
                   POWER_STATE_DEBOUNCE_COUNT POWER_STATE_TRANSITION_LOG_MIN_MS POWER_STATE_PERIODIC_LOG_MS \
                   SOLAR_BAT_FAIL_DECAY_MS CHARGER_RUN_COUNT_REGISTER \
-                  CHARGER_LOG_ANSWER_MS TELEMETRY_REQUEST_COOLDOWN_MS TELEMETRY_REQUESTS_PER_POLL
+                  CHARGER_LOG_ANSWER_MS TELEMETRY_REQUEST_COOLDOWN_MS TELEMETRY_REQUESTS_PER_POLL \
+                  SOLAR_ALARM_MIN_INTERVAL_MS SOLAR_ALERT_KINDS
 LIFT_VARIABLES := gChargerReadMillis gChargerRun gChargerRunNumber gRunLookMillis gRunMs \
                   gChargerLogNoteTime gChargerLogAsked gChargerLogAskedMillis gLastTelemetryRequestHandledMillis \
                   gPowerState gPreviousPowerState gEffectiveBatteryVoltage gPowerStateDebounce \
@@ -54,13 +55,15 @@ LIFT_VARIABLES := gChargerReadMillis gChargerRun gChargerRunNumber gRunLookMilli
                   gBattery24VReads gBattery24VLastRead \
                   gPowerStateChangeMillis gLastPowerStateLogMillis gLastPowerStateTransitionLogMillis \
                   gSolarOnlyBatteryFailed gSolarOnlyBatFailCount gSolarOnlyBatFailLastIncrMillis \
-                  gSolarOnlyStartupComplete gSolarOnlySensorsReady
+                  gSolarOnlyStartupComplete gSolarOnlySensorsReady \
+                  gSolarAlarmSent gSolarAlarmMillis gSolarCriticalTold
 LIFT_FUNCTIONS := chargerBattery noteChargerPoll noteChargerStartRead sendOwedChargerAlarms sendChargerAlarm \
                   chargerRunNumber chargerRun noteChargerRun runMillis haveDeviceUid lookUpDeviceUid panelEpochAgo publishNote fillNoteRequest \
                   sendChargerLog sendChargerLogNews answerChargerLogRequest printChargerLog solarBlockInDailyReport \
                   pollForTelemetryRequests takeTelemetryRequest \
                   loopSleepMs getPowerStateSleepMs getPowerStateDescription batteryReadAnew batteryIs24V \
-                  powerStateLimit changePowerState updatePowerState
+                  powerStateLimit changePowerState updatePowerState \
+                  noteSolarAlert sendSolarAlarm
 
 LIFT   := $(SUITE_DIR)/../tools/lift_from_sketch.py
 LIFTED := $(BUILD_DIR)/charger_client_lifted.inc

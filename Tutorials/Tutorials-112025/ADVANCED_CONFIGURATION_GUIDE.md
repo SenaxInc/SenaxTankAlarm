@@ -93,10 +93,10 @@ Some settings exist in the firmware and have no field on a page. You send them w
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| `powerEcoEnterV`, `powerLowEnterV`, `powerCriticalEnterV` | 12.0, 11.8, 11.5 | Battery voltage below which the Client saves power ([the three states](CLIENT_INSTALLATION_GUIDE.md#on-a-battery)). 0 means the default |
+| `powerEcoEnterV`, `powerLowEnterV`, `powerCriticalEnterV` | 12.0, 11.8, 11.5 | Battery voltage below which the Client saves power ([the three states](CLIENT_INSTALLATION_GUIDE.md#on-a-battery)). 0 means the default. With a SunSaver, limits of your own from up to v2.7.1 were set by voltages that are read 3.3% too low: the update keeps their numbers, which then act 0.4V lower at the battery, so send them again as they should be ([why](../../TankAlarm-112025-Client-BluesOpta/README.md#the-voltage-scale)) |
 | `powerEcoExitV`, `powerLowExitV`, `powerCriticalExitV` | 12.4, 12.3, 12.2 | Voltage at which it goes back. Must be higher than the first |
 | `solarCharger.pollIntervalSec` | 60 | Seconds between two questions to the SunSaver. 5 to 3600 |
-| `solarCharger.batteryLowV`, `.batteryCriticalV`, `.batteryHighV` | 11.8, 11.5, 14.8 | Limits of the battery alarms with a SunSaver |
+| `solarCharger.batteryLowV`, `.batteryCriticalV`, `.batteryHighV` | 12.0, 11.8, 15.2 | Limits of the battery alarms with a SunSaver, each lower than the next. Up to v2.7.1: 11.8, 11.5, 14.8, for voltages that are read 3.3% too low. A Client that is updated takes the new defaults, and limits of your own have to be sent again ([why](../../TankAlarm-112025-Client-BluesOpta/README.md#the-voltage-scale)) |
 | `solarCharger.alertOnLow` | `true` | Texts and emails for a critical battery, for a LOAD output that is about to go off or went off, and for a panel without sun |
 | `solarCharger.alertOnFault` | `true` | Texts and emails for [the SunSaver's own faults](../../TankAlarm-112025-Client-BluesOpta/README.md#the-chargers-own-alarms-and-figures). No effect up to v2.4.0 |
 | `solarCharger.alertOnCommFail` | `false` | Alarm when the SunSaver does not answer |

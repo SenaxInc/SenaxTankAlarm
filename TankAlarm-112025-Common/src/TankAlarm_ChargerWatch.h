@@ -27,9 +27,7 @@
  *     where the note of the first was lost: the client can say those two only where it does not run
  *     from LOAD.
  *     Nothing of this is said while no current was seen at LOAD since the client's start.
- *     The battery's voltage and the cut-off are read on the same scale, so the unsettled x100 /
- *     x96.667 question does not touch the comparison, and the margins by 3 % only, but for a cut-off
- *     just above LITHIUM_CUTOFF_V where the settings do not tell the battery's kind (see there). The
+ *     The battery's voltage and the cut-off are read on the same scale (SS_SCALE_VOLTAGE_12V). The
  *     cut-off can move with the current that LOAD gives (CUTOFF_AMPS).
  *   - the faults and alarms (CONDITIONS), as they are now and as the controller keeps them for its
  *     day. The ones that need someone raise "charger_fault" once, when they appear, and the alarm
@@ -479,12 +477,12 @@ static const float LOAD_USED_A = 0.05f;
 
 // "Near" and "clear" for a 12 V bank, in volts above the cut-off, and twice that for a 24 V one.
 // A lead-acid battery that nothing charges loses about 0.1 V a day down there: two days' notice.
+// (The 35 Ah one at the Silas site lost 0.2 V a day in December 2026: a day's.) The controller's
+// battery light begins to warn as far above its factory cut-off, at 11.7 V (its manual).
 // The voltage of a lithium battery hardly moves between nearly full and nearly empty: half of it
 // there, or it would be near on most nights. The client's settings say which battery it is
 // (Chemistry). Where they do not tell, a cut-off above LITHIUM_CUTOFF_V makes it a lithium one too:
-// a lead-acid battery's is hardly ever set so high. (12.8 V is above it also where the scale, see
-// above, makes 12.37 V of it. One set between 12.3 V and 12.72 V is not, if these readings are 3 %
-// low: the margins are then a lead-acid battery's, twice as wide, until its type is entered.)
+// a lead-acid battery's is hardly ever set so high.
 static const float NEAR_V = 0.2f;
 static const float CLEAR_V = 0.5f;
 static const float LITHIUM_CUTOFF_V = 12.3f;

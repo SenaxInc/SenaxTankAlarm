@@ -11,8 +11,7 @@
  * The sun test, for each poll that succeeded (sunOn()): the panel is at least SUN_MARGIN_V above
  * the battery, or at least SUN_CHARGE_A is going into it. The voltage alone is not enough: while
  * an MPPT controller charges from a hot 36-cell panel it holds the panel close to the battery's
- * voltage. Both voltages are read on the same scale, so the unsettled x100 / x96.667 question
- * does not touch the test.
+ * voltage.
  *
  * A poll that succeeded may lack one of the two: the solar reader does not take a panel voltage
  * or a charge current that is out of range, and leaves the value of an earlier poll in its place.

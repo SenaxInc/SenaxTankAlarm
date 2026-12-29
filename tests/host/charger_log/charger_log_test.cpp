@@ -1279,7 +1279,7 @@ static void testPage() {
   CHECK(copy.whole() && !copy.empty());
   CHECK_TEXT(pageOf(copy),
              "{\"read\":1798000042,\"hours\":20345,\"whole\":true,\"days\":["
-             "{\"h\":20324,\"end\":1797924442,\"bMin\":12.1,\"bMax\":14.41,\"in\":12.3,\"out\":4.5,\"pMax\":21.5,"
+             "{\"h\":20324,\"end\":1797924442,\"bMin\":12.52,\"bMax\":14.9,\"in\":12.3,\"out\":4.5,\"pMax\":22.2,"
              "\"ab\":121,\"eq\":0,\"fl\":305,\"faults\":\"overload on LOAD\",\"place\":3,"
              "\"raw\":\"4F64 0000 0000 1005 1313 007B 002D 0000 0002 1C78 0079 0000 0131 0000 0000 0000\"},"
              "{\"h\":20300,\"end\":1797838042,\"place\":2,"
@@ -1766,8 +1766,8 @@ static Record dayWith(uint32_t hours, double low, double high, double in, double
   memset(&r, 0, sizeof(r));
   r.w[0] = (uint16_t)hours;
   r.w[1] = (uint16_t)((hours >> 16) & 0xFFu);
-  r.w[3] = (uint16_t)lround(low * 32768.0 / 96.667);
-  r.w[4] = (uint16_t)lround(high * 32768.0 / 96.667);
+  r.w[3] = (uint16_t)lround(low * 32768.0 / 100.0);
+  r.w[4] = (uint16_t)lround(high * 32768.0 / 100.0);
   r.w[5] = (uint16_t)lround(in * 10.0);
   r.w[6] = (uint16_t)lround(out * 10.0);
   return r;
@@ -2079,11 +2079,11 @@ static void testRealLog() {
   CHECK_NUM(doc["hours"] | 0u, kSilasHours);
   CHECK(doc["whole"] == true && doc["no"].isNull());
   CHECK_TEXT(jsonOf(doc["days"][0]),
-             "{\"h\":4864,\"end\":1798415504,\"bMin\":11.08,\"bMax\":12.49,\"in\":17.5,\"out\":0,\"pMax\":20.3,"
+             "{\"h\":4864,\"end\":1798415504,\"bMin\":11.47,\"bMax\":12.92,\"in\":17.5,\"out\":0,\"pMax\":21,"
              "\"ab\":0,\"eq\":0,\"fl\":0,\"place\":16,"
              "\"raw\":\"1300 0000 0800 0EAD 108B 00AF 0000 0000 0000 1AE2 0000 0000 0000 FFFF FFFF FFFF\"}");
   CHECK_TEXT(jsonOf(doc["days"][10]),
-             "{\"h\":4621,\"end\":1797540704,\"bMin\":5.73,\"bMax\":6.32,\"in\":0.3,\"out\":0,\"pMax\":19,"
+             "{\"h\":4621,\"end\":1797540704,\"bMin\":5.93,\"bMax\":6.54,\"in\":0.3,\"out\":0,\"pMax\":19.6,"
              "\"ab\":0,\"eq\":0,\"fl\":0,\"faults\":\"current reading off\",\"place\":6,"
              "\"raw\":\"120D 8000 0800 0798 0860 0003 0000 0000 0000 1919 0000 0000 0000 FFFF FFFF FFFF\"}");
 
@@ -2091,13 +2091,13 @@ static void testRealLog() {
   // was off with LOAD. Its reports are at 08:00 UTC, 2:00 at the site.
   const Total all = copy.total(0, kSilasTime);
   CHECK_NUM(all.days, 31);
-  CHECK(near(all.batteryMin, 0x0798 * SS_SCALE_VOLTAGE_12V / SS_SCALE_DIVISOR));  // 5.73 V, December 17
-  CHECK(near(all.batteryMax, 0x1292 * SS_SCALE_VOLTAGE_12V / SS_SCALE_DIVISOR));  // 14.02 V, December 18
+  CHECK(near(all.batteryMin, 0x0798 * SS_SCALE_VOLTAGE_12V / SS_SCALE_DIVISOR));  // 5.93 V, December 17
+  CHECK(near(all.batteryMax, 0x1292 * SS_SCALE_VOLTAGE_12V / SS_SCALE_DIVISOR));  // 14.51 V, December 18
   CHECK(near(all.ampHoursIn, 20.8f) && all.ampHoursOut == 0.0f);
   const uint32_t report = 1798444800ul;  // December 28, 08:00 UTC
   CHECK_TEXT(gapText(copy, report - 3 * 86400, report, central),
              "no daily report told of the solar charger between Dec 25 and Dec 28. By the charger's own log (3 days) the "
-             "battery was between 11.08 and 12.49 V in that time, 17.5 Ah went into it");
+             "battery was between 11.47 and 12.92 V in that time, 17.5 Ah went into it");
 
   // The client's reader on a controller with these records, whatever stands at the empty place: 563
   // requests in 36 polls, and the note that came.

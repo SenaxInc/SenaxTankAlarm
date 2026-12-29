@@ -491,11 +491,11 @@ static void testGet() {
   CHECK_TEXT(read(), kAsked);
   CHECK_TEXT(page(), "200 {\"asked\":1798000042,\"open\":true,\"whole\":false,\"days\":[]}");
   // The record of a day, by hand: 20000 h, 12.00 to 14.10 V, 23.4 Ah in and 5.6 out.
-  const std::string log = "\"n\":8,\"b\":[\"TiAAAAAAD+QSrADqADgAAAAAAAAAAAAAAAAAAAAAAAA\"]";
+  const std::string log = "\"n\":8,\"b\":[\"TiAAAAAAD1wSDADqADgAAAAAAAAAAAAAAAAAAAAAAAA\"]";
   arrives(std::string("{\"c\":\"") + kSilas + "\",\"t\":1798003642,\"log\":{\"h\":20001,\"ago\":600," + log + "}}", T0 + 3700);
   const std::string day = "\"days\":[{\"h\":20000,\"end\":1797999442,\"bMin\":12,\"bMax\":14.1,\"in\":23.4,\"out\":5.6,\"pMax\":0,"
                           "\"ab\":0,\"eq\":0,\"fl\":0,\"place\":3,"
-                          "\"raw\":\"4E20 0000 0000 0FE4 12AC 00EA 0038 0000 0000 0000 0000 0000 0000 0000 0000 0000\"}]}";
+                          "\"raw\":\"4E20 0000 0000 0F5C 120C 00EA 0038 0000 0000 0000 0000 0000 0000 0000 0000 0000\"}]}";
   CHECK_TEXT(page(), "200 {\"asked\":1798000042,\"open\":true,\"read\":1798003042,\"hours\":20001,\"whole\":false," + day);
   arrives(std::string("{\"c\":\"") + kSilas + "\",\"t\":1798003700,\"log\":{\"h\":20001,\"ago\":658,\"all\":1," + log + "}}", T0 + 3800);
   CHECK_TEXT(page(), "200 {\"asked\":1798000042,\"open\":false,\"read\":1798003042,\"hours\":20001,\"whole\":true," + day);
@@ -767,9 +767,9 @@ static void testAnswerFromBeforeTheRequest() {
   const auto note = [](const char *log, uint32_t at) {
     return std::string("{\"c\":\"") + kSilas + "\",\"t\":" + std::to_string(at) + ",\"log\":{" + log + "}}";
   };
-  const char *const logs[] = {"\"h\":20001,\"ago\":600,\"all\":1,\"n\":8,\"b\":[\"TiAAAAAAD+QSrADqADgAAAAAAAAAAAAAAAAAAAAAAAA\"]",
+  const char *const logs[] = {"\"h\":20001,\"ago\":600,\"all\":1,\"n\":8,\"b\":[\"TiAAAAAAD1wSDADqADgAAAAAAAAAAAAAAAAAAAAAAAA\"]",
                               "\"all\":1,\"n\":0,\"b\":[]", "\"no\":1", "\"no\":2"};
-  const char *const news = "\"n\":16,\"b\":[\"TjgAAAAAD+QSrADqADgAAAAAAAAAAAAAAAAAAAAAAAA\"]";
+  const char *const news = "\"n\":16,\"b\":[\"TjgAAAAAD1wSDADqADgAAAAAAAAAAAAAAAAAAAAAAAA\"]";
   for (const char *log : logs) {
     const uint32_t asked = T0 + DAY;
     for (uint32_t before : {DAY, HOUR, 601u}) {

@@ -260,8 +260,8 @@ function answersAt(now) {
     if (query.get('client') !== SOUTH) return { open: false, whole: false, days: [] };
     const read = now - 9 * HOUR;
     const hours = 20345;
-    const volts = (raw) => (raw * 96.667) / 32768;
-    const word = (v) => Math.round((v * 32768) / 96.667);
+    const volts = (raw) => (raw * 100) / 32768;
+    const word = (v) => Math.round((v * 32768) / 100);
     const days = [];
     for (let n = 0; n < 30; ++n) {
       const dark = n === 11 || n === 12;

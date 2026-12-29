@@ -1997,7 +1997,7 @@ static void clientNoMonitors() {
 }
 // Three monitors, and a day of the charger's other registers: LOAD on, its cut-off, a fault that is
 // over, amp hours, a sweep and the temperatures.
-static const char *const kChargerDay = "{\"ls\":1,\"lvd\":11.12,\"flt\":[0,2,0],\"ai\":31,\"aih\":2,\"ao\":1,\"aoh\":2,\"pm\":55.1,"
+static const char *const kChargerDay = "{\"ls\":1,\"lvd\":11.5,\"flt\":[0,2,0],\"ai\":31,\"aih\":2,\"ao\":1,\"aoh\":2,\"pm\":55.1,"
                                        "\"vmp\":17.5,\"voc\":21.4,\"ta\":[4,19],\"th\":31,\"tb\":[-3,-3]}";
 static const uint32_t kRunBefore = 0x9E3779B1UL, kRunNumberBefore = 0x2B5C0029UL;
 static void clientWithChargerDay() {
@@ -2015,9 +2015,9 @@ static void clientWithChargerDay() {
   r.cutoff = 3768;
   r.chargeTenths = 41230;
   r.loadTenths = 9120;
-  r.vmp = 5931;
+  r.vmp = 5734;
   r.pmax = 3643;
-  r.voc = 7254;
+  r.voc = 7012;
   r.heatsink = 31;
   r.ambient = 4;
   r.remote = (uint8_t)-3;
@@ -2206,7 +2206,7 @@ static void sweepFirstPart(const char *title, void (*make)(), const char *alarms
   CHECK((whole[0].json.find("\"rn\"") != std::string::npos) == (make == clientWithChargerDay));
   // The report ended that day: what the watch has now is of now alone.
   const std::string chargerDayAfter = chargerDayNow();
-  CHECK_TEXT(chargerDayAfter, make == clientWithChargerDay ? "{\"ls\":1,\"lvd\":11.12}" : "{}");
+  CHECK_TEXT(chargerDayAfter, make == clientWithChargerDay ? "{\"ls\":1,\"lvd\":11.5}" : "{}");
   CHECK_TEXT(chargerDayBefore, make == clientWithChargerDay ? kChargerDay : "{}");
   CHECK_NUM(logsSaying(kChargerHeldLog), 0);
   // Its monitors' entries: every monitor that is in the report, each once, none left out.
@@ -3191,9 +3191,9 @@ static void fullChargerDay() {
   r.hasState = r.hasCutoff = r.hasSweep = r.hasHeatsink = r.hasAmbient = r.hasRemote = r.hasCharge = r.hasLoad = true;
   r.liveRead = charger::ALL_WORDS;
   r.state = LOAD_STATE_LVD;
-  r.cutoff = 10800;
+  r.cutoff = 10440;
   r.live = charger::words(SS_ARRAY_FAULT_KNOWN, SS_LOAD_FAULT_KNOWN, SS_ALARM_KNOWN);
-  r.vmp = r.voc = 30440;
+  r.vmp = r.voc = 29426;
   r.pmax = 1;
   r.heatsink = r.ambient = r.remote = (uint8_t)-40;
   chargerPoll(30.0f, 1.0f, r, 120001);
@@ -3366,12 +3366,12 @@ static void testChargerInTheReport() {
   r.hasState = r.hasCutoff = r.hasSweep = r.hasHeatsink = r.hasAmbient = r.hasRemote = r.hasCharge = r.hasLoad = true;
   r.liveRead = r.dayRead = charger::ALL_WORDS;
   r.state = LOAD_STATE_ON;
-  r.cutoff = 3768;  // 11.5 V in the specification's scale, 11.12 V in the one the client goes by
+  r.cutoff = 3768;  // 11.50 V, the factory's
   r.chargeTenths = 41230;
   r.loadTenths = 9120;
-  r.vmp = 5931;
+  r.vmp = 5734;
   r.pmax = 3643;
-  r.voc = 7254;
+  r.voc = 7012;
   r.heatsink = 31;
   r.ambient = 4;
   r.remote = SS_REMOTE_TEMP_NONE;
@@ -3384,7 +3384,7 @@ static void testChargerInTheReport() {
   r.chargeTenths += 31;
   r.loadTenths += 1;
   chargerPoll(kSunB, 0.07f, r, 122 * kMin);
-  const std::string lasting = "\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[0,2,0],\"ai\":31,\"aih\":2,\"ao\":1,\"aoh\":2,\"pm\":55.1,"
+  const std::string lasting = "\"chg\":{\"ls\":1,\"lvd\":11.5,\"flt\":[0,2,0],\"ai\":31,\"aih\":2,\"ao\":1,\"aoh\":2,\"pm\":55.1,"
                               "\"vmp\":17.5,\"voc\":21.4,\"ta\":[4,19],\"th\":31}";
 
   // A report that cannot be made for lack of memory keeps the day, whole.
@@ -3407,7 +3407,7 @@ static void testChargerInTheReport() {
 
   // The report ended the day: the next has what is known of now alone. The faults and the amp hours
   // were not read since, and so it says nothing of them.
-  const std::string ofNow = "\"chg\":{\"ls\":1,\"lvd\":11.12}";
+  const std::string ofNow = "\"chg\":{\"ls\":1,\"lvd\":11.5}";
   gMillis += 5 * kMin;
   gNotes.clear();
   sendDailyReport();
@@ -3466,7 +3466,7 @@ static void testChargerInTheReport() {
     CHECK_NUM(gNotes.size() + gLostNotes.size(), 2);
     CHECK_NUM(gLostNotes.size(), lost < 0 ? 0 : 1);
     const std::string first = lost == 0 && !gLostNotes.empty() ? gLostNotes[0] : gNotes.empty() ? "" : gNotes[0].json;
-    CHECK_TEXT(chargerIn(first), "\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[0,2,0],\"ai\":20,\"aih\":1,\"ao\":3,\"aoh\":1,\"pm\":55.1,"
+    CHECK_TEXT(chargerIn(first), "\"chg\":{\"ls\":1,\"lvd\":11.5,\"flt\":[0,2,0],\"ai\":20,\"aih\":1,\"ao\":3,\"aoh\":1,\"pm\":55.1,"
                                  "\"vmp\":17.5,\"voc\":21.4,\"ta\":[4,4],\"th\":31}");
     r.live.load = 0;
     r.day.array = SS_ARRAY_FAULT_ARRAY_HVD;
@@ -3481,9 +3481,9 @@ static void testChargerInTheReport() {
     sendDailyReport();
     CHECK_NUM(gNotes.size(), 2);
     CHECK_TEXT(gNotes.empty() ? "" : chargerIn(gNotes[0].json),
-               lost == 0 ? "\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[16,2,0],\"ai\":60,\"aih\":3,\"ao\":5,\"aoh\":3,\"pm\":55.1,"
+               lost == 0 ? "\"chg\":{\"ls\":1,\"lvd\":11.5,\"flt\":[16,2,0],\"ai\":60,\"aih\":3,\"ao\":5,\"aoh\":3,\"pm\":55.1,"
                            "\"vmp\":17.5,\"voc\":21.4,\"ta\":[4,19],\"th\":31}"
-                         : "\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[16,0,0],\"ai\":40,\"aih\":2,\"ao\":2,\"aoh\":2,\"pm\":45.3,"
+                         : "\"chg\":{\"ls\":1,\"lvd\":11.5,\"flt\":[16,0,0],\"ai\":40,\"aih\":2,\"ao\":2,\"aoh\":2,\"pm\":45.3,"
                            "\"vmp\":17.5,\"voc\":21.4,\"ta\":[19,19],\"th\":31}");
     // And that one ended the day.
     gNotes.clear();
@@ -3522,7 +3522,7 @@ static void testChargerInTheReport() {
   chargerPoll(kSunB, 0.07f, r, 2 * kMin);
   r.chargeTenths += 17;
   chargerPoll(kSunB, 0.07f, r, 62 * kMin);
-  const std::string whole = "\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[0,0,0],\"ai\":17,\"aih\":1,\"ao\":0,\"aoh\":1,\"ta\":[19,19],\"th\":31}";
+  const std::string whole = "\"chg\":{\"ls\":1,\"lvd\":11.5,\"flt\":[0,0,0],\"ai\":17,\"aih\":1,\"ao\":0,\"aoh\":1,\"ta\":[19,19],\"th\":31}";
   // The Notecard is not there, it does not answer, it has no memory for the question, it answers
   // without a UID, it gives one, and it is not asked again.
   enum { NOT_THERE, SILENT, NOT_ASKED, WITHOUT_IT, GIVES_IT, KNOWN, CASES };
@@ -3687,7 +3687,7 @@ static void testNoSolarBlockAsksNoUid() {
         sendDailyReport();
         CHECK_NUM(gNotes.size(), 1);
         CHECK_TEXT(gNotes.size() == 1 ? chargerIn(gNotes[0].json) : "",
-                   "\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[0,0,0],\"ai\":5,\"aih\":1,\"ao\":0,\"aoh\":1,\"ta\":[19,19],\"th\":31}");
+                   "\"chg\":{\"ls\":1,\"lvd\":11.5,\"flt\":[0,0,0],\"ai\":5,\"aih\":1,\"ao\":0,\"aoh\":1,\"ta\":[19,19],\"th\":31}");
         CHECK_NUM(gRequests.size(), 0);
         ++days;
       }
@@ -3987,7 +3987,7 @@ static void clientAfterACutThatWasTold() {
   chargerPoll(kSunB, 0.07f, r, 4 * kMin);
   chargerPoll(kSunB, 0.07f, r, 5 * kMin);
   CHECK(gChargerWatch.owed() == charger::EVENT_NONE);
-  CHECK_TEXT(chargerDayNow(), "{\"ls\":1,\"lvd\":11.12}");
+  CHECK_TEXT(chargerDayNow(), "{\"ls\":1,\"lvd\":11.5}");
 }
 // Whether LOAD that goes off now is news to the client's watch: it is after a report that said that
 // LOAD was on again, as the server shows it on from then (charger::Watch::finishDay()). Asked of a copy.
@@ -4021,7 +4021,7 @@ static void testChargerDayNotCarriedSaysNothingOfLoad() {
   CHECK(!cutIsNewsNow());
   sendDailyReport();
   CHECK_NUM(gNotes.size(), 1);
-  CHECK_TEXT(gNotes.size() == 1 ? chargerIn(gNotes[0].json) : "", "\"chg\":{\"ls\":1,\"lvd\":11.12}");
+  CHECK_TEXT(gNotes.size() == 1 ? chargerIn(gNotes[0].json) : "", "\"chg\":{\"ls\":1,\"lvd\":11.5}");
   CHECK(cutIsNewsNow());
   reportWithoutTheBlock();
   CHECK(cutIsNewsNow());
@@ -4069,7 +4069,7 @@ static void testChargerDayNotCarriedSaysNothingOfLoad() {
     sendDailyReport();
     gLostParts.clear();
     CHECK_NUM(gLostNotes.size(), lost ? 1 : 0);
-    CHECK_TEXT(chargerIn(lost && !gLostNotes.empty() ? gLostNotes[0] : gNotes.empty() ? "" : gNotes[0].json), "\"chg\":{\"ls\":1,\"lvd\":11.12}");
+    CHECK_TEXT(chargerIn(lost && !gLostNotes.empty() ? gLostNotes[0] : gNotes.empty() ? "" : gNotes[0].json), "\"chg\":{\"ls\":1,\"lvd\":11.5}");
     CHECK(cutIsNewsNow() == !lost);
     reportWithoutTheBlock();
     CHECK(cutIsNewsNow() == !lost);
