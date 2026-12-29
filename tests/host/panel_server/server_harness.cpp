@@ -17668,8 +17668,8 @@ static std::string logRecord(int day) {
   memset(&r, 0, sizeof(r));
   const uint32_t hours = kLogHours0 + (uint32_t)day * 24 - 1;
   const auto raw = [](double v) { return (uint16_t)lround(v * 32768.0 / 96.667); };
-  r.w[0] = (uint16_t)(hours >> 8);
-  r.w[1] = (uint16_t)(hours << 8);
+  r.w[0] = (uint16_t)hours;
+  r.w[1] = (uint16_t)((hours >> 16) & 0xFFu);
   r.w[3] = raw(12.0 - 0.1 * day);
   r.w[4] = raw(13.0 + 0.1 * day);
   r.w[5] = (uint16_t)(100 + 10 * day);

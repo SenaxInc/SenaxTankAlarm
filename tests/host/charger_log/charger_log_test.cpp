@@ -75,7 +75,7 @@ static const uint32_t T0 = 1798000042ul;  // December 2026
 // Records
 // ---------------------------------------------------------------------------------------------
 
-// A record as the specification has it, from its bytes.
+// A record from the bytes of its registers as they come over the line, the higher one of each first.
 static Record fromBytes(const std::vector<uint8_t> &bytes) {
   Record r;
   memset(&r, 0, sizeof(r));
@@ -89,8 +89,8 @@ static Record fromBytes(const std::vector<uint8_t> &bytes) {
 static Record someDay(uint32_t hours, uint32_t salt = 0) {
   Record r;
   memset(&r, 0, sizeof(r));
-  r.w[0] = (uint16_t)(hours >> 8);
-  r.w[1] = (uint16_t)(hours << 8);
+  r.w[0] = (uint16_t)hours;
+  r.w[1] = (uint16_t)((hours >> 16) & 0xFFu);
   r.w[3] = (uint16_t)(4100 + (hours * 7 + salt * 13) % 200);  // about 12.1 to 12.7 V
   r.w[4] = (uint16_t)(4700 + (hours * 11 + salt) % 200);
   r.w[5] = (uint16_t)((hours * 3 + salt * 5) % 300);
@@ -184,9 +184,17 @@ static void testText() {
 }
 
 static void testHoursAndPlaces() {
-  CHECK_NUM(hoursOf(fromBytes({0x00, 0x4F, 0x79, 0xFF, 0xFF})), 20345);
-  CHECK_NUM(hoursOf(fromBytes({0x12, 0x34, 0x56})), 0x123456);
-  CHECK_NUM(hoursOf(fromBytes({0xFF, 0xFF, 0xFF})), 0xFFFFFF);
+  // The hours are the first register and the low byte of the second, whatever is in the bytes around
+  // them; the alarms are the second one's high byte and the third.
+  CHECK_NUM(hoursOf(fromBytes({0x4F, 0x79, 0xFF, 0x00, 0xFF, 0xFF, 0xFF})), 20345);
+  CHECK_NUM(hoursOf(fromBytes({0x34, 0x56, 0x00, 0x12})), 0x123456);
+  CHECK_NUM(hoursOf(fromBytes({0xFF, 0xFF, 0x00, 0xFF})), 0xFFFFFF);
+  CHECK_NUM(hoursOf(fromBytes({0x00, 0x00, 0xFF, 0x00, 0xFF, 0xFF})), 0);
+  CHECK_NUM(alarmsOf(fromBytes({0xFF, 0xFF, 0x56, 0xFF, 0x12, 0x34, 0xFF})), 0x123456);
+  CHECK_NUM(alarmsOf(fromBytes({0x4F, 0x79, 0x80, 0x00, 0x08, 0x00})), 0x080080);
+  CHECK_NUM(alarmsOf(fromBytes({0xFF, 0xFF, 0x00, 0xFF, 0x00, 0x00, 0xFF})), 0);
+  // As the code first read them, from the specification: the six bytes as they come, highest first.
+  CHECK(hoursOf(fromBytes({0x00, 0x4F, 0x79})) != 20345);
   CHECK(!isRecord(0));
   CHECK(isRecord(1));
   CHECK(isRecord(0xFFFFFE));
@@ -452,7 +460,7 @@ static void testLaterPasses() {
 
   // A new head alone is enough: its second word has eight bits of the alarms.
   reader.sent(ALL, 0);
-  c.log[12].w[1] ^= 0x0001;
+  c.log[12].w[1] ^= 0x0100;
   now += 10800;
   pass(&reader, &c, &now);
   CHECK_NUM(reader.unsent(), 1ul << 12);
@@ -618,7 +626,9 @@ static void testWrittenMeanwhile() {
       Charger c;
       fillLog(&c, 20340, (uint8_t)first);  // the oldest is at `first`, and gives way
       const std::map<int, std::string> before = heldByCharger(c);
-      c.writtenBefore[at] = someDay(20365, 1);  // another first word than the old one's, and another second
+      Record written = someDay(20365, 1);  // another first word than the old one's ...
+      written.w[1] ^= 0x8000;              // ... and another second: one of the alarms' lower eight bits
+      c.writtenBefore[at] = written;
       Reader reader;
       uint32_t now = 0;
       pass(&reader, &c, &now);
@@ -1044,11 +1054,12 @@ static uint16_t rawVolts(float v) { return (uint16_t)lroundf(v * SS_SCALE_DIVISO
 static bool near(float a, float b) { return fabsf(a - b) < 0.002f; }
 
 static void testDay() {
-  // Each figure at its bytes, by the specification's structure.
+  // Each figure at its bytes, by the specification's structure, as the controller keeps it: the lowest
+  // byte of a figure first, and of the two bytes of a register the second one comes first over the line.
   std::vector<uint8_t> bytes(32, 0);
   const auto put = [&bytes](size_t at, uint32_t value, size_t count) {
     for (size_t i = 0; i < count; ++i) {
-      bytes[at + i] = (uint8_t)(value >> (8 * (count - 1 - i)));
+      bytes[(at + i) ^ 1u] = (uint8_t)(value >> (8 * i));
     }
   };
   put(0, 20345, 3);
@@ -1083,10 +1094,20 @@ static void testDay() {
   put(14, 0, 2);
   put(16, 0, 2);
   CHECK_NUM(dayOf(fromBytes(bytes)).conditions, 0);  // the 12 V supply and a limit: not told, but known
-  put(3, 0x048000, 3);                               // bit 18 has no meaning: nothing of the word is taken
+  put(3, 0x108000, 3);                               // bit 20 has no meaning: nothing of the word is taken
   CHECK_NUM(dayOf(fromBytes(bytes)).conditions, 0);
   put(3, 0x028000, 3);
   CHECK(dayOf(fromBytes(bytes)).conditions != 0);
+  // Bits 18 and 19 have no names either, but a real controller sets them: what stands beside them is told.
+  for (const uint32_t unnamed : {0x040000ul, 0x080000ul, 0x0C0000ul}) {
+    put(3, unnamed, 3);
+    CHECK_NUM(dayOf(fromBytes(bytes)).conditions, 0);
+    put(3, unnamed | SS_ALARM_FET_OPEN | SS_ALARM_CURRENT_OFFSET, 3);
+    charger::nameConditions(dayOf(fromBytes(bytes)).conditions, names, sizeof(names));
+    CHECK_TEXT(names, "charger transistor open, current reading off");
+    put(3, unnamed | 0x100000ul | SS_ALARM_FET_OPEN, 3);  // not beside one of the others
+    CHECK_NUM(dayOf(fromBytes(bytes)).conditions, 0);
+  }
   // Of the other two words each stands by itself.
   put(3, 0, 3);
   put(14, 0x8000, 2);
@@ -1243,14 +1264,13 @@ static void testPage() {
   CHECK_NUM(copy.no(), NO_LOG_NONE);
   CHECK_TEXT(pageOf(copy), "{\"whole\":false,\"days\":[]}");
 
-  std::vector<uint8_t> bytes = {0x00, 0x4F, 0x64, 0x00, 0x00, 0x00, 0x10, 0x05, 0x13, 0x13, 0x00, 0x7B, 0x00, 0x2D,
+  std::vector<uint8_t> bytes = {0x4F, 0x64, 0x00, 0x00, 0x00, 0x00, 0x10, 0x05, 0x13, 0x13, 0x00, 0x7B, 0x00, 0x2D,
                                 0x00, 0x00, 0x00, 0x02, 0x1C, 0x78, 0x00, 0x79, 0x00, 0x00, 0x01, 0x31};
   Note note;
   note.hours = 20345;
   note.all = true;
   note.records[3] = fromBytes(bytes);
-  bytes[1] = 0x4F;
-  bytes[2] = 0x4C;                                  // the day before
+  bytes[1] = 0x4C;                                  // the day before
   bytes[6] = 0xFF;                                  // and nothing in it that can be
   bytes[10] = bytes[12] = bytes[18] = bytes[20] = bytes[22] = bytes[24] = 0xFF;
   bytes[17] = 0;
@@ -1261,9 +1281,9 @@ static void testPage() {
              "{\"read\":1798000042,\"hours\":20345,\"whole\":true,\"days\":["
              "{\"h\":20324,\"end\":1797924442,\"bMin\":12.1,\"bMax\":14.41,\"in\":12.3,\"out\":4.5,\"pMax\":21.5,"
              "\"ab\":121,\"eq\":0,\"fl\":305,\"faults\":\"overload on LOAD\",\"place\":3,"
-             "\"raw\":\"004F 6400 0000 1005 1313 007B 002D 0000 0002 1C78 0079 0000 0131 0000 0000 0000\"},"
+             "\"raw\":\"4F64 0000 0000 1005 1313 007B 002D 0000 0002 1C78 0079 0000 0131 0000 0000 0000\"},"
              "{\"h\":20300,\"end\":1797838042,\"place\":2,"
-             "\"raw\":\"004F 4C00 0000 FF05 1313 FF7B FF2D 0000 0000 FF78 FF79 FF00 FF31 0000 0000 0000\"}]}");
+             "\"raw\":\"4F4C 0000 0000 FF05 1313 FF7B FF2D 0000 0000 FF78 FF79 FF00 FF31 0000 0000 0000\"}]}");
 }
 
 static void testTake() {
@@ -1744,8 +1764,8 @@ static void testAnswers() {
 static Record dayWith(uint32_t hours, double low, double high, double in, double out) {
   Record r;
   memset(&r, 0, sizeof(r));
-  r.w[0] = (uint16_t)(hours >> 8);
-  r.w[1] = (uint16_t)(hours << 8);
+  r.w[0] = (uint16_t)hours;
+  r.w[1] = (uint16_t)((hours >> 16) & 0xFFu);
   r.w[3] = (uint16_t)lround(low * 32768.0 / 96.667);
   r.w[4] = (uint16_t)lround(high * 32768.0 / 96.667);
   r.w[5] = (uint16_t)lround(in * 10.0);
@@ -1900,6 +1920,20 @@ static void testDescribeGap() {
   CHECK_TEXT(gapText(spring, night, night + 2 * day, changes),
              "no daily report told of the solar charger between Mar 13 and Mar 16. By the charger's own log (2 days) the "
              "battery was between 11.00 and 12.80 V in that time, 13.5 Ah went into it and 19.0 Ah out of LOAD");
+  // The amp hours out of LOAD are told where the log has any.
+  Note idle = note;
+  idle.records[4] = dayWith(5000 - 24, 11.2, 12.8, 6.0, 0.0);
+  idle.records[5] = dayWith(5000, 11.0, 12.5, 7.5, 0.0);
+  Copy quiet;
+  CHECK(take(&quiet, idle, T0));
+  CHECK_TEXT(gapText(quiet, T0 - 2 * day, T0),
+             "no daily report told of the solar charger between Dec 21 and Dec 23. By the charger's own log (2 days) the "
+             "battery was between 11.00 and 12.80 V in that time, 13.5 Ah went into it");
+  idle.records[4] = dayWith(5000 - 24, 11.2, 12.8, 6.0, 0.1);
+  CHECK(take(&quiet, idle, T0 + 1));
+  CHECK_TEXT(gapText(quiet, T0 - 2 * day, T0),
+             "no daily report told of the solar charger between Dec 21 and Dec 23. By the charger's own log (2 days) the "
+             "battery was between 11.00 and 12.80 V in that time, 13.5 Ah went into it and 0.1 Ah out of LOAD");
   // Nor is there where a report is not one, or the log has no day of the time.
   CHECK_TEXT(gapText(copy, 0, T0), "");
   CHECK_TEXT(gapText(copy, T0, T0 - 3 * day), "");
@@ -1922,11 +1956,174 @@ static void testDescribeGap() {
   CHECK_TEXT(longest, "no daily report told of the solar charger between Nov 26 and Dec 31. By the charger's own log (32 days) the "
                       "battery was between 10.00 and 39.99 V in that time, 12800.0 Ah went into it and 12800.0 Ah out of LOAD");
   CHECK(longest.size() < GAP_TEXT_MAX - 20);
-  char small[40];
-  memset(small, 'x', sizeof(small));
-  CHECK(describeGap(full, end - 35 * day, end, utc, small, 20));
-  CHECK_TEXT(small, longest.substr(0, 19));
-  CHECK_NUM(small[20], 'x');
+  // In any room it is cut there, in its first part or in the amp hours out of LOAD after it, and
+  // nothing is written past the room.
+  for (size_t room = 1; room <= longest.size() + 2; ++room) {
+    char small[GAP_TEXT_MAX + 64];
+    memset(small, 'x', sizeof(small));
+    CHECK(describeGap(full, end - 35 * day, end, utc, small, room));
+    CHECK_TEXT(small, longest.substr(0, room - 1));
+    const size_t used = std::min(room, longest.size() + 1);
+    CHECK(std::all_of(small + used, small + sizeof(small), [](char c) { return c == 'x'; }));
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The first log that a real controller gave
+// ---------------------------------------------------------------------------------------------
+
+// The "log" of the note that the client at the Silas site sent on 2026-12-28 at 21:51:44 UTC, 15:51 at
+// the site, as it came (client v2.7.1, a SunSaver MPPT that had run for 4886 hours): 31 records, and
+// none at place 17, the one after the newest. That battery was flat until a new one came on December
+// 17, and LOAD was off for a low battery from the evening of the 25th to the morning of the 27th.
+static const uint32_t kSilasTime = 1798494704ul;
+static const uint32_t kSilasHours = 4886;
+static const uint32_t kSilasPlaces = 0xFFFDFFFFul;
+static const char *const kSilasRecords[] = {
+    "EX0AAAgACuEMQAAAAAAAAAAAFQoAAQAAAAD///////8", "EZUAAAgACc8K4QAAAAAAAAAAGPcAAAAAAAD///////8",
+    "Ea4AAAgACQYKpAACAAAAAAAAG5MAAAAAAAD///////8", "EcWAAAgACIcLlgAIAAAAAAAAGy8AAAAAAAD///////8",
+    "Ed0AAAgACMUKTAACAAAAAAAAGyoAAAAAAAD///////8", "EfWAAAgACBkI7gABAAAAAAAAGSwAAAAAAAD///////8",
+    "Eg2AAAgAB5gIYAADAAAAAAAAGRkAAAAAAAD///////8", "EigAAAQAECUSkgAGAAAAAAAAGmsAAAAAAAD///////8",
+    "EkAAAAAAEAERbAAHAAAAAAAAGwwAAAAAAAD///////8", "ElgAAAAAD9wQZQABAAAAAAAAGicAAAAAAAD///////8",
+    "EnAAAAAAD6oP4AAAAAAAAAAAEy4AAAAAAAD///////8", "EogAAAAAD3gPsgAAAAAAAAAAEg8ACQAAAAD///////8",
+    "EqAAAAAADy0PgAAAAAAAAAAAGTAABQAAAAD///////8", "ErgAAAAADvQPhAACAAAAAAAAGxMAAQAAAAD///////8",
+    "EtAAAAAADrcPBwAAAAAAAAAAGr8ABQAAAAD///////8", "EugAAAgADrcOyQAAAAAAAAAAF/MAAAAAAAD///////8",
+    "EwAAAAgADq0QiwCvAAAAAAAAGuIAAAAAAAD///////8", "EC4AAAgADqwOvAAAAAAAAAAAFMwABwAAAAD///////8",
+    "EEYAAAgADpkOsAAAAAAAAAAAFN4AAQAAAAD///////8", "EF4AAAgADo0OowAAAAAAAAAAFg4AAQAAAAD///////8",
+    "EHYAAAgADn4OlwAAAAAAAAAAFi0ACAAAAAD///////8", "EI4AAAgADnAOhgAAAAAAAAAAFx8ABAAAAAD///////8",
+    "EKYAAAgADmQOeQAAAAAAAAAAGCoABAAAAAD///////8", "EL4AAAgADlcObwAAAAAAAAAAGcgABgAAAAD///////8",
+    "ENUAAAgADkkOWwAAAAAAAAAAGIwABQAAAAD///////8", "EO4AAAgADjIOTAAAAAAAAAAAF3UAAwAAAAD///////8",
+    "EQYAAAgADhoOQQAAAAAAAAAAGr8ABgAAAAD///////8", "ER4AAAgADf8OKQAAAAAAAAAAGg8AAQAAAAD///////8",
+    "ETUAAAgADc8OAQAAAAAAAAAAFLAABgAAAAD///////8", "EU0AAAgADWYN1wAAAAAAAAAAEIIAAAAAAAD///////8",
+    "EWUAAAgADD8NZwABAAAAAAAAGYMABQAAAAD///////8"};
+static const size_t kSilasCount = sizeof(kSilasRecords) / sizeof(kSilasRecords[0]);
+
+static std::string silasNote() {
+  std::string json = "{\"h\":4886,\"ago\":0,\"all\":1,\"n\":4294836223,\"b\":[";
+  for (size_t i = 0; i < kSilasCount; ++i) {
+    json += std::string(i > 0 ? ",\"" : "\"") + kSilasRecords[i] + "\"";
+  }
+  return json + "]}";
+}
+// The record at a place of that log.
+static Record silasRecord(int place) {
+  Record r;
+  memset(&r, 0, sizeof(r));
+  size_t n = 0;
+  for (int i = 0; i < place; ++i) {
+    n += (kSilasPlaces >> i) & 1u;
+  }
+  CHECK(((kSilasPlaces >> place) & 1u) != 0 && recordOf(kSilasRecords[n], &r));
+  return r;
+}
+
+static void testRealLog() {
+  CHECK_NUM(kSilasCount, 31);
+  CHECK_NUM(countOf(kSilasPlaces), 31);
+
+  // The hours: a day apart from place 18, the oldest, round to place 16, the newest, which the
+  // hourmeter is 22 hours ahead of. Read as this code first did, they were 256 times as many.
+  uint32_t before = 0;
+  for (int n = 0; n < 31; ++n) {
+    const int place = (18 + n) % 32;
+    const uint32_t hours = hoursOf(silasRecord(place));
+    CHECK(isRecord(hours));
+    CHECK(n == 0 ? hours == 4142 : hours >= before + 23 && hours <= before + 27);
+    CHECK(textOf(silasRecord(place)) == kSilasRecords[place < 17 ? place : place - 1]);
+    before = hours;
+  }
+  CHECK_NUM(before, 4864);
+  CHECK_NUM(kSilasHours - before, 22);
+  CHECK_NUM(((uint32_t)silasRecord(16).w[0] << 8) | (uint32_t)(silasRecord(16).w[1] >> 8), 4864ul * 256);
+
+  // The alarms: bit 18 on the first day of the new battery, none on the seven days after it, on which
+  // the battery held LOAD up, bit 19 on those with LOAD off for a low one, and bit 7 beside it on three
+  // of them, whose fault is the only one that the log names.
+  for (int place = 0; place < 32; ++place) {
+    if (place == 17) {
+      continue;
+    }
+    const uint32_t alarms = alarmsOf(silasRecord(place));
+    const bool offset = place == 3 || place == 5 || place == 6;
+    CHECK_NUM(alarms, place == 7 ? 0x040000ul
+                                 : place >= 8 && place <= 14 ? 0ul : offset ? 0x080080ul : 0x080000ul);
+    CHECK((alarms & SS_ALARM_CURRENT_OFFSET) != 0 ? offset : !offset);
+    // Bits 18 and 19 name nothing and take nothing away; the two words of faults are empty.
+    char names[charger::CONDITION_NAMES_MAX];
+    charger::nameConditions(dayOf(silasRecord(place)).conditions, names, sizeof(names));
+    CHECK_TEXT(names, offset ? "current reading off" : "");
+  }
+
+  // The server's copy: every day has its date, by the hourmeter.
+  Copy copy;
+  CHECK(take(&copy, silasNote(), kSilasTime));
+  CHECK(copy.whole() && !copy.empty());
+  CHECK_NUM(copy.no(), NO_LOG_NONE);
+  const std::vector<Held> held = heldBy(copy);
+  CHECK_NUM(held.size(), 31);
+  for (size_t i = 0; i < held.size(); ++i) {
+    CHECK_NUM(held[i].place, (16 + 32 - (int)i) % 32);
+    CHECK_NUM(held[i].end, kSilasTime - (kSilasHours - held[i].hours) * 3600);
+  }
+  CHECK_NUM(held.front().hours, 4864);
+  CHECK_NUM(held.front().end, 1798415504ul);  // December 27, 23:51 UTC: 17:51 at the site, at dusk
+  CHECK_NUM(held.back().hours, 4142);
+  CHECK_NUM(held.back().end, 1795816304ul);   // November 27, 21:51 UTC
+  CHECK_TEXT(dateOf(held.front().end, -360), "Dec 27");
+  CHECK_TEXT(dateOf(held.back().end, -360), "Nov 27");
+
+  // Its page: the day on which the panel charged again, and the last one of the flat battery.
+  JsonDocument doc;
+  copy.writePage(doc.to<JsonObject>());
+  CHECK_NUM(doc["read"] | 0u, kSilasTime);
+  CHECK_NUM(doc["hours"] | 0u, kSilasHours);
+  CHECK(doc["whole"] == true && doc["no"].isNull());
+  CHECK_TEXT(jsonOf(doc["days"][0]),
+             "{\"h\":4864,\"end\":1798415504,\"bMin\":11.08,\"bMax\":12.49,\"in\":17.5,\"out\":0,\"pMax\":20.3,"
+             "\"ab\":0,\"eq\":0,\"fl\":0,\"place\":16,"
+             "\"raw\":\"1300 0000 0800 0EAD 108B 00AF 0000 0000 0000 1AE2 0000 0000 0000 FFFF FFFF FFFF\"}");
+  CHECK_TEXT(jsonOf(doc["days"][10]),
+             "{\"h\":4621,\"end\":1797540704,\"bMin\":5.73,\"bMax\":6.32,\"in\":0.3,\"out\":0,\"pMax\":19,"
+             "\"ab\":0,\"eq\":0,\"fl\":0,\"faults\":\"current reading off\",\"place\":6,"
+             "\"raw\":\"120D 8000 0800 0798 0860 0003 0000 0000 0000 1919 0000 0000 0000 FFFF FFFF FFFF\"}");
+
+  // What the days come to: all of them, and the three of which no daily report told, as the client
+  // was off with LOAD. Its reports are at 08:00 UTC, 2:00 at the site.
+  const Total all = copy.total(0, kSilasTime);
+  CHECK_NUM(all.days, 31);
+  CHECK(near(all.batteryMin, 0x0798 * SS_SCALE_VOLTAGE_12V / SS_SCALE_DIVISOR));  // 5.73 V, December 17
+  CHECK(near(all.batteryMax, 0x1292 * SS_SCALE_VOLTAGE_12V / SS_SCALE_DIVISOR));  // 14.02 V, December 18
+  CHECK(near(all.ampHoursIn, 20.8f) && all.ampHoursOut == 0.0f);
+  const uint32_t report = 1798444800ul;  // December 28, 08:00 UTC
+  CHECK_TEXT(gapText(copy, report - 3 * 86400, report, central),
+             "no daily report told of the solar charger between Dec 25 and Dec 28. By the charger's own log (3 days) the "
+             "battery was between 11.08 and 12.49 V in that time, 17.5 Ah went into it");
+
+  // The client's reader on a controller with these records, whatever stands at the empty place: 563
+  // requests in 36 polls, and the note that came.
+  for (const uint16_t empty : {0x0000, 0xFFFF}) {
+    Charger c;
+    for (int place = 0; place < 32; ++place) {
+      if (place != 17) {
+        c.log[place] = silasRecord(place);
+      } else {
+        for (uint8_t w = 0; w < WORDS; ++w) {
+          c.log[place].w[w] = empty;
+        }
+      }
+    }
+    c.hours = kSilasHours;
+    Reader reader;
+    uint32_t now = 60;
+    CHECK_NUM(pass(&reader, &c, &now), 36);
+    CHECK_NUM(c.asked.size(), 31 * 18 + 2 + 3);
+    CHECK(reader.whole() && reader.wholeOwed());
+    CHECK_NUM(reader.held(), kSilasPlaces);
+    CHECK_NUM(reader.unsent(), kSilasPlaces);
+    JsonDocument sent;
+    reader.write(sent.to<JsonObject>(), reader.unsent(), now - 120);  // at the poll that ended the pass
+    CHECK_TEXT(jsonOf(sent), silasNote());
+  }
 }
 
 // Each such time is told once: in the first email that goes out with it.
@@ -2270,6 +2467,7 @@ int main() {
   testTotal();
   testDateText();
   testDescribeGap();
+  testRealLog();
   testGapsTold();
   testMonths();
   printf("charger_log: %lu checks, %lu failures\n", gChecks, gFailures);

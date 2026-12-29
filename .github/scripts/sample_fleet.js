@@ -266,7 +266,7 @@ function answersAt(now) {
     for (let n = 0; n < 30; ++n) {
       const dark = n === 11 || n === 12;
       const h = hours - 6 - 24 * n;
-      const w = [h >> 8, (h & 0xff) << 8, 0, word(dark ? 11.94 : 12.52 + (n % 3) * 0.04), word(dark ? 12.61 : 14.38),
+      const w = [h & 0xffff, (h >> 16) & 0xff, 0, word(dark ? 11.94 : 12.52 + (n % 3) * 0.04), word(dark ? 12.61 : 14.38),
                  dark ? 31 : 176 + (n * 7) % 40, 171 + (n * 5) % 9, 0, 0, word(dark ? 16.2 : 20.4 + (n % 4) * 0.2),
                  dark ? 0 : 92 + (n * 11) % 50, 0, dark ? 0 : 140 + (n * 13) % 80, 0, 0, 0];
       const round = (v, by) => Math.round(v * by) / by;
