@@ -344,6 +344,9 @@ struct SolarConfig {
 //    three tries, which so go out at 50, 200 and 800 ms, and the first poll after it at a second;
 //  - from then on, each time SOLAR_REQUEST_GAP_MISSES of them came in a row: one reply that is lost
 //    on a line that works is no reason for it, and a rest that has grown stays.
+// At the Silas site the charger was read at the first try of v2.7.1's start with this rest
+// (2026-12-28), and all that is read beside the polls came through the first night. No other
+// SunSaver has been tried.
 // It is the loop's time, like the wait for an answer: a poll's four requests have three rests
 // between them, 0.15 s as the reader is built and 3 s at the most. The reads beside a poll have a
 // limit of their own for theirs (SOLAR_EXTRA_REST_BUDGET_MS).

@@ -3186,8 +3186,8 @@ static void writeRecord(uint8_t place, uint32_t hours, uint16_t seed = 0) {
   for (uint16_t i = 0; i < 16; ++i) {
     gWire.registers[(uint16_t)(first + i)] = (uint16_t)(0x0101 * (i + 1) + seed + place);
   }
-  gWire.registers[first] = (uint16_t)(hours >> 8);
-  gWire.registers[(uint16_t)(first + 1)] = (uint16_t)(hours << 8 | 0x01);
+  gWire.registers[first] = (uint16_t)hours;
+  gWire.registers[(uint16_t)(first + 1)] = (uint16_t)(((hours >> 16) & 0xFFu) | 0x0100);
 }
 static void setHours(uint32_t hours) {
   gWire.registers[0x21] = (uint16_t)(hours >> 16);

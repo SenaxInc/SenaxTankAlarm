@@ -105,7 +105,7 @@ As of firmware v2.7.1:
 
 Firmware up to v2.3.1 has three more, which v2.4.0 cures: 0-10V sensors on I1-I8 read about 8% too low; a battery over the Voltage Divider setting reads far too low, so leave that setting off there; and sensor ranges in meters, feet, inches or centimeters are taken wrongly ([the figures](Tutorials/Tutorials-112025/SENSOR_CALIBRATION_GUIDE.md#3-get-the-settings-right-first)).
 
-Firmware v2.5.0 to v2.7.0 has one more: a client can go without any answer from its SunSaver, and then has no battery voltage, no power saving on a low battery and no battery or charger alarms. v2.7.1 lets the RS-485 line rest before each request for that; it had not run against a SunSaver when it was released ([release notes](release-notes/v2.7.1.md)).
+Firmware v2.5.0 to v2.7.0 has one more: a client can go without any answer from its SunSaver, and then has no battery voltage, no power saving on a low battery and no battery or charger alarms. v2.7.1 lets the RS-485 line rest before each request for that. It had not run against a SunSaver when it was released, and has read the one at the site where this showed since December 28, 2026 ([release notes](release-notes/v2.7.1.md)).
 
 ---
 

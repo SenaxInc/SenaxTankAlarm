@@ -253,10 +253,12 @@ const logIsOpen = (page) => !page.$('#logCard').hidden;
 const logAsked = (page) => page.sent('GET', '/api/charger-log').map((r) => r.query.get('client'));
 // What stands below the table: how to read it, and the head of the words.
 const LOG_NOTES = 'The charger writes a record by itself, as a rule once a day, also while the TankAlarm is off. The days are dated by its '
-  + 'hourmeter, which stands still while the charger has no power.The words as the charger gave them16 registers for each record, after its '
-  + 'place in the log. The figures above read them as Morningstar\'s specification has them, which has not been checked on a real charger yet.';
+  + 'hourmeter, which stands still while the charger has no power. Two columns are not confirmed yet: the first log of a real charger '
+  + '(December 2026) had 0.0 Ah out of LOAD on every day, also with the TankAlarm running, and minutes of absorption on days without any '
+  + 'charge.The words as the charger gave them16 registers for each record, after its place in the log. The figures above read them as '
+  + 'that first real log had them: its hours lie in other bytes than Morningstar\'s specification seemed to say.';
 const logDay = (more) => Object.assign({ h: 20339, end: NOW - 9 * HOUR, bMin: 11.94, bMax: 14.4, in: 17.6, out: 8, pMax: 20.4, ab: 92,
-  eq: 0, fl: 140, place: 4, raw: '004F 7300' }, more);
+  eq: 0, fl: 140, place: 4, raw: '4F73 0000' }, more);
 
 test('site page: the button stands with a client whose solar charger is heard of', async () => {
   const page = await sitePage([
@@ -291,7 +293,7 @@ test('site page: the days of the log', async () => {
   checkEq('a dark one', rows[11], ['Jun 3, 7 PM', '11.94 to 12.61 V', '3.1 Ah', '17.2 Ah', '16.2 V', '0 min', '0 min', 'none']);
   const words = page.$('#logDays pre').textContent.split('\n');
   checkEq('the words of each', words.length, 30);
-  checkEq('after their place', words[0], '#4  004F 7300 0000 1094 130B 00B0 00AB 0000 0000 1B03 005C 0000 008C 0000 0000 0000');
+  checkEq('after their place', words[0], '#4  4F73 0000 0000 1094 130B 00B0 00AB 0000 0000 1B03 005C 0000 008C 0000 0000 0000');
   check('which stand behind the figures', !page.$('#logDays details').open);
   checkEq('no script errors', page.errors, []);
   page.close();
@@ -300,7 +302,7 @@ test('site page: the days of the log', async () => {
 test('site page: what cannot be, and what is rare, in the log', async () => {
   const page = await sitePage([solarClient(SOUTH, 'Well')], () => ({ open: false, whole: true, read: NOW - HOUR, hours: 20345, days: [
     logDay({ eq: 1, faults: 'overload on LOAD, <b>short</b>' }),
-    { h: 20315, place: 3, raw: '004F 5B00' }] }));
+    { h: 20315, place: 3, raw: '4F5B 0000' }] }));
   await page.click('.sc-log');
   checkEq('the columns', page.$$('#logDays th').map((h) => h.textContent),
     ['Day', 'Battery', 'Into battery', 'Out of LOAD', 'Panel at most', 'Absorption', 'Equalize', 'Float', 'Faults']);
@@ -308,7 +310,7 @@ test('site page: what cannot be, and what is rare, in the log', async () => {
   checkEq('one without a date or a figure', logRows(page)[1], ['Hour 20315', '--', '--', '--', '--', '--', '--', '--', 'none']);
   checkEq('all of it', page.$('#logDays').textContent, 'DayBatteryInto batteryOut of LOADPanel at mostAbsorptionEqualizeFloatFaults'
     + 'Jun 15, 1 AM11.94 to 14.40 V17.6 Ah8.0 Ah20.4 V92 min1 min140 minoverload on LOAD, <b>short</b>Hour 20315--------------none' + LOG_NOTES
-    + '#4  004F 7300\n#3  004F 5B00');
+    + '#4  4F73 0000\n#3  4F5B 0000');
   page.close();
 });
 
@@ -317,7 +319,7 @@ test('site page: what stands above the days of the log', async () => {
     const page = await sitePage([solarClient(SOUTH, 'Well')], () => Object.assign({ open: false, whole: false, days: [] }, log));
     await page.click('.sc-log');
     checkEq('the table, or nothing', page.$('#logDays').textContent, log.days ? 'DayBatteryInto batteryOut of LOADPanel at mostAbsorption'
-      + 'FloatFaultsJun 15, 1 AM11.94 to 14.40 V17.6 Ah8.0 Ah20.4 V92 min140 minnone' + LOG_NOTES + '#4  004F 7300' : '');
+      + 'FloatFaultsJun 15, 1 AM11.94 to 14.40 V17.6 Ah8.0 Ah20.4 V92 min140 minnone' + LOG_NOTES + '#4  4F73 0000' : '');
     const text = logSaid(page);
     page.close();
     return text;

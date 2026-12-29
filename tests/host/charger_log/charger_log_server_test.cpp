@@ -294,8 +294,8 @@ struct Client {
   void write(uint32_t at) {
     uint16_t *r = registers + (at / 24 % 32) * 16;
     memset(r, 0, 32);
-    r[0] = (uint16_t)(at >> 8);
-    r[1] = (uint16_t)(at << 8);
+    r[0] = (uint16_t)at;
+    r[1] = (uint16_t)((at >> 16) & 0xFFu);
     r[3] = (uint16_t)(4000 + at % 200);
     r[4] = (uint16_t)(4500 + at % 300);
     r[5] = (uint16_t)(at % 250);
@@ -433,7 +433,7 @@ static void testTable() {
   // answered.
   const auto heard = [](const std::string &uid, uint32_t at) {
     JsonDocument doc;
-    deserializeJson(doc, "{\"n\":1,\"b\":[\"AE4gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"]}");
+    deserializeJson(doc, "{\"n\":1,\"b\":[\"TiAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"]}");
     ChargerLog *log = findChargerLog(uid.c_str());
     CHECK(log != nullptr && log->copy.take(doc.as<JsonObjectConst>(), at));
   };
@@ -491,11 +491,11 @@ static void testGet() {
   CHECK_TEXT(read(), kAsked);
   CHECK_TEXT(page(), "200 {\"asked\":1798000042,\"open\":true,\"whole\":false,\"days\":[]}");
   // The record of a day, by hand: 20000 h, 12.00 to 14.10 V, 23.4 Ah in and 5.6 out.
-  const std::string log = "\"n\":8,\"b\":[\"AE4gAAAAD+QSrADqADgAAAAAAAAAAAAAAAAAAAAAAAA\"]";
+  const std::string log = "\"n\":8,\"b\":[\"TiAAAAAAD+QSrADqADgAAAAAAAAAAAAAAAAAAAAAAAA\"]";
   arrives(std::string("{\"c\":\"") + kSilas + "\",\"t\":1798003642,\"log\":{\"h\":20001,\"ago\":600," + log + "}}", T0 + 3700);
   const std::string day = "\"days\":[{\"h\":20000,\"end\":1797999442,\"bMin\":12,\"bMax\":14.1,\"in\":23.4,\"out\":5.6,\"pMax\":0,"
                           "\"ab\":0,\"eq\":0,\"fl\":0,\"place\":3,"
-                          "\"raw\":\"004E 2000 0000 0FE4 12AC 00EA 0038 0000 0000 0000 0000 0000 0000 0000 0000 0000\"}]}";
+                          "\"raw\":\"4E20 0000 0000 0FE4 12AC 00EA 0038 0000 0000 0000 0000 0000 0000 0000 0000 0000\"}]}";
   CHECK_TEXT(page(), "200 {\"asked\":1798000042,\"open\":true,\"read\":1798003042,\"hours\":20001,\"whole\":false," + day);
   arrives(std::string("{\"c\":\"") + kSilas + "\",\"t\":1798003700,\"log\":{\"h\":20001,\"ago\":658,\"all\":1," + log + "}}", T0 + 3800);
   CHECK_TEXT(page(), "200 {\"asked\":1798000042,\"open\":false,\"read\":1798003042,\"hours\":20001,\"whole\":true," + day);
@@ -767,9 +767,9 @@ static void testAnswerFromBeforeTheRequest() {
   const auto note = [](const char *log, uint32_t at) {
     return std::string("{\"c\":\"") + kSilas + "\",\"t\":" + std::to_string(at) + ",\"log\":{" + log + "}}";
   };
-  const char *const logs[] = {"\"h\":20001,\"ago\":600,\"all\":1,\"n\":8,\"b\":[\"AE4gAAAAD+QSrADqADgAAAAAAAAAAAAAAAAAAAAAAAA\"]",
+  const char *const logs[] = {"\"h\":20001,\"ago\":600,\"all\":1,\"n\":8,\"b\":[\"TiAAAAAAD+QSrADqADgAAAAAAAAAAAAAAAAAAAAAAAA\"]",
                               "\"all\":1,\"n\":0,\"b\":[]", "\"no\":1", "\"no\":2"};
-  const char *const news = "\"n\":16,\"b\":[\"AE44AAAAD+QSrADqADgAAAAAAAAAAAAAAAAAAAAAAAA\"]";
+  const char *const news = "\"n\":16,\"b\":[\"TjgAAAAAD+QSrADqADgAAAAAAAAAAAAAAAAAAAAAAAA\"]";
   for (const char *log : logs) {
     const uint32_t asked = T0 + DAY;
     for (uint32_t before : {DAY, HOUR, 601u}) {
@@ -844,8 +844,8 @@ struct Site {
     uint16_t *const r = registers + next * 16;
     next = (uint8_t)((next + 1) % 32);
     memset(r, 0, 32);
-    r[0] = (uint16_t)(at >> 8);
-    r[1] = (uint16_t)(at << 8);
+    r[0] = (uint16_t)at;
+    r[1] = (uint16_t)((at >> 16) & 0xFFu);
     r[3] = (uint16_t)(4000 + randomBelow(200));
     r[4] = (uint16_t)(4500 + randomBelow(300));
     r[5] = (uint16_t)randomBelow(250);
@@ -965,7 +965,7 @@ struct Site {
     std::vector<std::string> newestFirst;
     for (uint8_t back = 1; back <= 32; ++back) {
       const uint16_t *const r = registers + ((next + 32 - back) % 32) * 16;
-      const uint32_t at = ((uint32_t)r[0] << 8) | (r[1] >> 8);
+      const uint32_t at = (uint32_t)r[0] | ((uint32_t)(r[1] & 0xFFu) << 16);
       if (at == 0) {
         continue;
       }

@@ -4,7 +4,8 @@
  * The SunSaver MPPT's own log of its days: 32 records, as a rule one for each day, so about the last
  * 30 days. The controller writes it by itself, so it has the days on which the TankAlarm hibernated,
  * or was off because LOAD was. (Whether the log outlives a time in which the controller itself has no
- * power, as when a battery is changed, is in no document of Morningstar's that we have.)
+ * power, as when a battery is changed, is in no document of Morningstar's that we have. At the Silas
+ * site the records from before a change of the battery were still there, 11 days after it.)
  *
  * Everything here is read. Nothing is ever written to the controller.
  *
@@ -25,7 +26,7 @@
  * The records travel in notes of their own in the daily reports' file, which every installation's
  * route already carries, marked with "y" (NOTE_TYPE):
  *
- *   "log":{"h":20345,"ago":620,"all":1,"n":4194305,"b":["AE94AAABEAsS...","AE9g..."]}
+ *   "log":{"h":4886,"ago":0,"all":1,"n":4294836223,"b":["EX0AAAgACuEM...","EZUA..."]}
  *
  *   h    the controller's hourmeter as it was read, and
  *   ago  how many seconds before the note that was: with the note's own time ("t", to the second here)
@@ -36,10 +37,11 @@
  *   b    the records in the order of those bits, 32 bytes each in base64 (textOf())
  *   no   instead of n and b: why there is none (NoLog)
  *
- * Nobody on this project has seen a record of a real controller yet. What is in one is the
- * specification's word (Morningstar's "SunSaver MPPT MODBUS Specification" v11, "Logged Data"), and
- * that has two versions of it: see Record. So the words travel as they are, the figures are made of
- * them on the server alone, and its page shows the words beside the figures.
+ * What is in a record is the specification's word (Morningstar's "SunSaver MPPT MODBUS Specification"
+ * v11, "Logged Data"), and that has two versions of it: see Record. The first log that a real
+ * controller gave (the Silas site, 2026-12-28, 31 records) has the hourmeter in other bytes than
+ * this code had taken from it. So the words travel as they are, the figures are made of them on
+ * the server alone, and its page shows the words beside the figures.
  *
  * Header-only and free of Arduino code, tested in tests/host/charger_log.
  *
@@ -85,7 +87,7 @@ inline bool answers(JsonObjectConst log) { return log["no"].is<uint8_t>() || log
 // A record
 // ============================================================================
 
-// 16 registers, 32 bytes, the higher byte of each register first:
+// 16 registers, 32 bytes. The specification's C structure, in the controller's own bytes:
 //
 //   byte 0   hourmeter, 3 bytes: the hours that the controller had run. 0 and 0xFFFFFF: no record
 //        3   alarm_daily, 3 bytes: bits 0 to 23 of the day's alarms (SS_ALARM_...)
@@ -96,14 +98,41 @@ inline bool answers(JsonObjectConst log) { return log["no"].is<uint8_t>() || log
 //        20  time_ab_daily  22  time_eq_daily  24  time_fl_daily: minutes in absorption, equalize, float
 //        26  not used, 6 bytes
 //
+// The controller keeps each of these with its lowest byte first, and a register is two of its bytes
+// with the second one as the higher. So a figure of two bytes is its register as it is read, and
+// the first three registers hold the two of three bytes like this:
+//
+//   w[0]              the hourmeter's bits 0 to 15
+//   w[1], low byte    the hourmeter's bits 16 to 23
+//   w[1], high byte   the alarms' bits 0 to 7
+//   w[2]              the alarms' bits 8 to 23
+//
+// The specification does not say so, and this code first read the six bytes as they come over the
+// line, highest first, which made the hours 256 times too many: the server then gave no record a
+// date. The log of the controller at the Silas site showed it (2026-12-28, tests/host/charger_log
+// has it as it came): its 31 records have 4142 to 4864 in w[0], 23 to 27 apart, when its hourmeter
+// stood at 4886. That much is seen. Where the hourmeter's highest byte and the alarms lie follows
+// from it, by the one order of bytes that gives the figures of two bytes as they are, and fits
+// what that log has there: nothing in the low byte of w[1] (the hourmeter passes 65535 after seven
+// years), 0x00 or 0x80 in the high one, and 0, 0x0400 or 0x0800 in w[2]. So bits 18 and 19 of the
+// alarms were set in it, for which the specification has no names ("Alarm 19", "Alarm 20"): bit 19
+// in the record of each day on which LOAD was off for a low battery, bit 18 in that of the first
+// day of a new battery. dayOf() passes over these two (DAY_ALARMS_UNNAMED).
+//
+// That log had 31 records and none at the place after the newest one, as if the controller kept
+// one of the 32 places empty.
+//
 // The specification's table has the last four at 18, 19, 20 and 21, with two bytes for each, which
 // cannot be; the C structure beside it has them one after the other, as here. "v0.7 code and later"
-// writes them: an older controller has something else there.
+// writes them: an older controller has something else there. (At Silas the first of them had 1 to 9
+// on days without any charge, so it is not, or not only, minutes in absorption.)
 struct Record {
   uint16_t w[WORDS];
 };
 
-inline uint32_t hoursOf(const Record &r) { return ((uint32_t)r.w[0] << 8) | (uint32_t)(r.w[1] >> 8); }
+inline uint32_t hoursOf(const Record &r) { return (uint32_t)r.w[0] | ((uint32_t)(r.w[1] & 0xFFu) << 16); }
+// The day's alarms, bits 0 to 23.
+inline uint32_t alarmsOf(const Record &r) { return (uint32_t)(r.w[1] >> 8) | ((uint32_t)r.w[2] << 8); }
 inline bool isRecord(uint32_t hours) { return hours != 0 && hours != 0xFFFFFFul; }
 inline bool same(const Record &a, const Record &b) { return memcmp(&a, &b, sizeof(a)) == 0; }
 
@@ -150,7 +179,7 @@ inline bool recordOf(const char *text, Record *r) {
   return (bits & 3u) == 0;  // the two empty bits
 }
 
-// Its words as a person reads them, "004F 7900 ...", as the log's registers have them one after the other.
+// Its words as a person reads them, "4F79 0000 ...", as the log's registers have them one after the other.
 static const uint8_t HEX_LENGTH = WORDS * 5 - 1;
 
 inline void hexOf(const Record &r, char out[HEX_LENGTH + 1]) {
@@ -435,8 +464,8 @@ class Reader {
 // The figures of a record (server)
 // ============================================================================
 
-// What cannot be is NAN, or -1 for the minutes: the layout is not confirmed, and an older controller
-// has something else in the last four.
+// What cannot be is NAN, or -1 for the minutes: the layout is known from one controller's log (see
+// Record), and an older controller has something else in the last four.
 struct Day {
   uint32_t hours;
   float batteryMin, batteryMax, panelMax;  // V, on the same scale as the live voltages
@@ -444,6 +473,11 @@ struct Day {
   int16_t absorption, equalize, floating;  // minutes
   uint32_t conditions;                     // charger::CONDITIONS, a bit for each
 };
+
+// Two bits of a day's alarms that the specification does not name, and that a real controller sets (see
+// Record). They name nothing here, and are no sign that the word holds something else: the faults
+// beside them are told.
+static const uint32_t DAY_ALARMS_UNNAMED = (1ul << 18) | (1ul << 19);
 
 // As the poll takes the live ones (SolarManager::readRegisters()).
 static const float BATTERY_MIN_V = 5.0f;
@@ -470,7 +504,7 @@ inline Day dayOf(const Record &r) {
   d.absorption = r.w[10] <= DAY_MAX_MINUTES ? (int16_t)r.w[10] : (int16_t)-1;
   d.equalize = r.w[11] <= DAY_MAX_MINUTES ? (int16_t)r.w[11] : (int16_t)-1;
   d.floating = r.w[12] <= DAY_MAX_MINUTES ? (int16_t)r.w[12] : (int16_t)-1;
-  charger::Words faults = charger::words(r.w[7], r.w[8], ((uint32_t)(r.w[1] & 0xFFu) << 16) | r.w[2]);
+  charger::Words faults = charger::words(r.w[7], r.w[8], alarmsOf(r) & ~DAY_ALARMS_UNNAMED);
   charger::keepKnown(&faults);
   d.conditions = charger::conditionsOf(faults, false);
   return d;
@@ -637,6 +671,7 @@ class Copy {
   // The hourmeter's two words are read with the high one first, as the specification's table has them;
   // its worked example has the low one first. The newest record tells which it is: the hourmeter is
   // little ahead of it. 0: neither way fits, or there is no record: nothing is dated by it then.
+  // (The controller at the Silas site has the high one first, 22 hours ahead of its newest record.)
   uint32_t settled(uint32_t hours) const {
     if (_s.held == 0) {
       return 0;
@@ -750,6 +785,10 @@ static const size_t GAP_TEXT_MAX = 256;
 // hibernated, was off with LOAD, or had no link. The dates are on a clock that is `offsetAt(t)` minutes
 // ahead of UTC at the time t. False, and nothing to tell, where the reports follow each other, or where
 // the log has no day of that time whose figures can all be.
+//
+// The amp hours out of LOAD are told where the log has any. The first log of a real controller had none
+// on any day, also on those on which the client ran from LOAD the day long (under 0.1 A): 0.0 may so
+// only say that the controller does not count a load that small.
 inline bool describeGap(const Copy &copy, uint32_t from, uint32_t until, int (*offsetAt)(uint32_t), char *out,
                         size_t size) {
   if (from == 0 || until <= from || until - from <= REPORTS_APART_SEC) {
@@ -763,11 +802,15 @@ inline bool describeGap(const Copy &copy, uint32_t from, uint32_t until, int (*o
   char last[16];
   dateText(from, offsetAt(from), first, sizeof(first));
   dateText(until, offsetAt(until), last, sizeof(last));
-  snprintf(out, size,
-           "no daily report told of the solar charger between %s and %s. By the charger's own log (%u day%s) the "
-           "battery was between %.2f and %.2f V in that time, %.1f Ah went into it and %.1f Ah out of LOAD",
-           first, last, (unsigned)t.days, t.days == 1 ? "" : "s", (double)t.batteryMin, (double)t.batteryMax,
-           (double)t.ampHoursIn, (double)t.ampHoursOut);
+  const int length = snprintf(
+      out, size,
+      "no daily report told of the solar charger between %s and %s. By the charger's own log (%u day%s) the "
+      "battery was between %.2f and %.2f V in that time, %.1f Ah went into it",
+      first, last, (unsigned)t.days, t.days == 1 ? "" : "s", (double)t.batteryMin, (double)t.batteryMax,
+      (double)t.ampHoursIn);
+  if (t.ampHoursOut >= 0.05f && length > 0 && (size_t)length < size) {
+    snprintf(out + length, size - (size_t)length, " and %.1f Ah out of LOAD", (double)t.ampHoursOut);
+  }
   return true;
 }
 
