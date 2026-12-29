@@ -145,7 +145,7 @@ A Client up to v2.3.1 with several of these sensors names the reason of the one 
 
 **A solar Client shows no battery voltage, from its first minute on a new version:** on the dashboard its RS-485 state reads **NEVER OK err=to ... reg=0x9**. Firmware v2.5.0 to v2.7.0 sends each request to the SunSaver the moment the answer before it has come, and a SunSaver behind its MRC-1 may not hear that one: the Client then gets the first value of every poll and no other, and a poll counts only with all four. Tank readings and tank alarms go on; the battery's voltage, the power saving on a low battery and the battery, charger and panel alarms do not. Update the Client to v2.7.1, which lets the line rest before each request. If the state reads **NEVER OK** with `reg=0x8`, no request is answered at all: see the wiring, the MRC-1's supply switch and the slave ID in [Battery Voltage](WIRING_DIAGRAM.md#5-battery-voltage).
 
-**Float switches and pulse sensors** on the Opta's own inputs are not read up to v2.7.1: see [Known limitations](../../README.md#-known-limitations). **0-10V sensors** on them read about 8% low up to v2.3.1.
+**Float switches and pulse sensors** on the Opta's own inputs are not read up to v2.8.0: see [Known limitations](../../README.md#-known-limitations). **0-10V sensors** on them read about 8% low up to v2.3.1.
 
 ---
 

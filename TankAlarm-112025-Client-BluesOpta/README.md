@@ -32,7 +32,7 @@ The unit at the site: an Arduino Opta with a Blues Notecard. It reads up to eigh
 
 Every message with its fields is in the [Firmware Communication Guide](../Tutorials/Tutorials-112025/FIRMWARE_COMMUNICATION_GUIDE.md).
 
-**What does not work yet in v2.7.1:** the Opta's relays do not switch, and float switches, pulse (Hall RPM) sensors and a clear button on the Opta's inputs are not read: the firmware addresses the wrong pins for them. See [Known Limitations](../README.md#-known-limitations). Up to v2.3.1, 0-10V sensors also read about 8% low, and a battery voltage over a resistor divider reads far too low.
+**What does not work yet in v2.8.0:** the Opta's relays do not switch, and float switches, pulse (Hall RPM) sensors and a clear button on the Opta's inputs are not read: the firmware addresses the wrong pins for them. See [Known Limitations](../README.md#-known-limitations). Up to v2.3.1, 0-10V sensors also read about 8% low, and a battery voltage over a resistor divider reads far too low.
 
 ## Solar Charger Monitoring (SunSaver MPPT)
 
@@ -71,7 +71,7 @@ The low and the critical limit are those of a lead-acid battery on a voltage div
 | `load_cut_near`, `load_cut`, `load_cut_clear`, `load_on` | LOAD is about to go off at a low battery, went off, or that is over ([below](#the-chargers-own-alarms-and-figures)) |
 | `charger_fault` | The charger reports a fault of its own (below) |
 
-While one of the first three rows lasts, its alert is sent again every hour. After v2.7.1 none of them is sent more often than that, also where the battery stands at a limit, under it at one poll and over it at the next; up to v2.7.1 every such change sends the alert again, a critical battery's with its text. And after v2.7.1 the text and the email for a critical battery come once: the alerts of the hours after it ask for none, until a poll has read the battery at `batteryLowV` or above. The critical limit is above the voltage at which the Client stops, so there can be a day or more of them. A Client in HIBERNATE sends none of the three rows' alerts. An alert whose note is lost, as there was no memory for the whole of it or neither the Notecard nor the Client's flash took it, has told nothing and goes out after the next poll. The Client remembers what it has sent until it restarts: after a restart a critical battery asks for its text again.
+While one of the first three rows lasts, its alert is sent again every hour. From v2.8.0 on none of them is sent more often than that, also where the battery stands at a limit, under it at one poll and over it at the next; up to v2.7.1 every such change sends the alert again, a critical battery's with its text. And from v2.8.0 on the text and the email for a critical battery come once: the alerts of the hours after it ask for none, until a poll has read the battery at `batteryLowV` or above. The critical limit is above the voltage at which the Client stops, so there can be a day or more of them. A Client in HIBERNATE sends none of the three rows' alerts. An alert whose note is lost, as there was no memory for the whole of it or neither the Notecard nor the Client's flash took it, has told nothing and goes out after the next poll. The Client remembers what it has sent until it restarts: after a restart a critical battery asks for its text again.
 
 **Not reported:** the charger's charge state (bulk, absorption, float).
 
@@ -136,7 +136,7 @@ Morningstar's document gives every voltage that the Client reads as a register's
 
 The controller of the Silas site settled it in December 2026, on a battery that ran down: the cut-off that it goes by read 11.12V, which is 11.50V with the document's figure, the factory's setting; the battery's lowest voltage in its log, on the day on which LOAD went off and on the day after, is one count of the register under 11.50V; and the first reading after LOAD came back was 12.58V with it, where the factory's reconnect is 12.60V.
 
-After v2.7.1 the Client and the Server read them with 100. With the update:
+From v2.8.0 on the Client and the Server read them with 100. With the update:
 
 - **Every voltage of the charger reads 3.4% higher** than before, for the same battery. What the Server has stored (the history, the panel's days) stays as it was read, so the battery's line steps up at the update. The days of the charger's log are made anew of the charger's own records, and so read right for the time before the update too.
 - **The power states** ([On a Battery](../Tutorials/Tutorials-112025/CLIENT_INSTALLATION_GUIDE.md#on-a-battery)) keep their limits, 12.0, 11.8 and 11.5V. With the charger's voltages too low they began 0.4V higher at the battery: at 12.4, 12.2 and 11.9V. A Client that runs from LOAD is switched off by the charger at 11.5V, where its lowest state would begin: it reads its tanks until then, a quarter as often under 11.8V. Limits of your own (`powerEcoEnterV` and the five beside it) keep their numbers too: where they were set by the old readings, they act 0.4V lower at the battery now.

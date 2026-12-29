@@ -8,7 +8,7 @@
 
 A Client is an Arduino Opta with a cellular Notecard. It reads up to 8 sensors at one site, watches their limits, and reports to the Server through Blues Notehub. Setting up your first system? Start with the [Quick Start Guide](QUICK_START_GUIDE.md), which covers Notehub, the Arduino tools and the Server.
 
-> ⚠️ **In firmware up to v2.7.1** the relays do not switch, and float switches, Hall RPM sensors and a clear button are not read. 4-20mA sensors and the SunSaver MPPT over RS-485 work; for a SunSaver take v2.7.1, not v2.5.0 to v2.7.0, which can go without any answer from it. See [Known Limitations](../../README.md#-known-limitations). Up to v2.3.1, 0-10V sensors also read about 8% low, and the battery voltage over a resistor divider reads far too low.
+> ⚠️ **In firmware up to v2.8.0** the relays do not switch, and float switches, Hall RPM sensors and a clear button are not read. 4-20mA sensors and the SunSaver MPPT over RS-485 work; for a SunSaver take v2.8.0: v2.5.0 to v2.7.0 can go without any answer from it, and every version up to v2.7.1 shows its voltages 3.3% too low. See [Known Limitations](../../README.md#-known-limitations). Up to v2.3.1, 0-10V sensors also read about 8% low, and the battery voltage over a resistor divider reads far too low.
 
 **In this guide**
 
@@ -114,7 +114,7 @@ Press **+ Add Sensor**. A Client takes up to 8.
 | Monitor Type | **Tank Level** (inches), **Gas Pressure** (PSI) or **RPM Sensor** |
 | Display Number | Optional. The number shown on the dashboard and in messages |
 | Name, Contents | For example `North Tank`, `Diesel` |
-| Sensor Type | **Current Loop(4-20mA)**, **Analog Input(0-10V)**, **Digital Input(Float Switch)** or **Hall Effect RPM**. The last two are not read up to v2.7.1 |
+| Sensor Type | **Current Loop(4-20mA)**, **Analog Input(0-10V)**, **Digital Input(Float Switch)** or **Hall Effect RPM**. The last two are not read up to v2.8.0 |
 | Pin / Channel | **A0602 Ch1** to **Ch6** (terminals I1 to I6 on the A0602) for 4-20mA, **Opta I1** to **I8** for the others |
 | 4-20mA Sensor Type | **Pressure**, mounted at the bottom of the tank, or **Ultrasonic**, mounted at the top |
 | Sensor Range | The range from the sensor's label that 4-20mA stands for, for example 0 to 5 PSI. Units: PSI, bar, m, ft, in, cm. For a pressure sensor, m, ft, in and cm mean a height of water, as level probes are marked. Firmware up to v2.3.1 takes some units wrongly: [what to enter there](SENSOR_CALIBRATION_GUIDE.md#3-get-the-settings-right-first) |
@@ -131,9 +131,9 @@ Press **+ Add Sensor**. A Client takes up to 8.
 
 **+ Add Alarm** sets a **High Alarm** and a **Low Alarm** in the sensor's unit (default 100 and 20). Untick the one you do not need. **SMS Alerts** decides whether the alarm also goes out as a text message. Who gets it is set on the **Contacts** page.
 
-**+ Add Relay Control** describes which relays of which Client an alarm switches. Read the [Relay Control Guide](RELAY_CONTROL_GUIDE.md) first: the relays do not switch up to v2.7.1.
+**+ Add Relay Control** describes which relays of which Client an alarm switches. Read the [Relay Control Guide](RELAY_CONTROL_GUIDE.md) first: the relays do not switch up to v2.8.0.
 
-**+ Add Input** describes a push button that clears all relay alarms. It is not read up to v2.7.1.
+**+ Add Input** describes a push button that clears all relay alarms. It is not read up to v2.8.0.
 
 > ℹ️ **When you switch something off** (untick an alarm, remove the relay section, empty the Contents field), check the result. Firmware up to v2.3.1 keeps the old value, because the page leaves the field out and the Client only changes what it is sent. To get rid of an old alarm limit, set it to a value that can never be reached.
 
@@ -165,9 +165,9 @@ A solar Client that knows its battery voltage saves power as the battery goes do
 | LOW POWER | 11.8V | 12.3V | Samples a quarter as often. Relays stay as they are |
 | HIBERNATE | 11.5V | 12.2V | No readings. Relays off. Takes no command, but still takes a new configuration. It wakes by itself when the battery recovers |
 
-**With a SunSaver** these are the battery's voltages after v2.7.1. Up to v2.7.1 the Client reads every voltage of the charger 3.3% too low ([the voltage scale](../../TankAlarm-112025-Client-BluesOpta/README.md#the-voltage-scale)), so each state begins and ends 0.4V higher at the battery: HIBERNATE at 11.9V, which was two days before the charger switched LOAD off at the Silas site in December 2026.
+**With a SunSaver** these are the battery's voltages from v2.8.0 on. Up to v2.7.1 the Client reads every voltage of the charger 3.3% too low ([the voltage scale](../../TankAlarm-112025-Client-BluesOpta/README.md#the-voltage-scale)), so each state begins and ends 0.4V higher at the battery: HIBERNATE at 11.9V, which was two days before the charger switched LOAD off at the Silas site in December 2026.
 
-A SunSaver with its factory settings switches its LOAD output off at 11.5V and on again at 12.6V. A Client that runs from LOAD goes off with it, so after v2.7.1 it does not reach HIBERNATE: it reads its tanks until the charger switches it off, a quarter as often under 11.8V. Two texts tell of it before: that the battery is critical, under 11.8V, and that LOAD is about to go off, within 0.2V of that voltage ([the charger's alerts](../../TankAlarm-112025-Client-BluesOpta/README.md#solar-charger-monitoring-sunsaver-mppt)). When LOAD is back, the Client starts in the normal state. A Client that is wired to the battery itself goes on to HIBERNATE.
+A SunSaver with its factory settings switches its LOAD output off at 11.5V and on again at 12.6V. A Client that runs from LOAD goes off with it, so from v2.8.0 on it does not reach HIBERNATE: it reads its tanks until the charger switches it off, a quarter as often under 11.8V. Two texts tell of it before: that the battery is critical, under 11.8V, and that LOAD is about to go off, within 0.2V of that voltage ([the charger's alerts](../../TankAlarm-112025-Client-BluesOpta/README.md#solar-charger-monitoring-sunsaver-mppt)). When LOAD is back, the Client starts in the normal state. A Client that is wired to the battery itself goes on to HIBERNATE.
 
 A change of state takes three battery readings in a row that ask for it, so a single reading that is off (a dip while the modem sends, a late reply of the charger) changes nothing. A SunSaver is read every minute, so a change takes 2 to 3 minutes, and 10 to 15 in HIBERNATE, where the Client wakes every 5 minutes. A voltage divider is read every 5 minutes, and every 10 in LOW POWER and HIBERNATE, so a change takes 10 to 15 minutes, or 20 to 30. On the way down, readings that do not agree take the Client to the mildest of the states they ask for. On the way back it goes one state at a time: from HIBERNATE to normal in about 20 minutes with a SunSaver, in about an hour with a divider. After a restart the Client begins in the normal state and needs the same three readings to leave it, on an empty battery too. Up to v2.6.0 the Client counts its own looks at a reading, so a single low reading is enough to put it into HIBERNATE, also at a start.
 
