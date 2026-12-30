@@ -3973,6 +3973,9 @@ static void testLogThatWasCleared() {
     clear();
     pollsToTheEnd();
     CHECK_NUM(gNotes.size(), 2);
+    if (gNotes.size() != 2) {
+      return;  // what follows is of that note
+    }
     CHECK_TEXT(gNotes[1].file, DAILY_FILE);
     CHECK_TEXT(gNotes[1].json, logNote((1u << left) - 1u));
     CHECK(gNotes[1].json.find(text) != std::string::npos && !gNotes[1].sync);
@@ -3992,10 +3995,79 @@ static void testLogThatWasCleared() {
       notecard.answer = FakeNotecard::TAKES_IT;
       sendChargerLogNews(true);
       CHECK_NUM(gNotes.size(), 2);
+      if (gNotes.size() != 2) {
+        return;
+      }
       CHECK(gNotes[1].json.find(text) != std::string::npos);
       sendChargerLogNews(true);
       CHECK_NUM(gNotes.size(), 2);
     }
+  }
+}
+
+// A charger that empties the place after the one that it writes, as the one at the Silas site was seen to do,
+// here after every second one: its oldest day goes a day before its place is written again. That is no cleared
+// log. Nothing goes out when the pass that finds it is over, and the day's record goes with the daily report,
+// alone.
+static void testLogWhoseOldestGaveWay() {
+  const auto empty = [](uint8_t place, uint16_t word) {
+    for (uint16_t i = 0; i < 16; ++i) {
+      gWire.registers[(uint16_t)(0x8000 + place * 16 + i)] = word;
+    }
+  };
+  for (const uint16_t word : {0x0000, 0xFFFF}) {
+    startClientWithLog(32);  // the newest at place 31, the oldest at 0
+    beginCharger();
+    pollsToTheEnd();
+    CHECK_NUM(gNotes.size(), 1);
+    if (gNotes.size() != 1) {
+      return;  // what follows goes by that note
+    }
+    CHECK_TEXT(gNotes[0].json, logNote(0xFFFFFFFFul));
+    size_t notes = 1;
+    uint32_t hours = 20000u + 24u * 31u;
+    for (uint8_t place = 0; place < 6; ++place) {
+      // Dusk: the day's record, and after every second one the place after it is empty.
+      const bool empties = place % 2 == 0;
+      hours += 24;
+      writeRecord(place, hours);
+      if (empties) {
+        empty((uint8_t)(place + 1), word);
+      }
+      setHours(hours + 2);
+      pollsToTheEnd();
+      const uint32_t held = empties ? ~(2ul << place) : 0xFFFFFFFFul;
+      CHECK_NUM(gChargerLog.held(), held);
+      CHECK_NUM(gChargerLog.unsent(), 1ul << place);
+      CHECK(!gChargerLog.wholeOwed());
+      // Nothing by itself, at that pass or at the next ones of the night.
+      nextPolls(60 * 7);
+      CHECK_NUM(gNotes.size(), notes);
+      CHECK(!gChargerLog.wholeOwed());
+      sendChargerLogNews(true);
+      CHECK_NUM(gNotes.size(), notes + 1);
+      if (gNotes.size() != notes + 1) {
+        return;  // what follows is of that note
+      }
+      ++notes;
+      CHECK(!gNotes.back().sync);
+      CHECK_TEXT(gNotes.back().json, logNote(1ul << place, timeOf(gNotes[notes - 2])));
+      CHECK(gNotes.back().json.find("\"all\"") == std::string::npos);
+      CHECK(gNotes.back().json.find(",\"n\":" + std::to_string(1u << place) + ",\"b\":[\"") != std::string::npos);
+      CHECK_TEXT(gLog.back(), empties ? "Charger log: 1 of the 31 records read were sent"
+                                      : "Charger log: 1 of the 32 records read were sent");
+      sendChargerLogNews(true);
+      CHECK_NUM(gNotes.size(), notes);
+    }
+    // Two places that are empty at once are another matter, also the oldest two, after the newest: all that
+    // is left goes when the pass is over.
+    empty(6, word);
+    empty(7, word);
+    pollsToTheEnd();
+    CHECK_NUM(gNotes.size(), notes + 1);
+    CHECK_TEXT(gNotes.back().json, logNote(0xFFFFFF3Ful));
+    CHECK(gNotes.back().json.find("\"all\":1,\"n\":4294967103,\"b\":[\"") != std::string::npos && !gNotes.back().sync);
+    CHECK_TEXT(gLog.back(), "Charger log: 30 of the 30 records read were sent");
   }
 }
 
@@ -5185,6 +5257,7 @@ int main() {
   testLogIsReadLast();
   testLogAfterAStartAndWithTheReport();
   testLogThatWasCleared();
+  testLogWhoseOldestGaveWay();
   testWhatKeepsTheLogBack();
   testLogWhenTheServerAsks();
   testRequestsThatWait();
