@@ -13,10 +13,12 @@
 //
 // The Notecard's answers are Blues' samples (https://github.com/blues/notecard-schema, read
 // 2026-12-30): card.wifi names "ssid" and "security" for a network set up by name and only its
-// transceiver's "version" without one; card.status says "wifi": true while the WiFi radio is on
-// (Blues' sample, of a Notecard on cellular, has no such member: this one leaves it out too, or
-// says false where a test asks for that); hub.get names "duration" once one was given; hub.set
-// answers {}. The words of the errors are this stand-in's own, the codes in braces are Blues'.
+// transceiver's "version" without one; card.status says "connected": true while the Notecard is
+// connected to Notehub, "cell": true while its modem is on and "wifi": true while its WiFi radio
+// is on (Blues' sample, of a Notecard on cellular, has "connected" and "cell" and no "wifi": this
+// one leaves out what is not so too, or says false where a test asks for that); hub.get names
+// "duration" once one was given; hub.set answers {}. The words of the errors are this stand-in's
+// own, the codes in braces are Blues'.
 #ifndef NOTECARD_SESSION_TEST_NOTECARD_H
 #define NOTECARD_SESSION_TEST_NOTECARD_H
 
@@ -111,10 +113,25 @@ class Notecard {
   // ---- What this Notecard is. A test sets these; hub.set changes the session length.
   bool wifiHardware = true;     // a Notecard Cell+WiFi; false: no WiFi in it, card.wifi answers with an error
   std::string ssid;             // the WiFi network set up by name ("" for none)
-  bool radioOn = false;         // the WiFi radio is on: the Notecard is on WiFi, or trying it
-  bool wifiSaidOff = false;     // card.status names "wifi": false instead of leaving it out
+  bool connected = true;        // it is connected to Notehub (as it starts here: over cellular)
+  bool modemOn = true;          // its modem is on
+  bool radioOn = false;         // its WiFi radio is on
+  bool saidOff = false;         // card.status names what is not so as false instead of leaving it out
   bool hasDuration = false;     // its sessions have a length
   JINTEGER duration = 0;        // that length, in minutes
+
+  // On WiFi: connected to Notehub by its WiFi radio, the modem off.
+  void onWifi() {
+    connected = true;
+    radioOn = true;
+    modemOn = false;
+  }
+  // On cellular: connected by its modem, the WiFi radio off.
+  void onCellular() {
+    connected = true;
+    radioOn = false;
+    modemOn = true;
+  }
 
   // ---- What goes wrong. The requests of a Notecard are numbered from 0 as they begin.
   int silentAt = -1;            // this request gets no answer: the library's own answer, with {io}
@@ -184,6 +201,13 @@ class Notecard {
     return out + " {" + carried + "}";
   }
 
+  // A member of card.status: there while it is so, and left out (or false, with saidOff) while not.
+  void said(J *rsp, const char *name, bool so) const {
+    if (so || saidOff) {
+      rsp->flag(name, so);
+    }
+  }
+
   void answer(const std::string &name, const J *req, J *rsp) {
     if (name == "card.wifi") {
       if (!wifiHardware) {
@@ -202,16 +226,10 @@ class Notecard {
       rsp->text("status", "{normal}");
       rsp->whole("storage", 8);
       rsp->whole("time", 1599684765);
-      rsp->flag("connected", true);
+      said(rsp, "connected", connected);
+      said(rsp, "cell", modemOn);
+      said(rsp, "wifi", radioOn);
       rsp->flag("sync", true);
-      if (radioOn) {
-        rsp->flag("wifi", true);
-      } else {
-        rsp->flag("cell", true);
-        if (wifiSaidOff) {
-          rsp->flag("wifi", false);
-        }
-      }
     } else if (name == "hub.get") {
       if (!hubGetError.empty()) {
         rsp->text("err", hubGetError.c_str());

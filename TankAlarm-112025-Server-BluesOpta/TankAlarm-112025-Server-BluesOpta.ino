@@ -12002,9 +12002,10 @@ static bool learnServerUid(bool kickWatchdog) {
 // loop() calls it at every pass. It asks the Notecard at the first pass after its settings were
 // given (initializeNotecard()) and then hourly, until the Notecard uses WiFi and its sessions
 // have their length; a Notecard without WiFi is only asked. Not while the Notecard is marked
-// unavailable: loop()'s health check asks it then. Each of its requests is kicked for, as the
-// library waits up to 30 seconds for an answer. What came of it is logged when that changes, so
-// once at every start.
+// unavailable: loop()'s health check asks it then. Also while the server is paused (gPaused): the
+// pause leaves the clients' notes in the Notecard, and this takes none. Each of its requests is
+// kicked for, as the library waits up to 30 seconds for an answer. What came of it is logged when
+// that changes, so once at every start.
 static void serviceNotecardSession(unsigned long now) {
   if (!gNotecardAvailable || !gNotecardSession.due(now)) {
     return;

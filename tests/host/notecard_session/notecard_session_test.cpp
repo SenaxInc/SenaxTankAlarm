@@ -159,7 +159,7 @@ using ncsession::SET;
 static const uint32_t HOUR_MS = 3600000UL;
 
 static const std::string ASKED_NAME = "kick | card.wifi {} | kick";
-static const std::string ASKED_RADIO = ASKED_NAME + " | card.status {} | kick";
+static const std::string ASKED_STATUS = ASKED_NAME + " | card.status {} | kick";
 
 // ---- The settings ----
 static void testSettings() {
@@ -182,7 +182,7 @@ static void testNetworkSetUpByName() {
   CHECK(session.outcome() == NOT_ASKED);
   CHECK(!session.done());
 
-  // The radio is not asked about: the name says enough. The length goes alone in its request.
+  // card.status is not asked: the name says enough. The length goes alone in its request.
   CHECK(session.ask(card, 1000, kick) == SET);
   CHECK_TEXT(traced(), ASKED_NAME + " | hub.get {} | kick | " + LENGTH_GIVEN + " | kick");
   CHECK(card.hasDuration);
@@ -201,12 +201,19 @@ static void testNetworkSetUpByName() {
   CHECK(session.done());
   CHECK_EQ(J::alive(), 0);
 
-  // The same on WiFi and on cellular: with a name, the radio makes no difference.
-  for (int on = 0; on < 2; ++on) {
+  // The same on WiFi, on cellular and while it is connected to nothing: with a name, what
+  // card.status would say makes no difference.
+  for (int state = 0; state < 3; ++state) {
     fresh();
     Notecard other;
     other.ssid = "HomeNetwork";
-    other.radioOn = on == 1;
+    if (state == 0) {
+      other.onWifi();
+    } else if (state == 1) {
+      other.onCellular();
+    } else {
+      other.connected = other.modemOn = other.radioOn = false;
+    }
     ncsession::Session again;
     CHECK(again.ask(other, 0, kick) == SET);
     CHECK_TEXT(traced(), ASKED_NAME + " | hub.get {} | kick | " + LENGTH_GIVEN + " | kick");
@@ -234,44 +241,105 @@ static void testAnotherLengthIsReplaced() {
 
 static void testListOfNetworks() {
   gCase = "networks given as a list";
-  // No name to read back: the radio that is on says that the Notecard uses WiFi.
+  // No name to read back: a Notecard that is on WiFi now uses WiFi.
   fresh();
   Notecard card;
-  card.radioOn = true;
+  card.onWifi();
   ncsession::Session session;
   CHECK(session.ask(card, 0, kick) == SET);
-  CHECK_TEXT(traced(), ASKED_RADIO + " | hub.get {} | kick | " + LENGTH_GIVEN + " | kick");
+  CHECK_TEXT(traced(), ASKED_STATUS + " | hub.get {} | kick | " + LENGTH_GIVEN + " | kick");
   CHECK_EQ(card.duration, EXPECT_MINUTES);
   CHECK_EQ(J::alive(), 0);
 
   // A start while it is on cellular: neither sign, nothing sent, and the length stays.
   fresh();
-  card.radioOn = false;
+  card.onCellular();
   session.startOver();
   CHECK(session.ask(card, HOUR_MS, kick) == NO_WIFI);
-  CHECK_TEXT(traced(), ASKED_RADIO);
+  CHECK_TEXT(traced(), ASKED_STATUS);
   CHECK(card.hasDuration);
   CHECK_EQ(card.duration, EXPECT_MINUTES);
   CHECK(!session.done());
 
   // Back on WiFi at a later question: it has the length already.
   fresh();
-  card.radioOn = true;
+  card.onWifi();
   CHECK(session.ask(card, 2 * HOUR_MS, kick) == ALREADY_SET);
-  CHECK_TEXT(traced(), ASKED_RADIO + " | hub.get {} | kick");
+  CHECK_TEXT(traced(), ASKED_STATUS + " | hub.get {} | kick");
   CHECK(session.done());
+}
+
+static void testOnWifiTakesAllThree() {
+  // Without a name, a Notecard is on WiFi only where card.status says all three: connected to
+  // Notehub, the WiFi radio on, the modem off. Every other answer leaves the sessions as they are,
+  // with what is not so left out and with it named as false. Among them:
+  //   - connected, modem on, radio on: a Notecard on cellular that offers its setup access point,
+  //     or looks for the networks around it;
+  //   - modem off, radio on, not connected: one that is trying WiFi, or offers its access point
+  //     between two sessions;
+  //   - connected, modem on, radio off: on cellular.
+  for (int bits = 0; bits < 8; ++bits) {
+    for (int said = 0; said < 2; ++said) {
+      static char name[96];
+      const bool connected = (bits & 1) != 0;
+      const bool modemOn = (bits & 2) != 0;
+      const bool radioOn = (bits & 4) != 0;
+      std::snprintf(name, sizeof(name), "no name: connected %d, modem %d, radio %d%s", connected ? 1 : 0,
+                    modemOn ? 1 : 0, radioOn ? 1 : 0, said == 1 ? ", the rest named false" : "");
+      gCase = name;
+      fresh();
+      Notecard card;
+      card.connected = connected;
+      card.modemOn = modemOn;
+      card.radioOn = radioOn;
+      card.saidOff = said == 1;
+      ncsession::Session session;
+      const bool onWifi = connected && radioOn && !modemOn;
+      CHECK(session.ask(card, 0, kick) == (onWifi ? SET : NO_WIFI));
+      if (onWifi) {
+        CHECK_TEXT(traced(), ASKED_STATUS + " | hub.get {} | kick | " + LENGTH_GIVEN + " | kick");
+        CHECK_EQ(card.duration, EXPECT_MINUTES);
+      } else {
+        CHECK_TEXT(traced(), ASKED_STATUS);
+        CHECK(!card.hasDuration);
+        CHECK(!session.done());
+      }
+      CHECK_EQ(J::alive(), 0);
+    }
+  }
+
+  // A Notecard on cellular whose radio is on at every question (an access point left open) is
+  // never given a length, and one that has a length keeps it.
+  for (int has = 0; has < 2; ++has) {
+    gCase = has == 1 ? "on cellular with the radio on, a length there" : "on cellular with the radio on";
+    fresh();
+    Notecard card;
+    card.onCellular();
+    card.radioOn = true;
+    card.hasDuration = has == 1;
+    card.duration = has == 1 ? 60 : 0;
+    ncsession::Session session;
+    for (uint32_t hour = 0; hour < 48; ++hour) {
+      CHECK(session.due(hour * HOUR_MS));
+      CHECK(session.ask(card, hour * HOUR_MS, kick) == NO_WIFI);
+    }
+    CHECK_EQ(requestsMade(), 2 * 48);
+    CHECK(traced().find("hub.") == std::string::npos);
+    CHECK(card.hasDuration == (has == 1));
+    CHECK_EQ(card.duration, has == 1 ? 60 : 0);
+  }
 }
 
 static void testNoWifi() {
   gCase = "no WiFi";
-  // WiFi in the Notecard, no network, the radio off: with "wifi" left out, and with it false.
+  // WiFi in the Notecard, no network, on cellular: with "wifi" left out, and with it false.
   for (int said = 0; said < 2; ++said) {
     fresh();
     Notecard card;
-    card.wifiSaidOff = said == 1;
+    card.saidOff = said == 1;
     ncsession::Session session;
     CHECK(session.ask(card, 0, kick) == NO_WIFI);
-    CHECK_TEXT(traced(), ASKED_RADIO);
+    CHECK_TEXT(traced(), ASKED_STATUS);
     CHECK(!card.hasDuration);
     CHECK(!session.done());
     CHECK(session.outcome() == NO_WIFI);
@@ -284,7 +352,7 @@ static void testNoWifi() {
   cellular.wifiHardware = false;
   ncsession::Session session;
   CHECK(session.ask(cellular, 0, kick) == NO_WIFI);
-  CHECK_TEXT(traced(), ASKED_RADIO);
+  CHECK_TEXT(traced(), ASKED_STATUS);
   CHECK(!cellular.hasDuration);
   CHECK_EQ(J::alive(), 0);
 
@@ -294,7 +362,7 @@ static void testNoWifi() {
   odd.wifiError = "no connection to the radio yet {wifi-config}";
   ncsession::Session oddSession;
   CHECK(oddSession.ask(odd, 0, kick) == NO_WIFI);
-  CHECK_TEXT(traced(), ASKED_RADIO);
+  CHECK_TEXT(traced(), ASKED_STATUS);
 }
 
 static void testLengthIsNeverTakenOff() {
@@ -394,7 +462,7 @@ static void testFaultAtEachRequest() {
         fresh();
         Notecard card;
         if (list == 1) {
-          card.radioOn = true;
+          card.onWifi();
         } else {
           card.ssid = "HomeNetwork";
         }
@@ -432,9 +500,9 @@ static void testFaultAtEachRequest() {
     }
   }
 
-  // The radio's question of a Notecard with neither sign: a failure there is no "no WiFi".
+  // The second question of a Notecard with neither sign: a failure there is no "no WiFi".
   for (int fault = SILENT; fault <= NO_ANSWER_MEMORY; ++fault) {
-    gCase = "no sign, the radio's question fails";
+    gCase = "no sign, the second question fails";
     fresh();
     Notecard card;
     if (fault == SILENT) {
@@ -461,7 +529,7 @@ static void testNoMemoryForTheLength() {
     fresh();
     Notecard card;
     if (list == 1) {
-      card.radioOn = true;
+      card.onWifi();
     } else {
       card.ssid = "HomeNetwork";
     }
@@ -469,7 +537,7 @@ static void testNoMemoryForTheLength() {
     ncsession::Session session;
     CHECK(session.ask(card, 0, kick) == NO_ANSWER);
     CHECK_EQ(J::membersWithoutMemory(), 0);
-    CHECK_TEXT(traced(), (list == 1 ? ASKED_RADIO : ASKED_NAME) + " | hub.get {} | kick | kick");
+    CHECK_TEXT(traced(), (list == 1 ? ASKED_STATUS : ASKED_NAME) + " | hub.get {} | kick | kick");
     CHECK(!card.hasDuration);
     CHECK(!session.done());
     CHECK_EQ(J::alive(), 0);
@@ -501,7 +569,7 @@ static void testWithoutAKick() {
   gCase = "without a kick";
   fresh();
   Notecard card;
-  card.radioOn = true;
+  card.onWifi();
   ncsession::Session session;
   CHECK(session.ask(card, 0, nullptr) == SET);
   CHECK_TEXT(traced(), "card.wifi {} | card.status {} | hub.get {} | " + LENGTH_GIVEN);
@@ -597,6 +665,27 @@ static void testWhenAsked() {
     CHECK(session.due(78));  // not an hour later
   }
 
+  gCase = "when asked: a list, still connecting at the start";
+  {
+    // Server and Notecard were switched on together: at the first pass the Notecard is trying
+    // WiFi and connected to nothing yet. It is seen at the next question.
+    fresh();
+    Notecard card;
+    card.connected = false;
+    card.modemOn = false;
+    card.radioOn = true;
+    ncsession::Session session;
+    CHECK(session.ask(card, 20000, kick) == NO_WIFI);
+    CHECK(!card.hasDuration);
+    card.onWifi();
+    CHECK(!session.due(20000 + HOUR_MS - 1));
+    CHECK(session.due(20000 + HOUR_MS));
+    fresh();
+    CHECK(session.ask(card, 20000 + HOUR_MS, kick) == SET);
+    CHECK_EQ(card.duration, EXPECT_MINUTES);
+    CHECK(session.done());
+  }
+
   gCase = "when asked: WiFi set up while the device runs";
   {
     fresh();
@@ -629,7 +718,7 @@ static void testWords() {
   gCase = "the words";
   CHECK_TEXT(wordsOf(NOT_ASKED), "");
   CHECK_TEXT(wordsOf(NO_ANSWER), "Notecard gave no answer about its WiFi: asked again in an hour");
-  CHECK_TEXT(wordsOf(NO_WIFI), "Notecard has no WiFi network set up by name and its WiFi radio is off: "
+  CHECK_TEXT(wordsOf(NO_WIFI), "Notecard has no WiFi network set up by name and is not on WiFi now: "
                                "its sessions are left as they are (asked again hourly)");
   CHECK_TEXT(wordsOf(REFUSED), "Notecard uses WiFi but refused a session length of " + MINUTES_TEXT +
                                    " minutes: asked again in an hour");
@@ -831,9 +920,9 @@ static void testViewerPasses() {
   gCase = "viewer: asked at the first pass, printed once";
   fresh();
   viewer::start();
-  viewer::notecard.radioOn = true;  // networks given as a list
+  viewer::notecard.onWifi();  // networks given as a list
   viewer::serviceNotecardSession(900);
-  CHECK_TEXT(traced(), ASKED_RADIO + " | hub.get {} | kick | " + LENGTH_GIVEN + " | kick");
+  CHECK_TEXT(traced(), ASKED_STATUS + " | hub.get {} | kick | " + LENGTH_GIVEN + " | kick");
   CHECK(viewer::gNotecardSession.outcome() == SET);
   CHECK_EQ(viewer::notecard.duration, EXPECT_MINUTES);
   CHECK_TEXT(Serial.printed, wordsOf(SET) + "\n");
@@ -906,6 +995,7 @@ int main() {
   testNetworkSetUpByName();
   testAnotherLengthIsReplaced();
   testListOfNetworks();
+  testOnWifiTakesAllThree();
   testNoWifi();
   testLengthIsNeverTakenOff();
   testErrorBesideAName();

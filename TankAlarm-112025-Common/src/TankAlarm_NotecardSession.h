@@ -23,11 +23,14 @@
 // to: it is left as it is. Two signs say that a Notecard uses WiFi, and either is enough:
 //   - card.wifi names an "ssid": a network was set up by name (on the Notecard's own setup page,
 //     or by card.wifi with "ssid" and "password");
-//   - card.status says that the WiFi radio is on. Networks given as a list (card.wifi "text", or
+//   - card.status says that the Notecard is on WiFi now: "connected" to Notehub, its WiFi radio
+//     on ("wifi") and its modem off (no "cell"). Networks given as a list (card.wifi "text", or
 //     Notehub's _wifi variable) are "stored separately from the ssid and password arguments", and
-//     Blues does not say that card.wifi names one of them. A Notecard with no network at all
-//     "skips WiFi entirely", so its radio stays off. One with such a list is seen as soon as it
-//     is on WiFi at one of the hourly questions, and keeps its length from then on.
+//     Blues does not say that card.wifi names one of them. A Notecard with such a list is seen
+//     as soon as it is on WiFi at one of the hourly questions, and keeps its length from then on.
+//     The radio alone is no sign. It is also on while the Notecard offers its setup access point
+//     (card.wifi "start") and while it looks for the networks around it (card.triangulate), and
+//     both can be while a Notecard without any network of its own is connected over cellular.
 // Nothing here takes a session length off a Notecard again (hub.set "duration" -1 does): an
 // answer read wrong would then end the way back for good. So a Notecard whose WiFi was taken away
 // keeps its length until someone takes it off.
@@ -66,7 +69,7 @@ static const uint32_t ASK_EVERY_MS = 60UL * 60UL * 1000UL;
 enum Outcome : uint8_t {
   NOT_ASKED = 0,    // not asked yet since the start
   NO_ANSWER = 1,    // a request was not answered, or there was no memory for it or for its answer
-  NO_WIFI = 2,      // no WiFi network set up by name, and the WiFi radio off: sessions left as they are
+  NO_WIFI = 2,      // no WiFi network set up by name, and not on WiFi now: sessions left as they are
   REFUSED = 3,      // it uses WiFi, and answered the session length with an error
   SET = 4,          // it uses WiFi, and took the session length
   ALREADY_SET = 5,  // it uses WiFi, and its sessions had that length already
@@ -134,9 +137,10 @@ class Session {
     return silent ? UNANSWERED : (named ? THERE : ABSENT);
   }
 
-  // Is the WiFi radio on? card.status says "wifi": true while it is, so while the Notecard is on
-  // WiFi or trying it.
-  static Sign radioOn(Notecard &card) {
+  // Is the Notecard on WiFi now? card.status says so in three members together: "connected" (to
+  // Notehub), "wifi" (the WiFi radio is on) and no "cell" (the modem is off). A member that is
+  // left out reads as false.
+  static Sign onWifi(Notecard &card) {
     J *req = card.newRequest("card.status");
     if (req == nullptr) {
       return UNANSWERED;
@@ -146,19 +150,19 @@ class Session {
       return UNANSWERED;
     }
     const bool silent = silence(JGetString(rsp, "err"));
-    const bool on = JGetBool(rsp, "wifi");
+    const bool on = JGetBool(rsp, "connected") && JGetBool(rsp, "wifi") && !JGetBool(rsp, "cell");
     card.deleteResponse(rsp);
     return silent ? UNANSWERED : (on ? THERE : ABSENT);
   }
 
   static Outcome asking(Notecard &card, void (*kick)()) {
-    // 1. Does the Notecard use WiFi? A network set up by name says so; without one, a WiFi radio
-    //    that is on.
+    // 1. Does the Notecard use WiFi? A network set up by name says so; without one, a Notecard
+    //    that is on WiFi now.
     kicked(kick);
     Sign wifi = networkNamed(card);
     if (wifi == ABSENT) {
       kicked(kick);
-      wifi = radioOn(card);
+      wifi = onWifi(card);
     }
     if (wifi == UNANSWERED) {
       return NO_ANSWER;
@@ -227,7 +231,7 @@ inline void words(Outcome outcome, char *out, size_t size) {
       snprintf(out, size, "Notecard gave no answer about its WiFi: asked again in an hour");
       break;
     case NO_WIFI:
-      snprintf(out, size, "Notecard has no WiFi network set up by name and its WiFi radio is off: "
+      snprintf(out, size, "Notecard has no WiFi network set up by name and is not on WiFi now: "
                           "its sessions are left as they are (asked again hourly)");
       break;
     case REFUSED:

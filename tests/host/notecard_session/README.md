@@ -7,7 +7,7 @@ Why: the server and the viewer keep one session with Notehub open (`hub.set` wit
 The rules, which are all in the header:
 
 - The length (`TANKALARM_WIFI_SESSION_MINUTES`, 240 minutes) is given only to a Notecard that uses WiFi. Each new session over cellular costs about 4 KB of data (Blues: a cellular Notecard in continuous mode connects over TLS, and "each TLS connection adds about 4KB of overhead"), and a Notecard without WiFi has nothing to go back to.
-- Two signs say that a Notecard uses WiFi, and either is enough. `card.wifi` without arguments names an `ssid`: a network was set up by name. Or `card.status` says `"wifi": true`: the WiFi radio is on. The second sign is for networks given as a list (`card.wifi` with `text`, or Notehub's `_wifi` variable), which Blues stores "separately from the `ssid` and `password` arguments" and does not say `card.wifi` names; such a Notecard is seen as soon as it is on WiFi at one of the questions.
+- Two signs say that a Notecard uses WiFi, and either is enough. `card.wifi` without arguments names an `ssid`: a network was set up by name. Or `card.status` says that the Notecard is on WiFi now: `connected` to Notehub, its WiFi radio on (`wifi`) and its modem off (no `cell`). The second sign is for networks given as a list (`card.wifi` with `text`, or Notehub's `_wifi` variable), which Blues stores "separately from the `ssid` and `password` arguments" and does not say `card.wifi` names; such a Notecard is seen as soon as it is on WiFi at one of the questions. The radio alone is no sign: it is also on while the Notecard offers its setup access point (`card.wifi` with `start`) or looks for the networks around it (`card.triangulate`), which a Notecard on cellular can do, and a length given then would stay.
 - `hub.get` is asked first, and a Notecard that has the length is not given it again. Another length is replaced.
 - The length goes alone in its `hub.set`, so the Notecard keeps its other hub settings.
 - Nothing takes a length off a Notecard again (`hub.set` with `duration` -1 does): an answer read wrong would then end the way back for good.
@@ -19,8 +19,9 @@ The test calls `serviceNotecardSession()` itself, so `sketch_pins.py` checks wha
 
 ## What it checks
 
-- A Notecard with a network set up by name is asked `card.wifi` and `hub.get` and given `hub.set` with `duration` 240 and nothing else, in that order, with a kick before each and one after; the radio is not asked about. At the next start it has the length and is given nothing. A Notecard with another length (15, 60, 239, 241, 1440) is given 240.
-- A Notecard with no name to read back whose WiFi radio is on is asked `card.status` too, and given the length. While it is on cellular at a later start it is given nothing, and keeps its length.
+- A Notecard with a network set up by name is asked `card.wifi` and `hub.get` and given `hub.set` with `duration` 240 and nothing else, in that order, with a kick before each and one after; `card.status` is not asked, and what it would say makes no difference (on WiFi, on cellular, connected to nothing). At the next start it has the length and is given nothing. A Notecard with another length (15, 60, 239, 241, 1440) is given 240.
+- A Notecard with no name to read back that is on WiFi is asked `card.status` too, and given the length. While it is on cellular at a later start it is given nothing, and keeps its length.
+- Of the eight answers that `card.status` can give in `connected`, `cell` and `wifi`, each with what is not so left out and with it named `false`, only the one of a Notecard on WiFi leads to the length. A Notecard on cellular whose radio is on at every one of 48 hourly questions (its setup access point left open, say) is never given one, and keeps one it has. One that is still trying WiFi at the first pass, connected to nothing, is seen at the next question.
 - A Notecard with WiFi in it and no network (with `wifi` left out of `card.status`, and with it `false`), and one without WiFi at all (`card.wifi` answers with an error), are asked the two questions and no more. Over 48 hourly questions a Notecard without WiFi that has a length, this one or another, keeps it: no `hub` request goes out.
 - Over the whole run every `hub.set` carries the length and nothing beside it. None carries -1.
 - A request that gets no answer, one with no memory for it and one with no memory for its answer, at each of the three or four requests: the outcome is "no answer", nothing is asked after it, the kicks are one before each request and one after, and every request and answer is freed. An hour later the Notecard is asked again and given the length; where it had taken the length and only the answer was lost, it is found to have it.
@@ -32,14 +33,15 @@ The test calls `serviceNotecardSession()` itself, so `sketch_pins.py` checks wha
 - The viewer's `serviceNotecardSession()`: the same, printed to the serial port.
 - A build that names another length (60 minutes) gives that one, and says so in its words. A build that names 14 does not compile: the Notecard takes no length under 15 minutes.
 
-115 mistakes planted one at a time in the header and the two sketches (each comparison, each request's name and member, each early return, a kick left out, an answer or a request not freed, the hour, the texts, the log's level and source, the calls in `loop()` and `initializeNotecard()`, the header included before the config header) stop the suite, all but one that changes nothing a Notecard can answer (a named network counted before the library's own no-answer, which never names one). The test's checks stop 95 of them, `sketch_pins.py` 16, and the last three a crash (a kick that is a null pointer, called), the build that has to be refused, and the sanitizer (a request that is never freed).
+127 mistakes planted one at a time in the header and the two sketches (each comparison, each request's name and member, each of the three parts of "on WiFi now" left out, turned round or misnamed, each early return, a kick left out, an answer or a request not freed, the hour, the texts, the log's level and source, the calls in `loop()` and `initializeNotecard()`, the header included before the config header) stop the suite, all but one that changes nothing a Notecard can answer (a named network counted before the library's own no-answer, which never names one). The test's checks stop 108 of them, `sketch_pins.py` 16, and the last two a crash (a kick that is a null pointer, called) and the build that has to be refused.
 
 ## What it cannot check
 
-The Notecard here is a stand-in written from Blues' documentation. No real Notecard has run this code yet. Three things only a Notecard can show:
+The Notecard here is a stand-in written from Blues' documentation. No real Notecard has run this code yet. Four things only a Notecard can show:
 
 - whether a length given while a session is open counts for that session, or only from the next one (if only from the next, the first return to WiFi after an install needs one restart of the Notecard, by a power cycle);
-- what `card.wifi` answers on a Notecard whose networks were given as a list, and whether `card.status` then says `wifi` while it is on WiFi;
+- what `card.wifi` answers on a Notecard whose networks were given as a list, and whether `card.status` then says `connected` and `wifi` and no `cell` while it is on WiFi;
+- whether `hub.get` names the length (Blues' API reference says it does; if it did not, the length would be given again at every start, which changes nothing else);
 - how the six session ends a day show in Notehub.
 
 The serial log's line at a start says which case a server is in.
