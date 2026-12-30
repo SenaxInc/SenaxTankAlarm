@@ -33,6 +33,14 @@
 //     The radio alone is no sign. It is also on while the Notecard offers its setup access point
 //     (card.wifi "start") and while it looks for the networks around it (card.triangulate), and
 //     both can be while a Notecard without any network of its own is connected over cellular.
+//     So a Notecard that names its modem as on is taken to be on cellular. An answer on Blues'
+//     forum calls card.status, with these two members, the best way to tell which of the two a
+//     Notecard Cell+WiFi is on, and says that they are set only while a connection is active
+//     (https://discuss.blues.com/t/managing-state-of-cell-vs-wifi-connection-with-notecard-cell-wifi/2405,
+//     read 2026-12-30); Blues names no setting that keeps both on. No Notecard has shown it here.
+//     One that uses WiFi and is not seen by either sign is left as it was before this file, and
+//     can be given its length by hand ({"req":"hub.set","duration":240}): nothing here takes it
+//     off.
 // Nothing here takes a session length off a Notecard again (hub.set "duration" -1 does): an
 // answer read wrong would then end the way back for good. So a Notecard whose WiFi was taken away
 // keeps its length until someone takes it off. One that still names its network is given the
