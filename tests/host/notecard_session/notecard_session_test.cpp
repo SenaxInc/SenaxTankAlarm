@@ -155,8 +155,10 @@ using ncsession::NO_WIFI;
 using ncsession::REFUSED;
 using ncsession::SET;
 
-// An hour, written out here: the hour of the header is checked against it.
-static const uint32_t HOUR_MS = 3600000UL;
+// The time between two questions, five minutes, written out here: the header's is checked
+// against it. In seconds too, for the passes that are a second apart.
+static const uint32_t AGAIN_MS = 300000UL;
+static const uint32_t AGAIN_S = 300UL;
 
 static const std::string ASKED_NAME = "kick | card.wifi {} | kick";
 static const std::string ASKED_STATUS = ASKED_NAME + " | card.status {} | kick";
@@ -166,7 +168,10 @@ static void testSettings() {
   gCase = "the settings";
   CHECK_EQ(ncsession::MINUTES, EXPECT_MINUTES);
   CHECK_EQ(TANKALARM_WIFI_SESSION_MINUTES, EXPECT_MINUTES);
-  CHECK_EQ(ncsession::ASK_EVERY_MS, HOUR_MS);
+  CHECK_EQ(ncsession::ASK_EVERY_MS, AGAIN_MS);
+  CHECK_EQ(ncsession::ASK_EVERY_MINUTES, 5);
+  CHECK_EQ(AGAIN_S * 1000UL, AGAIN_MS);
+  CHECK(!ncsession::SWITCHED_OFF);
   // The Notecard takes no length under 15 minutes (the header refuses to build with one: the
   // Makefile tries that).
   CHECK(ncsession::MINUTES >= 15);
@@ -255,7 +260,7 @@ static void testListOfNetworks() {
   fresh();
   card.onCellular();
   session.startOver();
-  CHECK(session.ask(card, HOUR_MS, kick) == NO_WIFI);
+  CHECK(session.ask(card, AGAIN_MS, kick) == NO_WIFI);
   CHECK_TEXT(traced(), ASKED_STATUS);
   CHECK(card.hasDuration);
   CHECK_EQ(card.duration, EXPECT_MINUTES);
@@ -264,7 +269,7 @@ static void testListOfNetworks() {
   // Back on WiFi at a later question: it has the length already.
   fresh();
   card.onWifi();
-  CHECK(session.ask(card, 2 * HOUR_MS, kick) == ALREADY_SET);
+  CHECK(session.ask(card, 2 * AGAIN_MS, kick) == ALREADY_SET);
   CHECK_TEXT(traced(), ASKED_STATUS + " | hub.get {} | kick");
   CHECK(session.done());
 }
@@ -319,9 +324,9 @@ static void testOnWifiTakesAllThree() {
     card.hasDuration = has == 1;
     card.duration = has == 1 ? 60 : 0;
     ncsession::Session session;
-    for (uint32_t hour = 0; hour < 48; ++hour) {
-      CHECK(session.due(hour * HOUR_MS));
-      CHECK(session.ask(card, hour * HOUR_MS, kick) == NO_WIFI);
+    for (uint32_t turn = 0; turn < 48; ++turn) {
+      CHECK(session.due(turn * AGAIN_MS));
+      CHECK(session.ask(card, turn * AGAIN_MS, kick) == NO_WIFI);
     }
     CHECK_EQ(requestsMade(), 2 * 48);
     CHECK(traced().find("hub.") == std::string::npos);
@@ -377,9 +382,9 @@ static void testLengthIsNeverTakenOff() {
       card.hasDuration = true;
       card.duration = length;
       ncsession::Session session;
-      for (uint32_t hour = 0; hour < 48; ++hour) {
-        CHECK(session.due(hour * HOUR_MS));
-        CHECK(session.ask(card, hour * HOUR_MS, kick) == NO_WIFI);
+      for (uint32_t turn = 0; turn < 48; ++turn) {
+        CHECK(session.due(turn * AGAIN_MS));
+        CHECK(session.ask(card, turn * AGAIN_MS, kick) == NO_WIFI);
       }
       CHECK_EQ(requestsMade(), 2 * 48);  // card.wifi and card.status, no hub request
       CHECK(traced().find("hub.") == std::string::npos);
@@ -429,15 +434,15 @@ static void testRefused() {
   CHECK(!session.done());
   CHECK_EQ(J::alive(), 0);
 
-  // Asked again an hour later, and again refused; then taken.
-  CHECK(!session.due(500 + HOUR_MS - 1));
-  CHECK(session.due(500 + HOUR_MS));
+  // Asked again five minutes later, and again refused; then taken.
+  CHECK(!session.due(500 + AGAIN_MS - 1));
+  CHECK(session.due(500 + AGAIN_MS));
   fresh();
-  CHECK(session.ask(card, 500 + HOUR_MS, kick) == REFUSED);
-  CHECK(session.due(500 + 2 * HOUR_MS));
+  CHECK(session.ask(card, 500 + AGAIN_MS, kick) == REFUSED);
+  CHECK(session.due(500 + 2 * AGAIN_MS));
   fresh();
   card.hubSetError.clear();
-  CHECK(session.ask(card, 500 + 2 * HOUR_MS, kick) == SET);
+  CHECK(session.ask(card, 500 + 2 * AGAIN_MS, kick) == SET);
   CHECK(session.done());
   CHECK_EQ(card.duration, EXPECT_MINUTES);
 }
@@ -487,12 +492,12 @@ static void testFaultAtEachRequest() {
         const bool took = fault == NO_ANSWER_MEMORY && at == requests - 1;
         CHECK(card.hasDuration == took);
 
-        // An hour later the Notecard answers.
-        CHECK(!session.due(HOUR_MS - 1));
-        CHECK(session.due(HOUR_MS));
+        // Five minutes later the Notecard answers.
+        CHECK(!session.due(AGAIN_MS - 1));
+        CHECK(session.due(AGAIN_MS));
         fresh();
         card.silentAt = card.noRequestAt = card.noAnswerAt = -1;
-        CHECK(session.ask(card, HOUR_MS, kick) == (took ? ALREADY_SET : SET));
+        CHECK(session.ask(card, AGAIN_MS, kick) == (took ? ALREADY_SET : SET));
         CHECK(session.done());
         CHECK_EQ(card.duration, EXPECT_MINUTES);
         CHECK_EQ(J::alive(), 0);
@@ -524,7 +529,7 @@ static void testFaultAtEachRequest() {
 static void testNoMemoryForTheLength() {
   gCase = "no memory for the length";
   // The request is not sent without its length: an empty hub.set would be answered like one that
-  // was taken. It is freed, and the Notecard is asked again an hour later.
+  // was taken. It is freed, and the Notecard is asked again five minutes later.
   for (int list = 0; list < 2; ++list) {
     fresh();
     Notecard card;
@@ -541,10 +546,10 @@ static void testNoMemoryForTheLength() {
     CHECK(!card.hasDuration);
     CHECK(!session.done());
     CHECK_EQ(J::alive(), 0);
-    CHECK(!session.due(HOUR_MS - 1));
-    CHECK(session.due(HOUR_MS));
+    CHECK(!session.due(AGAIN_MS - 1));
+    CHECK(session.due(AGAIN_MS));
     fresh();
-    CHECK(session.ask(card, HOUR_MS, kick) == SET);
+    CHECK(session.ask(card, AGAIN_MS, kick) == SET);
     CHECK_EQ(card.duration, EXPECT_MINUTES);
     CHECK_EQ(J::alive(), 0);
   }
@@ -586,13 +591,13 @@ static void testWhenAsked() {
   gCase = "when asked: at a start";
   {
     const ncsession::Session session;
-    const uint32_t times[] = {0, 1, 999, HOUR_MS, 0x7FFFFFFFUL, 0xFFFFFFFFUL};
+    const uint32_t times[] = {0, 1, 999, AGAIN_MS, 0x7FFFFFFFUL, 0xFFFFFFFFUL};
     for (uint32_t now : times) {
       CHECK(session.due(now));
     }
   }
 
-  gCase = "when asked: hourly while there is no WiFi";
+  gCase = "when asked: every five minutes while there is no WiFi";
   {
     fresh();
     Notecard card;
@@ -601,15 +606,15 @@ static void testWhenAsked() {
     CHECK(session.ask(card, first, kick) == NO_WIFI);
     CHECK(!session.due(first));
     CHECK(!session.due(first + 1));
-    CHECK(!session.due(first + HOUR_MS - 1));
-    CHECK(session.due(first + HOUR_MS));
-    CHECK(session.due(first + HOUR_MS + 1));
-    CHECK(session.due(first + 5 * HOUR_MS));
-    // The hour counts from the last question, not from the first.
-    CHECK(session.ask(card, first + HOUR_MS + 7000, kick) == NO_WIFI);
-    CHECK(!session.due(first + 2 * HOUR_MS));
-    CHECK(!session.due(first + 2 * HOUR_MS + 6999));
-    CHECK(session.due(first + 2 * HOUR_MS + 7000));
+    CHECK(!session.due(first + AGAIN_MS - 1));
+    CHECK(session.due(first + AGAIN_MS));
+    CHECK(session.due(first + AGAIN_MS + 1));
+    CHECK(session.due(first + 5 * AGAIN_MS));
+    // The five minutes count from the last question, not from the first.
+    CHECK(session.ask(card, first + AGAIN_MS + 7000, kick) == NO_WIFI);
+    CHECK(!session.due(first + 2 * AGAIN_MS));
+    CHECK(!session.due(first + 2 * AGAIN_MS + 6999));
+    CHECK(session.due(first + 2 * AGAIN_MS + 7000));
   }
 
   gCase = "when asked: across the clock's wrap";
@@ -621,9 +626,9 @@ static void testWhenAsked() {
     CHECK(session.ask(card, before, kick) == NO_WIFI);
     CHECK(!session.due(0xFFFFFFFFUL));
     CHECK(!session.due(0));
-    CHECK(!session.due(static_cast<uint32_t>(before + HOUR_MS - 1)));
-    CHECK(static_cast<uint32_t>(before + HOUR_MS) < before);  // the clock started over
-    CHECK(session.due(static_cast<uint32_t>(before + HOUR_MS)));
+    CHECK(!session.due(static_cast<uint32_t>(before + AGAIN_MS - 1)));
+    CHECK(static_cast<uint32_t>(before + AGAIN_MS) < before);  // the clock started over
+    CHECK(session.due(static_cast<uint32_t>(before + AGAIN_MS)));
   }
 
   gCase = "when asked: never again once the length is there";
@@ -651,7 +656,7 @@ static void testWhenAsked() {
     CHECK(!session.done());
     fresh();
     CHECK(session.ask(card, now, kick) == ALREADY_SET);
-    CHECK(!session.due(now + HOUR_MS));
+    CHECK(!session.due(now + AGAIN_MS));
   }
 
   gCase = "when asked: a start over right after a question";
@@ -662,7 +667,7 @@ static void testWhenAsked() {
     CHECK(session.ask(card, 77, kick) == NO_WIFI);
     CHECK(!session.due(78));
     session.startOver();
-    CHECK(session.due(78));  // not an hour later
+    CHECK(session.due(78));  // not five minutes later
   }
 
   gCase = "when asked: a list, still connecting at the start";
@@ -678,10 +683,10 @@ static void testWhenAsked() {
     CHECK(session.ask(card, 20000, kick) == NO_WIFI);
     CHECK(!card.hasDuration);
     card.onWifi();
-    CHECK(!session.due(20000 + HOUR_MS - 1));
-    CHECK(session.due(20000 + HOUR_MS));
+    CHECK(!session.due(20000 + AGAIN_MS - 1));
+    CHECK(session.due(20000 + AGAIN_MS));
     fresh();
-    CHECK(session.ask(card, 20000 + HOUR_MS, kick) == SET);
+    CHECK(session.ask(card, 20000 + AGAIN_MS, kick) == SET);
     CHECK_EQ(card.duration, EXPECT_MINUTES);
     CHECK(session.done());
   }
@@ -693,10 +698,10 @@ static void testWhenAsked() {
     ncsession::Session session;
     CHECK(session.ask(card, 0, kick) == NO_WIFI);
     card.ssid = "HomeNetwork";
-    CHECK(!session.due(HOUR_MS - 1));  // seen at the next question, within the hour
-    CHECK(session.due(HOUR_MS));
+    CHECK(!session.due(AGAIN_MS - 1));  // seen at the next question, within five minutes
+    CHECK(session.due(AGAIN_MS));
     fresh();
-    CHECK(session.ask(card, HOUR_MS, kick) == SET);
+    CHECK(session.ask(card, AGAIN_MS, kick) == SET);
     CHECK_EQ(card.duration, EXPECT_MINUTES);
   }
 }
@@ -717,11 +722,11 @@ static size_t digits(unsigned long number) { return std::to_string(number).size(
 static void testWords() {
   gCase = "the words";
   CHECK_TEXT(wordsOf(NOT_ASKED), "");
-  CHECK_TEXT(wordsOf(NO_ANSWER), "Notecard gave no answer about its WiFi: asked again in an hour");
+  CHECK_TEXT(wordsOf(NO_ANSWER), "Notecard gave no answer about its WiFi: asked again in 5 minutes");
   CHECK_TEXT(wordsOf(NO_WIFI), "Notecard has no WiFi network set up by name and is not on WiFi now: "
-                               "its sessions are left as they are (asked again hourly)");
+                               "its sessions are left as they are (asked again every 5 minutes)");
   CHECK_TEXT(wordsOf(REFUSED), "Notecard uses WiFi but refused a session length of " + MINUTES_TEXT +
-                                   " minutes: asked again in an hour");
+                                   " minutes: asked again in 5 minutes");
   CHECK_TEXT(wordsOf(SET), "Notecard uses WiFi: its sessions now end after " + MINUTES_TEXT +
                                " minutes, so it goes back to WiFi after an outage");
   CHECK_TEXT(wordsOf(ALREADY_SET), "Notecard uses WiFi: its sessions end after " + MINUTES_TEXT +
@@ -808,17 +813,17 @@ static void testServerPasses() {
   }
   CHECK_TEXT(Serial.printed, wordsOf(ALREADY_SET) + "\n");
 
-  gCase = "server: no WiFi, asked hourly, logged once";
+  gCase = "server: no WiFi, asked every five minutes, logged once";
   fresh();
   server::start();
   uint32_t asks = 0;
   now = 0xFFFF0000UL;  // over the clock's wrap
-  for (uint32_t pass = 0; pass <= 5UL * 3600UL; ++pass) {  // five hours of passes, a second apart
+  for (uint32_t pass = 0; pass <= 5UL * AGAIN_S; ++pass) {  // 25 minutes of passes, a second apart
     const size_t before = hostTrace().size();
     server::serviceNotecardSession(now);
     if (hostTrace().size() != before) {
       ++asks;
-      CHECK_EQ(pass % 3600UL, 0);  // on the hour, counted from the first
+      CHECK_EQ(pass % AGAIN_S, 0);  // every five minutes to the second, counted from the first
       CHECK_EQ(hostTrace().size() - before, 5);  // two requests, three kicks
     }
     now += 1000UL;
@@ -833,11 +838,11 @@ static void testServerPasses() {
   }
   CHECK_TEXT(Serial.printed, wordsOf(NO_WIFI) + "\n");
 
-  // WiFi is set up on it: seen at the next hour's question, logged as the new outcome.
+  // WiFi is set up on it: seen at the next question, logged as the new outcome.
   fresh();
   server::notecard.ssid = "HomeNetwork";
   asks = 0;
-  for (uint32_t pass = 0; pass <= 2UL * 3600UL; ++pass) {
+  for (uint32_t pass = 0; pass <= 2UL * AGAIN_S; ++pass) {
     const size_t before = hostTrace().size();
     server::serviceNotecardSession(now);
     asks += hostTrace().size() != before ? 1 : 0;
@@ -865,19 +870,19 @@ static void testServerPasses() {
     CHECK_TEXT(server::gLogged[0].level, "warn");
     CHECK_TEXT(server::gLogged[0].source, "notecard");
   }
-  // Silent again an hour later: asked, and not logged a second time.
+  // Silent again five minutes later: asked, and not logged a second time.
   server::notecard.silentAt = 1;  // the Notecard's next request
   fresh();
-  server::serviceNotecardSession(HOUR_MS - 1);
+  server::serviceNotecardSession(AGAIN_MS - 1);
   CHECK_EQ(hostTrace().size(), 0);
-  server::serviceNotecardSession(HOUR_MS);
+  server::serviceNotecardSession(AGAIN_MS);
   CHECK_TEXT(traced(), ASKED_NAME);
   CHECK_EQ(server::gLogged.size(), 1);
   CHECK_TEXT(Serial.printed, "");
   // Then it answers, and refuses the length.
   server::notecard.hubSetError = "duration: no such option in this version {not-supported}";
   fresh();
-  server::serviceNotecardSession(2 * HOUR_MS);
+  server::serviceNotecardSession(2 * AGAIN_MS);
   CHECK(server::gNotecardSession.outcome() == REFUSED);
   CHECK_EQ(server::gLogged.size(), 2);
   if (server::gLogged.size() == 2) {
@@ -888,7 +893,7 @@ static void testServerPasses() {
   // Then it takes it.
   server::notecard.hubSetError.clear();
   fresh();
-  server::serviceNotecardSession(3 * HOUR_MS);
+  server::serviceNotecardSession(3 * AGAIN_MS);
   CHECK(server::gNotecardSession.outcome() == SET);
   CHECK_EQ(server::gLogged.size(), 3);
   if (server::gLogged.size() == 3) {
@@ -907,7 +912,7 @@ static void testServerPasses() {
   CHECK_EQ(hostTrace().size(), 0);
   CHECK(server::gNotecardSession.outcome() == NOT_ASKED);
   CHECK_EQ(server::gLogged.size(), 0);
-  // Available again: asked at that pass, not an hour later.
+  // Available again: asked at that pass, not five minutes later.
   server::gNotecardAvailable = true;
   server::serviceNotecardSession(3UL * 3600UL * 1000UL + 250);
   CHECK(server::gNotecardSession.outcome() == SET);
@@ -937,18 +942,18 @@ static void testViewerPasses() {
   CHECK_EQ(hostTrace().size(), 0);
   CHECK_TEXT(Serial.printed, "");
 
-  gCase = "viewer: no WiFi, asked hourly, printed once";
+  gCase = "viewer: no WiFi, asked every five minutes, printed once";
   fresh();
   viewer::start();
   viewer::notecard.wifiHardware = false;
   uint32_t asks = 0;
   now = 0xFFFF0000UL;
-  for (uint32_t pass = 0; pass <= 5UL * 3600UL; ++pass) {
+  for (uint32_t pass = 0; pass <= 5UL * AGAIN_S; ++pass) {
     const size_t before = hostTrace().size();
     viewer::serviceNotecardSession(now);
     if (hostTrace().size() != before) {
       ++asks;
-      CHECK_EQ(pass % 3600UL, 0);
+      CHECK_EQ(pass % AGAIN_S, 0);
     }
     now += 1000UL;
   }
@@ -965,9 +970,9 @@ static void testViewerPasses() {
   CHECK(viewer::gNotecardSession.outcome() == NO_ANSWER);
   CHECK_TEXT(Serial.printed, wordsOf(NO_ANSWER) + "\n");
   fresh();
-  viewer::serviceNotecardSession(HOUR_MS - 1);
+  viewer::serviceNotecardSession(AGAIN_MS - 1);
   CHECK_EQ(hostTrace().size(), 0);
-  viewer::serviceNotecardSession(HOUR_MS);
+  viewer::serviceNotecardSession(AGAIN_MS);
   CHECK(viewer::gNotecardSession.outcome() == SET);
   CHECK_TEXT(Serial.printed, wordsOf(SET) + "\n");
 
@@ -987,10 +992,96 @@ static void testViewerPasses() {
   CHECK_EQ(J::alive(), 0);
 }
 
+// ---- A build that switches the length off (TANKALARM_WIFI_SESSION_MINUTES 0) ----
+static void testSwitchedOff() {
+  gCase = "switched off: the settings";
+  CHECK(ncsession::SWITCHED_OFF);
+  CHECK_EQ(ncsession::MINUTES, 0);
+  CHECK_EQ(TANKALARM_WIFI_SESSION_MINUTES, 0);
+
+  // Whatever the Notecard is (no WiFi, a named network, on WiFi with a list, a length there): it
+  // is never due, and a question asks nothing, kicks nothing and gives nothing.
+  for (int kind = 0; kind < 4; ++kind) {
+    gCase = "switched off: nothing asked";
+    fresh();
+    Notecard card;
+    if (kind == 1 || kind == 3) {
+      card.ssid = "HomeNetwork";
+    }
+    if (kind == 2) {
+      card.onWifi();
+    }
+    if (kind == 3) {
+      card.hasDuration = true;
+      card.duration = 240;
+    }
+    ncsession::Session session;
+    const uint32_t times[] = {0, 1, AGAIN_MS, 86400000UL, 0x7FFFFFFFUL, 0xFFFFFFFFUL};
+    for (uint32_t now : times) {
+      CHECK(!session.due(now));
+      CHECK(session.ask(card, now, kick) == NOT_ASKED);
+      CHECK(!session.due(now + AGAIN_MS));
+    }
+    session.startOver();
+    CHECK(!session.due(0));
+    CHECK(session.outcome() == NOT_ASKED);
+    CHECK(!session.done());
+    CHECK_EQ(hostTrace().size(), 0);
+    CHECK(card.hasDuration == (kind == 3));
+    CHECK_EQ(card.duration, kind == 3 ? 240 : 0);
+    CHECK_EQ(J::alive(), 0);
+  }
+
+  // The sketches' passes: a day of them, a second apart, across the clock's wrap, with the
+  // settings given anew on the way. Nothing asked, nothing logged or printed.
+  gCase = "switched off: the server's passes";
+  fresh();
+  server::start();
+  server::notecard.ssid = "HomeNetwork";
+  uint32_t now = 0xFFFF0000UL;
+  for (uint32_t pass = 0; pass < 86400UL; ++pass) {
+    if (pass == 40000UL) {
+      server::gNotecardSession.startOver();
+    }
+    server::serviceNotecardSession(now);
+    now += 1000UL;
+  }
+  CHECK_EQ(hostTrace().size(), 0);
+  CHECK_EQ(server::gLogged.size(), 0);
+  CHECK_TEXT(Serial.printed, "");
+  CHECK(!server::notecard.hasDuration);
+  CHECK(server::gNotecardSession.outcome() == NOT_ASKED);
+
+  gCase = "switched off: the viewer's passes";
+  fresh();
+  viewer::start();
+  viewer::notecard.onWifi();
+  now = 0xFFFF0000UL;
+  for (uint32_t pass = 0; pass < 86400UL; ++pass) {
+    viewer::serviceNotecardSession(now);
+    now += 1000UL;
+  }
+  CHECK_EQ(hostTrace().size(), 0);
+  CHECK_TEXT(Serial.printed, "");
+  CHECK(!viewer::notecard.hasDuration);
+  CHECK(viewer::gNotecardSession.outcome() == NOT_ASKED);
+}
+
 int main() {
   // Each line as it is printed: a run that the sanitizer ends still shows the checks that failed
   // before it.
   std::setvbuf(stdout, nullptr, _IOLBF, 0);
+  if (ncsession::SWITCHED_OFF) {
+    // The build that names 0 minutes: its own checks, and none of the others, which all are
+    // about a Notecard that is asked.
+    testSwitchedOff();
+    gCase = "switched off: no hub.set in the run";
+    fresh();
+    CHECK_EQ(gHubSets, 0);
+    CHECK_EQ(J::alive(), 0);
+    std::printf("notecard_session (switched off): %d checks, %d failed\n", gChecks, gFailures);
+    return gFailures ? 1 : 0;
+  }
   testSettings();
   testNetworkSetUpByName();
   testAnotherLengthIsReplaced();

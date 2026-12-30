@@ -90,9 +90,9 @@ Host tests: `tests/host/web_answer`.
 
 ### TankAlarm_NotecardSession.h
 For the server and the viewer, which keep one connection to Notehub open (each includes it itself, after its `ServerConfig.h` or `ViewerConfig.h`):
-- `ncsession::Session` - Gives the Notecard's sessions with Notehub a length (`hub.set` with `duration`) where the Notecard uses WiFi, so that a Notecard that fell back to cellular goes back to WiFi by itself: without a length it stays on cellular for as long as that connection holds. `due()` says when to ask the Notecard (at the first pass after `startOver()`, then hourly until the length is there), `ask()` asks it (`card.wifi`, `card.status`, `hub.get`, `hub.set`) and kicks the watchdog before each request
+- `ncsession::Session` - Gives the Notecard's sessions with Notehub a length (`hub.set` with `duration`) where the Notecard uses WiFi, so that a Notecard that fell back to cellular goes back to WiFi by itself: without a length it stays on cellular for as long as that connection holds. `due()` says when to ask the Notecard (at the first pass after `startOver()`, then every five minutes until the length is there), `ask()` asks it (`card.wifi`, `card.status`, `hub.get`, `hub.set`) and kicks the watchdog before each request
 - `ncsession::words()` - The outcome as a line for the serial log
-- `TANKALARM_WIFI_SESSION_MINUTES` - The length, 240 minutes unless the build names another (15 at the least)
+- `TANKALARM_WIFI_SESSION_MINUTES` - The length, 240 minutes unless the build names another (15 at the least, or 0 to switch it off)
 
 A Notecard that does not use WiFi is left as it is, and nothing takes a length off again. The reasons, and what each new connection costs, are at the head of the file. For a person: [Server README](../TankAlarm-112025-Server-BluesOpta/README.md#the-notecard-on-wifi).
 

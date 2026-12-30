@@ -9,11 +9,12 @@
 # The two functions stay in their sketches: ../tools/lift_from_sketch.py (python3) lifts what is
 # named below into the build folder, and the test includes it from there. sketch_pins.py checks
 # what the test cannot see: that each sketch's loop() makes the call, and that the server's
-# initializeNotecard() starts the question over. Builds the test three times and runs each build:
-# with AddressSanitizer and UndefinedBehaviorSanitizer at -O1, plain at -O2, and plain at -O2 as a
-# build that names another length (60 minutes). A fourth build, with a length under the Notecard's
-# 15 minutes, has to be refused by the header. The suite needs no ArduinoJson; ARDUINOJSON_DIR is
-# accepted (CI passes it to every suite) but unused.
+# initializeNotecard() starts the question over. Builds the test four times and runs each build:
+# with AddressSanitizer and UndefinedBehaviorSanitizer at -O1, plain at -O2, plain at -O2 as a
+# build that names another length (60 minutes), and with the sanitizers as a build that switches
+# the length off (0 minutes). Builds with a length under the Notecard's 15 minutes (1 and 14)
+# have to be refused by the header. The suite needs no ArduinoJson; ARDUINOJSON_DIR is accepted
+# (CI passes it to every suite) but unused.
 #
 # The suite is compiled as C++14 because that is what the Opta's toolchain speaks.
 
@@ -57,15 +58,17 @@ DEPS          := $(SRC) $(HEADER) $(SERVER_LIFTED) $(VIEWER_LIFTED) $(SUITE_DIR)
 TEST_SAN   := $(BUILD_DIR)/notecard_session_test_san
 TEST_O2    := $(BUILD_DIR)/notecard_session_test_o2
 TEST_OTHER := $(BUILD_DIR)/notecard_session_test_other
+TEST_OFF   := $(BUILD_DIR)/notecard_session_test_off
 
 .PHONY: test all clean
 
-all: $(PINS) $(TOO_SHORT) $(TEST_SAN) $(TEST_O2) $(TEST_OTHER)
+all: $(PINS) $(TOO_SHORT) $(TEST_SAN) $(TEST_O2) $(TEST_OTHER) $(TEST_OFF)
 
-test: $(PINS) $(TOO_SHORT) $(TEST_SAN) $(TEST_O2) $(TEST_OTHER)
+test: $(PINS) $(TOO_SHORT) $(TEST_SAN) $(TEST_O2) $(TEST_OTHER) $(TEST_OFF)
 	$(TEST_SAN)
 	$(TEST_O2)
 	$(TEST_OTHER)
+	$(TEST_OFF)
 
 # The stamp is written only when every check holds: a sketch that no longer makes one of the calls
 # stops the build until it does again.
@@ -99,21 +102,29 @@ $(TEST_OTHER): $(DEPS)
 	$(CXX) $(CXXFLAGS) $(OPTIMIZE) $(CPPFLAGS) -DTANKALARM_WIFI_SESSION_MINUTES=$(OTHER_MINUTES) \
 	  -DEXPECT_MINUTES=$(OTHER_MINUTES) $(SRC) -o $@
 
-# The Notecard takes no session length under 15 minutes: a build that names 14 is refused, and the
-# compiler's words say why. Refused for any other reason, the stamp is not written.
+# A build that names 0 minutes switches the length off: the Notecard is asked nothing.
+$(TEST_OFF): $(DEPS)
+	@mkdir -p $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(SANITIZE) $(CPPFLAGS) -DTANKALARM_WIFI_SESSION_MINUTES=0 -DEXPECT_MINUTES=0 \
+	  $(SRC) -o $@
+
+# The Notecard takes no session length under 15 minutes: a build that names 1 or 14 is refused,
+# and the compiler's words say why. Refused for any other reason, the stamp is not written.
 $(TOO_SHORT): $(DEPS)
 	@mkdir -p $(BUILD_DIR)
-	@if $(CXX) $(CXXFLAGS) $(CPPFLAGS) -DTANKALARM_WIFI_SESSION_MINUTES=14 -DEXPECT_MINUTES=14 \
-	    -fsyntax-only $(SRC) 2> $@.log; then \
-	  echo "notecard_session: a session length of 14 minutes was built, and the header has to refuse it"; \
-	  exit 1; \
-	fi
-	@if ! grep -q "no session length under 15 minutes" $@.log; then \
-	  cat $@.log; \
-	  echo "notecard_session: a session length of 14 minutes was refused, but not by the header's check"; \
-	  exit 1; \
-	fi
-	@echo "a session length of 14 minutes is refused by the header"
+	@for minutes in 1 14; do \
+	  if $(CXX) $(CXXFLAGS) $(CPPFLAGS) -DTANKALARM_WIFI_SESSION_MINUTES=$$minutes \
+	      -DEXPECT_MINUTES=$$minutes -fsyntax-only $(SRC) 2> $@.log; then \
+	    echo "notecard_session: a build that names $$minutes for the session length was built, and the header has to refuse it"; \
+	    exit 1; \
+	  fi; \
+	  if ! grep -q "no session length under 15 minutes" $@.log; then \
+	    cat $@.log; \
+	    echo "notecard_session: a build that names $$minutes for the session length was refused, but not by the header's check"; \
+	    exit 1; \
+	  fi; \
+	  echo "a build that names $$minutes for the session length is refused by the header"; \
+	done
 	@touch $@
 
 clean:

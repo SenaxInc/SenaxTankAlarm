@@ -120,7 +120,7 @@
 
 // How long the Notecard's sessions with Notehub last where it uses WiFi, so that it goes back to
 // WiFi after an outage (host-tested in tests/host/notecard_session). Included after ServerConfig.h,
-// which can name another length (TANKALARM_WIFI_SESSION_MINUTES).
+// which can name another length, or 0 for none (TANKALARM_WIFI_SESSION_MINUTES).
 #include <TankAlarm_NotecardSession.h>
 
 #ifndef DEFAULT_SERVER_PRODUCT_UID
@@ -12000,12 +12000,13 @@ static bool learnServerUid(bool kickWatchdog) {
 // goes back to WiFi after an outage: without one it stays on cellular for as long as the cellular
 // session lasts that the outage began (TankAlarm_NotecardSession.h has the why and the rules).
 // loop() calls it at every pass. It asks the Notecard at the first pass after its settings were
-// given (initializeNotecard()) and then hourly, until the Notecard uses WiFi and its sessions
-// have their length; a Notecard without WiFi is only asked. Not while the Notecard is marked
-// unavailable: loop()'s health check asks it then. Also while the server is paused (gPaused): the
-// pause leaves the clients' notes in the Notecard, and this takes none. Each of its requests is
-// kicked for, as the library waits up to 30 seconds for an answer. What came of it is logged when
-// that changes, so once at every start.
+// given (initializeNotecard()) and then every five minutes, until the Notecard uses WiFi and its
+// sessions have their length; a Notecard without WiFi is only asked. Not while the Notecard is
+// marked unavailable: loop()'s health check asks it then. Also while the server is paused
+// (gPaused): the pause leaves the clients' notes in the Notecard, and this takes none. Each of
+// its requests is kicked for, as the library waits up to 30 seconds for an answer. What came of
+// it is logged when that changes, so once at every start. A build that names 0 minutes asks
+// nothing and logs nothing.
 static void serviceNotecardSession(unsigned long now) {
   if (!gNotecardAvailable || !gNotecardSession.due(now)) {
     return;

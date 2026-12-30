@@ -27,13 +27,17 @@
 //     on ("wifi") and its modem off (no "cell"). Networks given as a list (card.wifi "text", or
 //     Notehub's _wifi variable) are "stored separately from the ssid and password arguments", and
 //     Blues does not say that card.wifi names one of them. A Notecard with such a list is seen
-//     as soon as it is on WiFi at one of the hourly questions, and keeps its length from then on.
+//     as soon as it is on WiFi at one of the questions, which come every five minutes until
+//     then, and keeps its length from then on. While it is on cellular it is not seen: that
+//     Notecard has to be on WiFi once, after a start of its own if need be.
 //     The radio alone is no sign. It is also on while the Notecard offers its setup access point
 //     (card.wifi "start") and while it looks for the networks around it (card.triangulate), and
 //     both can be while a Notecard without any network of its own is connected over cellular.
 // Nothing here takes a session length off a Notecard again (hub.set "duration" -1 does): an
 // answer read wrong would then end the way back for good. So a Notecard whose WiFi was taken away
-// keeps its length until someone takes it off.
+// keeps its length until someone takes it off. One that still names its network is given the
+// length again at the next start: the network has to be cleared from it too (card.wifi with
+// "ssid" and "password" "-"), or the build has to switch the length off (below).
 
 #ifndef TANKALARM_NOTECARD_SESSION_H
 #define TANKALARM_NOTECARD_SESSION_H
@@ -47,11 +51,14 @@
 
 // The length of a session, in minutes, on a Notecard that uses WiFi. After a WiFi outage the
 // Notecard is back on WiFi when the cellular session that the outage began has lasted this long
-// (Blues' hour since the failed attempt has passed by then). While WiFi stays away each session
-// ends after this long too, and the next one, over cellular again, costs its 4 KB: six a day at
-// 240 minutes. On WiFi a new session costs no cellular data. The Notecard takes no less than 15.
+// (Blues' hour since the failed attempt has passed by then; a build that names less than 60 is
+// back no sooner than with the first session that begins after that hour). While WiFi stays away
+// each session ends after this long too, and the next one, over cellular again, costs its 4 KB:
+// six a day at 240 minutes. On WiFi a new session costs no cellular data. The Notecard takes no
+// less than 15.
 // A build can name another length in its ServerConfig.h or ViewerConfig.h, which each sketch
-// includes before this file.
+// includes before this file. 0 switches all of this off: the Notecard is then asked nothing and
+// given nothing, and a length that it has stays until someone takes it off.
 #ifndef TANKALARM_WIFI_SESSION_MINUTES
 #define TANKALARM_WIFI_SESSION_MINUTES 240
 #endif
@@ -59,12 +66,17 @@
 namespace ncsession {
 
 static const uint32_t MINUTES = TANKALARM_WIFI_SESSION_MINUTES;
-static_assert(TANKALARM_WIFI_SESSION_MINUTES >= 15, "the Notecard takes no session length under 15 minutes");
+static const bool SWITCHED_OFF = TANKALARM_WIFI_SESSION_MINUTES == 0;
+static_assert(TANKALARM_WIFI_SESSION_MINUTES == 0 || TANKALARM_WIFI_SESSION_MINUTES >= 15,
+              "the Notecard takes no session length under 15 minutes (0 switches the length off)");
 
 // The Notecard is asked at a start and then this often, until it uses WiFi and its sessions have
-// their length: a Notecard that did not answer is asked again, and one that is given its WiFi
-// network while the device runs is seen. The questions use no radio and no data.
-static const uint32_t ASK_EVERY_MS = 60UL * 60UL * 1000UL;
+// their length: a Notecard that did not answer is asked again, one that is given its WiFi network
+// while the device runs is seen, and so is one with a list of networks that was still connecting
+// at the start (an outage before it is seen would leave it on cellular without a length). The
+// questions use no radio and no data, and are two requests where there is no WiFi.
+static const uint32_t ASK_EVERY_MINUTES = 5;
+static const uint32_t ASK_EVERY_MS = ASK_EVERY_MINUTES * 60UL * 1000UL;
 
 enum Outcome : uint8_t {
   NOT_ASKED = 0,    // not asked yet since the start
@@ -95,14 +107,21 @@ class Session {
   // The sessions have their length: nothing more is asked until the settings are given anew.
   bool done() const { return outcome_ == SET || outcome_ == ALREADY_SET; }
 
-  // Whether to ask at `now` (millis(), which may have wrapped since the last time).
-  bool due(uint32_t now) const { return !done() && (!asked_ || (uint32_t)(now - askedAt_) >= ASK_EVERY_MS); }
+  // Whether to ask at `now` (millis(), which may have wrapped since the last time). Never in a
+  // build that switches the length off.
+  bool due(uint32_t now) const {
+    return !SWITCHED_OFF && !done() && (!asked_ || (uint32_t)(now - askedAt_) >= ASK_EVERY_MS);
+  }
 
   // Asks the Notecard whether it uses WiFi, and where it does, gives its sessions their length
   // unless they have it. Up to four requests: card.wifi, card.status, hub.get, hub.set. `kick`
   // (the watchdog's kick, or nullptr) is called before each request and after the last: the
   // library waits up to 30 seconds for an answer to begin, which is the watchdog's whole time.
+  // A build that switches the length off asks nothing here either.
   Outcome ask(Notecard &card, uint32_t now, void (*kick)()) {
+    if (SWITCHED_OFF) {
+      return outcome_;
+    }
     asked_ = true;
     askedAt_ = now;
     outcome_ = asking(card, kick);
@@ -228,16 +247,18 @@ inline void words(Outcome outcome, char *out, size_t size) {
   out[0] = '\0';
   switch (outcome) {
     case NO_ANSWER:
-      snprintf(out, size, "Notecard gave no answer about its WiFi: asked again in an hour");
+      snprintf(out, size, "Notecard gave no answer about its WiFi: asked again in %lu minutes",
+               (unsigned long)ASK_EVERY_MINUTES);
       break;
     case NO_WIFI:
       snprintf(out, size, "Notecard has no WiFi network set up by name and is not on WiFi now: "
-                          "its sessions are left as they are (asked again hourly)");
+                          "its sessions are left as they are (asked again every %lu minutes)",
+               (unsigned long)ASK_EVERY_MINUTES);
       break;
     case REFUSED:
       snprintf(out, size, "Notecard uses WiFi but refused a session length of %lu minutes: "
-                          "asked again in an hour",
-               (unsigned long)MINUTES);
+                          "asked again in %lu minutes",
+               (unsigned long)MINUTES, (unsigned long)ASK_EVERY_MINUTES);
       break;
     case SET:
       snprintf(out, size, "Notecard uses WiFi: its sessions now end after %lu minutes, "
