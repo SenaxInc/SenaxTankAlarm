@@ -58,6 +58,11 @@
   #include "ViewerConfig.h"
 #endif
 
+// How long the Notecard's sessions with Notehub last where it uses WiFi, so that it goes back to
+// WiFi after an outage (host-tested in tests/host/notecard_session). Included after ViewerConfig.h,
+// which can name another length (TANKALARM_WIFI_SESSION_MINUTES).
+#include <TankAlarm_NotecardSession.h>
+
 #ifndef DEFAULT_VIEWER_PRODUCT_UID
 #define DEFAULT_VIEWER_PRODUCT_UID ""  // Set in ViewerConfig.h
 #endif
@@ -326,6 +331,9 @@ uint32_t gI2cBusRecoveryCount = 0;
 static bool gNotecardAvailable = true;
 static uint16_t gNotecardFailureCount = 0;
 static unsigned long gLastSuccessfulNotecardComm = 0;
+// The length of the Notecard's sessions with Notehub, which serviceNotecardSession() gives it
+// where it uses WiFi
+static ncsession::Session gNotecardSession;
 
 // ---- Viewer-managed contacts (auxiliary contact management) ----
 // Contacts added here are sent to the MAIN SERVER via viewer_contacts.qo, stored in the
@@ -518,6 +526,7 @@ static void ensureTimeSync();
 static double currentEpoch();
 static double nextSummaryEpoch();
 static void serviceSummaryInbox();
+static void serviceNotecardSession(unsigned long now);
 static void fetchViewerSummary();
 static void handleViewerSummary(JsonDocument &doc, double epoch);
 static void checkForFirmwareUpdate();
@@ -879,6 +888,10 @@ void loop() {
 
   serviceSummaryInbox();
 
+  // The length of the Notecard's sessions, where it uses WiFi: without one it stays on cellular
+  // after a WiFi outage.
+  serviceNotecardSession(millis());
+
   // Daily report printing (if printer is configured)
   checkDailyPrint();
 
@@ -985,6 +998,28 @@ static double currentEpoch() {
 // When the server sends its next summary by its own clock, for the dashboard to show (0 = not known).
 static double nextSummaryEpoch() {
   return tankalarm_computeNextAlignedEpoch(currentEpoch(), gSourceBaseHour, gSourceRefreshSeconds);
+}
+
+// Gives the Notecard's sessions with Notehub a length where the Notecard uses WiFi, so that it
+// goes back to WiFi after an outage: without one it stays on cellular for as long as the cellular
+// session lasts that the outage began (TankAlarm_NotecardSession.h has the why and the rules; the
+// server does the same). loop() calls it at every pass. It asks the Notecard at the first pass
+// after a start and then hourly, until the Notecard uses WiFi and its sessions have their length;
+// a Notecard without WiFi is only asked. Not while the Notecard is marked unavailable: loop()'s
+// health check asks it then. Each of its requests is kicked for, as the library waits up to 30
+// seconds for an answer. What came of it is printed when that changes, so once at every start.
+static void serviceNotecardSession(unsigned long now) {
+  if (!gNotecardAvailable || !gNotecardSession.due(now)) {
+    return;
+  }
+  const ncsession::Outcome before = gNotecardSession.outcome();
+  const ncsession::Outcome outcome = gNotecardSession.ask(notecard, now, dfuKickWatchdog);
+  if (outcome == before) {
+    return;
+  }
+  char line[160];
+  ncsession::words(outcome, line, sizeof(line));
+  Serial.println(line);
 }
 
 // Takes a summary up soon after it came in. (Up to v2.3.1 the viewer looked at the hours at which

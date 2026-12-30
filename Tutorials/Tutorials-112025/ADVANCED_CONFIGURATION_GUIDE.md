@@ -158,6 +158,7 @@ If you compile the firmware yourself, you can change some fixed values without t
 | | `MIN_SMS_ALERT_INTERVAL_SECONDS` | 300 | Shortest time between two texts for a sensor, or about the same thing of a Client as a whole (its battery, its power state) |
 | | `STALE_CLIENT_THRESHOLD_SECONDS` | 176400UL | Silence after which a Client is reported, 49 hours |
 | | `SERVER_DOWN_THRESHOLD_SECONDS` | 86400UL | Length of a power cut that the Server reports afterwards, 24 hours |
+| | `TANKALARM_WIFI_SESSION_MINUTES` | 240 | Minutes after which a Notecard that uses WiFi ends its connection to Notehub and opens a new one, which brings it back to WiFi after an outage. 15 at the least. A shorter time brings it back sooner and costs more data while WiFi is away, about 4 KB for each new connection over cellular: [Server README](../../TankAlarm-112025-Server-BluesOpta/README.md#the-notecard-on-wifi). The Viewer takes the same line in its `ViewerConfig.h` |
 
 These values are part of the program: the next firmware from a release brings the defaults back. Leave the numbers of sensors, Clients and log entries alone. Memory, file sizes and the notes between the devices are laid out for them.
 

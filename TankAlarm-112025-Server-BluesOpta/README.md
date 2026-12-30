@@ -15,6 +15,7 @@ The office side of TankAlarm: an Arduino Opta with a Blues Notecard and an Ether
 - [How Alarms and Reports Go Out](#how-alarms-and-reports-go-out)
 - [FTP Backup and Restore](#ftp-backup-and-restore)
 - [Notes To and From the Clients](#notes-to-and-from-the-clients)
+- [The Notecard on WiFi](#the-notecard-on-wifi)
 - [Development](#development)
 
 ## Solar Panel and Battery Checks
@@ -230,6 +231,23 @@ The devices do not talk to each other directly. Notehub routes copy each note: s
      was lost is not sent twice. The id names the server by its Notecard's device UID: while
      the server has none (its Notecard gave none at the start), it asks the Notecard again at
      each try, and the alert waits for the UID
+
+## The Notecard on WiFi
+
+The Notecard in the Blues expansion can reach Notehub over a 2.4 GHz WiFi network instead of the cellular network, once it was given one with Blues' tools ([Wireless for OPTA Quickstart](https://dev.blues.io/quickstart/wireless-for-opta-quickstart/); the Server has no page for it). It then uses WiFi first, and cellular when WiFi fails.
+
+The Server keeps one connection to Notehub open. Up to v2.8.0 that connection had no time limit, and a Notecard that had fallen back to cellular stayed there, as it tries WiFi again only when it connects anew ([Blues on fallback](https://dev.blues.io/support/connection-retry-and-fallback-behaviors/)). Three minutes without the network left a Server on cellular until it was switched off and on. On cellular that Server's Notecard used 120 to 228 KB a day in December 2026.
+
+Later versions give the connection a length of four hours where the Notecard uses WiFi (`hub.set` with `duration` 240, Blues' own answer to this). When the time is up, the Notecard ends the connection and opens a new one, WiFi first.
+
+- **After an outage** the Notecard is back on WiFi about four hours after it fell back. If WiFi is still away then, it tries again four hours later.
+- **What it costs:** on WiFi, no cellular data. While WiFi is away, each new connection over cellular costs about 4 KB (Blues' figure for a connection's TLS), six times a day.
+- **Which Notecards:** only one that uses WiFi, as on cellular alone the new connections would cost data for nothing. The Server takes a Notecard to use WiFi when it names its WiFi network (`card.wifi`), or when its WiFi radio is on (`card.status`). It asks at the first pass after each start and every hour after, so a Notecard that is given WiFi later is seen within the hour. Once the connection has its length it asks no more.
+- **What it says:** one line per start on the serial port and on the **Serial Monitor** page, from the source `notecard`. The lines are in the [Troubleshooting Guide](../Tutorials/Tutorials-112025/TROUBLESHOOTING_GUIDE.md#11-messages-on-the-serial-port).
+- **Taking it off:** the Notecard keeps the length, also when its WiFi is taken away later, and the firmware never takes it off (a wrong reading of the Notecard's answer would then undo the cure). By hand: `{"req":"hub.set","duration":-1}`, sent to the Notecard from Blues' [in-browser terminal](https://dev.blues.io/terminal/) through the USB port on the bottom of the expansion.
+- **Another length:** `TANKALARM_WIFI_SESSION_MINUTES` in `ServerConfig.h`, 15 at the least ([Values for Your Own Build](../Tutorials/Tutorials-112025/ADVANCED_CONFIGURATION_GUIDE.md#values-for-your-own-build)).
+
+The rules are in `TankAlarm-112025-Common/src/TankAlarm_NotecardSession.h`, host-tested in [tests/host/notecard_session](../tests/host/notecard_session/README.md) on a stand-in for the Notecard that was written from Blues' documentation. No Notecard has run them yet: what to look for at the first install is in [TODO.md](../CODE%20REVIEW/TODO.md).
 
 ## Development
 
