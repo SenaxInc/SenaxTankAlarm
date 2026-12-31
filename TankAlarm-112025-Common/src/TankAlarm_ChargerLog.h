@@ -356,7 +356,6 @@ class Reader {
     _s.step = 0;
     _s.cutShort = false;
     _s.goneTold = false;
-    _s.fresh = 0;
     _s.again = 0;
     for (uint8_t n = 0; n < READ_AGAIN; ++n) {
       uint32_t most = 0;
@@ -394,12 +393,17 @@ class Reader {
       } else {
         oweAll();
       }
-    } else if (_s.kept != 0 && !anewUpTo(newestPlace())) {
-      // The server still has a record that gave way, as a day of this log. This pass says that the log is
-      // not the one of which it was a day (anewUpTo()): the server is to have what is held, and no more.
+    } else if (_s.kept != 0 && (_s.fresh & ~_s.again) != 0) {
+      // The server still has a record that gave way, as a day of this log. The controller's next day goes
+      // to its place, which ends the keeping (keep()). A record anew at another place before that, but for
+      // the last figures of the two that are read whole, says that the log is not the one of which it
+      // was a day: the server is to have what is held, and no more.
       oweAll();
     }
     _s.gone = 0;
+    if (through && !_s.cutShort) {
+      _s.fresh = 0;  // this pass came to every place: the next one says what is anew by itself
+    }
   }
 
   void oweAll() {
@@ -407,25 +411,18 @@ class Reader {
     _s.wholeSent = false;
   }
 
-  // The place of the newest record that is held.
-  uint8_t newestPlace() const {
-    uint8_t place = 0;
-    uint32_t most = 0;
-    for (uint8_t i = 0; i < RECORDS; ++i) {
-      if (((_s.held >> i) & 1u) != 0 && hoursOf(_s.records[i]) > most) {
-        most = hoursOf(_s.records[i]);
-        place = i;
-      }
-    }
-    return place;
-  }
-
-  // What this pass took anew is what a controller writes from one pass to the next: its newest days, one
+  // What was taken anew is what a controller writes from one pass to the next: its newest days, one
   // after the other in their places, the last of them at `last`; and at least one record is as it was.
-  // So the log is the one that the client knew, with some days more. It is not where a record stands
-  // anew at another place, or at every place: that is another controller's log, put in this one's place
-  // while the client ran on (nobody told it: reset()), or a log that changed as no controller's is known
-  // to. Seen in review, at no site.
+  // So the log is the one that the client knew, with some days more. Besides those days, the two records
+  // that this pass read whole in any case (`again`) can be anew: each can have had its last figures
+  // since, also the older of them alone. The log is not that one where a record stands anew at another
+  // place, or at every place: that is another controller's log, put in this one's place while the client
+  // ran on (nobody told it: reset()), or a log that changed as no controller's is known to. Seen in
+  // review, at no site.
+  //
+  // "Anew" counts from the last pass that came to every place (State::fresh). A pass that was given up
+  // on the way has a part of another controller's log only, and the pass after it the rest: neither has
+  // all of it anew by itself.
   //
   // One such log is not told from this one's: another controller that has run for more hours, put in
   // while a pass is under way, right after the pass read the place that follows the other's newest
@@ -438,7 +435,7 @@ class Reader {
     for (uint8_t i = last; (((_s.fresh & ~run) >> i) & 1u) != 0; i = (uint8_t)((i + RECORDS - 1) % RECORDS)) {
       run |= 1ul << i;
     }
-    return (_s.fresh & ~run) == 0 && (_s.held & ~_s.fresh) != 0;
+    return (_s.fresh & ~run & ~_s.again) == 0 && (_s.held & ~_s.fresh) != 0;
   }
 
   // The controller itself let the oldest record go: of the places that this pass found empty, `gone`,
@@ -567,8 +564,10 @@ class Reader {
     uint32_t held, unsent;
     uint32_t gone;      // the places that this pass found empty and that had a record, and of which no
                         // note with all of the log has told since: see end()
-    uint32_t fresh;     // the places whose record this pass took anew: see gaveWay()
-    uint32_t kept;      // the places whose record gave way, and has none since: the server has it still
+    uint32_t fresh;     // the places whose record was taken anew since the last pass that came to every
+                        // place, this pass's among them: see anewUpTo()
+    uint32_t kept;      // the places whose record gave way and at which the client has taken none since:
+                        // the server has the old one, until that one reaches it or a note with all of the log
     uint32_t again;     // the places that this pass reads whole, also where their head is as it was
     uint32_t hours;     // the controller's hourmeter, 0 until it was read ...
     uint32_t hoursSec;  // ... and when that was

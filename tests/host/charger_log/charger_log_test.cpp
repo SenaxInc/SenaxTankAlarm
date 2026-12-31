@@ -2679,9 +2679,10 @@ static Charger otherController(uint32_t newest, uint8_t first, uint8_t count) {
   return other;
 }
 
-// What a pass took anew has to be what a controller writes from one pass to the next: its newest days,
+// What was taken anew has to be what a controller writes from one pass to the next: its newest days,
 // one after the other, and at least one record as it was (Reader::anewUpTo()). Only then is a record
-// that is gone taken for an oldest one that gave way, and only so long does the server keep one that did.
+// that is gone taken for an oldest one that gave way. And the server keeps one that did only until a pass
+// has something anew at another place.
 static void testAnotherController() {
   uint32_t when = T0;
   // A note of these records goes out, and the server takes it.
@@ -2856,6 +2857,60 @@ static void testAnotherController() {
     CHECK_NUM(wordsBy(server).size(), 31);
   }
 
+  // A pass that is given up on the way has a part of the other controller's log, and the pass after it
+  // has the rest: neither took all of it anew by itself. So what is anew counts from the last pass that
+  // came to every place. A pass that the controller ends before the last place is no such pass either.
+  for (const int how : {0, 1, 2}) {  // given up for silence; so, and a daily report before the next pass; ended early
+    Site s(17);
+    Copy server;
+    tell(s, server, ALL);
+    s.replaceBy(otherController(90000, 0, 31));  // none at place 31, the newest at 30
+    if (how == 2) {
+      s.c.refusedByFirst.insert(0x8000 + 12 * 16);
+      s.c.refusedByOther.insert(0x8000 + 12 * 16);
+    } else {
+      s.c.silent.insert(0x8000 + 12 * 16);
+    }
+    s.next();
+    CHECK(!s.reader.wholeOwed());
+    CHECK_NUM(s.reader.unsent(), 0xFFFul);
+    s.c.silent.clear();
+    s.c.refusedByFirst.clear();
+    s.c.refusedByOther.clear();
+    if (how == 1) {
+      CHECK(!isAll(report(s, server)));
+    }
+    s.next();
+    CHECK(s.reader.wholeOwed());
+    CHECK_NUM(s.reader.held(), ALL & ~(1ul << 31));
+    CHECK_NUM(s.reader.unsent(), ALL & ~(1ul << 31));
+    CHECK(isAll(report(s, server)));
+    CHECK(wordsBy(server) == wordsBy(s.c));
+    CHECK_NUM(wordsBy(server).size(), 31);
+    s.next();
+    CHECK(!s.reader.wholeOwed() && s.reader.unsent() == 0);
+  }
+  // This controller's own day gives way after such a pass as after any other: the day's record was taken
+  // by the pass that was given up, and the place after it is found empty by the next.
+  {
+    Site s(17, 2);
+    Copy server;
+    tell(s, server, ALL);
+    s.day();  // into place 18, and place 19 is emptied
+    s.c.silent.insert(0x8000 + 19 * 16);
+    s.next();
+    CHECK(!s.reader.wholeOwed());
+    CHECK_NUM(s.reader.unsent(), 1ul << 18);
+    CHECK_NUM(s.reader.held(), ALL);
+    s.c.silent.clear();
+    s.next();
+    CHECK(!s.reader.wholeOwed());
+    CHECK_NUM(s.reader.unsent(), 1ul << 18);
+    CHECK_NUM(s.reader.held(), ALL & ~(1ul << 19));
+    CHECK(!isAll(report(s, server)));
+    CHECK_NUM(wordsBy(server).size(), 32);
+  }
+
   // This controller's own log, with a record anew at a place where no day was written since: it is not as
   // the client knew it, and nothing in it is taken for an oldest record that gave way, ...
   {
@@ -2865,14 +2920,24 @@ static void testAnotherController() {
     s.next();
     owed(s, ALL & ~(1ul << 19));
   }
-  // ... nor where the newest record is not among those that the pass took anew: here the one before it
-  // has other figures, and the oldest is gone.
+  // ... nor where it is the place before the two newest records, with the oldest gone.
   {
     Site s(17);
-    s.c.log[16].w[1] ^= 0x0100;
+    s.c.log[15].w[1] ^= 0x0100;
     s.empty(18);
     s.next();
     owed(s, ALL & ~(1ul << 18));
+  }
+  // The two newest records are another matter. Every pass reads them whole, as each can have had its last
+  // figures after the pass before: also the older of them by itself. They are no days at another place.
+  for (const int place : {16, 17}) {
+    Site s(17);
+    s.c.log[place].w[9] ^= 0x0001;
+    s.empty(18);
+    s.next();
+    CHECK(!s.reader.wholeOwed());
+    CHECK_NUM(s.reader.unsent(), 1ul << place);
+    CHECK_NUM(s.reader.held(), ALL & ~(1ul << 18));
   }
   // The day before the new one can have had its last figures since: those two are the newest days.
   {
@@ -2895,6 +2960,26 @@ static void testAnotherController() {
     CHECK(!s.reader.wholeOwed());
     CHECK_NUM(s.reader.unsent(), 0x80000001ul);
     CHECK_NUM(s.reader.held(), ALL & ~2ul);
+  }
+
+  // The days of a time in which no pass came to its end are days all the same, one after the other up to
+  // the newest: here four of them, the first three taken by passes that were given up at the next place.
+  {
+    Site s(16, 2);
+    for (int day = 0; day < 3; ++day) {
+      s.day();  // into places 17, 18 (and place 19 is emptied) and 19
+      s.c.silent.insert((uint16_t)(0x8000 + (18 + day) * 16));
+      s.next();
+      s.c.silent.clear();
+      CHECK(!s.reader.wholeOwed());
+      CHECK_NUM(s.reader.held(), ALL);
+    }
+    CHECK_NUM(s.reader.unsent(), 7ul << 17);
+    s.day();  // into place 20, and place 21 is emptied
+    s.next();
+    CHECK(!s.reader.wholeOwed());
+    CHECK_NUM(s.reader.unsent(), 15ul << 17);
+    CHECK_NUM(s.reader.held(), ALL & ~(1ul << 21));
   }
 
   // The server keeps a record that gave way as long as the log is the one of which it was a day. A record
@@ -2932,6 +3017,43 @@ static void testAnotherController() {
     CHECK_NUM(s.reader.unsent(), (1ul << 5) | (1ul << 19));
     CHECK_NUM(s.reader.held(), ALL);
   }
+  // Nor do later figures in one of the two newest records end it.
+  for (const int place : {17, 18}) {
+    Site s(17, 2);
+    Copy server;
+    tell(s, server, ALL);
+    s.day();
+    s.next();
+    CHECK(!isAll(report(s, server)));
+    s.c.log[place].w[9] ^= 0x0001;
+    s.next();
+    CHECK(!s.reader.wholeOwed());
+    CHECK_NUM(s.reader.unsent(), 1ul << place);
+    CHECK(!isAll(report(s, server)));
+    CHECK_NUM(wordsBy(server).size(), 32);
+  }
+  // What that costs: the days of a time without a pass that go across the end of the log, the first of
+  // them into the kept place, and a pass that is given up between the two. That pass has a day anew at
+  // another place and none yet at the kept one: all of the log goes out, once. The pass after it finds
+  // the days as a controller writes them.
+  {
+    Site s(29, 2);
+    s.day();  // into place 30, and place 31 is emptied
+    s.next();
+    s.reader.sent(s.reader.unsent(), ++when);
+    s.day();  // into place 31
+    s.day();  // into place 0, and place 1 is emptied
+    s.c.silent.insert(0x8000 + 1 * 16);
+    s.next();
+    s.c.silent.clear();
+    CHECK(s.reader.wholeOwed());
+    CHECK_NUM(s.reader.held(), ALL & ~(1ul << 31));
+    s.reader.sent(s.reader.held(), ++when);
+    s.next();
+    CHECK(!s.reader.wholeOwed());
+    CHECK_NUM(s.reader.unsent(), 1ul << 31);
+    CHECK_NUM(s.reader.held(), ALL & ~2ul);
+  }
   // And the passes of a day on which nothing is written leave it alone, as do the days after.
   {
     Site s(17, 2);
@@ -2951,15 +3073,17 @@ static void testAnotherController() {
   // Any other controller, at any moment: one that has run for more hours or for fewer, with a full log or
   // a part of one, of any of the three kinds; before a pass or at one of its polls; and with a daily
   // report's note or one of all the log, as the server asks for, at some poll of that pass or at none.
+  // One pass in four is given up at some place, as the controller answers nothing there.
   // Where it comes between two passes, the server has its log, and nothing else, once that pass and the
-  // next daily report are over. Where it comes inside a pass, that takes the pass after it. One case is
+  // next daily report are over. Where it comes inside a pass, or the pass is given up, that takes the
+  // pass after it. One case is
   // left: the other has run for more hours, and comes when the pass has just read the place after its
   // newest record, which it has empty. The pass after it then takes the other's newest days anew, one
   // after the other up to that place, and finds the place empty: as a controller leaves its log that
   // let the oldest record go. The server keeps the first controller's record of that place until the
   // other one writes its next day, which goes there.
   gSeed = 20261230;
-  unsigned long between = 0, within = 0, atOnce = 0, later = 0, alls = 0, hadKept = 0;
+  unsigned long between = 0, within = 0, gaveUp = 0, atOnce = 0, later = 0, alls = 0, hadKept = 0;
   for (int trial = 0; trial < 6000; ++trial) {
     Site s((uint8_t)randomBelow(RECORDS), (uint8_t)randomBelow(3), randomBelow(2) != 0 ? 0xFFFF : 0x0000);
     Copy server;
@@ -2983,6 +3107,9 @@ static void testAnotherController() {
     const uint32_t comesAt = inside ? 1 + randomBelow(5) : 0;
     const uint32_t noteAt = 1 + randomBelow(60);  // past the end of most passes: no note inside those
     const bool asks = randomBelow(3) == 0;
+    // One pass in four is given up on the way: the controller answers nothing at one place.
+    const bool givenUp = randomBelow(4) == 0;
+    const uint16_t silentAt = (uint16_t)(0x8000 + 16 * randomBelow(RECORDS));
     // What the sketch sends when a pass is over, and with a daily report.
     const auto atTheEnd = [&] {
       if (s.reader.wholeOwed() && s.reader.whole()) {
@@ -2996,6 +3123,9 @@ static void testAnotherController() {
     };
     s.now += 10800;
     s.c.asked.clear();
+    if (givenUp) {
+      s.c.silent.insert(silentAt);
+    }
     bool ended = false, came = false;
     for (uint32_t poll = 0; poll < 100 && !ended; ++poll) {
       if (poll == comesAt) {
@@ -3012,7 +3142,13 @@ static void testAnotherController() {
       ended = s.reader.read(s.c, s.now);
       s.now += 60;
     }
-    CHECK(ended && came);
+    CHECK(ended);
+    CHECK(came || givenUp);
+    CHECK(s.reader.whole());
+    s.c.silent.clear();
+    if (!came) {
+      s.replaceBy(other);  // the pass was given up before it came
+    }
     atTheEnd();
     const auto right = [&] {
       const std::map<int, std::string> there = wordsBy(server), has = wordsBy(s.c);
@@ -3033,7 +3169,16 @@ static void testAnotherController() {
       }
       return true;
     };
-    if (!inside) {
+    if (givenUp) {
+      // The pass after the one that was given up has the rest, and then the server has the other
+      // controller's log: wherever the first pass ended, and whenever the other one came.
+      ++gaveUp;
+      s.next();
+      atTheEnd();
+      daily();
+      CHECK(server.whole());
+      CHECK(wordsBy(server) == wordsBy(s.c));
+    } else if (!inside) {
       ++between;
       daily();
       CHECK(server.whole());
@@ -3060,16 +3205,16 @@ static void testAnotherController() {
       atTheEnd();
       daily();
       CHECK(server.whole());
-      if (day == 0 && inside) {
+      if (day == 0 && inside && !givenUp) {
         later += right();
       } else {
         CHECK(right());
       }
     }
   }
-  printf("another controller: %lu between passes, %lu inside one (%lu right after the pass after it, %lu a day later), %lu whole notes, %lu with a kept record\n",
-         between, within, atOnce, later, alls, hadKept);
-  CHECK(between > 3000 && within > 1500 && hadKept > 1000);
+  printf("another controller: %lu between passes, %lu inside one (%lu right after the pass after it, %lu a day later), %lu with a pass given up, %lu whole notes, %lu with a kept record\n",
+         between, within, atOnce, later, gaveUp, alls, hadKept);
+  CHECK(between > 2500 && within > 1200 && gaveUp > 1200 && hadKept > 1000);
   CHECK(atOnce < within && within - atOnce < within / 50);
   CHECK(later == within);
 
