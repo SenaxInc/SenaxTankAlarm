@@ -4071,6 +4071,62 @@ static void testLogWhoseOldestGaveWay() {
   }
 }
 
+// Another charger in this one's place while the client runs on, of which nobody tells it: one that has run for
+// more hours, with its newest record before an empty place. By their hours alone the record that the client held
+// from that place would be an oldest one that gave way. But every record is another one: all of the log goes when
+// the pass that reads it is over, although a daily report's note went out while that pass was under way, with the
+// first of the records. Without it the server would keep the first charger's record from that place.
+static void testLogOfAnotherCharger() {
+  startClientWithLog(32);
+  beginCharger();
+  pollsToTheEnd();
+  CHECK_NUM(gNotes.size(), 1);
+  if (gNotes.size() != 1) {
+    return;  // what follows goes by that note
+  }
+  for (uint8_t place = 0; place < 32; ++place) {
+    if (place != 9) {
+      writeRecord(place, 90000u + 24u * ((place + 22u) % 32u), 7);  // the oldest at place 10, the newest at 8
+    } else {
+      for (uint16_t i = 0; i < 16; ++i) {
+        gWire.registers[(uint16_t)(0x8000 + place * 16 + i)] = 0;
+      }
+    }
+  }
+  setHours(90000u + 24u * 30u + 3u);
+  // The next pass up to its first records, then the daily report.
+  int polls = 0;
+  for (; polls < 400 && gChargerLog.unsent() == 0; ++polls) {
+    nextPoll();
+  }
+  asked();
+  const uint32_t first = gChargerLog.unsent();
+  CHECK(polls < 400 && first != 0 && gChargerLog.held() == 0xFFFFFFFFul && !gChargerLog.wholeOwed());
+  sendChargerLogNews(true);
+  CHECK_NUM(gNotes.size(), 2);
+  if (gNotes.size() != 2) {
+    return;
+  }
+  CHECK(gNotes[1].json.find("\"all\"") == std::string::npos);
+  CHECK(gNotes[1].json.find(",\"n\":" + std::to_string(first) + ",\"b\":[\"") != std::string::npos);
+  // The rest of the pass, and all of the log by itself at its end.
+  pollsToTheEnd();
+  CHECK_NUM(gChargerLog.held(), 0xFFFFFDFFul);
+  CHECK_NUM(gNotes.size(), 3);
+  if (gNotes.size() != 3) {
+    return;
+  }
+  CHECK_TEXT(gNotes[2].file, DAILY_FILE);
+  CHECK_TEXT(gNotes[2].json, logNote(0xFFFFFDFFul));
+  CHECK(gNotes[2].json.find("\"all\":1,\"n\":4294966783,\"b\":[\"") != std::string::npos && !gNotes[2].sync);
+  CHECK_TEXT(gLog.back(), "Charger log: 31 of the 31 records read were sent");
+  // Once.
+  sendChargerLogNews(true);
+  pollsToTheEnd();
+  CHECK_NUM(gNotes.size(), 3);
+  CHECK(!gChargerLog.wholeOwed() && gChargerLog.unsent() == 0);
+}
+
 // What keeps it back: a client that leaves the solar block out of its daily report, one whose Notecard
 // is away, and one in CRITICAL_HIBERNATE, which sends its alarms alone. It is read all the same, and goes
 // with the next report.
@@ -5258,6 +5314,7 @@ int main() {
   testLogAfterAStartAndWithTheReport();
   testLogThatWasCleared();
   testLogWhoseOldestGaveWay();
+  testLogOfAnotherCharger();
   testWhatKeepsTheLogBack();
   testLogWhenTheServerAsks();
   testRequestsThatWait();
