@@ -83,11 +83,12 @@ Over USB, as in step 1. The released firmware cannot install an update from Note
 | The page cannot be reached | Another address than you think: read it in the router's list or in the serial output. If the router gives none it is 192.168.1.15, from five minutes after the start. |
 | Nothing is printed | `PRINT_ENABLED` and the printer's address in the build; raw printing switched on in the printer. The serial output says what failed. |
 | `Product UID` is empty in the serial output | The build has none: see step 1 |
+| Its Notecard is on cellular although it has WiFi | Up to v2.8.0 it stayed there after a WiFi outage until the Viewer and its Blues expansion were switched off and on. Later versions bring it back by themselves after about four hours, as the Server does: [Server README](../TankAlarm-112025-Server-BluesOpta/README.md#the-notecard-on-wifi). The Viewer says what it found in one line of its serial output at each start. Another time than four hours: `TANKALARM_WIFI_SESSION_MINUTES` in `ViewerConfig.h` |
 
 ## Development
 
 - `TankAlarm-112025-Viewer-BluesOpta.ino` holds the program and both web pages; `TankAlarm_ViewerPrint.h` the lines of the printed page, by the same rules as the dashboard.
 - Requests: `GET /api/sensors`, `GET` and `POST /api/contacts`, `POST /api/request-update`, `GET /api/github/update`.
 - See the pages without a board: `node .github/scripts/page_screenshots.js --serve`, then http://127.0.0.1:8081/.
-- Tests: `tests/host/viewer_dashboard`, `tests/host/viewer_notes`, `tests/host/viewer_print`, and its network address in `tests/host/ethernet_link` ([tests/host](../tests/host/README.md)).
+- Tests: `tests/host/viewer_dashboard`, `tests/host/viewer_notes`, `tests/host/viewer_print`, its network address in `tests/host/ethernet_link`, and the length of its Notecard's connection in `tests/host/notecard_session` ([tests/host](../tests/host/README.md)).
 - The notes it reads and writes: [Firmware Communication Guide](../Tutorials/Tutorials-112025/FIRMWARE_COMMUNICATION_GUIDE.md#between-the-server-and-a-viewer).

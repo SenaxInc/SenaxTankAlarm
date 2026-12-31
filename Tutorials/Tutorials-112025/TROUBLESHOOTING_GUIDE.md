@@ -95,6 +95,13 @@ The Client goes on measuring meanwhile. It keeps its messages and sends them lat
 - The SIM and its data are built into the Notecard. There is no card to insert and no carrier setting (APN) to enter.
 - Blues keeps [its own checklist](https://dev.blues.io/support/troubleshooting-notecard/).
 
+**The Server's Notecard is on cellular although it has WiFi.** A Notecard that was given a WiFi network uses it first, and cellular when WiFi fails. Up to v2.8.0 it then stayed on cellular after the WiFi was back, until the Server and its Blues expansion were switched off and on: the Server keeps one connection to Notehub open, and the Notecard tries WiFi again only when it connects anew. A Server's network was away for three minutes one night, and its Notecard was still on cellular in the morning.
+
+- Later versions give that connection a length of four hours on a Notecard that uses WiFi. It then ends by itself, and the next one tries WiFi first: the Notecard is back on WiFi about four hours after it fell back. If WiFi is still away then, it tries again four hours later.
+- The Server says what it found once per start, on the serial port and on its **Serial Monitor** page: [the lines](#11-messages-on-the-serial-port). It asks the Notecard at each start and every five minutes after, until the connection has its length.
+- To have it back on WiFi at once, switch the supply of the Server and the expansion off and on.
+- More, also what it costs and how to take the length off again: [Server README](../../TankAlarm-112025-Server-BluesOpta/README.md#the-notecard-on-wifi). The Viewer does the same.
+
 ---
 
 ## 5. Power and Restarts
@@ -263,6 +270,10 @@ The Client's most common messages are in the [Client Installation Guide](CLIENT_
 | ` WARNING - No network cable connected!` | As it says. Texts and emails still go out |
 | `WARNING: Network link lost!` | The cable or the switch. The Server looks for the network again by itself |
 | `WARNING: Product UID not configured!` | Enter it under **Server Settings**, **Blues Notehub** |
+| `Notecard uses WiFi: its sessions now end after 240 minutes, so it goes back to WiFi after an outage` | Not a fault. The Server has given the Notecard's connection its length. Without `now`: the Notecard had it already. See [Section 4](#4-notecard-and-cellular-connection) |
+| `Notecard has no WiFi network set up by name and is not on WiFi now: its sessions are left as they are (asked again every 5 minutes)` | Not a fault on a Server that uses cellular alone. On one that should be on WiFi, the Notecard names no network, and was on cellular or still connecting when the Server asked. If it is on cellular, switch the supply of the Server and the expansion off and on. Once it is on WiFi, the line above follows within five minutes. If it does not, although Notehub shows the Notecard on WiFi, give it the length by hand: [Server README](../../TankAlarm-112025-Server-BluesOpta/README.md#the-notecard-on-wifi) |
+| `Notecard gave no answer about its WiFi: asked again in 5 minutes` | The Notecard was busy. The Server asks again by itself |
+| `Notecard uses WiFi but refused a session length of 240 minutes: asked again in 5 minutes` | The Notecard answered the setting with an error and stays as it was: after a WiFi outage it has to be switched off and on. The Server asks again every five minutes |
 | `ERROR: Cannot dispatch config - Product UID not set in Server Settings` | The same |
 | `Filesystem mount failed, flash left as it is` | The flash did not answer. The Server runs without its settings until the next start. Press RESET |
 | `Saved server configuration could not be read: running on defaults, which are not saved` | The settings are still there: press RESET. **Do not save any settings before that,** as this would replace them |
