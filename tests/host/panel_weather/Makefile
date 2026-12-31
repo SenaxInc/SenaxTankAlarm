@@ -51,7 +51,8 @@ DEFINES   := MAX_CLIENT_METADATA CLIENT_METADATA_CACHE_PATH TEMPERATURE_UNAVAILA
              PANEL_WEATHER_MARK NWS_USER_AGENT NWS_REQUEST_BUDGET_MS
 VARIABLES := gLastWebRequestMs gFtpGuardDepth gPanelWeatherMarkSought gPanelWeatherStepMs \
              gPanelWeatherWaitMs gPanelWeatherRetryMs gPanelWeatherFirst gPanelWeatherDueMs \
-             gPanelWeatherAskFailedMs NWS_GET_NETWORK NWS_GET_BAD_RESPONSE
+             gPanelWeatherAskFailedMs NWS_GET_NETWORK NWS_GET_BAD_RESPONSE gNwsLastRequestMs \
+             gClientMetadataLoaded
 FUNCTIONS := transferGuardBegin transferGuardEnd findClientMetadata handleLocationResponse \
              saveClientMetadataCache fillClientMetadata loadClientMetadataCache \
              nwsLog nwsTimeLeft nwsTlsRead nwsHttpsRequest nwsHttpsGetJson panelWeatherMarkRead \

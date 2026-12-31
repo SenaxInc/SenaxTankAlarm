@@ -152,6 +152,15 @@ static void pruneOrphanedSensorRecords(const char *) {}
 static void archiveClientToFtp(const char *) {}
 static void removeClientData(const char *) {}
 
+// The outdoor temperature's store (NwsTemperature.h, tests/host/nws_temp): a client's entry that
+// findOrCreateClientMetadata() gives to another client takes the first one's samples with it, and
+// the sweep saves the store when it removed a client. None of this suite's clients has samples.
+struct NwsTempStore {};
+static NwsTempStore gNwsTemp;
+static bool gNwsTempDirty = false;
+static bool nwsForgetClient(NwsTempStore &, const char *) { return false; }
+static bool saveOutdoorTemperature() { return true; }
+
 // The texts that go out. To the recipients of the server's own events: the sweep's two, through
 // the sketch's own sendServerSmsAlert(), which picks the list. What becomes of a text is set
 // here, and told as sendSmsAlert() tells it: for how many numbers the Notecard took the text, and

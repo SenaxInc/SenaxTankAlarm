@@ -140,6 +140,9 @@ static uint8_t sendServerSmsAlert(const char *message, bool * = nullptr) {
 static void archiveClientToFtp(const char *) {}
 static void removeClientData(const char *) {}
 static void saveClientMetadataCache() {}
+// The outdoor temperature's store (NwsTemperature.h, tests/host/nws_temp), which the sweep saves
+// when it removed a client
+static bool saveOutdoorTemperature() { return true; }
 static bool flashMetadataSaveDue() { return false; }
 
 #include <daily_alarms_blocks.inc>  // the #defines and the structs
