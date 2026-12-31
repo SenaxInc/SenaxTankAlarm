@@ -13,7 +13,8 @@
  * each poll until it has gone through all of it, then again every PASS_SEC, when it reads only what
  * can have changed. It sends the records as they are, and makes nothing of them but the hourmeter,
  * which says whether a record is one and which is the newest. It sends
- *   - all of them once after a start, when it has them, and once the log was cleared,
+ *   - all of them once after a start, when it has them, and once the log was cleared (not where the
+ *     controller itself let the oldest record go: Reader::gaveWay()),
  *   - before each daily report those that are new or have changed since they were sent,
  *   - all of them when the server asks ("Read charger log" on the server's page).
  *
@@ -119,8 +120,14 @@ inline bool answers(JsonObjectConst log) { return log["no"].is<uint8_t>() || log
 // in the record of each day on which LOAD was off for a low battery, bit 18 in that of the first
 // day of a new battery. dayOf() passes over these two (DAY_ALARMS_UNNAMED).
 //
-// That log had 31 records and none at the place after the newest one, as if the controller kept
-// one of the 32 places empty.
+// That log had 31 records and none at place 17, the one after the newest. At the next dusk the
+// controller wrote the day's record into that place, and the log had 32. At the dusk after that it
+// wrote into place 18, over the oldest record, and place 19, with the oldest but one, read as empty
+// from then on (2026-12-29). So this controller empties the place after the one that it writes:
+// after places 16 and 18, not after 17, as if it kept two places together and emptied both to write
+// the first. That much is seen, of three days, and is in no document. The oldest day so goes a day
+// before its place is written again, and the Reader does not take that for a log that was cleared
+// (Reader::gaveWay()).
 //
 // The specification's table has the last four at 18, 19, 20 and 21, with two bytes for each, which
 // cannot be; the C structure beside it has them one after the other, as here. "v0.7 code and later"
@@ -270,8 +277,9 @@ class Reader {
   uint32_t unsent() const { return _s.unsent; }
   // A pass has gone through the log: what is held is all that it has.
   bool whole() const { return _s.whole; }
-  // All of it is owed to the server, also where nothing is held: it was not sent yet, or a record is gone
-  // since, and only a note with all of the log tells that.
+  // All of it is owed to the server, also where nothing is held: it was not sent yet, or records are gone
+  // since, and only a note with all of the log tells that. A pass says so when it is over, and not of the
+  // oldest record where the controller let that go (gaveWay()).
   bool wholeOwed() const { return !_s.wholeSent; }
   // A pass has ended, whatever came of it.
   bool passed() const { return _s.passed; }
@@ -310,7 +318,15 @@ class Reader {
       return;  // it said why there are no records
     }
     _s.unsent &= ~places;
-    _s.wholeSent = _s.wholeSent || isAll(places);
+    if (isAll(places)) {
+      _s.wholeSent = true;
+      // The note has no record from the places that the pass under way found empty, nor from one whose
+      // record gave way: the server has what is held, and nothing else. A place that this pass finds
+      // empty from here on is not its only one (end()).
+      _s.goneTold = _s.goneTold || _s.gone != 0;
+      _s.gone = 0;
+      _s.kept = 0;
+    }
     _s.sentAt = at;
   }
 
@@ -338,6 +354,8 @@ class Reader {
     _s.underWay = true;
     _s.place = 0;
     _s.step = 0;
+    _s.cutShort = false;
+    _s.goneTold = false;
     _s.again = 0;
     for (uint8_t n = 0; n < READ_AGAIN; ++n) {
       uint32_t most = 0;
@@ -362,6 +380,102 @@ class Reader {
     _s.triedOther = false;
     _s.whole = _s.whole || through;
     _s.no = through ? NO_LOG_NONE : no;
+    // Records that were held are gone from their places. As a rule the log was cleared, or is another
+    // controller's: all that is held goes out again, as all that there is, or the server would keep
+    // what is gone. Not before the pass is over: a note in between has what is new alone, and a pass
+    // that stands still, at a controller that answers no poll, says it when it has gone on to its end.
+    // Nothing is owed where the controller itself let its oldest record go (gaveWay()), and that is all
+    // that the pass found gone: a note with all of the log, sent inside the pass, has told the server of
+    // the places that were empty until then (sent()), and one that is found after it is not the only one.
+    if (_s.gone != 0) {
+      if (through && !_s.cutShort && !_s.goneTold && gaveWay(_s.gone)) {
+        _s.kept |= _s.gone;
+      } else {
+        oweAll();
+      }
+    } else if (_s.kept != 0 && (_s.fresh & ~_s.again) != 0) {
+      // The server still has a record that gave way, as a day of this log. The controller's next day goes
+      // to its place, which ends the keeping (keep()). A record anew at another place before that, but for
+      // the last figures of the two that are read whole, says that the log is not the one of which it
+      // was a day: the server is to have what is held, and no more.
+      oweAll();
+    }
+    _s.gone = 0;
+    if (through && !_s.cutShort) {
+      _s.fresh = 0;  // this pass came to every place: the next one says what is anew by itself
+    }
+  }
+
+  void oweAll() {
+    _s.unsent = _s.held;
+    _s.wholeSent = false;
+  }
+
+  // What was taken anew is what a controller writes from one pass to the next: its newest days, one
+  // after the other in their places, the last of them at `last`; and at least one record is as it was.
+  // So the log is the one that the client knew, with some days more. Besides those days, the two records
+  // that this pass read whole in any case (`again`) can be anew: each can have had its last figures
+  // since, also the older of them alone. The log is not that one where a record stands anew at another
+  // place, or at every place: that is another controller's log, put in this one's place while the client
+  // ran on (nobody told it: reset()), or a log that changed as no controller's is known to. Seen in
+  // review, at no site.
+  //
+  // "Anew" counts from the last pass that came to every place (State::fresh). A pass that was given up
+  // on the way has a part of another controller's log only, and the pass after it the rest: neither has
+  // all of it anew by itself.
+  //
+  // One such log is not told from this one's: another controller that has run for more hours, put in
+  // while a pass is under way, right after the pass read the place that follows the other's newest
+  // record and that the other has empty. The pass after it takes the other's newest days anew, one after
+  // the other up to that place, and finds the place empty. The server then keeps this controller's
+  // record of that place until the other writes its next day, which goes there (CODE REVIEW/TODO.md, at
+  // "The place that the charger empties").
+  bool anewUpTo(uint8_t last) const {
+    uint32_t run = 0;
+    for (uint8_t i = last; (((_s.fresh & ~run) >> i) & 1u) != 0; i = (uint8_t)((i + RECORDS - 1) % RECORDS)) {
+      run |= 1ul << i;
+    }
+    return (_s.fresh & ~run & ~_s.again) == 0 && (_s.held & ~_s.fresh) != 0;
+  }
+
+  // The controller itself let the oldest record go: of the places that this pass found empty, `gone`,
+  // there is one, its record was older than all that are held now, and the newest of those stands at the
+  // place before it. A controller does that which empties the place after the one that it writes (see
+  // Record: the one at the Silas site did, on two days of three). Nothing is owed for it. The server
+  // keeps that oldest day until it has the next day's record, which is written to that place, and it
+  // was a day of this controller's (State::kept). All of the log each time instead would be about 1.6 KB.
+  //
+  // That it is this controller's log still, the pass has to show by what it took anew (anewUpTo()): the
+  // hours alone do not. Another controller that has run for more hours, with its newest record before an
+  // empty place, has only records that are newer than the one which this client held from that place.
+  //
+  // Only a pass that came to every place can say that there is one. Where the controller writes while the
+  // pass is between the two places, the place before still has the oldest record of all at the end of
+  // the pass: that goes as a cleared log, once.
+  bool gaveWay(uint32_t gone) const {
+    if (gone == 0 || (gone & (gone - 1)) != 0) {
+      return false;
+    }
+    uint8_t place = 0;
+    while (((gone >> place) & 1u) == 0) {
+      ++place;
+    }
+    const uint8_t before = (uint8_t)((place + RECORDS - 1) % RECORDS);
+    if (((_s.held >> before) & 1u) == 0) {
+      return false;
+    }
+    if (!anewUpTo(before)) {
+      return false;
+    }
+    // As the client held it: the pass found the place empty and put nothing there.
+    const uint32_t oldest = hoursOf(_s.records[place]);
+    const uint32_t newest = hoursOf(_s.records[before]);
+    for (uint8_t i = 0; i < RECORDS; ++i) {
+      if (((_s.held >> i) & 1u) != 0 && (hoursOf(_s.records[i]) <= oldest || hoursOf(_s.records[i]) > newest)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   void nextPlace() {
@@ -390,11 +504,10 @@ class Reader {
     }
     if (!isRecord(hoursOf(_s.draft))) {
       if ((_s.held & bit) != 0) {
-        // The log was cleared, or is another controller's: all that is held goes out again, as all that
-        // there is, or the server would keep what is gone.
+        // Its record is gone. What is owed for that is settled when the pass is over: end().
         _s.held &= ~bit;
-        _s.unsent = _s.held;
-        _s.wholeSent = false;
+        _s.unsent &= ~bit;
+        _s.gone |= bit;
       }
       nextPlace();
     } else if ((_s.held & ~_s.again & bit) != 0 &&
@@ -408,6 +521,8 @@ class Reader {
       _s.records[_s.place] = _s.draft;
       _s.held |= bit;
       _s.unsent |= bit;
+      _s.fresh |= bit;
+      _s.kept &= ~bit;
     }
   }
 
@@ -439,6 +554,7 @@ class Reader {
     } else {
       _s.place = RECORDS;
       _s.step = 0;
+      _s.cutShort = true;
     }
   }
 
@@ -446,6 +562,12 @@ class Reader {
     Record records[RECORDS];
     Record draft;       // the record that is being read
     uint32_t held, unsent;
+    uint32_t gone;      // the places that this pass found empty and that had a record, and of which no
+                        // note with all of the log has told since: see end()
+    uint32_t fresh;     // the places whose record was taken anew since the last pass that came to every
+                        // place, this pass's among them: see anewUpTo()
+    uint32_t kept;      // the places whose record gave way and at which the client has taken none since:
+                        // the server has the old one, until that one reaches it or a note with all of the log
     uint32_t again;     // the places that this pass reads whole, also where their head is as it was
     uint32_t hours;     // the controller's hourmeter, 0 until it was read ...
     uint32_t hoursSec;  // ... and when that was
@@ -454,7 +576,9 @@ class Reader {
     uint8_t place, step;  // the next request
     uint8_t silent;     // polls in a row at which it got no answer
     bool underWay, passed, whole;
-    bool wholeSent;     // all of it went to the server, and nothing of that is gone since
+    bool cutShort;      // this pass did not come to every place: the controller gave no more of them
+    bool goneTold;      // a note with all of the log has told of places that this pass found empty
+    bool wholeSent;     // all of it went to the server, and no pass since has ended that owes it again (end())
     bool otherFunction, triedOther;
     NoLog no;           // what the last pass ended with
   } _s;

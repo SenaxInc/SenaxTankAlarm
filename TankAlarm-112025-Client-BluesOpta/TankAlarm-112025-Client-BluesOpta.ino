@@ -989,7 +989,7 @@ static uint32_t gChargerRunNumber = 0;
 // The charger's own log of its days (TankAlarm_ChargerLog.h): the client's copy of it, in RAM only, as
 // the charger has it. All of it is owed to the server once after a start, which can be the end of a
 // time from which the server has heard nothing, once the charger may be another one, and once records
-// of it are gone (sendChargerLogNews()).
+// of it are gone, unless the charger itself let its oldest one go (sendChargerLogNews()).
 static chargerlog::Reader gChargerLog;
 // The time of its last note, 0 before the first: the next one has a later one (sendChargerLog()).
 static uint32_t gChargerLogNoteTime = 0;
@@ -8884,7 +8884,9 @@ static bool sendChargerLog(bool all, bool syncNow) {
 // What the server gets of the log without asking for it: all of it once after a start, when the first
 // pass through it is over, and then with each daily report the records that are new or have changed,
 // as a rule one or two. Their note goes just before the report, and out in the report's session. Where
-// a pass finds that the log was cleared, all that is left of it goes when that pass is over.
+// a pass finds that the log was cleared, all that is left of it goes when that pass is over. A charger
+// that empties the place of its oldest record as it writes a day's, as the one at the Silas site was
+// seen to do, has not cleared its log: nothing goes for that (chargerlog::Reader::gaveWay()).
 // With the solar block of the daily report alone: a client that is set to leave that out leaves these
 // out too. And only while the Notecard answers: the charger keeps the records, and the note buffer in
 // flash has its room for notes that nobody else has.

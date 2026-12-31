@@ -818,8 +818,12 @@ static uint32_t randomBelow(uint32_t below) {
 // A site hour by hour, both sides as the sketches do it. On a bad line notes and requests are lost, and notes come
 // up to three days late, or twice, and the server is started again. Everywhere the client is started again now and
 // then, the charger is without power for some hours, or somebody clears its log, and a request for a register is lost.
+// Some chargers empty the place after the one that they write, as the one at the Silas site does after every second
+// place (`empties` 2), or after every place (1): their oldest day goes before its place is written again.
 struct Site {
   const bool badLine;
+  const uint8_t empties;
+  std::string gaveWay;  // the day that the last record made give way so, as days() has one: "" where it did not
   uint16_t registers[512];
   uint32_t hours = 20000, written = 20000;
   uint8_t next = 0;  // the place of the next record
@@ -833,15 +837,17 @@ struct Site {
   size_t made = 0;  // requests of the server, ...
   size_t own = 0;   // ... and those that nobody pressed the button for
 
-  explicit Site(bool badLine) : badLine(badLine) {
+  Site(bool badLine, uint8_t empties) : badLine(badLine), empties(empties) {
     memset(registers, 0, sizeof(registers));
     for (uint32_t day = 31; day > 0; --day) {
       write(20000 - 24 * day);
     }
     write(20000);
+    gaveWay.clear();  // before the client's time
   }
   void write(uint32_t at) {
     uint16_t *const r = registers + next * 16;
+    const bool emptiesNext = empties != 0 && next % empties == 0;
     next = (uint8_t)((next + 1) % 32);
     memset(r, 0, 32);
     r[0] = (uint16_t)at;
@@ -850,6 +856,10 @@ struct Site {
     r[4] = (uint16_t)(4500 + randomBelow(300));
     r[5] = (uint16_t)randomBelow(250);
     r[6] = (uint16_t)randomBelow(120);
+    gaveWay = emptiesNext ? dayAt(next) : "";
+    if (emptiesNext) {
+      memset(registers + next * 16, 0, 32);
+    }
   }
   SolarManager::ExtraRead readExtra(uint16_t address, uint16_t *word, bool) {
     if (!quiet && randomBelow(200) == 0) {
@@ -906,6 +916,7 @@ struct Site {
     }
     if (!quiet && randomBelow(24 * 60) == 0) {
       memset(registers, 0, sizeof(registers));
+      gaveWay.clear();
     }
     if (!quiet && randomBelow(24 * 25) == 0) {
       reader.reset();
@@ -960,48 +971,66 @@ struct Site {
       }
     }
   }
+  // The record at a place as the page has a day, "" where there is none.
+  std::string dayAt(uint8_t place) const {
+    const uint16_t *const r = registers + place * 16;
+    const uint32_t at = (uint32_t)r[0] | ((uint32_t)(r[1] & 0xFFu) << 16);
+    if (at == 0) {
+      return "";
+    }
+    std::string words;
+    for (uint8_t w = 0; w < 16; ++w) {
+      char word[8];
+      snprintf(word, sizeof(word), "%s%04X", w > 0 ? " " : "", (unsigned)r[w]);
+      words += word;
+    }
+    return std::to_string(at) + ":" + words;
+  }
   // Its log as the page has it.
   std::vector<std::string> days() const {
     std::vector<std::string> newestFirst;
     for (uint8_t back = 1; back <= 32; ++back) {
-      const uint16_t *const r = registers + ((next + 32 - back) % 32) * 16;
-      const uint32_t at = (uint32_t)r[0] | ((uint32_t)(r[1] & 0xFFu) << 16);
-      if (at == 0) {
-        continue;
+      const std::string day = dayAt((uint8_t)((next + 32 - back) % 32));
+      if (!day.empty()) {
+        newestFirst.push_back(day);
       }
-      std::string words;
-      for (uint8_t w = 0; w < 16; ++w) {
-        char word[8];
-        snprintf(word, sizeof(word), "%s%04X", w > 0 ? " " : "", (unsigned)r[w]);
-        words += word;
-      }
-      newestFirst.push_back(std::to_string(at) + ":" + words);
     }
     return newestFirst;
   }
 };
 
 // Once all has gone well for ten days after sixty of that, the server has the charger's log, and says so. Where no
-// note is lost or late, and the server is not started again, it never asks by itself.
+// note is lost or late, and the server is not started again, it never asks by itself. Of a charger that made its
+// oldest day give way for the last record, the server has that day too, as the oldest: the client sent nothing
+// for it. (It has it not where the charger wrote while a pass through the log was at that place: the client then
+// took the log for cleared and sent all of it.)
 static void testMonthsOnABadLine() {
-  size_t own = 0;
+  size_t own = 0, kept = 0, gone = 0;
   for (bool badLine : {true, false}) {
     for (uint32_t site = 0; site < 200; ++site) {
       gSeed = 7000 + site;
       freshServer();
-      Site there(badLine);
+      Site there(badLine, site % 4 == 2 ? 2 : site % 4 == 3 ? 1 : 0);
       for (uint32_t hour = 0; hour < 70 * 24 + 9; ++hour) {
         there.quiet = hour >= 60 * 24;
         there.anHour(hour, hour < 70 * 24);
       }
       const std::string said = page();
       CHECK(said.find("\"whole\":true") != std::string::npos);
-      CHECK(daysOf(said) == there.days());
+      std::vector<std::string> days = there.days();
+      if (!there.gaveWay.empty() && daysOf(said) != days) {
+        days.push_back(there.gaveWay);
+        ++kept;
+      } else {
+        gone += !there.gaveWay.empty();
+      }
+      CHECK(daysOf(said) == days);
       CHECK(badLine || there.own == 0);
       own += there.own;
     }
   }
   CHECK(own > 1000 && own < 200 * 60);
+  CHECK(kept > 100 && gone < 5);
 }
 
 int main() {
